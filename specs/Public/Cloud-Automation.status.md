@@ -188,3 +188,4 @@ Acceptance checklist (M4)
 - See [CLI.md](CLI.md) for cloud agent command specifications.
 - See [Agent-Browser-Profiles.md](Agent Browsers/Agent-Browser-Profiles.md) for profile integration requirements.
 - Reference implementations in `reference_projects/` for browser automation patterns.
+- Electron GUI dev notes: Electron uses a localized Yarn root (`electron-app/.yarnrc.yml` with `nodeLinker: node-modules`) so Playwright/Electron runs resolve deps without PnP. Native addon work is currently removed/paused; browser automation should target the minimal Electron shell until shared WebUI asset packaging is implemented (see Agent-Harbor-GUI.status.md milestone M7).

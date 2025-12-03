@@ -152,11 +152,8 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - Set up browser profile management
   - Create basic automation test harness
 
-  **Rust Native Addons:**
-  - Set up neon-bindings or N-API for Rust integration
-  - Create `crates/ah-gui-core/` for shared logic
-  - Configure native addon building in electron-builder
-  - Implement basic FFI test (e.g., "hello from Rust")
+  **Native Addons (Deferred/Removed for now):**
+  - Native addon work is paused; current builds ship without a native Node addon.
 
   **Development Environment:**
   - Nix flake with Electron, Node.js, Rust toolchain
@@ -169,7 +166,7 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - `electron-app/electron-builder.yml` - Packaging configuration
   - `electron-app/src/main/index.ts` - Main process entry point
   - `electron-app/src/renderer/index.ts` - Renderer process entry point
-  - `crates/ah-gui-core/` - Rust native addon crate
+  - (Native addon crate removed; will revisit if needed)
 
 - **Implementation Details**:
   - **Main Process**: Created `src/main/index.ts` with Electron BrowserWindow, window state persistence via electron-store, IPC handlers for window controls and app info
@@ -177,7 +174,7 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - **IPC Layer**: Implemented secure bidirectional communication between main and renderer processes with whitelisted channels
   - **Playwright Integration**: Created `src/main/browser-automation/playwright-manager.ts` for persistent browser contexts and profile management
   - **Browser Automation Test Harness**: Implemented `src/main/browser-automation/test-harness.ts` for testing browser automation functionality
-  - **Native Addon Integration**: Added `@agent-harbor/gui-core` dependency, updated Cargo.toml workspace to include `crates/ah-gui-core`
+  - **Native Addon Integration**: Deferred/removed; Electron currently ships without a native addon
   - **Build System**: Configured vite-plugin-electron for hot-reload development, electron-builder for cross-platform packaging
   - **Assets**: Created placeholder icon files for macOS (.icns), Windows (.ico), and Linux (.png)
   - **Development Environment**: Set up TypeScript, ESLint, Prettier with appropriate configurations
@@ -185,7 +182,6 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
     - `electron-dev`: Run GUI in development mode with hot reload
     - `electron-build`: Build production GUI with native addon
     - `electron-build-dev`: Build GUI for development (no native addon)
-    - `electron-build-native-addon`: Build the Rust native addon
     - `electron-lint`: Lint TypeScript code with ESLint
     - `electron-type-check`: Run TypeScript type checking
     - `electron-format`: Format code with Prettier
@@ -207,7 +203,7 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - [x] Hot-reload configured via vite-plugin-electron
   - [x] electron-builder configuration complete for all platforms
   - [x] Playwright integration code implemented
-  - [x] Rust native addon code implemented (build issues are environmental/setup related)
+  - [ ] Native addon intentionally omitted in current builds
   - [x] Basic project structure established
   - [x] TypeScript compilation working
 
@@ -803,6 +799,17 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - [ ] Code signing valid on all platforms
   - [ ] No high/critical CVEs in dependencies
   - [ ] Security audit report completed
+
+**Deferred: Shared WebUI Asset Packaging (Electron + CLI)**
+
+- Goal: Produce one static WebUI bundle that both the Rust CLI (`ah webui`) and the Electron app consume.
+- Rationale: Architecture calls for the CLI to serve static assets; Electron should reuse the same bundle instead of duplicating packaging.
+- Tasks:
+  - Define artifact format (archive + manifest) and single build step that emits it.
+  - Update `ah webui` to serve the bundle directly.
+  - Update Electron packaging to read the same artifact (no separate copy/rehash).
+  - Add integrity/version checks so both entry points validate the bundle.
+- Acceptance: One bundle, built once, used by both CLI and Electron; no duplicate builds in CI
 
 **Phase 5: Documentation & Release (2-3 weeks)**
 

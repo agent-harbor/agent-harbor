@@ -903,25 +903,17 @@ electron-build-webui:
     ./scripts/generate-electron-index.sh
     @echo "WebUI client bundle ready for Electron"
 
-# Build native addon for Electron
-electron-build-native-addon:
-    @echo "Building native addon..."
-    cd crates/ah-gui-core && npm install && npm run build
-    @echo "Copying native addon to node_modules..."
-    cp crates/ah-gui-core/*.node node_modules/@agent-harbor/gui-core/ 2>/dev/null || true
-    @echo "Native addon ready"
-
 # Run Electron GUI in development mode (with hot reload)
 # Note: This expects a WebUI server running on localhost:3001
 # Use 'just electron-manual-test' for a full automated setup
-electron-dev: electron-build-native-addon
+electron-dev:
     @echo "⚠️  Make sure a WebUI server is running on http://localhost:3001"
     @echo "   You can start one with: cd webui/mock-server && yarn dev"
     @echo ""
     yarn workspace agent-harbor-gui run dev
 
 # Build Electron GUI for production (includes WebUI static build and native addon)
-electron-build: electron-build-webui electron-build-native-addon
+electron-build: electron-build-webui
     yarn workspace agent-harbor-gui run build
 
 # Build Electron GUI for development (no native addon, no WebUI build)
@@ -941,14 +933,14 @@ electron-type-check:
     yarn workspace agent-harbor-gui run type-check
 
 # Test Electron GUI with Playwright
-electron-test: electron-build-webui electron-build-native-addon
+electron-test: electron-build-webui
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests..."
     yarn workspace agent-harbor-gui run test
 
 # Test Electron GUI with Playwright (headed mode for debugging)
-electron-test-headed: electron-build-webui electron-build-native-addon
+electron-test-headed: electron-build-webui
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests in headed mode..."
