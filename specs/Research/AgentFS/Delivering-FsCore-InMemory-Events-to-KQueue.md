@@ -290,6 +290,6 @@ If you want, I can turn this into a drop-in C/Rust scaffold (shim + daemon) that
 [1]: https://man.bsd.lv/kqueue.2?utm_source=chatgpt.com 'kqueue(2) - Manual pages'
 [2]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kevent.2.html?utm_source=chatgpt.com 'Mac OS X Developer Tools Manual Page For kevent(2)'
 [3]: https://manpages.debian.org/bookworm/freebsd-manpages/kqueue.2freebsd.en.html?utm_source=chatgpt.com 'kqueue(2freebsd) — freebsd-manpages — Debian bookworm — Debian Manpages'
-[4]: https://man.x-cmd.com/man7/unix?utm_source=chatgpt.com 'unix | x-cmd man (man7) | sockets for local interprocess communication'
+[4]: https://man7.org/linux/man-pages/man7/unix.7.html 'unix | sockets for local interprocess communication'
 [5]: https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/KernelQueues/KernelQueues.html?utm_source=chatgpt.com 'Kernel Queues: An Alternative to File System Events'
 [6]: https://manpages.org/unix/7?utm_source=chatgpt.com 'man unix (7): Sockets for local'

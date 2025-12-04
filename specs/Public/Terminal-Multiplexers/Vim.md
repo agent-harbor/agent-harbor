@@ -79,5 +79,5 @@ Set `TASK_ID` in the environment, run the Lua above inside Neovim (or adapt to V
 [2]: https://neovim.io/doc/user/nvim_terminal_emulator.html
 [3]: https://neovim.io/doc/user/eval.html#chansend()
 [4]: https://vimhelp.org/terminal.txt.html#term_sendkeys%28%29
-[5]: https://manpages.ubuntu.com/manpages/noble/en/man1/nvim.1.html
+[5]: https://neovim.io/doc/user/nvim.html
 [6]: https://vimhelp.org/remote.txt.html
