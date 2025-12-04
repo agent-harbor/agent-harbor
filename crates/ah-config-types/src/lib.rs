@@ -10,6 +10,7 @@
 //! The `UiRoot` struct gets flattened into the main schema, while other structs
 //! like `RepoConfig` remain as nested sections.
 
+pub mod fleetctl;
 pub mod repo;
 pub mod sandbox;
 pub mod server;

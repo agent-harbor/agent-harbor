@@ -14,6 +14,9 @@ members = [
   "crates/ah-config-types",
   "crates/ah-core",
   "crates/ah-domain-types",
+  "crates/ah-fleetctl",
+  "crates/ah-followerd",
+  "crates/ah-access-pointd",
   "crates/ah-local-db",
   "crates/ah-logging",
   "crates/ah-repo",
@@ -121,6 +124,9 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-core = { path = "./crates/ah-core" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
+ah-access-pointd = { path = "./crates/ah-access-pointd" }
+ah-fleetctl = { path = "./crates/ah-fleetctl" }
+ah-followerd = { path = "./crates/ah-followerd" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-repo = { path = "./crates/ah-repo" }
@@ -159,6 +165,10 @@ agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
 agentfs-ffi = { path = "./crates/agentfs-ffi" }
 # REST API and TUI
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
+
+# Third-party shared versions
+assert_cmd = "2.0"
+predicates = "3.1"
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-rest-server = { path = "./crates/ah-rest-server" }

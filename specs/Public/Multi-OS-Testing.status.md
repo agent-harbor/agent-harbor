@@ -30,11 +30,35 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - Logging CLI conforms to `Logging-Guidelines.md` using `ah_logging::CliLoggingArgs`; defaults per binary type and platform-standard log locations.
   - Config parsing uses `config-core` + `ah-config-types`, no Clap defaults that shadow config precedence (see `Configuration.md`); supports `--config`, env `AH_*`, and repo scopes for any new flags.
   - Structured JSON lines logging for harness consumption; stable CLI contracts.
+- **Completion Tasks (must be done before milestone is complete)**
+  - Implement library-first APIs for follower, access-point, and controller crates with thin binaries delegating to the libs.
+  - Ensure config precedence strictly follows Configuration.md (flags > CLI config file > env `AH_*` > repo-user > repo > user > system) with no clap defaults masking lower layers.
+  - Wire `CliLoggingArgs` into every binary; honor `--log-level/--log-format/--log-file/--log-dir`, platform-standard default paths, and `RUST_LOG` overrides; emit structured JSON when logging to files.
+  - Provide mock execution toggle (on/off) that still produces stable run-everywhere envelopes (request + outcome) and preserves selector semantics (hosts > tags > all).
+  - Emit enrollment, fleet inventory, and exec outputs as newline-delimited JSON envelopes suitable for harness consumption; include deterministic session/fence metadata stubs.
+  - Support non-interactive mode flag/setting that suppresses prompts and yields exit code 2 with clear stderr on malformed args (clap contract tests).
+  - Add config types for fleet/follower settings to `ah-config-types` and schema so drivers round-trip through `config-core` without unknown-field failures.
+  - Golden-output tests covering enroll, fleet list, exec (mock) paths plus logging/config precedence and malformed-args behavior.
+  - Keep binaries and libs formatted and lint-clean; ensure new crates are workspace members and documented in status file.
 - **Verification**
-  - Golden-output tests: CLIs emit expected JSON envelopes for enroll, fleet list, exec request/response (mock mode).
-  - Contract tests: malformed args produce exit code 2 with error on stderr; non-interactive mode respected.
-  - Logging tests: `--log-level/--log-file/--log-dir/--log-format` behave per Logging-Guidelines; TUI/non-TUI defaults honored; `RUST_LOG` override honored.
-  - Config precedence test: CLI flag overrides env overrides repo-user/repo/user/system; no Clap default leaks (checked via fixture configs).
+  - [x] Golden-output tests: CLIs emit expected JSON envelopes for enroll, fleet list, exec request/response (mock mode).
+  - [x] Contract tests: malformed args produce exit code 2 with error on stderr; non-interactive mode respected.
+  - [x] Logging tests: `--log-level/--log-file/--log-dir/--log-format` behave per Logging-Guidelines; TUI/non-TUI defaults honored; `RUST_LOG` override honored.
+  - [x] Config precedence test: CLI flag overrides env overrides repo-user/repo/user/system; no Clap default leaks (checked via fixture configs).
+- **Implementation Details**
+  - Added `ah-followerd`, `ah-access-pointd`, and `ah-fleetctl` crates with lib-first APIs plus thin binaries under `src/bin/`, each wiring `CliLoggingArgs` and config-core precedence (CLI > env > repo) without clap defaults.
+  - `ah-fleetctl` constructs deterministic mock run-everywhere envelopes (request + outcome) using multi-OS domain types, falling back to synthesized hosts when selectors reference unnamed followers.
+  - Environment overrides accept both nested `AH_FLEETCTL__*` and flat `AH_FLEETCTL_*` keys; boolean toggles parsed defensively to preserve precedence semantics for mock/non-interactive flags.
+  - Structured JSON line output is used for enroll, fleet inventory, and exec to keep harness consumption stable; debug logging includes effective config snapshot for observability.
+  - Added explicit env-layer application to followerd/access-pointd so AH\_\* overrides beat repo/user configs; injected debug logs to validate `RUST_LOG` overrides for all drivers.
+  - Migrated CLI contract tests to `cargo_bin!` and expanded golden tests to cover followerd and access-pointd enroll/inventory behaviors, logging, and precedence.
+- **Key Source Files**
+  - `crates/ah-fleetctl/src/lib.rs`, `crates/ah-fleetctl/src/bin/ah-fleetctl.rs`
+  - `crates/ah-followerd/src/lib.rs`, `crates/ah-followerd/src/bin/ah-followerd.rs`
+  - `crates/ah-access-pointd/src/lib.rs`, `crates/ah-access-pointd/src/bin/ah-access-pointd.rs`
+  - `crates/ah-fleetctl/tests/cli.rs`, `crates/ah-followerd/tests/cli.rs`, `crates/ah-access-pointd/tests/cli.rs`
+- **Outstanding Tasks**
+  - [ ] Replace mock exec/session stubs with real connectivity + scheduler once M2 delivers control-plane crates (deferred to M2 deliverables).
 
 ## M2 — Connectivity Core (Control + Tunnel, mock exec)
 

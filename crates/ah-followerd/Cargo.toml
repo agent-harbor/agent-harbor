@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-followerd"
+version = "0.1.0"
+edition = "2021"
+description = "Follower daemon driver for multi-OS testing (mock-capable)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ah-config-types.workspace = true
+ah-domain-types.workspace = true
+ah-logging.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+config-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

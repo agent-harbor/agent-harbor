@@ -40,6 +40,12 @@ pub struct SchemaRoot {
     #[serde(default, rename = "sandbox-profile")]
     pub sandbox_profile: Vec<ah_config_types::server::SandboxProfile>,
 
+    /// Fleet control defaults and predefined follower sets for driver binaries.
+    #[serde(default)]
+    pub fleetctl: Option<ah_config_types::fleetctl::FleetCtlConfig>,
+    #[serde(default, rename = "fleet-followers")]
+    pub fleet_followers: Vec<ah_config_types::fleetctl::FleetFollowers>,
+
     /// Optional: a system-only key to declare enforced dotted keys
     #[serde(default)]
     pub enforced: Vec<String>,
