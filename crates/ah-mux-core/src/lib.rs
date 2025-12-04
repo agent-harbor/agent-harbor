@@ -119,6 +119,51 @@ pub trait Multiplexer {
     }
 }
 
+/// Test lifecycle trait for multiplexer implementations
+///
+/// This trait provides methods for starting and stopping test sessions.
+/// Each multiplexer implementation should provide these methods to enable
+/// reliable automated testing in integration tests.
+///
+/// The session management methods handle the multiplexer-specific details
+/// of creating isolated test sessions and cleaning them up after tests complete.
+pub trait TestMultiplexer {
+    /// Start a test session for this multiplexer
+    ///
+    /// Creates a new isolated session suitable for testing. The session should be
+    /// detached and ready for operations. Returns a session identifier and
+    /// environment variables that should be set to connect to this session.
+    ///
+    /// # Arguments
+    /// * `name` - Unique name for the test session
+    ///
+    /// # Returns
+    /// A tuple of (session_id, env_vars) on success, where:
+    /// - `session_id`: Unique identifier for the session (used for cleanup)
+    /// - `env_vars`: Vector of (key, value) pairs to set in the environment
+    ///
+    /// Returns None if the multiplexer is not available or the session could not be started.
+    ///
+    /// # Environment Variables
+    ///
+    /// The returned environment variables allow the `Multiplexer` implementation to
+    /// automatically detect and connect to the test session. Common examples:
+    /// - `TMUX`: For tmux sessions (though tmux uses explicit session targeting)
+    /// - `STY`: For GNU Screen sessions
+    /// - `KITTY_LISTEN_ON`: For Kitty socket path
+    /// - `WEZTERM_PANE`: For WezTerm workspace
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)>;
+
+    /// Stop a test session for this multiplexer
+    ///
+    /// Terminates the test session and cleans up all associated resources.
+    /// This method should be called at the end of each test to ensure proper cleanup.
+    ///
+    /// # Arguments
+    /// * `session_id` - Session identifier returned by `start_session()`
+    fn stop_session(session_id: &str);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
