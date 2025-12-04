@@ -141,6 +141,8 @@ The execution of tests can be accelerated by adding more followers.
 
 Provide reliable, low‑friction connectivity for run‑everywhere and Mutagen between the leader and follower hosts across Linux, macOS, and Windows — without dynamic VPNs. Control plane uses QUIC between executors and access points; data plane uses SSH tunneled via HTTP CONNECT (with optional client‑side multi‑hop relay in hybrid fleets).
 
+**Wire format:** All control-plane and run-everywhere IPC messages use length‑prefixed SSZ unions on the wire. JSON remains for REST/SSE surfaces only.
+
 Key properties:
 
 - No dynamic VPNs required by the system.

@@ -1,0 +1,139 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RunEverywhereRequest",
+  "description": "Request payload for run-everywhere style operations (used by CLI/REST).",
+  "type": "object",
+  "required": [
+    "filesets",
+    "selectors"
+  ],
+  "properties": {
+    "filesets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FilesetDescriptor"
+      }
+    },
+    "selectors": {
+      "$ref": "#/definitions/TargetSelector"
+    },
+    "transport-preference": {
+      "default": [
+        "direct",
+        "connect",
+        "relay"
+      ],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TransportMethod"
+      }
+    }
+  },
+  "definitions": {
+    "FilesetDescriptor": {
+      "description": "Fileset descriptor for `followers slurp` and run-everywhere artifact capture.",
+      "type": "object",
+      "required": [
+        "dest",
+        "include",
+        "name"
+      ],
+      "properties": {
+        "dest": {
+          "description": "Destination folder for downloaded artifacts (relative path on leader).",
+          "type": "string"
+        },
+        "exclude": {
+          "description": "Relative exclude globs/paths from the workspace root.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "include": {
+          "description": "Relative include globs/paths from the workspace root.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "description": "Identifier used in responses; must be URL- and path-safe.",
+          "type": "string"
+        },
+        "required": {
+          "description": "Whether the fileset is required for success aggregation.",
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "Tag": {
+      "description": "Simple key/value tag attached to fleet members and selectors.",
+      "type": "object",
+      "required": [
+        "key",
+        "value"
+      ],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "TargetSelector": {
+      "description": "Selector set for run-everywhere operations.\n\nExplicit host names take precedence over tag filters; tags are consulted only when no hosts are specified. Setting `all=true` selects every host when neither hosts nor tags are provided.",
+      "type": "object",
+      "properties": {
+        "all": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hosts": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Tag"
+          }
+        }
+      }
+    },
+    "TransportMethod": {
+      "description": "Transport preference for leader → follower execution.",
+      "oneOf": [
+        {
+          "description": "Direct TCP connection when reachable and allowed.",
+          "type": "string",
+          "enum": [
+            "direct"
+          ]
+        },
+        {
+          "description": "HTTP CONNECT via access point.",
+          "type": "string",
+          "enum": [
+            "connect"
+          ]
+        },
+        {
+          "description": "Client-side relay (multi-hop) when peers are isolated.",
+          "type": "string",
+          "enum": [
+            "relay"
+          ]
+        }
+      ]
+    }
+  }
+}

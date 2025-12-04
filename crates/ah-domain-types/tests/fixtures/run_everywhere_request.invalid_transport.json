@@ -1,0 +1,13 @@
+{
+  "selectors": {
+    "hosts": ["linux-01"]
+  },
+  "transport-preference": ["warp-drive"],
+  "filesets": [
+    {
+      "name": "artifacts",
+      "include": ["target/release/app"],
+      "dest": "artifacts"
+    }
+  ]
+}
