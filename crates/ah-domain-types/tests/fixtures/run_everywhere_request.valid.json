@@ -1,0 +1,17 @@
+{
+  "selectors": {
+    "hosts": ["mac-01"],
+    "tags": [{ "key": "os", "value": "linux" }],
+    "all": false
+  },
+  "transport-preference": ["direct", "connect"],
+  "filesets": [
+    {
+      "name": "artifacts",
+      "include": ["target/release/app"],
+      "exclude": ["target/release/.fingerprint"],
+      "required": true,
+      "dest": "artifacts"
+    }
+  ]
+}

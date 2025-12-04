@@ -1,0 +1,14 @@
+{
+  "selectors": {
+    "tags": [{ "key": "os" }],
+    "all": true
+  },
+  "transport-preference": ["direct"],
+  "filesets": [
+    {
+      "name": "logs",
+      "include": ["logs/output.log"],
+      "dest": "logs"
+    }
+  ]
+}

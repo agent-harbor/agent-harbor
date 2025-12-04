@@ -2,14 +2,25 @@
 
 This status file tracks implementation progress for the Multi‑OS Testing and run‑everywhere workflow described in `Multi-OS-Testing.md`. Milestones are ordered to front-load connectivity and simulation harnesses before filesystem and synchronization layers. Each milestone lists deliverables and automated verification criteria. When milestones complete, add Implementation Details, Key Source Files, and Outstanding Tasks subsections with checkboxes in Verification updated to `[x]`.
 
-## M0 — Domain Types Baseline
+## M0 — Domain Types Baseline ✅
 
 - **Deliverables**
   - `ah-domain-types` crate defining fleet/host/tag selectors, transport method enums (direct/connect/relay), session/fence metadata, fileset descriptors, and run-everywhere result envelopes; serde + validation helpers.
   - JSON schema (if applicable) generated from the types for CLI/REST configuration validation.
 - **Verification**
-  - Unit tests: serde round-trip for all types; selector validation (host vs tag precedence); transport method enum accepts/ rejects unknowns.
-  - Schema tests: generate schema, load sample config fixtures, fail on invalid fixtures (missing tag, unknown method).
+  - [x] Unit tests: serde round-trip for all types; selector validation (host vs tag precedence); transport method enum accepts/ rejects unknowns.
+  - [x] Schema tests: generate schema, load sample config fixtures, fail on invalid fixtures (missing tag, unknown method).
+- **Implementation Details**
+  - Added `multi_os` module to `ah-domain-types` with selectors, transports, fence/session metadata, fileset descriptors, and run-everywhere envelopes plus validation helpers.
+  - Generated JSON Schema for `RunEverywhereRequest` via helper binary and committed to `specs/Public/Multi-OS-Domain.schema.json` for CLI/REST validation.
+  - Added SSZ wire equivalents (bytes + codes) with union `RunEverywhereFrame` under the `ssz` feature; conversions bridge to JSON/chrono structs.
+  - Added focused tests and fixtures covering serde round-trips, selector precedence, schema validation, and SSZ frame round-trips.
+- **Key Source Files**
+  - `crates/ah-domain-types/src/multi_os.rs`
+  - `crates/ah-domain-types/tests/multi_os_types_tests.rs`
+  - `specs/Public/Multi-OS-Domain.schema.json`
+- **Outstanding Tasks**
+  - [ ] Wire selectors and run-everywhere envelopes into CLI/config parsing and REST surfaces in later milestones.
 
 ## M1 — Thin Driver Programs (mock-capable)
 

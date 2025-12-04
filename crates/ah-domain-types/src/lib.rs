@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod cli;
 pub mod experimental_features;
+pub mod multi_os;
 pub mod repository;
 pub mod task;
 
@@ -22,6 +23,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild,
 };
 pub use experimental_features::ExperimentalFeature;
+pub use multi_os::*;
 pub use repository::*;
 pub use task::*;
 
