@@ -142,7 +142,7 @@ agent-harbor/
 │  │  ├─ src/viewer.rs         # Ratatui viewer rendering from vt100 model
 │  │  ├─ src/ipc.rs            # IPC server for instruction injection with SSZ marshaling
 │  │  └─ src/lib.rs            # Core recording functionality (PTY capture, vt100 parsing)
-  ├─ ah-gui-core/             # Lib: Shared GUI logic (native Node.js addon via N-API)
+  ├─ ah-gui-core/             # (deprecated) previously native addon; to be removed
 │  ├─ ah-gui-webui-manager/    # Lib: WebUI process lifecycle management (native addon)
 │  └─ platform-helpers/        # Per-OS helpers (paths, perms, names)
 ├─ legacy/                     # Temporary home for the Ruby implementation
@@ -213,7 +213,7 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 ### Crate mapping (selected)
 
 - CLI/TUI: `ah-cli`, `ah-tui`, `tui-testing`, `ah-core`, `ah-domain-types`, `ah-logging`, `config-core`, `ah-config-types`, `ah-state`, `ah-repo`, `ah-workflows`, `ah-rest-client`, `ah-rest-server`, `ah-scenario-format`, `ah-notify`, `ah-fleet`, `ah-agents`, `ah-agent-claude`, `ah-agent-codex`, `ah-schemas`.
-- GUI (Electron native addons): `ah-gui-core`, `ah-gui-webui-manager`.
+- GUI (Electron native addons): `ah-gui-webui-manager`. (`ah-gui-core` deprecated)
 - AgentFS: `agentfs-core`, `agentfs-proto`, `agentfs-fuse-host`, `agentfs-winfsp-host`, `agentfs-ffi`.
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
 - Command Trace (R9): `ah-command-trace-shim`, `ah-command-trace-proto`, `ah-command-trace-server`, `ah-command-trace-e2e-tests`.

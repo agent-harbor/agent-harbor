@@ -6,6 +6,9 @@ Goal: Deliver production-ready cloud agent execution support with browser automa
 
 Approach: Build reusable Rust components for browser automation and provider adapters with custom streaming. Integrate with the existing agent browser profiles system for seamless authentication. Execute in phases with parallelizable tracks for different cloud providers.
 
+**Current Status**: ✅ M0 complete — agent browser profiles implemented with tests; cloud automation workspace scaffolded (core, providers, worker). Moving to M1 (core browser automation engine).
+**Last Updated**: December 4, 2025
+
 ### Component architecture (parallel tracks)
 
 - `crates/agent-browser-profiles`: Core library for discovering, validating, and managing browser profiles per [Agent-Browser-Profiles.md](Agent Browsers/Agent-Browser-Profiles.md).
@@ -36,12 +39,38 @@ M0. Agent browser profiles crate and project bootstrap (3–4d)
 
 Acceptance checklist (M0)
 
-- [ ] `agent-browser-profiles` crate created and builds
-- [ ] Cross-platform directory resolution implemented
-- [ ] Profile metadata parsing and validation working
-- [ ] Profile discovery by login expectations functional
-- [ ] Environment variable overrides tested
-- [ ] Cargo workspace initialized for cloud automation
+- [x] `agent-browser-profiles` crate created and builds
+- [x] Cross-platform directory resolution implemented
+- [x] Profile metadata parsing and validation working
+- [x] Profile discovery by login expectations functional
+- [x] Environment variable overrides tested
+- [x] Cargo workspace initialized for cloud automation
+
+Implementation Details (M0)
+
+- `agent-browser-profiles`: schema v1 validation, login expectation matching, env overrides, cross-platform base dir resolution, default profile handling, robust metadata parsing with forward-compatible unknown-field tolerance.
+- `cloud-automation-core`: login selector (origin + optional username), profile discovery wrappers, named profile loading helpers; TempDir-based tests cover invalid origins and discovery wiring.
+- `cloud-providers`: adapter registry abstraction with support probing and conflict handling; tests ensure detection and warning behavior.
+- `cloud-worker`: stub binary with tracing initialization to host future browser automation worker logic.
+
+Key Source Files (M0)
+
+- `crates/agent-browser-profiles/src/lib.rs`
+- `crates/cloud-automation-core/src/lib.rs`
+- `crates/cloud-providers/src/lib.rs`
+- `bins/cloud-worker/src/main.rs`
+
+Verification (M0)
+
+- [x] `pre-commit run --all-files` (includes `clippy`, `cargo fmt`, SPDX headers, linting)
+- [x] Unit tests: `agent-browser-profiles` (env overrides, name validation, discovery, metadata validation)
+- [x] Unit tests: `cloud-automation-core` (selector validation, profile discovery wiring)
+- [x] Unit tests: `cloud-providers` (adapter detection/conflict handling)
+- [ ] End-to-end browser automation & streaming (scheduled for M1/M2)
+
+Outstanding Tasks (M0)
+
+- Add CI matrix jobs (Linux/macOS/Windows) for new cloud automation crates once M1 browser automation code lands.
 
 M0.E. Electron browser host & RPC integration (3–5d)
 
@@ -176,7 +205,7 @@ Acceptance checklist (M4)
 
 ### Status tracking
 
-- M0: pending
+- M0: complete
 - M0.E: pending
 - M1: pending
 - M2: pending

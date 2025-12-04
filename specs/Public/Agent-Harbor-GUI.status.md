@@ -195,7 +195,6 @@ Once foundation is established (M0-M1), multiple tracks can proceed in parallel:
   - `electron-app/src/main/browser-automation/test-harness.ts` - Browser automation tests
   - `electron-app/package.json` - Project dependencies and build scripts
   - `electron-app/electron-builder.yml` - Cross-platform packaging configuration
-  - `crates/ah-gui-core/src/lib.rs` - Rust native addon with N-API bindings
 
 - **Verification Results**:
   - [x] Electron app builds and runs in development mode (npm run dev functional)

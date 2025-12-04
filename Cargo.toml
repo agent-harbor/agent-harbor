@@ -14,7 +14,6 @@ members = [
   "crates/ah-config-types",
   "crates/ah-core",
   "crates/ah-domain-types",
-  "crates/ah-gui-core",
   "crates/ah-local-db",
   "crates/ah-logging",
   "crates/ah-repo",
@@ -101,6 +100,10 @@ members = [
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
   "crates/stackable-hooks",
+  "crates/agent-browser-profiles",
+  "crates/cloud-automation-core",
+  "crates/cloud-providers",
+  "bins/cloud-worker",
 ]
 exclude = ["vendor", "PoC", "tests/agentfs-daemon-backstore-integration"]
 resolver = "2"
@@ -118,7 +121,6 @@ ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-core = { path = "./crates/ah-core" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
-ah-gui-core = { path = "./crates/ah-gui-core" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-repo = { path = "./crates/ah-repo" }
@@ -206,6 +208,9 @@ ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }
 stackable-hooks = { path = "./crates/stackable-hooks", features = [
   "propagation-hooks",
 ] }
+agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
+cloud-automation-core = { path = "./crates/cloud-automation-core" }
+cloud-providers = { path = "./crates/cloud-providers" }
 
 # Core async runtime
 tokio = { version = "1.47", features = ["full"] }
