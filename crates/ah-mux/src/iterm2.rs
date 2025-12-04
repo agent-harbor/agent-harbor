@@ -451,50 +451,199 @@ mod tests {
     use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
+    use tracing_subscriber::{EnvFilter, fmt};
 
-    // Global test iTerm2 instance tracker
-    static TEST_ITERM2: Mutex<Option<()>> = Mutex::new(None);
+    // Global test iTerm2 instance tracker - stores the test window ID
+    static TEST_ITERM2: Mutex<Option<String>> = Mutex::new(None);
 
-    /// Start iTerm2 if not already running
-    ///
-    /// iTerm2 doesn't need special configuration like kitty, but we track
-    /// whether we've initialized it to avoid multiple concurrent initializations
-    fn start_test_iterm2() -> Result<(), Box<dyn std::error::Error>> {
-        let mut iterm_guard = TEST_ITERM2.lock().unwrap();
-        if iterm_guard.is_some() {
-            return Ok(()); // Already initialized
-        }
-
-        // Check if iTerm2 is available
-        let available = Command::new("osascript")
-            .arg("-e")
-            .arg(r#"tell application "iTerm2" to version"#)
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !available {
-            return Err("iTerm2 is not available".into());
-        }
-
-        // Ensure iTerm2 is running
-        let _ = Command::new("osascript")
-            .arg("-e")
-            .arg(r#"tell application "iTerm2" to activate"#)
-            .output();
-
-        // Give iTerm2 time to start
-        std::thread::sleep(Duration::from_millis(500));
-
-        *iterm_guard = Some(());
-        Ok(())
+    /// Initialize tracing for tests with detailed output
+    fn init_test_tracing() {
+        let _ = fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug")),
+            )
+            .with_test_writer()
+            .try_init();
     }
 
-    /// Stop/cleanup test iTerm2 instance
-    #[allow(dead_code)]
-    fn stop_test_iterm2() {
+    /// Start iTerm2 test window
+    ///
+    /// This function creates a dedicated test window in iTerm2 and returns its window ID.
+    /// It tracks the window ID to allow proper cleanup without affecting other iTerm2 windows.
+    fn start_test_iterm2() -> Result<String, Box<dyn std::error::Error>> {
         let mut iterm_guard = TEST_ITERM2.lock().unwrap();
+        if let Some(window_id) = iterm_guard.as_ref() {
+            tracing::debug!(
+                "iTerm2 test instance already running with window: {}",
+                window_id
+            );
+            return Ok(window_id.clone()); // Already initialized
+        }
+
+        tracing::info!("Starting iTerm2 test instance");
+
+        // Create a unique test window with a distinctive name
+        let test_window_name = format!("agent-harbor-test-{}", std::process::id());
+        let launch_script = r#"
+on run argv
+  set winName to item 1 of argv
+  tell application "iTerm2"
+    activate
+    set w to (create window with default profile)
+    set s to current session of w
+    tell s
+      set name to winName
+      return id
+    end tell
+  end tell
+end run
+"#;
+
+        tracing::debug!("Creating test window in iTerm2 via AppleScript");
+        let _start_iterm_instance = Command::new("open").arg("-a").arg("iTerm").output();
+
+        let launch_result = Command::new("osascript")
+            .arg("-")
+            .arg(&test_window_name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    stdin.write_all(launch_script.as_bytes())?;
+                }
+                child.wait_with_output()
+            });
+
+        let window_id = match launch_result {
+            Ok(output) if output.status.success() => {
+                let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                tracing::info!("iTerm2 test window created with ID: {}", id);
+                id
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                tracing::error!("Failed to create test window: {}", stderr);
+                return Err(format!("Failed to create test window: {}", stderr).into());
+            }
+            Err(e) => {
+                tracing::error!("Failed to execute AppleScript: {}", e);
+                return Err(format!("Failed to execute AppleScript: {}", e).into());
+            }
+        };
+
+        // Give iTerm2 time to fully create the window
+        tracing::debug!("Waiting for iTerm2 window to initialize...");
+        std::thread::sleep(Duration::from_millis(500));
+
+        *iterm_guard = Some(window_id.clone());
+        tracing::info!("iTerm2 test instance ready with window: {}", window_id);
+        Ok(window_id)
+    }
+
+    /// Stop/cleanup test iTerm2 instance by closing only the test window
+    fn stop_test_iterm2(window_id: String) {
+        info!("window_id: {:?}", window_id);
+        let mut iterm_guard = TEST_ITERM2.lock().unwrap();
+
+        if let Some(tracked_window_id) = iterm_guard.as_ref() {
+            tracing::info!("Closing iTerm2 test window: {}", tracked_window_id);
+
+            // Close only the specific test window using AppleScript
+            // This forcefully closes all tabs and the window itself
+            let close_script = r#"
+on run argv
+  set sid to (item 1 of argv) as text
+  set uuid to my extractUUID(sid)
+
+  tell application "iTerm2"
+    set targetWindow to missing value
+
+    -- Find the window containing the session
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          set uid to (unique id of s as text)
+          if uid is uuid then
+            set targetWindow to w
+            exit repeat
+          end if
+        end repeat
+        if targetWindow is not missing value then exit repeat
+      end repeat
+      if targetWindow is not missing value then exit repeat
+    end repeat
+
+    if targetWindow is missing value then return "not found " & uuid
+
+    -- Close everything in that window *one session at a time*
+    tell targetWindow
+      repeat while (count of tabs) > 0
+        set theTab to first tab
+        repeat while (count of sessions of theTab) > 0
+          set theSession to first session of theTab
+          close theSession
+        end repeat
+      end repeat
+    end tell
+
+    return "closed window for " & uuid
+  end tell
+end run
+
+on extractUUID(sid)
+  if sid contains ":" then
+    set oldDelims to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to ":"
+    set uuid to last text item of sid
+    set AppleScript's text item delimiters to oldDelims
+    return uuid as text
+  else
+    return sid as text
+  end if
+end extractUUID
+"#;
+
+            tracing::debug!("Closing test window via AppleScript");
+            let result = Command::new("osascript")
+                .arg("-")
+                .arg(&window_id)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        let _ = stdin.write_all(close_script.as_bytes());
+                    }
+                    child.wait_with_output()
+                });
+
+            match result {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    tracing::info!("Test window closed: {}", stdout.trim());
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    tracing::warn!("Failed to close test window: {}", stderr);
+                }
+                Err(e) => {
+                    tracing::error!("Failed to execute close script: {}", e);
+                }
+            }
+
+            // Give system time to clean up
+            std::thread::sleep(Duration::from_millis(300));
+        } else {
+            tracing::debug!("No test window to close");
+        }
+
         *iterm_guard = None;
+        tracing::info!("iTerm2 test instance cleaned up");
     }
 
     #[test]
@@ -583,13 +732,16 @@ mod tests {
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_with_title_and_cwd() {
+        init_test_tracing();
+        tracing::info!("Starting test_open_window_with_title_and_cwd");
+
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
             tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let opts = WindowOptions {
@@ -601,25 +753,33 @@ mod tests {
         };
 
         let window_id = mux.open_window(&opts).unwrap();
+        tracing::info!("Window created with ID: {}", window_id);
 
         // Verify the window ID was created
         assert!(window_id.starts_with("iterm2-window-"));
-        tracing::debug!("Created window: {}", window_id);
+        tracing::debug!("Window ID validation passed: {}", window_id);
 
         // Give iTerm2 time to create the window
         thread::sleep(Duration::from_millis(500));
+
+        tracing::info!("Test completed successfully");
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_focus() {
+        init_test_tracing();
+        tracing::info!("Starting test_open_window_focus");
+
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
             tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let opts = WindowOptions {
@@ -631,25 +791,33 @@ mod tests {
         };
 
         let window_id = mux.open_window(&opts).unwrap();
+        tracing::info!("Focused window created with ID: {}", window_id);
 
         // Verify the window ID was created
         assert!(window_id.starts_with("iterm2-window-"));
-        tracing::debug!("Created and focused window: {}", window_id);
+        tracing::debug!("Window ID validation passed: {}", window_id);
+        tracing::info!("Window focus attribute was set to true");
 
         // Give iTerm2 time to focus
         thread::sleep(Duration::from_millis(500));
+        tracing::info!("Test completed successfully");
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane() {
+        init_test_tracing();
+        tracing::info!("Starting test_split_pane");
+
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
             tracing::info!("Skipping iTerm2 test (not on macOS or in CI)");
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         // Create a window to split from
@@ -697,6 +865,8 @@ mod tests {
         assert!(pane_id2.starts_with("iterm2-pane-"));
         assert_ne!(pane_id2, pane_id);
         tracing::debug!("Created vertical pane: {}", pane_id2);
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -708,7 +878,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
@@ -737,6 +907,8 @@ mod tests {
         assert!(pane_id.starts_with("iterm2-pane-"));
         assert_ne!(pane_id, window_id);
         tracing::debug!("Created pane with command: {}", pane_id);
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -748,7 +920,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
@@ -776,6 +948,8 @@ mod tests {
         mux.send_text(&window_id, "some input text").unwrap();
         tracing::debug!("Text sent successfully");
         thread::sleep(Duration::from_millis(200));
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -787,7 +961,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts1 = WindowOptions {
@@ -822,6 +996,8 @@ mod tests {
         // Test pane focusing (same as window in iTerm2)
         mux.focus_pane(&window1).unwrap();
         tracing::debug!("Focused pane/window1");
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -833,7 +1009,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         // Create test windows with different titles
@@ -888,6 +1064,8 @@ mod tests {
         let none_windows = mux.list_windows(Some("nonexistent-unique-title-xyz")).unwrap();
         tracing::debug!("Found {} nonexistent windows", none_windows.len());
         // Should be empty or not contain our test windows
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -899,7 +1077,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
@@ -924,6 +1102,8 @@ mod tests {
 
         let current = mux.current_window().unwrap();
         tracing::debug!("Current window after focus: {:?}", current);
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -935,7 +1115,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         // Try to focus a non-existent pane
@@ -972,6 +1152,8 @@ mod tests {
                 tracing::warn!("Unexpected error: {:?}", e);
             }
         }
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -983,7 +1165,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         // Create a main window
@@ -1047,6 +1229,8 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         tracing::debug!("Complex layout test completed successfully");
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -1058,7 +1242,7 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
@@ -1076,6 +1260,8 @@ mod tests {
         let panes = mux.list_panes(&window_id).unwrap();
         tracing::debug!("Found {} panes", panes.len());
         assert!(!panes.is_empty(), "Window should have at least one pane");
+
+        stop_test_iterm2(test_window_id);
     }
 
     #[test]
@@ -1108,12 +1294,14 @@ mod tests {
             return;
         }
 
-        let _ = start_test_iterm2();
+        let test_window_id = start_test_iterm2().unwrap();
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let count = mux.get_window_count().unwrap();
         tracing::debug!("iTerm2 has {} windows", count);
         // Just verify we can get the count without error
         // count is usize so it's always >= 0
+
+        stop_test_iterm2(test_window_id);
     }
 }
