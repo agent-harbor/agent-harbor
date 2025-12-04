@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-fleetctl"
+version = "0.1.0"
+edition = "2021"
+description = "Controller CLI for multi-OS fleets (mock-capable)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ah-access-pointd.workspace = true
+ah-config-types.workspace = true
+ah-domain-types.workspace = true
+ah-followerd.workspace = true
+ah-logging.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+config-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
+serde_json.workspace = true
+tempfile.workspace = true

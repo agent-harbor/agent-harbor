@@ -1,0 +1,54 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Configuration types for fleet-oriented drivers (fleetctl, followerd, access-pointd).
+//! These structs intentionally mirror the CLI flags used by the thin driver
+//! binaries so they can participate in the central configuration precedence
+//! chain managed by `config-core`.
+
+use ah_domain_types::{OperatingSystem, Tag, TransportMethod};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Fleet control defaults and runtime toggles.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct FleetCtlConfig {
+    /// Default fleet to target when none is provided on the CLI.
+    #[serde(default)]
+    pub default_fleet: Option<String>,
+    /// Whether to synthesize mock exec responses instead of real execution.
+    #[serde(default)]
+    pub mock_exec: Option<bool>,
+    /// Force non-interactive behavior for drivers (no prompts).
+    #[serde(default)]
+    pub non_interactive: Option<bool>,
+}
+
+/// Metadata for follower entries that can be reused by access points and drivers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct FollowerConfig {
+    /// Unique host name used in selectors.
+    pub name: String,
+    /// Operating system of the follower (defaults to Linux when omitted).
+    #[serde(default)]
+    pub os: Option<OperatingSystem>,
+    /// Optional tag list for selector matching.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+    /// Preferred transports in priority order.
+    #[serde(default = "TransportMethod::preference_order")]
+    pub transports: Vec<TransportMethod>,
+}
+
+/// Optional collection of followers grouped under a fleet.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct FleetFollowers {
+    /// Name of the fleet these followers belong to.
+    pub fleet: String,
+    /// Followers attached to this fleet.
+    #[serde(default)]
+    pub followers: Vec<FollowerConfig>,
+}
