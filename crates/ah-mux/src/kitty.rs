@@ -46,6 +46,7 @@ use tracing::{debug, error, info, instrument, warn};
 /// Provides remote control of kitty terminal emulator via `kitty @` commands.
 /// Supports both internal control (from within kitty) and external control
 /// (from other terminals/scripts via UNIX socket).
+#[derive(Debug)]
 pub struct KittyMultiplexer {
     /// Socket path for remote control.
     ///

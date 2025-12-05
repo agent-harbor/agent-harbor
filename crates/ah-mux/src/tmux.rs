@@ -13,6 +13,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
 
 /// tmux multiplexer implementation
+#[derive(Debug)]
 pub struct TmuxMultiplexer {
     session_name: String,
     /// If true, assume session already exists and don't call ensure_session()
