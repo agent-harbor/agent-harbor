@@ -9,8 +9,8 @@
 
 use ah_config_types::fleetctl::FollowerConfig;
 use ah_domain_types::{
-    FenceMetadata, FleetHost, HostExecutionResult, HostRef, OperatingSystem, SessionMetadata, Tag,
-    TargetSelector, TransportMethod,
+    FenceMetadata, FleetHost, HostExecutionResult, HostRef, OperatingSystem, PathMetadata,
+    SessionMetadata, Tag, TargetSelector, TransportMethod,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -112,6 +112,11 @@ pub fn execute_mock(
             },
             os: host.os,
             transport: host.transports.first().copied().unwrap_or(TransportMethod::Direct),
+            path: Some(PathMetadata {
+                method: host.transports.first().copied().unwrap_or(TransportMethod::Direct),
+                relay: None,
+                rtt_ms: Some(0),
+            }),
             exit_code: 0,
             stdout,
             stderr: None,

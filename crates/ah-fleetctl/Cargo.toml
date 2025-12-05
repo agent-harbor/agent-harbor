@@ -12,6 +12,8 @@ license = "MIT OR Apache-2.0"
 ah-access-pointd.workspace = true
 ah-config-types.workspace = true
 ah-domain-types.workspace = true
+ah-connectivity.workspace = true
+ah-ssh-bridge.workspace = true
 ah-followerd.workspace = true
 ah-logging.workspace = true
 anyhow.workspace = true
@@ -22,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rustls = { version = "0.23", features = ["aws-lc-rs", "tls12"] }
+rustls-pemfile = "2.1"
 
 [dev-dependencies]
 assert_cmd = "2.0"

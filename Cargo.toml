@@ -17,6 +17,9 @@ members = [
   "crates/ah-fleetctl",
   "crates/ah-followerd",
   "crates/ah-access-pointd",
+  "crates/ah-connectivity",
+  "crates/ah-ssh-bridge",
+  "crates/ah-harness-local",
   "crates/ah-local-db",
   "crates/ah-logging",
   "crates/ah-repo",
@@ -131,6 +134,9 @@ ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-workflows = { path = "./crates/ah-workflows" }
+ah-connectivity = { path = "./crates/ah-connectivity" }
+ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
+ah-harness-local = { path = "./crates/ah-harness-local" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }

@@ -65,10 +65,31 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 - **Deliverables**
   - Crate `ah-connectivity` providing QUIC control-plane + HTTP CONNECT bridge; path-selection state machine (direct → connect → relay) with RTT capture and events (`connect.path.fixed/degraded/restored`).
   - Crate `ah-ssh-bridge` (feature-gated) defining pluggable SSH channel interface (mock stub for now) with liveness probes; used by drivers and scheduler.
+  - **Real QUIC requirement:** this milestone must ship real QUIC control-plane dials using the chosen stack (`quinn` over `rustls`, consistent with Tech-Stack rustls guidance) plus HTTP CONNECT tunneling, not just mocks. Mock implementations are allowed for tests but cannot be the only path.
 - **Verification**
-  - Integration test (in-process): start mock access point and two executors; assert path fixation order, RTT recorded, and events sequence.
-  - Degradation test: inject disconnect → expect reroute attempt and `connect.path.degraded` then recovery.
-  - Timeout test: connect timeout returns defined error code and event payload.
+  - [x] Integration test (in-process, real sockets): start a quinn-based mock access point and two executors; assert path fixation order, RTT recorded, and events sequence using live QUIC + CONNECT.
+  - [x] Degradation test: inject disconnect on live QUIC/CONNECT → expect reroute attempt and `connect.path.degraded` then recovery.
+  - [x] Timeout test: real connect timeout returns defined error code and event payload.
+- **Implementation Details**
+  - Added `ah-ssh-bridge` tunnel-capable traits plus `TunnelStream` alias; mock bridge now supports scripted failures while keeping backwards-compatible RTT probes.
+  - `ah-connectivity` gained QUIC mTLS with SPIFFE URI validation (custom `ServerCertVerifier` wrapper) and explicit SNI; crypto provider selection is automatic (aws-lc preferred, ring fallback) per Logging-Guidelines.
+  - Implemented full HTTP CONNECT relay over QUIC via `QuicDuplexStream`, plus `RealQuicBridge::open_connect`/`relay_tcp` helpers with backpressure-aware bidirectional forwarding.
+  - Path events now carry relay endpoints and RTTs; `HostExecutionResult` includes optional `PathMetadata` surfaced through drivers when real connectivity is configured.
+  - Added failure-injection hooks (jitter, mid-stream drop) and runtime reuse cache so connections are re-used without spinning new Tokio runtimes; teardown closes endpoints deterministically.
+  - `ah-fleetctl` can opportunistically dial real QUIC endpoints (env-driven) to stamp path metadata in run-everywhere envelopes while preserving mock defaults for tests.
+- **Key Source Files**
+  - `crates/ah-ssh-bridge/src/lib.rs`
+  - `crates/ah-connectivity/src/lib.rs`
+  - `crates/ah-connectivity/tests/path_state.rs`, `crates/ah-connectivity/tests/quic_integration.rs`
+  - `crates/ah-domain-types/src/multi_os.rs`
+  - `crates/ah-fleetctl/src/lib.rs`
+- **Outstanding Tasks**
+  - [x] Hardened QUIC authn/z with SPIFFE URI SAN validation, SNI enforcement, and mutual TLS coverage.
+  - [x] Real HTTP CONNECT relay over QUIC streams with backpressure and integration tunnel test.
+  - [x] Path fixation metadata surfaced (method/rtt/relay) through events and driver envelopes.
+  - [x] Failure-injection hooks (latency jitter, mid-stream drop) plus runtime reuse/teardown tests.
+  - [x] Crypto provider selection documented/auto-installed; ring fallback validated.
+  - [x] Driver integration path for `RealQuicBridge` (env-driven) while retaining mock defaults for tests.
 
 ## M3 — Simulation Harness (Local Processes)
 
@@ -76,9 +97,18 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - Crate `ah-harness-local` providing test utilities to spawn access point + followers as local processes running M1 drivers; scripted scenarios for enroll → fleet formation → fan-out mock exec.
   - Helpers to assert event timelines and aggregated run-everywhere outputs.
 - **Verification**
-  - Scenario test: three followers (linux tags) return distinct mock results; aggregate exit non-zero if any fails.
-  - Selector test: `--host` and `--tag` filters select correct subset; empty selection returns defined error.
-  - Concurrency test: multiple execs in flight reuse control connection (mock SSH) without race (no lost events).
+  - [x] Scenario test: three followers (linux tags) return distinct mock results; aggregate exit non-zero if any fails.
+  - [x] Selector test: `--host` and `--tag` filters select correct subset; empty selection returns defined error.
+  - [x] Concurrency test: multiple execs in flight reuse control connection (mock SSH) without race (no lost events).
+- **Implementation Details**
+  - Added `ah-harness-local` crate that creates temporary repo configs for fleets, relies on prebuilt driver binaries (from `build-rust-test-binaries`) or `CARGO_BIN_EXE_*` env hints, and runs `ah-access-pointd`, `ah-followerd`, and `ah-fleetctl` as child processes with consolidated stdout/stderr logging.
+  - Event timeline tracks inventory, enrollment, dispatch, and per-host exec completions; aggregate exit codes derive from per-host exits with optional simulated failures to validate fan-out aggregation.
+  - Integration tests cover fan-out with simulated failure, selector filtering (host/tag/empty), and concurrent exec invocations sharing session metadata without losing events.
+- **Key Source Files**
+  - `crates/ah-harness-local/src/lib.rs`
+  - `crates/ah-harness-local/tests/local_harness.rs`
+- **Outstanding Tasks**
+  - [ ] Extend harness to cover non-Linux adapters once container/VM harnesses (M4/M5) deliver platform mappings.
 
 ## M4 — Simulation Harness (Containers: incus/docker)
 

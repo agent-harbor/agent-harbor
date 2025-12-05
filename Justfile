@@ -40,6 +40,9 @@ CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
+CARGO_BUILD_AH_FLEETCTL := "--bin ah-fleetctl -p ah-fleetctl"
+CARGO_BUILD_AH_FOLLOWERD := "--bin ah-followerd -p ah-followerd"
+CARGO_BUILD_AH_ACCESS_POINTD := "--bin ah-access-pointd -p ah-access-pointd"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness --bin fs-snapshots-harness-driver"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
@@ -60,6 +63,9 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM + " " + \
   CARGO_BUILD_E2E_STACKABLE_HOOKS + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_FLEETCTL + " " + \
+  CARGO_BUILD_AH_FOLLOWERD + " " + \
+  CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS
 

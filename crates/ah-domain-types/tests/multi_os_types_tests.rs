@@ -175,6 +175,7 @@ fn ssz_frame_round_trip() {
             },
             os: OperatingSystem::Linux,
             transport: TransportMethod::Direct,
+            path: None,
             exit_code: 0,
             stdout: Some("ok".into()),
             stderr: None,
