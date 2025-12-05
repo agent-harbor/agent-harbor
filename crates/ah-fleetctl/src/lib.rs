@@ -7,21 +7,29 @@
 
 use ah_access_pointd::{FleetInventory, hosts_from_followers, inventory_snapshot};
 use ah_config_types::fleetctl::{FleetCtlConfig, FleetFollowers, FollowerConfig};
+use ah_connectivity::{PathSelector, QuicClientParams, RealQuicBridge, VecEventSink};
 use ah_domain_types::{
-    FenceMetadata, OperatingSystem, RunEverywhereOutcome, RunEverywhereRequest, TargetSelector,
-    TransportMethod,
+    FenceMetadata, OperatingSystem, PathMetadata, RunEverywhereOutcome, RunEverywhereRequest,
+    TargetSelector, TransportMethod,
 };
 use ah_followerd::{
     EnrollmentRecord, enroll, execute_mock, host_from_config, parse_tag, stub_fence,
 };
 use ah_logging::CliLoggingArgs;
+use ah_ssh_bridge::SshTarget;
 use anyhow::Result;
 use clap::builder::BoolishValueParser;
 use clap::{Parser, Subcommand};
 use config_core::merge;
+use rustls::{RootCertStore, pki_types::CertificateDer};
+use rustls_pemfile::certs;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::BufReader;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use tracing::info;
+use std::time::Duration;
+use tracing::{info, warn};
 
 /// CLI surface shared by the bin and integration tests.
 #[derive(Parser, Debug)]
@@ -231,6 +239,57 @@ pub fn selector_from_args(args: &ExecArgs) -> TargetSelector {
     }
 }
 
+fn load_roots_from_pem(path: &str) -> Result<RootCertStore> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut store = RootCertStore::empty();
+    let parsed = certs(&mut reader).collect::<std::io::Result<Vec<CertificateDer<'static>>>>()?;
+    let (added, ignored) = store.add_parsable_certificates(parsed);
+    if added == 0 {
+        warn!(path, "no certificates loaded for QUIC roots");
+    } else if ignored > 0 {
+        warn!(
+            path,
+            ignored, "ignored unparsable certificates while loading QUIC roots"
+        );
+    }
+    Ok(store)
+}
+
+fn maybe_fix_path_metadata(transports: &[TransportMethod]) -> Option<PathMetadata> {
+    let endpoint = std::env::var("AH_FLEETCTL_QUIC_ENDPOINT").ok()?;
+    let roots_path = std::env::var("AH_FLEETCTL_QUIC_ROOT").ok()?;
+    let server_name =
+        std::env::var("AH_FLEETCTL_QUIC_SERVER_NAME").unwrap_or_else(|_| "ap.test".to_string());
+    let addr: SocketAddr = endpoint.parse().ok()?;
+    let roots = load_roots_from_pem(&roots_path).ok()?;
+
+    let params = QuicClientParams::new(server_name, roots);
+    let bridge = RealQuicBridge::new(
+        vec![(TransportMethod::Direct, addr)],
+        params,
+        Duration::from_millis(250),
+    )
+    .ok()?;
+    let sink = VecEventSink::default();
+    let target = SshTarget {
+        host: "connectivity-probe".into(),
+        port: 22,
+    };
+    let mut selector = PathSelector::new(
+        bridge,
+        sink,
+        target,
+        transports.to_vec(),
+        Duration::from_millis(250),
+    );
+    selector.establish().ok().map(|fix| PathMetadata {
+        method: fix.method,
+        relay: fix.relay,
+        rtt_ms: Some(fix.rtt_ms),
+    })
+}
+
 /// Execute the mock pipeline and return both request and response envelopes.
 pub fn perform_exec(
     cfg: &EffectiveConfig,
@@ -278,6 +337,17 @@ pub fn perform_exec(
         &args.command,
         &runtime,
     )?;
+    let path_meta = maybe_fix_path_metadata(&request.transport_preference);
+    let results: Vec<_> = results
+        .into_iter()
+        .map(|mut r| {
+            if let Some(meta) = &path_meta {
+                r.transport = meta.method;
+                r.path = Some(meta.clone());
+            }
+            r
+        })
+        .collect();
     let fence: FenceMetadata = stub_fence(&session);
 
     let outcome = RunEverywhereOutcome {

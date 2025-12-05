@@ -1,0 +1,49 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-connectivity"
+version = "0.1.0"
+edition = "2021"
+description = "Connectivity core with path selection state machine (mock-capable)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ah-domain-types.workspace = true
+ah-ssh-bridge.workspace = true
+ah-logging.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "net",
+  "io-util",
+] }
+quinn = { version = "0.11", default-features = false, features = [
+  "rustls",
+  "runtime-tokio",
+] }
+rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
+rustls-pemfile = "2.1"
+pin-project-lite = "0.2"
+x509-parser = "0.16"
+
+[dev-dependencies]
+tempfile.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
+rcgen = "0.13"
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "net",
+  "io-util",
+] }
+futures = "0.3"

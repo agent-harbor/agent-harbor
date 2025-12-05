@@ -534,6 +534,7 @@ impl TryFrom<HostExecutionResultWire> for HostExecutionResult {
             os: from_os_code(value.os).ok_or_else(|| "unknown os code".to_string())?,
             transport: from_transport_code(value.transport)
                 .ok_or_else(|| "unknown transport code".to_string())?,
+            path: None,
             exit_code: i32::from_le_bytes(value.exit_code.to_le_bytes()),
             stdout: value
                 .stdout
@@ -743,6 +744,17 @@ fn validate_relative_path(path: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Connectivity metadata captured during path fixation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "kebab-case")]
+pub struct PathMetadata {
+    pub method: TransportMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+}
+
 /// Outcome for an individual follower host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "kebab-case")]
@@ -751,6 +763,9 @@ pub struct HostExecutionResult {
     pub host: HostRef,
     pub os: OperatingSystem,
     pub transport: TransportMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub path: Option<PathMetadata>,
     pub exit_code: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout: Option<String>,
@@ -901,6 +916,7 @@ mod tests {
                     },
                     os: OperatingSystem::Linux,
                     transport: TransportMethod::Direct,
+                    path: None,
                     exit_code: 0,
                     stdout: None,
                     stderr: None,
@@ -913,6 +929,7 @@ mod tests {
                     },
                     os: OperatingSystem::Macos,
                     transport: TransportMethod::Connect,
+                    path: None,
                     exit_code: 1,
                     stdout: None,
                     stderr: None,

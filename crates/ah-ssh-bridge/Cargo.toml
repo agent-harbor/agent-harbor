@@ -1,0 +1,21 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-ssh-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Pluggable SSH bridge interface (mock-capable) for multi-OS connectivity"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ah-domain-types.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
