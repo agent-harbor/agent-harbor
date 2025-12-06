@@ -8,7 +8,11 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import guiCore from '@agent-harbor/gui-core';
+import { automationShell } from './browser-automation/automation-shell';
 const { helloFromRust, getPlatform } = guiCore;
+
+// Expose automation shell for Playwright-driven automation (used by JS driver)
+(globalThis as any).automationShell = automationShell;
 
 // ES module equivalent of __dirname
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -198,6 +202,30 @@ ipcMain.handle('close-window', () => {
     mainWindow.close();
   }
 });
+
+// Automation window IPC: show/hide the hidden automation shell used by Playwright
+ipcMain.handle('automation-show', async () => {
+  await automationShell.ensureWindow({ show: true });
+  automationShell.show();
+});
+
+ipcMain.handle('automation-hide', () => {
+  automationShell.hide();
+});
+
+ipcMain.handle(
+  'automation-create',
+  async (_evt, opts: { width?: number; height?: number; show?: boolean }) => {
+    const win = await automationShell.ensureWindow(opts);
+    return win.id;
+  },
+);
+
+ipcMain.handle('automation-load', async (_evt, url: string) => {
+  await automationShell.loadTarget(url);
+});
+
+ipcMain.handle('automation-id', () => automationShell.id());
 
 // App event handlers
 app.whenReady().then(() => {

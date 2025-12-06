@@ -28,6 +28,10 @@ export default defineConfig(
     files: ['**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },
+      parserOptions: {
+        // Suppress noisy multi-project warnings when multiple tsconfig files are present.
+        noWarnOnMultipleProjects: true,
+      },
     },
   },
   js.configs.recommended,

@@ -1,15 +1,16 @@
 {
   "name": "@agent-harbor/monorepo",
   "private": true,
-  "workspaces": [
-    "webui/app",
-    "webui/shared",
-    "webui/mock-server",
-    "webui/e2e-tests",
-    "electron-app",
-    "apps/docs.agent-harbor.dev",
-    "apps/agent-harbor.dev"
-  ],
+  "workspaces": {
+    "packages": [
+      "webui/app",
+      "webui/shared",
+      "webui/mock-server",
+      "webui/e2e-tests",
+      "apps/docs.agent-harbor.dev",
+      "apps/agent-harbor.dev"
+    ]
+  },
   "scripts": {
     "knip": "knip"
   },

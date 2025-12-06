@@ -13,3 +13,8 @@ cloud-automation-core = { path = "../../crates/cloud-automation-core" }
 cloud-providers = { path = "../../crates/cloud-providers" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+agent-browser-profiles = { path = "../../crates/agent-browser-profiles" }
+tempfile.workspace = true

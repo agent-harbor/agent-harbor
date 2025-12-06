@@ -178,6 +178,15 @@ test-rust-verbose *args: build-rust-test-binaries
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'
 
+# Cloud automation mock pipeline (headless, provider streaming)
+test-cloud-automation-mock:
+    cargo test -p cloud-automation-core -- driver_mock_provider_streams_events -- --nocapture
+    cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode -- --nocapture
+
+test-cloud-automation-playwright-mock:
+    cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
+    cd electron-app && node ../tests/tools/mock-cloud-agent-service/dist/playwright-mock.js
+
 # Build mock TUI dashboard binary
 build-mock-tui-dashboard:
     cd tests/tools/mock-tui-dashboard && cargo build --bin mock-tui-dashboard

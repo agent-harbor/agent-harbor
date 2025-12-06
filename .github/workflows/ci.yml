@@ -192,6 +192,42 @@ jobs:
       - name: Run tests
         run: just test-rust-verbose
 
+  cloud-automation-mock:
+    name: Cloud automation mock (headless)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Activate dev shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Install workspace dependencies (for Playwright/Electron)
+        run: yarn install --frozen-lockfile --ignore-engines --non-interactive
+
+      - name: Install Playwright browsers (Electron app)
+        run: |
+          cd electron-app
+          npx playwright install chromium --with-deps
+
+      - name: Run cloud automation mock tests
+        run: just test-cloud-automation-mock
+
+      - name: Run Playwright mock-site test
+        run: just test-cloud-automation-playwright-mock
+
   webui:
     runs-on: [self-hosted, nixos, x86-64-v3]
 

@@ -22,6 +22,10 @@ fn chunk_contains(requests: &[Request], needle: &str) -> bool {
     })
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "shim dylib arch mismatch on macOS CI/local (arm64e)"
+)]
 #[tokio::test]
 async fn indirect_children_keep_the_shim_loaded() {
     // Bring up the real SSZ server

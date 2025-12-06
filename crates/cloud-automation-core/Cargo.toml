@@ -10,11 +10,13 @@ description = "Core browser automation primitives for Agent Harbor cloud workers
 
 [dependencies]
 agent-browser-profiles = { path = "../agent-browser-profiles" }
+chrono.workspace = true
+crossbeam-channel = "0.5"
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
