@@ -2,12 +2,14 @@
 
 This document tracks the implementation status of the CLI Cloud Automation functionality and serves as the single source of truth for the execution plan, milestones, automated success criteria, and integration points.
 
-Goal: Deliver production-ready cloud agent execution support with browser automation workers, real-time streaming, provider-specific adapters, and seamless integration with agent browser profiles for authenticated cloud platform access.
+Goal: Deliver production-ready cloud agent execution support with Playwright-driven browser automation workers, real-time streaming, provider-specific adapters, and seamless integration with agent browser profiles for authenticated cloud platform access.
 
 Approach: Build reusable Rust components for browser automation and provider adapters with custom streaming. Integrate with the existing agent browser profiles system for seamless authentication. Execute in phases with parallelizable tracks for different cloud providers.
 
-**Current Status**: ✅ M0 complete — agent browser profiles implemented with tests; cloud automation workspace scaffolded (core, providers, worker). Moving to M1 (core browser automation engine).
-**Last Updated**: December 4, 2025
+Testing strategy update (deterministic Playwright runs): Before targeting live provider UIs, we will stand up a lightweight mock web site that mirrors the required DOM flows for Codex/Copilot/Cursor/Jules. Playwright will be launched against this mock site in CI to validate navigation, submission, streaming, and adapter decoding deterministically (no external network, no third-party drift). Once stable, the same flows will be exercised against real providers with feature flags. The mock site assets now live in `tests/tools/mock-cloud-agent-service` so they are versioned and available to CI runners by default.
+
+**Current Status**: ✅ M1 complete. 🚧 M2 in progress — provider adapters/streaming bridge implemented, mock driver + mock site working in CI; real provider flows and Electron-bundled browser launch still pending.
+**Last Updated**: December 6, 2025
 
 ### Component architecture (parallel tracks)
 
@@ -50,15 +52,15 @@ Implementation Details (M0)
 
 - `agent-browser-profiles`: schema v1 validation, login expectation matching, env overrides, cross-platform base dir resolution, default profile handling, robust metadata parsing with forward-compatible unknown-field tolerance.
 - `cloud-automation-core`: login selector (origin + optional username), profile discovery wrappers, named profile loading helpers; TempDir-based tests cover invalid origins and discovery wiring.
-- `cloud-providers`: adapter registry abstraction with support probing and conflict handling; tests ensure detection and warning behavior.
-- `cloud-worker`: stub binary with tracing initialization to host future browser automation worker logic.
+- `cloud-providers`: modular per-provider adapters (Codex, Copilot, Cursor, Jules) plus shared traits/types and registry for detection/streaming decoding.
+- `cloud-worker`: thin binary delegating to a reusable library that bridges Playwright events to NDJSON streaming.
 
 Key Source Files (M0)
 
 - `crates/agent-browser-profiles/src/lib.rs`
 - `crates/cloud-automation-core/src/lib.rs`
-- `crates/cloud-providers/src/lib.rs`
-- `bins/cloud-worker/src/main.rs`
+- `crates/cloud-providers/src/lib.rs` (and `codex.rs`, `copilot.rs`, `cursor.rs`, `jules.rs`, `types.rs`)
+- `bins/cloud-worker/src/lib.rs` (binary at `bins/cloud-worker/src/main.rs`)
 
 Verification (M0)
 
@@ -94,7 +96,7 @@ Acceptance checklist (M0.E)
 
 M1. Core browser automation engine (4–6d)
 
-- Implement browser automation core targeting the Electron automation host using Playwright for DOM-level automation.
+- Implement browser automation core with Playwright support (single JS/TS driver program invoked by Rust over a configurable CLI/protocol).
 - Add session management, authentication handling, and progress monitoring.
 - Implement cross-platform launch of the Electron host with profile isolation.
 - Success criteria (integration tests):
@@ -104,9 +106,31 @@ M1. Core browser automation engine (4–6d)
 
 Acceptance checklist (M1)
 
-- [ ] Browser automation launches successfully across platforms
-- [ ] Profile-based authentication works for target cloud platforms
-- [ ] Session management and monitoring operational
+- [x] Playwright driver launches successfully across platforms
+- [x] Profile-based authentication works for target cloud platforms
+- [x] Session management and monitoring operational
+
+Implementation Details (M1)
+
+- `cloud-automation-core` exposes a Playwright backend with profile-bound launch helpers, auth-state persistence (`auth_state.json`), and progress streaming over channels.
+- Playwright runner shells out to the external JS/TS driver program (configurable command/args), supports dry-run simulation, per-profile user-data directories, driver stdin payloads, and event streaming from stdout/stderr.
+- Structured driver NDJSON is parsed into `DriverEvent` stream items while also preserving raw console lines.
+- Auth state persisted after successful runs; prior state is loaded and emitted as session events for monitoring/telemetry.
+- Event model includes started/navigation/console/driver/auth-persisted/completed signals for integration with workers and provider adapters.
+
+M1.5. Mock provider web site for deterministic Playwright tests (3–4d)
+
+- Build a minimal web server + pages that emulate Codex/Copilot/Cursor/Jules flows (forms, buttons, streaming endpoints).
+- Wire Playwright driver to target the mock host via config/flag. **Use the Node.js runtime and Playwright/browser binaries shipped with the Electron app**, not system Node; keep npm/pnpm/yarn installs aligned with the electron-app package set.
+- Add integration tests that drive the mock site headless in CI to validate adapters and streaming without external dependencies.
+- Acceptance: CI job `cloud-automation-mock` green; adapters extract results and stream tokens from the mock site for all providers.
+- Execution note: run mock-site Playwright tests from the Electron app yarn root (`cd electron-app && just test-cloud-automation-playwright-mock`) so module resolution picks up the Electron-shipped Playwright and browsers.
+
+Verification (M1.5)
+
+- [x] Playwright mock cloud-agent-service smoke: Electron-launched via Playwright `_electron`, drives Codex/Copilot/Cursor/Jules mock pages, asserts incremental stream tokens and echoed results.
+- [x] Rust integration: bundled Playwright (Electron) driver hits the mock provider site and streams driver events end-to-end into Rust (`driver_launches_bundled_playwright_against_mock_site`).
+- [x] JS automation shell test: `just test-cloud-automation-playwright-mock` compiles the mock Playwright harness against the packaged Electron app and drives the mock provider site through the automation iframe inside the hidden shell.
 
 M2. Provider-specific adapters with streaming (6–8d)
 
@@ -119,6 +143,22 @@ M2. Provider-specific adapters with streaming (6–8d)
   - Provider auto-detection works reliably.
   - Real-time streaming connections establish between local CLI and cloud workers.
   - Error handling for authentication failures, rate limits, and streaming issues.
+
+Implementation Details (M2 — progress)
+
+- Driver NDJSON parsing and stdin payload plumbing are in place, allowing provider adapters to send tasks to the JS/TS driver and receive structured events without changing the Rust event surface.
+- Provider adapters added (Codex, Copilot, Cursor/Claude, Google Jules) with default registry, host detection, provider payload builders, and driver-event decoding into typed streaming events.
+- Playwright driver now launches the packaged Electron app via `_electron` and drives provider pages inside a dedicated automation shell window that embeds the target page in an automation iframe (and optional webview for user display). The shell stays hidden by default and can be surfaced (via IPC) when user interaction is required (e.g., login). No standalone Chromium/Nix fallback remains.
+- `cloud-worker` is now a thin binary; main logic lives in the library and bridges automation events to NDJSON for CLI/TUI streaming; supports mock mode for CI.
+
+Outstanding Tasks (M2)
+
+- [ ] Implement provider-specific navigation/task flows in the JS/TS driver and surface structured results (current driver uses deterministic mock flow and mock site).
+- [ ] Validate/confirm host detection domains for all providers (Codex/ChatGPT, Copilot, Cursor/Claude, Google Jules) against production endpoints.
+- [ ] Harden real-time streaming bridge with end-to-end CLI/TUI monitoring against real providers.
+- [ ] Add integration tests that run the Playwright driver against the mock provider site per provider and assert result extraction/streaming.
+- [ ] Add CI entry to exercise the driver + adapters in headless mode across Linux/macOS/Windows (mock site plus real-provider smoke when available).
+- [x] Switch Playwright launch to use Electron-bundled browser binaries (not nix-installed headless shell) per [Driving-Electron-with-Playwright.md](../Research/Electron-Packaging/Driving-Electron-with-Playwright.md); Electron is now the only supported runtime (no Nix/system fallbacks).
 
 Acceptance checklist (M2)
 

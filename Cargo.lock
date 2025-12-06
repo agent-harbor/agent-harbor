@@ -2584,6 +2584,8 @@ version = "0.1.0"
 dependencies = [
  "agent-browser-profiles",
  "chrono",
+ "crossbeam-channel",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
@@ -2597,6 +2599,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "cloud-automation-core",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "url",
@@ -2606,8 +2610,13 @@ dependencies = [
 name = "cloud-worker"
 version = "0.1.0"
 dependencies = [
+ "agent-browser-profiles",
+ "chrono",
  "cloud-automation-core",
  "cloud-providers",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

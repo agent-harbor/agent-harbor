@@ -140,6 +140,12 @@ crates/ah-tui/tests/snapshots/*.svg
 crates/ah-tui/tests/snapshots/**/*.svg
 crates/ah-tui/tests/{snapshot}.snap.svg/
 
+# Playwright generated binaries and JS (mock driver assets)
+node_modules/playwright/.local-browsers/
+tests/tools/mock-cloud-agent-service/server.js
+tests/tools/mock-cloud-agent-service/playwright-mock.js
+tests/tools/mock-cloud-agent-service/dist/
+
 # Yarn PnP dependencies (replaces node_modules)
 .pnp.*
 .yarn/*

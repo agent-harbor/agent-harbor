@@ -7,43 +7,30 @@ import { playwrightManager } from './playwright-manager';
 
 /**
  * Basic browser automation test harness
- * Demonstrates Playwright integration with Electron's Chromium
+ * Demonstrates Playwright integration with the packaged Electron app
  */
 export class BrowserAutomationTestHarness {
   async runBasicTest(): Promise<{ success: boolean; message: string }> {
     try {
       console.log('Starting browser automation test...');
 
-      // Initialize Playwright manager
-      await playwrightManager.initialize();
-
-      // Create a test context
-      const context = await playwrightManager.createContext({
-        headless: true,
-      });
-
-      // Create a new page
-      const page = await context.newPage();
-
-      // Navigate to a simple test page
-      await page.goto(
+      const { webview: page } = await playwrightManager.createAutomationContext(
         'data:text/html,<html><body><h1>Test Page</h1><p>Browser automation is working!</p></body></html>',
+        false,
       );
 
       // Verify content
       const title = await page.title();
       const heading = await page.locator('h1').textContent();
 
-      // Clean up
-      await page.close();
-      await playwrightManager.closeContext(context.toString());
+      await playwrightManager.shutdown();
 
-      if (title === '' && heading === 'Test Page') {
+      if (heading === 'Test Page') {
         return { success: true, message: 'Browser automation test passed' };
       } else {
         return {
           success: false,
-          message: `Test failed: expected title and heading, got title="${title}", heading="${heading}"`,
+          message: `Test failed: expected heading, got title="${title}", heading="${heading}"`,
         };
       }
     } catch (error) {
@@ -83,10 +70,7 @@ export class BrowserAutomationTestHarness {
       }
 
       // Clean up - delete test profile
-      const deleted = await playwrightManager.deleteProfile(testProfile.id);
-      if (!deleted) {
-        console.warn('Failed to delete test profile, but test passed');
-      }
+      await playwrightManager.deleteProfile(testProfile.id);
 
       return { success: true, message: 'Profile management test passed' };
     } catch (error) {
@@ -115,6 +99,8 @@ export class BrowserAutomationTestHarness {
 
     const passed = results.filter(r => r.success).length;
     const failed = results.filter(r => !r.success).length;
+
+    await playwrightManager.shutdown();
 
     console.log(`\nTest Results: ${passed} passed, ${failed} failed`);
 

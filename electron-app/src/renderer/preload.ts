@@ -24,6 +24,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   maximizeWindow: () => ipcRenderer.invoke('maximize-window'),
   closeWindow: () => ipcRenderer.invoke('close-window'),
 
+  // Automation shell controls (used by the hidden automation webview window)
+  automationShow: () => ipcRenderer.invoke('automation-show'),
+  automationHide: () => ipcRenderer.invoke('automation-hide'),
+  automationCreate: (opts?: { width?: number; height?: number; show?: boolean }) =>
+    ipcRenderer.invoke('automation-create', opts),
+  automationLoad: (url: string) => ipcRenderer.invoke('automation-load', url),
+  automationId: () => ipcRenderer.invoke('automation-id'),
+
   // IPC communication channel (for future WebUI integration)
   send: (channel: string, data: any) => {
     // Whitelist of allowed channels
@@ -78,6 +86,15 @@ declare global {
       minimizeWindow: () => Promise<void>;
       maximizeWindow: () => Promise<void>;
       closeWindow: () => Promise<void>;
+      automationShow: () => Promise<void>;
+      automationHide: () => Promise<void>;
+      automationCreate: (opts?: {
+        width?: number;
+        height?: number;
+        show?: boolean;
+      }) => Promise<number | null>;
+      automationLoad: (url: string) => Promise<void>;
+      automationId: () => Promise<number | null>;
       send: (channel: string, data: any) => void;
       receive: (channel: string, func: (...args: any[]) => void) => void;
       removeAllListeners: (channel: string) => void;

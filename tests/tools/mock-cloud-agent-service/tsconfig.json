@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "noImplicitThis": true,
+    "alwaysStrict": true,
+    "forceConsistentCasingInFileNames": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": true,
+    "isolatedModules": true,
+    "target": "ES2022",
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "esModuleInterop": true,
+    "types": ["node"],
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "playwright": ["../../../electron-app/node_modules/playwright/index.d.ts"],
+      "playwright/*": ["../../../electron-app/node_modules/playwright/*"]
+    },
+    "typeRoots": ["../../../electron-app/node_modules/@types"],
+    "outDir": "./dist"
+  },
+  "include": ["./*.ts"],
+  "exclude": ["./dist", "./node_modules"]
+}
