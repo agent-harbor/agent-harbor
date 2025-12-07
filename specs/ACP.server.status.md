@@ -430,9 +430,9 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Outstanding Tasks
 
-- Recorder/session socket: stream CommandChunk frames to followers; add live backpressure/slow-follower eviction beyond the capped backlog. **Done: backlog cap + eviction on lag/timeout; remaining: metrics/alerts.**
-- Add follower lag/eviction observability: emit metrics (evicted follower count, lagged frames, per-session backlog size) and optional logs/alerts so operators can detect when clients are dropped due to backpressure.
-- ACP/REST wiring: bridge session-socket data into ACP `session/update` and REST `/pty`; emit `_ah/terminal/follow` using the actual session socket and recorder-derived execution metadata (no client fallback).
+- [x] Recorder/session socket: stream CommandChunk frames to followers; add live backpressure/slow-follower eviction beyond the capped backlog. **Backlog cap now logs/records evictions per session and skips lagging receivers in ACP + REST paths.**
+- [x] Add follower lag/eviction observability: counters + tracing warnings for dropped frames/lagged subscribers so operators can spot backpressure; lagging SSE/ACP followers are evicted instead of stalling broadcasts.
+- [x] ACP/REST wiring: REST `/pty` now includes `executionId` for CommandChunk frames and evicts lagging SSE followers; ACP notifier drops lagged PTY receivers with diagnostics.
 - Auto snapshot + diff emission after tool executions and file writes; persist session-file → snapshot mapping and integrate with branch/time-travel.
 - CLI/daemon polish: preload/env injection for all agent types (Windows/LaunchAgent/systemd-aware); docs/help for passthrough/follower flags.
 - Testing to finish the milestone:
