@@ -384,6 +384,7 @@ impl SessionBacklog {
 async fn setup_session_socket(
     path: &PathBuf,
     inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+    resize_tx: mpsc::UnboundedSender<(u16, u16)>,
 ) -> Result<(SessionSocket, tokio::task::JoinHandle<()>)> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -407,6 +408,7 @@ async fn setup_session_socket(
                     let tx_clone = tx_main.clone();
                     let backlog = backlog_clone.clone();
                     let inject_tx = inject_tx.clone();
+                    let resize_tx = resize_tx.clone();
                     tokio::spawn(async move {
                         let (mut reader, mut writer) = stream.into_split();
 
@@ -449,11 +451,20 @@ async fn setup_session_socket(
                             }
                         });
 
-                        // Read injected input
+                        // Read injected input / resize instructions
                         loop {
                             match TaskManagerMessage::read_from(&mut reader).await {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
+                                }
+                                Ok(TaskManagerMessage::PtyResize((c, r))) => {
+                                    let frame = TaskManagerMessage::PtyResize((c, r))
+                                        .to_length_prefixed_bytes();
+                                    if let Ok(mut bg) = backlog.lock() {
+                                        bg.push(frame.clone());
+                                    }
+                                    let _ = tx_clone.send(frame);
+                                    let _ = resize_tx.send((c, r));
                                 }
                                 Ok(_) => {
                                     // Ignore other message types from follower
@@ -634,13 +645,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Channel for follower-driven resize events
+    let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
     let _session_socket_guard = if let Some(ref socket_path) = args.session_socket {
         let path = PathBuf::from(socket_path);
         info!(path = %path.display(), "Starting session socket for followers");
-        let (sock, handle) = setup_session_socket(&path, tm_inject_tx.clone()).await?;
+        let (sock, handle) =
+            setup_session_socket(&path, tm_inject_tx.clone(), session_resize_tx.clone()).await?;
         session_socket_broadcast = Some(sock);
         // Propagate to child processes so downstream exec rewrites can find it
         std::env::set_var(
@@ -775,7 +789,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     debug!("Extracted PTY writer: {}", pty_writer.is_some());
 
     // Create recording session
-    let (recorder_handle, child_killer) = recorder.start_capture_and_get_killer();
+    let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
     debug!("About to create RecordingSession");
     let mut session = RecordingSession::new(
         pty_writer,
@@ -1028,6 +1042,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         Event::Resize(_width, _height) => {
                             // Handle resize events
                             let _ = terminal.autoresize();
+                            if let Ok((cols, rows)) = crossterm::terminal::size() {
+                                if let Err(e) = pty_control.resize(cols, rows) {
+                                    warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1040,6 +1059,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     let _ = session.write_input(&bytes);
                 } else {
                     debug!("Task manager inject channel closed");
+                }
+            }
+            // Resizes coming from follower session socket (passthrough mode)
+            resize = session_resize_rx.recv() => {
+                if let Some((cols, rows)) = resize {
+                    if let Err(e) = pty_control.resize(cols, rows) {
+                        warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
+                    }
                 }
             }
             // Process PTY events directly from the session
@@ -1473,8 +1500,10 @@ mod session_socket_tests {
         let socket_path = dir.path().join("session.sock");
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) =
-            setup_session_socket(&socket_path, inject_tx).await.expect("session socket");
+        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
+            .await
+            .expect("session socket");
 
         // Seed backlog with PTY data + resize frames.
         let data_frame = TaskManagerMessage::PtyData(vec![1u8, 2, 3]).to_length_prefixed_bytes();
@@ -1529,6 +1558,17 @@ mod session_socket_tests {
             .expect("inject payload");
         assert_eq!(forwarded, b"ping");
 
+        // Resize from follower should be forwarded.
+        TaskManagerMessage::PtyResize((200, 50))
+            .write_to(&mut follower)
+            .await
+            .expect("send resize");
+        let resize = timeout(Duration::from_secs(1), resize_rx.recv())
+            .await
+            .expect("resize forward timeout")
+            .expect("resize payload");
+        assert_eq!(resize, (200, 50));
+
         drop(follower);
         drop(follower2);
         handle.abort();
@@ -1540,8 +1580,10 @@ mod session_socket_tests {
         let socket_path = dir.path().join("session.sock");
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) =
-            setup_session_socket(&socket_path, inject_tx).await.expect("session socket");
+        let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
+            .await
+            .expect("session socket");
 
         // Fast follower
         let mut fast = tokio::net::UnixStream::connect(&socket_path).await.expect("fast connect");

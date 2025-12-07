@@ -59,8 +59,8 @@ pub enum PtyEvent {
 ///
 /// The recorder runs in a background thread and sends events through a channel.
 pub struct PtyRecorder {
-    /// PTY master handle
-    master: Box<dyn MasterPty + Send>,
+    /// PTY master handle (shared so resize can be triggered from other threads)
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
     /// Child process handle
     child: Box<dyn Child + Send + Sync>,
     /// Configuration
@@ -69,6 +69,37 @@ pub struct PtyRecorder {
     tx: mpsc::UnboundedSender<PtyEvent>,
     /// Writer for sending input to the PTY
     writer: Option<Box<dyn std::io::Write + Send>>,
+}
+
+/// Handle that allows the caller to resize the PTY while capture is in
+/// progress. It sends the resize both to the PTY itself and onto the event
+/// channel so downstream consumers see the resize event.
+#[derive(Clone)]
+pub struct PtyController {
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    tx: mpsc::UnboundedSender<PtyEvent>,
+}
+
+impl PtyController {
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+
+        {
+            let master = self
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("failed to lock PTY for resize"))?;
+            master.resize(size).context("Failed to resize PTY")?;
+        }
+
+        let _ = self.tx.send(PtyEvent::Resize { cols, rows });
+        Ok(())
+    }
 }
 
 impl PtyRecorder {
@@ -122,8 +153,10 @@ impl PtyRecorder {
         let writer = pair.master.take_writer().ok();
         debug!("Took PTY writer: {}", writer.is_some());
 
+        let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
+
         let recorder = Self {
-            master: pair.master,
+            master,
             child,
             config,
             tx,
@@ -144,11 +177,14 @@ impl PtyRecorder {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 debug!("PTY recorder thread entering catch_unwind closure");
                 // Initialize PTY reader
-                let mut reader = match self.master.try_clone_reader() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        error!("Failed to create PTY reader: {}", e);
-                        return Err(e);
+                let mut reader = {
+                    let master = self.master.lock().expect("master poisoned");
+                    match master.try_clone_reader() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            error!("Failed to create PTY reader: {}", e);
+                            return Err(e);
+                        }
                     }
                 };
                 let mut buf = vec![0u8; self.config.read_buffer_size];
@@ -262,7 +298,13 @@ impl PtyRecorder {
             pixel_height: 0,
         };
 
-        self.master.resize(size).context("Failed to resize PTY")?;
+        {
+            let master = self
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Failed to lock PTY for resize"))?;
+            master.resize(size).context("Failed to resize PTY")?;
+        }
 
         debug!(cols = cols, rows = rows, "Resized PTY");
 
@@ -282,9 +324,14 @@ impl PtyRecorder {
     ) -> (
         thread::JoinHandle<Result<()>>,
         Box<dyn ChildKiller + Send + Sync>,
+        PtyController,
     ) {
         // Clone the killer before moving the child
         let child_killer = self.child.clone_killer();
+        let controller = PtyController {
+            master: self.master.clone(),
+            tx: self.tx.clone(),
+        };
 
         let handle = thread::spawn(move || {
             // Catch panics to prevent silent thread exits
@@ -292,11 +339,14 @@ impl PtyRecorder {
                 debug!("PTY recorder thread starting execution");
                 debug!("PTY recorder thread spawned, starting catch_unwind");
                 // Initialize PTY reader and writer
-                let mut reader = match self.master.try_clone_reader() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        error!("Failed to create PTY reader: {}", e);
-                        return Err(e);
+                let mut reader = {
+                    let master = self.master.lock().expect("master poisoned");
+                    match master.try_clone_reader() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            error!("Failed to create PTY reader: {}", e);
+                            return Err(e);
+                        }
                     }
                 };
                 let mut buf = vec![0u8; self.config.read_buffer_size];
@@ -400,7 +450,7 @@ impl PtyRecorder {
             }
         });
 
-        (handle, child_killer)
+        (handle, child_killer, controller)
     }
 
     /// Extract the PTY writer for direct use
@@ -416,7 +466,13 @@ impl PtyRecorder {
             Ok(())
         } else {
             // Try to get a writer if we don't have one
-            let mut writer = self.master.take_writer()?;
+            let mut writer = {
+                let master = self
+                    .master
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Failed to lock PTY master for write_input"))?;
+                master.take_writer()?
+            };
             writer.write_all(data).context("Failed to write to PTY")?;
             writer.flush().context("Failed to flush PTY writer")?;
             // Store it for future use
