@@ -221,19 +221,19 @@ fn default_base_dir() -> Result<PathBuf, ProfileError> {
         let appdata = env::var_os("APPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| ProfileError::InvalidBaseDir("APPDATA not set".into()))?;
-        return Ok(appdata.join("agent-browser-profiles"));
+        Ok(appdata.join("agent-browser-profiles"))
     }
 
     #[cfg(target_os = "linux")]
     {
         if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(xdg).join("agent-browser-profiles"));
+            Ok(PathBuf::from(xdg).join("agent-browser-profiles"))
+        } else {
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| ProfileError::InvalidBaseDir("HOME not set".into()))?;
+            Ok(home.join(".local/share/agent-browser-profiles"))
         }
-
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| ProfileError::InvalidBaseDir("HOME not set".into()))?;
-        return Ok(home.join(".local/share/agent-browser-profiles"));
     }
 
     // Fallback for other Unix targets.

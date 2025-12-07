@@ -51,20 +51,30 @@ async fn main() -> Result<()> {
     fn get_record_tui_dependencies(
         cli: &Cli,
         config: &ah_cli::config::Config,
+        headless: bool,
     ) -> Result<TuiDependencies> {
-        // For now, we'll use a simplified setup for record/replay
-        // This could be expanded to support remote connections if needed
         use ah_cli::tui::TuiArgs;
-        TuiArgs::get_tui_dependencies(
-            cli.repo.clone(),
-            None,
-            None,
-            None,
-            None,
-            cli.fs_snapshots.clone(),
-            cli.experimental_features.clone(),
-            config.tui().clone(),
-        )
+
+        if headless {
+            // Headless recorder does not need a task manager/multiplexer; use lightweight deps.
+            TuiArgs::get_headless_record_dependencies(
+                cli.repo.clone(),
+                cli.experimental_features.clone(),
+                config.tui().clone(),
+            )
+        } else {
+            // Full viewer mode uses normal dependency wiring (multiplexer, task manager, etc.)
+            TuiArgs::get_tui_dependencies(
+                cli.repo.clone(),
+                None,
+                None,
+                None,
+                None,
+                cli.fs_snapshots.clone(),
+                cli.experimental_features.clone(),
+                config.tui().clone(),
+            )
+        }
     }
 
     match cli.command {
@@ -84,7 +94,7 @@ async fn main() -> Result<()> {
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => args.clone().run().await,
             AgentCommands::Record(args) => {
-                let deps = get_record_tui_dependencies(&cli, &config_result.config)?;
+                let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless)?;
                 ah_tui::record::execute(deps, args.clone()).await
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,

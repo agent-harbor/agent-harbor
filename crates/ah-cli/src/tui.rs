@@ -9,6 +9,7 @@ use ah_core::{
     WorkspaceFilesEnumerator, WorkspaceTermsEnumerator, determine_multiplexer_choice,
 };
 use ah_domain_types::ExperimentalFeature;
+use ah_domain_types::task::{TaskExecution, TaskInfo};
 use ah_mux::detection;
 use ah_mux_core::{Multiplexer, WindowOptions};
 use ah_repo::VcsRepo;
@@ -19,8 +20,10 @@ use ah_tui::tui_config::TuiConfig;
 use ah_tui::view::TuiDependencies;
 use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
 use std::sync::Arc;
+use tokio::sync::broadcast;
 
 /// Multiplexer types supported by the CLI (wrapper around core type with Auto variant)
 #[derive(Clone, Debug, PartialEq, ValueEnum)]
@@ -808,6 +811,74 @@ impl TuiArgs {
         deps
     }
 
+    /// Lightweight dependency builder for headless recordings where no TUI viewer is rendered.
+    /// Avoids multiplexer/LocalTaskManager initialization that requires terminal remote control.
+    pub fn get_headless_record_dependencies(
+        repo: Option<String>,
+        experimental_features: Option<Vec<ExperimentalFeature>>,
+        tui_config: ah_tui::tui_config::TuiConfig,
+    ) -> Result<TuiDependencies> {
+        let experimental_features = experimental_features.unwrap_or_default();
+
+        // Get workspace directory for repository detection
+        let workspace_dir = if let Some(repo_path) = repo {
+            std::path::PathBuf::from(repo_path)
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        };
+
+        // Create VcsRepo instance for repository detection
+        let vcs_repo = VcsRepo::new(&workspace_dir).unwrap();
+        let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
+
+        // Create database manager for enumerators and register repo
+        let db_manager =
+            ah_core::DatabaseManager::new().expect("Failed to create database manager");
+        let _ = db_manager.get_or_create_repo(&vcs_repo);
+
+        // Local agent catalog (matches behaviour of normal local mode, but without mux)
+        let local_config = ah_core::LocalAgentCatalogConfig {
+            executable_paths: vec![], // Use PATH
+            health_check_timeout: std::time::Duration::from_secs(5),
+            query_third_party_apis: false,
+            cache_ttl: std::time::Duration::from_secs(300),
+            experimental_features: experimental_features.clone(),
+        };
+        let local_catalog = Arc::new(ah_core::LocalAgentCatalog::new(local_config));
+        let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = local_catalog;
+
+        let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(vcs_repo);
+        let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> = Arc::new(
+            WorkflowProcessor::for_repo(WorkflowConfig::default(), &workspace_dir)
+                .unwrap_or_else(|_| WorkflowProcessor::new(WorkflowConfig::default())),
+        );
+        let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+            DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+        );
+
+        let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
+            ah_core::LocalRepositoriesEnumerator::new(db_manager.clone()),
+        );
+        let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
+            Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
+
+        let task_manager: Arc<dyn ah_core::TaskManager> = NullTaskManager::new();
+
+        Ok(TuiDependencies {
+            workspace_files,
+            workspace_workflows,
+            workspace_terms,
+            task_manager,
+            repositories_enumerator,
+            branches_enumerator,
+            agents_enumerator,
+            settings: Settings::from_config().unwrap_or_else(|_| Settings::default()),
+            tui_config,
+            current_repository,
+            experimental_features,
+        })
+    }
+
     /// Create TUI dependencies for the dashboard
     fn create_dashboard_dependencies(
         remote_server: Option<String>,
@@ -828,5 +899,59 @@ impl TuiArgs {
             experimental_features,
             tui_config,
         )
+    }
+}
+
+/// Minimal TaskManager used for headless recording where no UI-driven task launches occur.
+/// Provides empty streams and rejects launch/save operations.
+#[derive(Debug)]
+struct NullTaskManager {
+    tx: broadcast::Sender<ah_core::task_manager::TaskEvent>,
+}
+
+impl NullTaskManager {
+    fn new() -> Arc<Self> {
+        let (tx, _rx) = broadcast::channel(1);
+        Arc::new(Self { tx })
+    }
+}
+
+#[async_trait]
+impl ah_core::TaskManager for NullTaskManager {
+    async fn launch_task(
+        &self,
+        _params: ah_core::task_manager::TaskLaunchParams,
+    ) -> ah_core::task_manager::TaskLaunchResult {
+        ah_core::task_manager::TaskLaunchResult::Failure {
+            error: "task launching disabled in headless recorder".into(),
+        }
+    }
+
+    fn task_events_receiver(
+        &self,
+        _task_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::TaskEvent> {
+        self.tx.subscribe()
+    }
+
+    async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+        (Vec::new(), Vec::new())
+    }
+
+    async fn save_draft_task(
+        &self,
+        _draft_id: &str,
+        _description: &str,
+        _repository: &str,
+        _branch: &str,
+        _models: &[ah_domain_types::AgentChoice],
+    ) -> ah_core::task_manager::SaveDraftResult {
+        ah_core::task_manager::SaveDraftResult::Failure {
+            error: "draft saving disabled in headless recorder".into(),
+        }
+    }
+
+    fn description(&self) -> &str {
+        "null-task-manager"
     }
 }
