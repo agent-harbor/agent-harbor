@@ -118,11 +118,16 @@ impl DefaultServerDependencies {
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
         let task_controller: Arc<dyn TaskController> = task_executor.clone();
 
+        // For now, use the baked-in default catalog; once remote discovery is wired,
+        // this can be constructed from configuration.
+        let agent_catalog = Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog());
+
         let state = AppState {
             db,
             config,
             session_store: session_store_trait,
             task_controller: Some(task_controller),
+            agent_catalog,
         };
 
         Ok(Self { state })

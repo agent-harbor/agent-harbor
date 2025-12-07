@@ -50,6 +50,8 @@ ah-rest-api-contract = { workspace = true }
 ah-acp-bridge = { workspace = true }
 agent-client-protocol = { workspace = true }
 url = { workspace = true }
+tokio-util = { version = "0.7", features = ["compat"] }
+shell-words = "1.1"
 
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }
@@ -130,6 +132,7 @@ tempdir = "0.3"
 tui-testing = { workspace = true }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
+tokio-util = { version = "0.7", features = ["compat"] }
 serial_test = "3"
 serde_yaml = "0.9"
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies

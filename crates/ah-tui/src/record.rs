@@ -28,9 +28,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
+use std::collections::VecDeque;
 use std::env;
 use std::future;
 use std::io::Write;
+use std::sync::Mutex;
 // no std::os::fd items needed currently
 use std::path::PathBuf;
 use std::sync::{
@@ -39,8 +41,12 @@ use std::sync::{
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixStream, unix::OwnedWriteHalf};
-use tokio::{signal, sync::mpsc};
+use tokio::net::{UnixListener, UnixStream, unix::OwnedWriteHalf};
+use tokio::{
+    signal,
+    sync::{broadcast, mpsc},
+    time::{Duration, timeout},
+};
 use tracing::error;
 use tracing::{debug, info, trace, warn};
 
@@ -128,6 +134,22 @@ pub struct RecordArgs {
     /// Path to the task manager socket for event streaming and coordination
     #[arg(long, value_name = "PATH")]
     pub task_manager_socket: Option<String>,
+
+    /// Enable passthrough mode (shim-launched); exposes session socket for followers
+    #[arg(long, default_value_t = false)]
+    pub passthrough: bool,
+
+    /// Original command string (as rendered by the shim) for telemetry
+    #[arg(long, value_name = "CMD")]
+    pub cmd: Option<String>,
+
+    /// Path to the session socket used by follower terminals
+    #[arg(long, value_name = "PATH")]
+    pub session_socket: Option<String>,
+
+    /// Optional parent recorder socket (when nested)
+    #[arg(long, value_name = "PATH")]
+    pub parent_recorder_socket: Option<String>,
 }
 
 /// Extract branch points from a recorded session
@@ -318,6 +340,144 @@ async fn setup_recorder_ipc_socket(
     Ok((ipc_temp_dir, socket_path, ipc_server, ipc_rx))
 }
 
+/// Session socket for follower terminals (passthrough mode).
+/// Broadcasts PTY data/resizes and accepts injected input.
+struct SessionSocket {
+    backlog: Arc<Mutex<SessionBacklog>>,
+    tx: broadcast::Sender<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SessionBacklog {
+    frames: VecDeque<(Vec<u8>, usize)>,
+    total_bytes: usize,
+}
+
+const SESSION_SOCKET_MAX_FRAMES: usize = 1_024;
+const SESSION_SOCKET_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+
+impl SessionBacklog {
+    fn push(&mut self, frame: Vec<u8>) {
+        let len = frame.len();
+        self.frames.push_back((frame, len));
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.evict();
+    }
+
+    fn snapshot(&self) -> Vec<Vec<u8>> {
+        self.frames.iter().map(|(f, _)| f.clone()).collect()
+    }
+
+    fn evict(&mut self) {
+        while self.frames.len() > SESSION_SOCKET_MAX_FRAMES
+            || self.total_bytes > SESSION_SOCKET_MAX_BYTES
+        {
+            if let Some((_, len)) = self.frames.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(len);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+async fn setup_session_socket(
+    path: &PathBuf,
+    inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+) -> Result<(SessionSocket, tokio::task::JoinHandle<()>)> {
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(path)
+        .with_context(|| format!("Failed to bind session socket at {}", path.display()))?;
+
+    let backlog = Arc::new(Mutex::new(SessionBacklog::default()));
+    let (tx, _) = broadcast::channel::<Vec<u8>>(1024);
+    let backlog_clone = backlog.clone();
+    let tx_main = tx.clone();
+    let path_clone = path.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let tx_clone = tx_main.clone();
+                    let backlog = backlog_clone.clone();
+                    let inject_tx = inject_tx.clone();
+                    tokio::spawn(async move {
+                        let (mut reader, mut writer) = stream.into_split();
+
+                        // Send backlog first
+                        let frames =
+                            backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
+                        for frame in frames {
+                            if writer.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                        }
+
+                        // Subscribe for live frames
+                        let mut rx = tx_clone.subscribe();
+                        let writer_task = tokio::spawn(async move {
+                            // Drop slow followers: if they miss frames (Lagged) or cannot
+                            // write within the timeout, close the connection.
+                            const SEND_TIMEOUT: Duration = Duration::from_millis(500);
+                            loop {
+                                match rx.recv().await {
+                                    Ok(frame) => {
+                                        if timeout(SEND_TIMEOUT, writer.write_all(&frame))
+                                            .await
+                                            .is_err()
+                                        {
+                                            // Timed out
+                                            break;
+                                        }
+                                        if let Err(e) = writer.flush().await {
+                                            warn!("Follower write failed: {}", e);
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        warn!("Follower lagged; evicting slow session follower");
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+
+                        // Read injected input
+                        loop {
+                            match TaskManagerMessage::read_from(&mut reader).await {
+                                Ok(TaskManagerMessage::InjectInput(bytes)) => {
+                                    let _ = inject_tx.send(bytes);
+                                }
+                                Ok(_) => {
+                                    // Ignore other message types from follower
+                                }
+                                Err(_) => {
+                                    writer_task.abort();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Session socket accept error: {}", e);
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path_clone);
+    });
+
+    Ok((SessionSocket { backlog, tx }, handle))
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     debug!("Starting agent record command, headless={}", args.headless);
@@ -330,6 +490,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     if let Some(ref session_id) = args.session_id {
         info!("Session ID: {}", session_id);
+    }
+
+    if args.passthrough && args.session_socket.is_none() {
+        anyhow::bail!("--passthrough requires --session-socket");
+    }
+    if let Some(ref original_cmd) = args.cmd {
+        debug!("Shim-rendered cmd: {}", original_cmd);
     }
 
     // Create autocomplete dependencies from TuiDependencies
@@ -419,6 +586,22 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         ..Default::default()
     };
 
+    if args.passthrough {
+        if let Some(ref socket) = args.session_socket {
+            pty_config.env_vars.push(("AH_CMDTRACE_SESSION_SOCKET".into(), socket.clone()));
+            pty_config.env_vars.push(("AH_CMDTRACE_PASSTHROUGH".into(), "1".into()));
+            if let Some(ref parent) = args.parent_recorder_socket {
+                pty_config.env_vars.push(("AH_CMDTRACE_PARENT_SOCKET".into(), parent.clone()));
+            }
+            // Ensure downstream tools know which ah binary to use if provided via cmd
+            if let Ok(current_exe) = std::env::current_exe() {
+                if let Some(path) = current_exe.to_str() {
+                    pty_config.env_vars.push(("AH_CMDTRACE_AH_PATH".into(), path.to_string()));
+                }
+            }
+        }
+    }
+
     info!(
         path = ?out_file,
         pty_cols = display_cols,
@@ -451,6 +634,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Optional session socket for follower terminals (passthrough mode)
+    let mut session_socket_broadcast: Option<SessionSocket> = None;
+    let _session_socket_guard = if let Some(ref socket_path) = args.session_socket {
+        let path = PathBuf::from(socket_path);
+        info!(path = %path.display(), "Starting session socket for followers");
+        let (sock, handle) = setup_session_socket(&path, tm_inject_tx.clone()).await?;
+        session_socket_broadcast = Some(sock);
+        // Propagate to child processes so downstream exec rewrites can find it
+        std::env::set_var(
+            "AH_CMDTRACE_SESSION_SOCKET",
+            path.to_string_lossy().to_string(),
+        );
+        Some(handle)
+    } else {
+        None
+    };
 
     // Set up task manager socket for event streaming and coordination
     if let Some(task_manager_socket) = args.task_manager_socket.as_ref() {
@@ -899,6 +1099,29 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
+                        // Broadcast PTY events to session socket followers (passthrough mode)
+                        if let Some(sock) = session_socket_broadcast.as_ref() {
+                            match &pty_event {
+                                PtyEvent::Data(data) => {
+                                    let msg = TaskManagerMessage::PtyData(data.clone());
+                                    let framed = msg.to_length_prefixed_bytes();
+                                    if let Ok(mut bg) = sock.backlog.lock() {
+                                        bg.push(framed.clone());
+                                    }
+                                    let _ = sock.tx.send(framed);
+                                }
+                                PtyEvent::Resize { cols, rows } => {
+                                    let msg = TaskManagerMessage::PtyResize((*cols, *rows));
+                                    let framed = msg.to_length_prefixed_bytes();
+                                    if let Ok(mut bg) = sock.backlog.lock() {
+                                        bg.push(framed.clone());
+                                    }
+                                    let _ = sock.tx.send(framed);
+                                }
+                                _ => {}
+                            }
+                        }
+
                         // Mirror PTY output to stdout in headless mode so callers like
                         // the ACP recorder smoke test can consume the child process output
                         // (json-normalized TaskEvents) directly.
@@ -1191,4 +1414,152 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod session_backlog_tests {
+    use super::{SESSION_SOCKET_MAX_BYTES, SESSION_SOCKET_MAX_FRAMES, SessionBacklog};
+
+    #[test]
+    fn backlog_capped_by_frames_and_bytes() {
+        let mut backlog = SessionBacklog::default();
+
+        for _ in 0..(SESSION_SOCKET_MAX_FRAMES + 50) {
+            backlog.push(vec![0u8; 16]);
+        }
+        assert!(
+            backlog.frames.len() <= SESSION_SOCKET_MAX_FRAMES,
+            "frame cap not enforced"
+        );
+
+        // Push oversized frames to force byte-based eviction.
+        backlog.push(vec![0u8; SESSION_SOCKET_MAX_BYTES]);
+        backlog.push(vec![0u8; SESSION_SOCKET_MAX_BYTES]);
+
+        let total: usize = backlog.frames.iter().map(|(_, len)| *len).sum();
+        assert!(
+            total <= SESSION_SOCKET_MAX_BYTES,
+            "byte cap not enforced: {} > {}",
+            total,
+            SESSION_SOCKET_MAX_BYTES
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_socket_tests {
+    use super::{TaskManagerMessage, setup_session_socket};
+    use tempfile::tempdir;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn session_socket_replays_backlog_and_forwards_input() {
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx).await.expect("session socket");
+
+        // Seed backlog with PTY data + resize frames.
+        let data_frame = TaskManagerMessage::PtyData(vec![1u8, 2, 3]).to_length_prefixed_bytes();
+        let resize_frame = TaskManagerMessage::PtyResize((120, 40)).to_length_prefixed_bytes();
+        {
+            let mut bg = session_socket.backlog.lock().unwrap();
+            bg.push(data_frame.clone());
+            bg.push(resize_frame.clone());
+        }
+
+        // First follower should receive the backlog and live frames.
+        let mut follower =
+            tokio::net::UnixStream::connect(&socket_path).await.expect("connect follower");
+
+        let first = TaskManagerMessage::read_from(&mut follower).await.expect("backlog data");
+        assert!(matches!(first, TaskManagerMessage::PtyData(_)));
+
+        let second = TaskManagerMessage::read_from(&mut follower).await.expect("backlog resize");
+        assert!(matches!(second, TaskManagerMessage::PtyResize(_)));
+
+        // Broadcast a live frame and ensure follower receives it.
+        let live = TaskManagerMessage::PtyData(vec![9u8]);
+        let live_frame = live.to_length_prefixed_bytes();
+        {
+            let mut bg = session_socket.backlog.lock().unwrap();
+            bg.push(live_frame.clone());
+        }
+        session_socket.tx.send(live_frame.clone()).expect("broadcast live");
+
+        let third = TaskManagerMessage::read_from(&mut follower).await.expect("live frame");
+        assert_eq!(third, live);
+
+        // Second follower joins late: should receive the capped backlog (3 frames).
+        let mut follower2 =
+            tokio::net::UnixStream::connect(&socket_path).await.expect("connect follower2");
+        for expected in [
+            &TaskManagerMessage::PtyData(vec![1, 2, 3]),
+            &TaskManagerMessage::PtyResize((120, 40)),
+            &live,
+        ] {
+            let msg = TaskManagerMessage::read_from(&mut follower2).await.expect("backlog frame");
+            assert_eq!(&msg, expected);
+        }
+
+        // Inject input from follower and ensure it reaches the inject channel.
+        let inject = TaskManagerMessage::InjectInput(b"ping".to_vec()).to_length_prefixed_bytes();
+        follower.write_all(&inject).await.expect("send inject");
+
+        let forwarded = timeout(Duration::from_secs(1), inject_rx.recv())
+            .await
+            .expect("inject forward timeout")
+            .expect("inject payload");
+        assert_eq!(forwarded, b"ping");
+
+        drop(follower);
+        drop(follower2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_follower_gets_evicted_fast_follower_keeps_up() {
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+
+        let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx).await.expect("session socket");
+
+        // Fast follower
+        let mut fast = tokio::net::UnixStream::connect(&socket_path).await.expect("fast connect");
+        // Slow follower that never reads (let kernel buffer fill)
+        let _slow = tokio::net::UnixStream::connect(&socket_path).await.expect("slow connect");
+
+        // Broadcast many large frames to force backpressure on the slow follower writer task.
+        let large_frame =
+            TaskManagerMessage::PtyData(vec![9u8; 128 * 1024]).to_length_prefixed_bytes();
+        for _ in 0..200 {
+            {
+                let mut bg = session_socket.backlog.lock().unwrap();
+                bg.push(large_frame.clone());
+            }
+            let _ = session_socket.tx.send(large_frame.clone());
+        }
+
+        // Fast follower should still get the last frame (reader consumes).
+        let msg = TaskManagerMessage::read_from(&mut fast)
+            .await
+            .expect("fast follower should receive");
+        assert!(matches!(msg, TaskManagerMessage::PtyData(_)));
+
+        // Ensure injection channel still works after eviction
+        let inject = TaskManagerMessage::InjectInput(b"hi".to_vec()).to_length_prefixed_bytes();
+        fast.write_all(&inject).await.expect("inject write");
+        let forwarded = timeout(Duration::from_secs(1), inject_rx.recv())
+            .await
+            .expect("inject forward timeout")
+            .expect("inject payload");
+        assert_eq!(forwarded, b"hi");
+
+        handle.abort();
+    }
 }

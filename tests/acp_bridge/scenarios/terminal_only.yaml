@@ -1,0 +1,69 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Simulates a tool run that only emits PTY output; follower attach/detach mid-stream.
+meta:
+  description: PTY-only tool run with follower attach/detach
+  unstable: false
+steps:
+  - client:
+      send:
+        id: 1
+        method: initialize
+        params:
+          protocolVersion: '1.0'
+  - server:
+      expect:
+        id: 1
+  - client:
+      send:
+        id: 2
+        method: session/new
+        params:
+          prompt: 'pty only run'
+          agent: 'sonnet'
+  - server:
+      expect:
+        id: 2
+        store:
+          sessionId: $.result.sessionId
+  - server:
+      notify:
+        method: session/update
+        params:
+          sessionId: ${sessionId}
+          event:
+            type: terminal
+            encoding: base64
+            stream: stdout
+            data: 'QUJD' # ABC
+  - client:
+      send:
+        id: 3
+        method: _ah/terminal/follow
+        params:
+          sessionId: ${sessionId}
+          executionId: 'exec-pty'
+  - server:
+      expect:
+        id: 3
+  - server:
+      notify:
+        method: session/update
+        params:
+          sessionId: ${sessionId}
+          event:
+            type: terminal
+            encoding: base64
+            stream: stderr
+            data: 'REVGRw==' # DEFG
+  - client:
+      send:
+        id: 4
+        method: _ah/terminal/detach
+        params:
+          sessionId: ${sessionId}
+          executionId: 'exec-pty'
+  - server:
+      expect:
+        id: 4

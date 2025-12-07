@@ -383,11 +383,11 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ### Milestone 6: Command Execution Tracing & Passthrough Recorder
 
-**Status**: In progress (2025-11-26)
+**Status**: In progress (2025-12-06)
 
 #### Deliverables
 
-- [ ] Finalize the new command-trace shim (Linux + macOS builds) that rewrites every agent-launched `exec/posix_spawn` to run under `ah agent record --passthrough --cmd "<command …>" --parent-recorder-socket <sock> --session-socket <sock>`. This includes hooking the shim into all third-party agent launches by default (`ah agent start` exports the correct `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` and socket descriptors).
+- [x] Finalize the new command-trace shim (Linux + macOS builds) that rewrites every agent-launched `exec/posix_spawn` to run under `ah agent record --passthrough --cmd "<command …>" --parent-recorder-socket <sock> --session-socket <sock>`. This includes hooking the shim into all third-party agent launches by default (`ah agent start` exports the correct `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` and socket descriptors).
 - [ ] Ensure the passthrough recorder mirrors the parent TTY (size negotiation, raw byte forwarding) and streams timestamped input/output to the observer socket for `.ahr` persistence.
 - [ ] Teach the shim to keep forwarding stdout/stderr from indirect child processes (existing interception path) so nested commands remain visible in the recording.
 - [ ] Expose the session socket to followers: implement the `ah show-sandbox-execution` CLI integration plus an ACP hook that tells IDEs how to attach (including execution IDs, backlog replay, and live streaming).
@@ -408,11 +408,16 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Implementation Details (current)
 
+- CLI + session-socket plumbing:
+  - `ah agent record` now accepts `--passthrough`, `--cmd`, `--session-socket`, and `--parent-recorder-socket`; when provided it starts a session socket that streams PTY backlog + live data/resizes to multiple followers and forwards follower input back into the running PTY. Frames reuse the TaskManager wire format (`PtyData`, `PtyResize`, `InjectInput`).
+  - `ah show-sandbox-execution` CLI attaches to the session socket (or `AH_CMDTRACE_SESSION_SOCKET`), replays backlog/live output, and forwards stdin as injected input.
+  - ACP client stdout is now flushed after every emitted tool command and tool output line, ensuring headless recordings capture terminal snippets deterministically (fixes the round-trip AHR missing the “round trip start/done” lines).
+- Agent launcher now propagates command-trace env (`AH_CMDTRACE_SESSION_SOCKET`, `AH_CMDTRACE_PASSTHROUGH`, `AH_CMDTRACE_PARENT_SOCKET`, `AH_CMDTRACE_AH_PATH`) into agent processes so the shim can rewrite exec/posix_spawn calls when the recorder provides sockets.
 - Added recorder bridge scaffold (`acp::recorder`) with a single source of truth for constructing follower commands (`ah show-sandbox-execution ... --id <exec> --session <session> --follow`), matching the design described in this milestone.
-- No runtime wiring yet; this helper will be consumed by the upcoming recorder-to-ACP bridge and IDE follower channel.
 - macOS shim handshake now sets `sockaddr_un.sun_len` in the hook-safe client I/O path, restoring successful Unix socket connections to the command-trace server; the previously failing `shim_injection_smoke` coverage now passes on macOS.
 - Shim runtime mode detection is now explicit: presence of `AH_CMDTRACE_PASSTHROUGH=1` triggers passthrough/root-agent behaviour, and the shim clears this env var as soon as it boots so indirect children fall back to capture-only mode. This keeps one shared shim artifact while preventing unintended rewrites in descendants.
 - New integration test (`agent_like_process_captures_all_children`) launches a faux agent under the production shim and SSZ server, spawning direct execs, shell pipelines, and Python subprocesses; it asserts CommandStart events are observed for all paths, tightening coverage for real-world agent process trees.
+- The agent launcher now auto-discovers the shim artifact (override via `AH_CMDTRACE_SHIM_PATH`, otherwise near the installed binary or `target/<profile>/deps`) and injects it into `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` whenever `AH_CMDTRACE_SESSION_SOCKET` is present. It also exports `AH_CMDTRACE_AH_PATH` automatically so passthrough rewrites always invoke the canonical `ah` binary. Missing shims fail open with a warning, keeping launch resilient.
 - Task manager now ingests recorder CommandChunk messages (non-PTY stdout/stderr) and broadcasts them through the same backlog/live pipeline as PTY data; ACP terminal updates and REST SSE `/pty` now carry both PTY and piped output immediately, improving IDE/TUI freshness.
 - CommandChunk output is also persisted as `SessionEvent::Log` (stdout→info, stderr→error) with `executionId`, so ACP/REST subscribers receive piped output via `session/update` without needing a follower attachment.
 - On tool start (`SessionEvent::ToolUse` Started), the ACP gateway now emits an automatic `terminal_follow` update containing the canonical `ah show-sandbox-execution ...` command, so clients can launch follower terminals immediately without extra RPCs.
@@ -421,6 +426,19 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - ACP gateway now streams PTY backlog + live data/resizes from the TaskManager socket to ACP clients after `_ah/terminal/follow`, using the recorder task socket hub (`TaskManagerMessage::PtyData`/`PtyResize`). This wires prompt-injection-followers to the live TTY instead of log-only.
 - Recorder socket session events now hydrate the session store: `TaskManagerMessage::SessionEvent` (and legacy SSZ `SessionEvent`) are persisted and fanned out to SSE/ACP subscribers, completing the recorder→ACP bridge for status/log/tool/file events.
 - New reusable ACP Scenario driver (`tests/common/acp_scenario.rs`) executes YAML client/server timelines with placeholder substitution; `acp_prompt_followers` now uses it, reducing bespoke harness code. This sets the stage for running ACP scenarios directly via the Scenario Format rather than per-test wiring.
+- Task socket + session follower backlogs are now capped (1024 frames / 4 MiB) to protect memory when slow followers connect; late followers receive the capped snapshot before subscribing to live PTY/CommandChunk frames. Slow followers are evicted on broadcast lag or >500ms write timeouts so live PTY streams cannot be stalled.
+
+#### Outstanding Tasks
+
+- Recorder/session socket: stream CommandChunk frames to followers; add live backpressure/slow-follower eviction beyond the capped backlog. **Done: backlog cap + eviction on lag/timeout; remaining: metrics/alerts.**
+- Add follower lag/eviction observability: emit metrics (evicted follower count, lagged frames, per-session backlog size) and optional logs/alerts so operators can detect when clients are dropped due to backpressure.
+- ACP/REST wiring: bridge session-socket data into ACP `session/update` and REST `/pty`; emit `_ah/terminal/follow` using the actual session socket and recorder-derived execution metadata (no client fallback).
+- Auto snapshot + diff emission after tool executions and file writes; persist session-file → snapshot mapping and integrate with branch/time-travel.
+- CLI/daemon polish: preload/env injection for all agent types (Windows/LaunchAgent/systemd-aware); docs/help for passthrough/follower flags.
+- Testing to finish the milestone:
+  - Integration: `passthrough_follow_mode`, `show-sandbox-execution` end-to-end, `auto_snapshot_diff`, last-lines stream, daemon reuse/idle timeout with follower sockets.
+  - Unit: shim rewrite matrix (exec/posix_spawn variants), env fail-open, follower backlog/resizes, session socket multi-follower input injection.
+  - Scenarios: `passthrough_recorder.yaml`, `show_sandbox_execution.yaml`, `terminal_only.yaml`, `auto_snapshot_diff.yaml`.
 
 #### Key Implementation Files
 
@@ -444,6 +462,21 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [x] Integration test `cargo test -p ah-rest-server --test acp_prompt_followers` drives `_ah/terminal/follow/write/detach` over ACP, validates streamed `terminal_follow`/`terminal_detach` updates, and now also covers auto follow notifications and CommandChunk terminal serialization.
 - [x] Recorder harness tests in `ah-command-trace-e2e-tests` cover piped vs PTY passthrough, backlog + late follower replay, stderr interleaving, input injection, abrupt kill with transcript capture, slow-follower backlog, and SIGKILL backlog (with ACK wait).
 - [x] Integration test `cargo test -p ah-command-trace-e2e-tests --test agent_capture -- --nocapture` exercises a faux agent tree and ensures CommandStart/CommandChunk reach the server.
+- [x] ACP round-trip recording regression (`cargo test -p ah-cli --test acp_round_trip_e2e acp_round_trip_recording`) now passes after forcing stdout flushes in the ACP client, ensuring recorded AHR files retain the expected terminal snippets.
+- [x] Integration test `cargo test -p ah-rest-server --test acp_concurrent_sessions` proves multiple ACP clients can create/prompt isolated sessions concurrently without cross-session leakage.
+- [x] Integration test `cargo test -p ah-rest-server --test acp_models acp_session_new_includes_model_catalog` validates model catalog exposure in `session/new` and `session/load` responses (unstable SessionModelState), backed by AgentCatalog.
+- [x] Unit test `task_socket::command_chunk_reaches_subscribers` exercises CommandChunk fanout to TaskSocketHub subscribers alongside PTY frames.
+- [x] Follower backpressure/eviction integration test (slow follower dropped, fast follower continues) in `session_socket_slow_follower_gets_evicted_fast_follower_keeps_up`.
+- [x] REST/ACP terminal parity test validating CommandChunk + PTY ordering on `/pty` and `session/update` (`acp_terminal_parity`).
+- [x] Passthrough follower integration `cargo test -p ah-command-trace-e2e-tests passthrough_follow_mode` covering shim/follower input echo via session socket.
+- [x] Full relay integration `cargo test -p ah-cli acp_full_relay` exercises mock-agent → access-point → proxy fanout with SDK stdin transport.
+- [x] **Full relay integration (access-point + upstream ACP server + multi-client fanout):** Launch `mock-agent` in ACP mode with a Scenario Format fixture (`tests/tools/mock-agent-acp/scenarios/*`). Start the `ah acp` access-point (see `crates/ah-cli/src/acp.rs` `forward_uds`/`run_rest_bridge`) pointed upstream at that mock-agent over its UDS. Then spawn multiple `ah acp` processes in server/proxy mode; the test executor uses the ACP Rust SDK to connect to each via **stdin transport**, letting those proxies relay bi-directional traffic to the access point. The scenario driver (built on `ah-scenario-format` + `crates/ah-rest-server/tests/common/acp_scenario.rs`) reads the same scenario file used to launch the mock-agent and asserts that every expected ACP frame (status/log/tool/terminal/diff/content blocks) is observed with correct session/execution IDs, terminal follow/detach ordering, and model/mode metadata. Tool steps in the scenario run custom helper binaries; the executor verifies their stdout/stderr and also validates filesystem side-effects inside the sandbox branch by calling the REST workspace/diff APIs for that session. Flow validated: mock-agent → access-point relay → `ah acp` proxies → SDK clients, with deterministic cross-check against the scenario transcript for multi-client isolation. Key code: `crates/ah-cli/src/acp.rs` (access point/proxy), `crates/ah-rest-server/src/acp/transport.rs` (gateway), `tests/tools/mock-agent-acp` fixtures, `crates/ah-rest-server/tests/common/acp_scenario.rs` (driver).
+- [ ] Scenario `tests/acp_bridge/scenarios/terminal_only.yaml` covering attach/detach mid-stream with PTY-only output (fixture added; test currently ignored pending stable linger support).
+- [ ] Scenario `tests/acp_bridge/scenarios/auto_snapshot_diff.yaml` verifying snapshot + diff emission on file writes.
+- [ ] Integration `passthrough_follow_mode` covering shim + follower input (sudo prompt) end-to-end.
+- [x] CLI tests for `ah show-sandbox-execution` backlog/live/resize/ctrl-c cases (`show_execution_replays_backlog_and_exits_on_close`).
+- [x] Shim rewrite matrix fail-open coverage (skip guard, missing env) in `passthrough.rs` tests.
+- [ ] Multi-tenant isolation scenario ensuring capabilities/diffs/events don’t leak across tenants.
 - [ ] Promote slow-follower and SIGKILL cases into CI gating once recorder socket handshakes/backpressure are hardened.
 - [ ] Scenario `tests/acp_bridge/scenarios/passthrough_recorder.yaml` launches a tool via the shim, verifies the rewritten command, and asserts that SSE/`.ahr` output matches the original PTY stream.
 - [ ] Unit tests cover shim rewrite logic on Linux/macOS, socket negotiation, environment injection from `ah agent start`, and failure modes (recorder unavailable → fail open).

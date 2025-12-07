@@ -1195,6 +1195,8 @@ async fn handle_session_new(
                 ),
             )
             .await;
+        let models = session_models_for_agent(&state.app_state, &session.session.agent)
+            .unwrap_or(Value::Null);
         Ok(json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
@@ -1202,6 +1204,7 @@ async fn handle_session_new(
             "projectId": session.session.project_id,
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
+            "models": models,
         }))
     } else {
         Err(ServerError::SessionNotFound(session_id))
@@ -1258,6 +1261,8 @@ async fn handle_session_new_stdio(
                 ),
             )
             .await;
+        let models = session_models_for_agent(&state.app_state, &session.session.agent)
+            .unwrap_or(Value::Null);
         Ok(json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
@@ -1265,6 +1270,7 @@ async fn handle_session_new_stdio(
             "projectId": session.session.project_id,
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
+            "models": models,
         }))
     } else {
         Err(ServerError::SessionNotFound(session_id))
@@ -1589,8 +1595,11 @@ async fn handle_session_load(
         subscribe_session(ctx, &state.app_state, session_id).await;
         let _ = seed_history(&state.app_state, session_id, &ctx.notifier).await;
         ctx.sessions.insert(session_id.to_string());
+        let models = session_models_for_agent(&state.app_state, &session.session.agent)
+            .unwrap_or(Value::Null);
         Ok(json!({
             "session": session_to_json(&session.session),
+            "models": models,
         }))
     } else {
         Err(ServerError::SessionNotFound(session_id.to_string()))
@@ -1613,8 +1622,11 @@ async fn handle_session_load_stdio(
         subscribe_session_stdio(ctx, &state.app_state, session_id).await;
         let _ = seed_history_stdio(&state.app_state, session_id, &ctx.notifier).await;
         ctx.sessions.insert(session_id.to_string());
+        let models = session_models_for_agent(&state.app_state, &session.session.agent)
+            .unwrap_or(Value::Null);
         Ok(json!({
             "session": session_to_json(&session.session),
+            "models": models,
         }))
     } else {
         Err(ServerError::SessionNotFound(session_id.to_string()))
@@ -2699,6 +2711,40 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         labels,
         webhooks: Vec::new(),
     })
+}
+
+/// Build the unstable SessionModelState block from the AgentCatalog, if available.
+fn session_models_for_agent(app_state: &AppState, agent: &AgentChoice) -> Option<Value> {
+    let metadata = app_state
+        .agent_catalog
+        .find_agent(&agent.agent.software, &agent.agent.version)?;
+
+    let description = metadata.description.clone();
+    let available = metadata
+        .supported_models()
+        .iter()
+        .map(|model_id| {
+            json!({
+                "modelId": model_id,
+                "name": model_id,
+                "description": description,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let current = if available
+        .iter()
+        .any(|m| m.get("modelId").and_then(|v| v.as_str()) == Some(agent.model.as_str()))
+    {
+        agent.model.clone()
+    } else {
+        metadata.default_model.clone()
+    };
+
+    Some(json!({
+        "availableModels": available,
+        "currentModelId": current,
+    }))
 }
 
 /// Client helper used by tests

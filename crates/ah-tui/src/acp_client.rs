@@ -63,6 +63,17 @@ macro_rules! debug_note {
     };
 }
 
+/// Best-effort write + flush so headless recorders capture output deterministically.
+fn write_line_stdout(line: &str) {
+    if let Err(err) = writeln!(std::io::stdout(), "{}", line) {
+        tracing::warn!(error = %err, "failed to write stdout line");
+        return;
+    }
+    if let Err(err) = std::io::stdout().flush() {
+        tracing::warn!(error = %err, "failed to flush stdout");
+    }
+}
+
 /// Config passed from CLI/AgentLaunchConfig.
 #[derive(Debug, Clone)]
 pub struct AcpClientConfig {
@@ -683,7 +694,7 @@ impl acp::Client for UiClient {
                 if let Some(raw_cmd) =
                     call.raw_input.as_ref().and_then(|v| v.get("cmd")).and_then(|c| c.as_str())
                 {
-                    let _ = writeln!(std::io::stdout(), "{}", raw_cmd);
+                    write_line_stdout(raw_cmd);
                 }
 
                 for content in &call.content {
@@ -691,7 +702,7 @@ impl acp::Client for UiClient {
                         content: acp::ContentBlock::Text(t),
                     } = content
                     {
-                        let _ = writeln!(std::io::stdout(), "{}", t.text);
+                        write_line_stdout(&t.text);
                     }
                 }
 
@@ -736,7 +747,7 @@ impl acp::Client for UiClient {
                     .and_then(|v| v.get("cmd"))
                     .and_then(|c| c.as_str())
                 {
-                    let _ = writeln!(std::io::stdout(), "{}", raw_cmd);
+                    write_line_stdout(raw_cmd);
                 }
                 if let Some(content) = update.fields.content.as_ref() {
                     for c in content {
@@ -744,7 +755,7 @@ impl acp::Client for UiClient {
                             content: acp::ContentBlock::Text(t),
                         } = c
                         {
-                            let _ = writeln!(std::io::stdout(), "{}", t.text);
+                            write_line_stdout(&t.text);
                         }
                     }
                 }
@@ -1306,7 +1317,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                     let _ = tx.send(event.clone());
                 }
                 if let Ok(line) = serde_json::to_string(&event) {
-                    let _ = writeln!(std::io::stdout(), "{}", line);
+                    write_line_stdout(&line);
                 }
                 if matches!(event, TaskEvent::ToolResult { .. }) {
                     if let Some(tx) = completion_tx.take() {

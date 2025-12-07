@@ -10,7 +10,9 @@ use anyhow::Context;
 use clap::Args;
 use reqwest::Client;
 use serde_json::json;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process as stdprocess;
 use uuid;
 
@@ -519,6 +521,41 @@ impl AgentStartArgs {
             config = config.web_search(true);
         }
 
+        // Propagate command-trace passthrough env (shim) if available so agent
+        // launches get rewritten under the recorder automatically. When a session
+        // socket is present we also inject the shim into LD_PRELOAD/DYLD so
+        // exec/posix_spawn calls are transparently wrapped.
+        if let Ok(session_sock) = std::env::var("AH_CMDTRACE_SESSION_SOCKET") {
+            config = config
+                .env("AH_CMDTRACE_SESSION_SOCKET", &session_sock)
+                .env("AH_CMDTRACE_PASSTHROUGH", "1");
+
+            if let Ok(ah_path) = ah_full_path() {
+                config = config.env("AH_CMDTRACE_AH_PATH", ah_path);
+            }
+            if let Ok(parent_sock) = std::env::var("AH_CMDTRACE_PARENT_SOCKET") {
+                config = config.env("AH_CMDTRACE_PARENT_SOCKET", parent_sock);
+            }
+
+            if let Some(shim_path) = find_command_trace_shim() {
+                let preload_var = if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                };
+                let merged = prepend_path_var(preload_var, &shim_path);
+                config = config.env(preload_var, merged);
+            } else {
+                tracing::warn!(
+                    "AH_CMDTRACE_SESSION_SOCKET set but command-trace shim not found; \
+                     passthrough rewrite will be skipped"
+                );
+            }
+        }
+        if let Ok(ah_path) = std::env::var("AH_CMDTRACE_AH_PATH") {
+            config = config.env("AH_CMDTRACE_AH_PATH", ah_path);
+        }
+
         if let Some(cmd) = &self.acp_agent_cmd {
             let launch = AcpLaunchCommand::from_command_string(cmd)
                 .map_err(|e| anyhow::anyhow!("invalid --acp-agent-cmd: {e}"))?;
@@ -614,6 +651,81 @@ impl AgentStartArgs {
     }
 }
 
+/// Locate the command-trace shim cdylib on the current host.
+///
+/// Search order:
+/// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
+/// 2. Sibling directories of the current executable (binary distributions)
+/// 3. The workspace `target/<profile>/deps` (dev builds)
+fn find_command_trace_shim() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.to_path_buf());
+                search_dirs.push(parent.join("lib"));
+                search_dirs.push(parent.join("deps"));
+            }
+        }
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+        search_dirs
+            .push(Path::new(manifest_dir).join("..").join("target").join(profile).join("deps"));
+    }
+
+    for dir in search_dirs {
+        if let Some(found) = scan_for_shim(&dir) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Merge a shim path into an existing preload variable, avoiding duplicates.
+fn prepend_path_var(var: &str, shim_path: &Path) -> String {
+    let shim = shim_path.to_string_lossy();
+    let existing = std::env::var(var).unwrap_or_default();
+    if existing.split(':').any(|entry| entry == shim) {
+        return existing;
+    }
+    if existing.is_empty() {
+        shim.into_owned()
+    } else {
+        format!("{shim}:{existing}")
+    }
+}
+
+/// Scan a directory for a shim artifact.
+fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let is_shim = name.starts_with("libah_command_trace_shim")
+            && (name.ends_with(".so") || name.ends_with(".dylib"));
+        if is_shim {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +769,34 @@ mod tests {
         let launch = config.acp_stdio_command.expect("command parsed");
         assert_eq!(launch.binary, PathBuf::from("/tmp/acp-agent"));
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
+    }
+
+    #[test]
+    fn prepend_path_var_dedupes() {
+        let path = PathBuf::from("/tmp/libah_command_trace_shim.so");
+        std::env::set_var(
+            "LD_PRELOAD",
+            "/tmp/other.so:/tmp/libah_command_trace_shim.so",
+        );
+        let merged = prepend_path_var("LD_PRELOAD", &path);
+        assert_eq!(merged, "/tmp/other.so:/tmp/libah_command_trace_shim.so");
+    }
+
+    #[test]
+    fn find_shim_prefers_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("libah_command_trace_shim.so");
+        std::fs::write(&shim, b"shim").unwrap();
+        let prev = std::env::var("AH_CMDTRACE_SHIM_PATH").ok();
+        std::env::set_var("AH_CMDTRACE_SHIM_PATH", shim.to_string_lossy().to_string());
+
+        let found = super::find_command_trace_shim();
+        assert_eq!(found.as_deref(), Some(shim.as_path()));
+
+        if let Some(v) = prev {
+            std::env::set_var("AH_CMDTRACE_SHIM_PATH", v);
+        } else {
+            std::env::remove_var("AH_CMDTRACE_SHIM_PATH");
+        }
     }
 }

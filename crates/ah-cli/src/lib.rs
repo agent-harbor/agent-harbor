@@ -13,6 +13,7 @@ pub mod config_commands;
 pub mod credentials;
 pub mod health;
 pub mod sandbox;
+pub mod show_execution;
 pub mod task;
 pub mod test_config;
 pub mod transport;
@@ -61,6 +62,7 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: Box<AgentCommands>,
     },
+    ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
         subcommand: config_commands::ConfigCommands,
@@ -77,6 +79,7 @@ pub enum AgentCommands {
         subcommand: agent::fs::AgentFsCommands,
     },
     Sandbox(sandbox::SandboxRunArgs),
+    AccessPoint(agent::access_point::AccessPointArgs),
     Start(agent::start::AgentStartArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
@@ -117,6 +120,7 @@ impl Cli {
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
             Commands::Agent { .. } => {}
+            Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Credentials(_) => {}
         }

@@ -3,3 +3,4 @@
 
 pub mod acp;
 pub mod acp_scenario;
+pub mod test_controller;
