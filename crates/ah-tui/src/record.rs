@@ -800,9 +800,17 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }));
     }
 
-    // Create local task manager for instruction-based task creation
-    let task_manager =
-        ah_core::create_session_viewer_task_manager().expect("Failed to create local task manager");
+    // Create local task manager only when a viewer will be rendered. Headless recordings
+    // don't surface the instruction UI, so avoid multiplexer initialization in that mode.
+    let task_manager = if args.headless {
+        debug!("Headless mode: skipping LocalTaskManager initialization");
+        None
+    } else {
+        Some(
+            ah_core::create_session_viewer_task_manager()
+                .expect("Failed to create local task manager"),
+        )
+    };
 
     // Set up viewer if not in headless mode
     let mut viewer_setup = if !args.headless {
@@ -963,9 +971,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     if let Some(instruction) = view_model.instruction_text() {
                                         let recording_state = view_model.recording_terminal_state.clone();
                                         view_model.cancel_instruction_overlay();
+                                        let task_manager = task_manager
+                                            .as_ref()
+                                            .expect("task manager available when viewer is active");
                                         launch_task_from_instruction(
                                             recording_state,
-                                            Arc::clone(&task_manager),
+                                            Arc::clone(task_manager),
                                             instruction,
                                             &view_model.task_entry.selected_agents,
                                         )
@@ -1258,7 +1269,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let deps = AgentSessionDependencies {
             recording_terminal_state: terminal_state,
             viewer_config,
-            task_manager: task_manager.clone(),
+            task_manager: task_manager
+                .as_ref()
+                .expect("task manager available for Agent Activity UI")
+                .clone(),
             autocomplete: Some(autocomplete_dependencies.clone()),
             settings: deps.settings.clone(),
             theme: theme.clone(),

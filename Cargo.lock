@@ -830,6 +830,7 @@ dependencies = [
  "expectrl",
  "futures-lite 1.13.0",
  "insta",
+ "libc",
  "regex",
  "serde",
  "serde_json",
