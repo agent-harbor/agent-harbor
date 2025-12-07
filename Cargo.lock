@@ -636,6 +636,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-container-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-core"
 version = "0.1.0"
 dependencies = [
@@ -867,6 +879,26 @@ name = "ah-fs-snapshots-zfs"
 version = "0.1.0"
 dependencies = [
  "ah-fs-snapshots",
+]
+
+[[package]]
+name = "ah-harness-containers"
+version = "0.1.0"
+dependencies = [
+ "ah-access-pointd",
+ "ah-container-runtime",
+ "ah-domain-types",
+ "ah-fleetctl",
+ "ah-followerd",
+ "ah-harness-local",
+ "anyhow",
+ "assert_cmd",
+ "predicates",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

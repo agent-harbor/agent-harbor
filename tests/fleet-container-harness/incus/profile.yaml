@@ -1,0 +1,20 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+config:
+  user.network-config: |
+    version: 2
+    ethernets:
+      eth0:
+        dhcp4: true
+        dhcp6: false
+  user.user-data: |
+    #cloud-config
+    ssh_authorized_keys: []
+description: Agent Harbor test bridge profile
+name: harbor0
+devices:
+  eth0:
+    name: eth0
+    network: harbor0
+    type: nic

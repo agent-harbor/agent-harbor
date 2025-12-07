@@ -1,0 +1,27 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-harness-containers"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
+ah-domain-types.workspace = true
+ah-harness-local.workspace = true
+ah-fleetctl.workspace = true
+ah-followerd.workspace = true
+ah-access-pointd.workspace = true
+ah-container-runtime.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
