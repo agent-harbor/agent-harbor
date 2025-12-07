@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::signal;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::debug;
 
 /// Attach to a running recorder session socket and stream output.
@@ -47,6 +49,11 @@ impl ShowExecArgs {
         // Spawn reader to print PTY output
         let (mut reader, mut writer) = stream.into_split();
 
+        // Send initial terminal size so the recorder can mirror our TTY.
+        if let Ok((cols, rows)) = crossterm::terminal::size() {
+            let _ = TaskManagerMessage::PtyResize((cols, rows)).write_to(&mut writer).await;
+        }
+
         let mut stdout = tokio::io::stdout();
         let mut reader_task = tokio::spawn(async move {
             loop {
@@ -70,17 +77,31 @@ impl ShowExecArgs {
 
         // Forward stdin to InjectInput
         let mut stdin = tokio::io::stdin();
+        #[cfg(unix)]
+        let mut sigwinch =
+            signal(SignalKind::window_change()).expect("failed to register SIGWINCH handler");
         let writer_task = tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             loop {
-                let n = match stdin.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => n,
-                    Err(_) => return,
-                };
-                let msg = TaskManagerMessage::InjectInput(buf[..n].to_vec());
-                if msg.write_to(&mut writer).await.is_err() {
-                    break;
+                tokio::select! {
+                    n = stdin.read(&mut buf) => {
+                        let n = match n {
+                            Ok(0) => return,
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        let msg = TaskManagerMessage::InjectInput(buf[..n].to_vec());
+                        if msg.write_to(&mut writer).await.is_err() {
+                            break;
+                        }
+                    }
+                    #[cfg(unix)]
+                    _ = sigwinch.recv() => {
+                        if let Ok((cols, rows)) = crossterm::terminal::size() {
+                            let resize = TaskManagerMessage::PtyResize((cols, rows));
+                            let _ = resize.write_to(&mut writer).await;
+                        }
+                    }
                 }
             }
         });

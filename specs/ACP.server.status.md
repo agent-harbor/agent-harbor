@@ -388,7 +388,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 #### Deliverables
 
 - [x] Finalize the new command-trace shim (Linux + macOS builds) that rewrites every agent-launched `exec/posix_spawn` to run under `ah agent record --passthrough --cmd "<command …>" --parent-recorder-socket <sock> --session-socket <sock>`. This includes hooking the shim into all third-party agent launches by default (`ah agent start` exports the correct `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` and socket descriptors).
-- [ ] Ensure the passthrough recorder mirrors the parent TTY (size negotiation, raw byte forwarding) and streams timestamped input/output to the observer socket for `.ahr` persistence.
+- [x] Ensure the passthrough recorder mirrors the parent TTY (size negotiation, raw byte forwarding) and streams timestamped input/output to the observer socket for `.ahr` persistence.
 - [ ] Teach the shim to keep forwarding stdout/stderr from indirect child processes (existing interception path) so nested commands remain visible in the recording.
 - [ ] Expose the session socket to followers: implement the `ah show-sandbox-execution` CLI integration plus an ACP hook that tells IDEs how to attach (including execution IDs, backlog replay, and live streaming).
 - [ ] Harden the recorder to handle multiple simultaneous followers, late joins (send backlog), and input injection from followers routed through the `inject_message` bridge back to the running process.
@@ -427,6 +427,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - Recorder socket session events now hydrate the session store: `TaskManagerMessage::SessionEvent` (and legacy SSZ `SessionEvent`) are persisted and fanned out to SSE/ACP subscribers, completing the recorder→ACP bridge for status/log/tool/file events.
 - New reusable ACP Scenario driver (`tests/common/acp_scenario.rs`) executes YAML client/server timelines with placeholder substitution; `acp_prompt_followers` now uses it, reducing bespoke harness code. This sets the stage for running ACP scenarios directly via the Scenario Format rather than per-test wiring.
 - Task socket + session follower backlogs are now capped (1024 frames / 4 MiB) to protect memory when slow followers connect; late followers receive the capped snapshot before subscribing to live PTY/CommandChunk frames. Slow followers are evicted on broadcast lag or >500ms write timeouts so live PTY streams cannot be stalled.
+- Passthrough recorder now mirrors caller TTY geometry: `ah show-sandbox-execution` sends the initial terminal size and listens for `SIGWINCH`, forwarding resize frames over the session socket; session-socket handlers rebroadcast follower-driven resizes to other listeners and apply them to the live PTY so recordings and followers stay in sync with IDE window changes.
 
 #### Outstanding Tasks
 
@@ -486,7 +487,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 6: `ah show-sandbox-execution` Integration Tests
+### Milestone 7: `ah show-sandbox-execution` Integration Tests
 
 **Status**: Planned
 
@@ -511,7 +512,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 7: Recorder Bridge, Follower Playback & Workspace Guardrails
+### Milestone 8: Recorder Bridge, Follower Playback & Workspace Guardrails
 
 **Status**: Planned
 
@@ -541,7 +542,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 8: Pipeline Introspection APIs & UI
+### Milestone 9: Pipeline Introspection APIs & UI
 
 **Status**: Planned
 
@@ -569,7 +570,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 9: Workspace Info & File Diff Extensions (REST + ACP)
+### Milestone 10: Workspace Info & File Diff Extensions (REST + ACP)
 
 **Status**: Planned
 
@@ -596,7 +597,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 10: Plans, Modes, Permissions, and Slash Commands
+### Milestone 11: Plans, Modes, Permissions, and Slash Commands
 
 **Status**: Planned
 
@@ -622,7 +623,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 11: Resilience, Metrics, and Multi-Client Concurrency
+### Milestone 12: Resilience, Metrics, and Multi-Client Concurrency
 
 **Status**: Planned
 
@@ -648,7 +649,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 12: Optional In-Place Filesystem Passthrough
+### Milestone 13: Optional In-Place Filesystem Passthrough
 
 ---
 
@@ -678,7 +679,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 ---
 
-### Milestone 13: Multimodal Input Staging & Third-Party Agent Support
+### Milestone 14: Multimodal Input Staging & Third-Party Agent Support
 
 **Status**: Planned
 
@@ -704,7 +705,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [ ] Agent-specific integration tests (one per supported agent) cover media handling (e.g., Claude Code image input, OpenHands audio) and confirm outputs are recorded/replayed correctly.
 - [ ] Snapshot restoration test ensures media files referenced by snapshots are restored alongside session files, preserving agent state when branching/time-traveling.
 
-### Milestone 14: SessionViewer UI Enhancements & Regression Suite
+### Milestone 15: SessionViewer UI Enhancements & Regression Suite
 
 **Status**: Planned
 
