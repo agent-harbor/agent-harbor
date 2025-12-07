@@ -3,11 +3,15 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use tokio::sync::{Mutex, broadcast};
+use tracing::warn;
 
 /// Maximum number of frames to keep per session.
 const HUB_MAX_FRAMES: usize = 1_024;
@@ -21,25 +25,28 @@ struct FrameBuffer {
 }
 
 impl FrameBuffer {
-    fn push(&mut self, msg: TaskManagerMessage) {
+    fn push(&mut self, msg: TaskManagerMessage) -> usize {
         let len = frame_len(&msg);
         self.frames.push_back((msg, len));
         self.total_bytes = self.total_bytes.saturating_add(len);
-        self.evict();
+        self.evict()
     }
 
     fn snapshot(&self) -> Vec<TaskManagerMessage> {
         self.frames.iter().map(|(m, _)| m.clone()).collect()
     }
 
-    fn evict(&mut self) {
+    fn evict(&mut self) -> usize {
+        let mut evicted = 0;
         while self.frames.len() > HUB_MAX_FRAMES || self.total_bytes > HUB_MAX_BYTES {
             if let Some((_, len)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(len);
+                evicted += 1;
             } else {
                 break;
             }
         }
+        evicted
     }
 }
 
@@ -51,6 +58,8 @@ fn frame_len(msg: &TaskManagerMessage) -> usize {
 pub struct TaskSocketHub {
     buffers: Arc<Mutex<HashMap<String, FrameBuffer>>>,
     senders: Arc<Mutex<HashMap<String, broadcast::Sender<TaskManagerMessage>>>>,
+    evicted_frames: AtomicU64,
+    evicted_sessions: AtomicU64,
 }
 
 impl TaskSocketHub {
@@ -58,6 +67,8 @@ impl TaskSocketHub {
         Self {
             buffers: Arc::new(Mutex::new(HashMap::new())),
             senders: Arc::new(Mutex::new(HashMap::new())),
+            evicted_frames: AtomicU64::new(0),
+            evicted_sessions: AtomicU64::new(0),
         }
     }
 
@@ -65,7 +76,19 @@ impl TaskSocketHub {
     pub async fn record(&self, session: &str, msg: TaskManagerMessage) {
         {
             let mut buffers = self.buffers.lock().await;
-            buffers.entry(session.to_string()).or_default().push(msg.clone());
+            let buf = buffers.entry(session.to_string()).or_default();
+            let evicted = buf.push(msg.clone());
+            if evicted > 0 {
+                self.evicted_frames.fetch_add(evicted as u64, Ordering::Relaxed);
+                self.evicted_sessions.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    session_id = session,
+                    evicted_frames = evicted,
+                    total_frames = buf.frames.len(),
+                    total_bytes = buf.total_bytes,
+                    "Dropping terminal backlog frames to stay within caps"
+                );
+            }
         }
 
         if let Some(tx) = self.senders.lock().await.get(session) {
@@ -96,12 +119,26 @@ impl TaskSocketHub {
 
         (backlog, tx.subscribe())
     }
+
+    /// Lightweight counters useful for diagnostics/metrics.
+    pub fn stats(&self) -> TaskSocketStats {
+        TaskSocketStats {
+            evicted_frames: self.evicted_frames.load(Ordering::Relaxed),
+            sessions_with_eviction: self.evicted_sessions.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl Default for TaskSocketHub {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSocketStats {
+    pub evicted_frames: u64,
+    pub sessions_with_eviction: u64,
 }
 
 #[cfg(test)]
@@ -192,5 +229,25 @@ mod tests {
         // Subscriber should see the command chunk.
         let seen = rx.recv().await.expect("broadcast");
         assert_eq!(seen, chunk);
+    }
+
+    #[tokio::test]
+    async fn eviction_is_counted_and_logged() {
+        let hub = TaskSocketHub::new();
+        let oversized = TaskManagerMessage::PtyData(vec![0u8; HUB_MAX_BYTES]);
+
+        // Two oversized frames will force eviction of the first.
+        hub.record("sess-evict", oversized.clone()).await;
+        hub.record("sess-evict", oversized).await;
+
+        let stats = hub.stats();
+        assert!(
+            stats.evicted_frames > 0,
+            "eviction counter should increment when frames are dropped"
+        );
+        assert!(
+            stats.sessions_with_eviction > 0,
+            "session eviction counter should increment"
+        );
     }
 }

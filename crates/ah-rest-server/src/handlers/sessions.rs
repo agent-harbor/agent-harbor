@@ -19,7 +19,9 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::{self, json};
 use std::time::Duration;
 use std::{convert::Infallible, pin::Pin};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::BroadcastStream;
+use tracing::warn;
 
 /// Maximum prompt size; mirrors ACP limits for parity with session/prompt.
 const MAX_CONTEXT_CHARS: usize = 16_000;
@@ -288,10 +290,21 @@ pub async fn stream_session_pty(
     })?;
 
     let history_stream = stream::iter(backlog.into_iter().map(pty_to_sse));
-    let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
-        match result {
-            Ok(msg) => Some(pty_to_sse(msg)),
-            Err(_) => None,
+    let live_stream = stream::unfold(receiver, move |mut rx| {
+        let session_id = session_id.clone();
+        async move {
+            match rx.recv().await {
+                Ok(msg) => Some((pty_to_sse(msg), rx)),
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(
+                        session_id = %session_id,
+                        skipped,
+                        "Evicting SSE PTY subscriber after lag"
+                    );
+                    None
+                }
+                Err(RecvError::Closed) => None,
+            }
         }
     });
 
@@ -329,6 +342,7 @@ fn pty_to_sse(msg: TaskManagerMessage) -> Result<Event, Infallible> {
         TaskManagerMessage::CommandChunk(chunk) => {
             let payload = json!({
                 "type": "terminal",
+                "executionId": String::from_utf8_lossy(&chunk.execution_id),
                 "stream": if chunk.stream == 1 { "stderr" } else { "stdout" },
                 "encoding": "base64",
                 "data": B64.encode(&chunk.data),

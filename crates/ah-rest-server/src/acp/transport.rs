@@ -2361,7 +2361,15 @@ async fn flush_pty_events(ctx: &mut AcpSessionContext, notifier: &Notifier) -> b
                     sent = true;
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        skipped,
+                        "Dropping lagging ACP PTY subscriber"
+                    );
+                    dead.push(session_id.clone());
+                    break;
+                }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
                     dead.push(session_id.clone());
                     break;
@@ -2393,7 +2401,15 @@ async fn flush_pty_events_stdio(ctx: &mut AcpSessionContext, notifier: &Notifier
                     sent = true;
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        skipped,
+                        "Dropping lagging stdio PTY subscriber"
+                    );
+                    dead.push(session_id.clone());
+                    break;
+                }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
                     dead.push(session_id.clone());
                     break;
