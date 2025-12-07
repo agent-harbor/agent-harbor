@@ -3,6 +3,8 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use common::acp::spawn_acp_server_with_scenario;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -112,5 +114,84 @@ async fn acp_prompt_scenario_streams_events() {
     assert!(saw_log, "should stream log event");
     assert!(saw_completed, "should stream completed status");
 
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "scenario playback closes socket early until timeline linger support is extended"]
+async fn acp_terminal_only_scenario() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/acp_bridge/scenarios/terminal_only.yaml");
+    let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
+    let acp_url = format!("{}?api_key=secret", acp_url);
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+
+    socket
+        .send(WsMessage::Text(
+            json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}}).to_string(),
+        ))
+        .await
+        .expect("init");
+    let _ = socket.next().await;
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "id":2,
+                "method":"session/new",
+                "params":{
+                    "prompt":"terminal_only",
+                    "agent":"sonnet"
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("session/new");
+    let created = socket.next().await.expect("created frame").expect("frame");
+    let session_id = if let WsMessage::Text(text) = created {
+        let value: Value = serde_json::from_str(&text).expect("json");
+        value.pointer("/result/sessionId").and_then(|v| v.as_str()).unwrap().to_string()
+    } else {
+        panic!("unexpected frame");
+    };
+
+    let mut saw_stdout = false;
+    let mut saw_stderr = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(msg) = socket.next().await {
+            let msg = msg.expect("frame");
+            if let WsMessage::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).expect("json");
+                if value.get("method").and_then(|v| v.as_str()) != Some("session/update") {
+                    continue;
+                }
+                if value.pointer("/params/sessionId").and_then(|v| v.as_str()) != Some(&session_id)
+                {
+                    continue;
+                }
+                if let Some(data) = value.pointer("/params/event/data").and_then(|v| v.as_str()) {
+                    let stream = value.pointer("/params/event/stream").and_then(|v| v.as_str());
+                    let bytes = B64.decode(data).unwrap();
+                    if stream == Some("stdout") && bytes == b"ABC" {
+                        saw_stdout = true;
+                    }
+                    if stream == Some("stderr") && bytes == b"DEFG" {
+                        saw_stderr = true;
+                    }
+                }
+                if saw_stdout && saw_stderr {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_stdout && saw_stderr,
+        "terminal-only scenario should stream both stdout and stderr chunks"
+    );
     handle.abort();
 }

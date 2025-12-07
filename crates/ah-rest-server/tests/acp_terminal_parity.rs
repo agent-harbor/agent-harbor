@@ -1,0 +1,218 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod common;
+
+use std::net::TcpListener;
+
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_server::config::AcpConfig;
+use ah_rest_server::models::InMemorySessionStore;
+use ah_rest_server::state::AppState;
+use ah_rest_server::{Server, ServerConfig};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::test_controller::TestTaskController;
+use futures::SinkExt;
+use futures::StreamExt;
+use reqwest::Client;
+use serde_json::Value;
+use serde_json::json;
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+fn free_port() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+async fn spawn_test_server(controller: TestTaskController) -> (String, String, JoinHandle<()>) {
+    let rest_addr = free_port();
+    let acp_addr = free_port();
+
+    let acp_cfg = AcpConfig {
+        enabled: true,
+        bind_addr: acp_addr,
+        ..AcpConfig::default()
+    };
+    let config = ServerConfig {
+        bind_addr: rest_addr,
+        api_key: Some("secret".into()),
+        acp: acp_cfg,
+        ..ServerConfig::default()
+    };
+
+    let db = ah_local_db::Database::open_in_memory().expect("db");
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let app_state = AppState {
+        db: Arc::new(db),
+        config: config.clone(),
+        session_store: session_store.clone(),
+        task_controller: Some(Arc::new(controller.clone())),
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+    };
+
+    let server = Server::with_state(config, app_state).await.expect("server");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+
+    (
+        format!("ws://{}/acp/v1/connect", acp_addr),
+        format!("http://{}", rest_addr),
+        handle,
+    )
+}
+
+async fn read_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    target_id: i64,
+) -> Value {
+    while let Some(msg) = socket.next().await {
+        let msg = msg.expect("ws frame");
+        if let WsMessage::Text(text) = msg {
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
+                return value;
+            }
+        }
+    }
+    panic!("response {target_id} not found");
+}
+
+#[tokio::test]
+async fn command_chunk_and_pty_broadcast_to_acp_and_rest() {
+    let _socket_dir = TempDir::new().expect("tmpdir");
+    let controller = TestTaskController::new();
+    let (acp_url, rest_url, handle) = spawn_test_server(controller.clone()).await;
+
+    // Connect ACP
+    let acp_url = format!("{}?api_key=secret", acp_url);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+
+    ws.send(WsMessage::Text(
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}}).to_string(),
+    ))
+    .await
+    .expect("init send");
+    read_response(&mut ws, 1).await;
+
+    ws.send(WsMessage::Text(
+        json!({
+            "id":2,
+            "method":"session/new",
+            "params":{
+                "prompt":"terminal parity",
+                "agent":"sonnet"
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("session/new");
+    let created = read_response(&mut ws, 2).await;
+    let session_id = created
+        .pointer("/result/sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // Push terminal frames via controller (CommandChunk then PTY data)
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::CommandChunk(ah_core::task_manager_wire::CommandChunkPayload {
+                execution_id: b"exec-1".to_vec(),
+                stream: 1,
+                data: b"ERR".to_vec(),
+            }),
+        )
+        .await;
+    controller.push(&session_id, TaskManagerMessage::PtyData(b"OUT".to_vec())).await;
+
+    // Collect two session/update terminal events in order
+    let mut seen_err = false;
+    let mut seen_out = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(msg) = ws.next().await {
+            let msg = msg.expect("frame");
+            if let WsMessage::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).expect("json");
+                if value.get("method").and_then(|v| v.as_str()) != Some("session/update") {
+                    continue;
+                }
+                let data = value.pointer("/params/event/data").and_then(|v| v.as_str());
+                let stream = value.pointer("/params/event/stream").and_then(|v| v.as_str());
+                if data.is_some() && stream == Some("stderr") {
+                    let bytes = B64.decode(data.unwrap()).unwrap();
+                    if bytes == b"ERR" {
+                        seen_err = true;
+                    }
+                }
+                if data.is_some() && stream == Some("stdout") {
+                    let bytes = B64.decode(data.unwrap()).unwrap();
+                    if bytes == b"OUT" {
+                        seen_out = true;
+                    }
+                }
+                if seen_err && seen_out {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        seen_err && seen_out,
+        "expected both stderr and stdout terminal events"
+    );
+
+    // REST /pty SSE should emit both frames
+    let client = Client::new();
+    let resp = client
+        .get(format!("{}/api/v1/sessions/{}/pty", rest_url, session_id))
+        .header("Authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("pty sse resp");
+    let mut lines = resp.bytes_stream();
+    let mut rest_seen_err = false;
+    let mut rest_seen_out = false;
+    while let Some(chunk) = lines.next().await {
+        let chunk = chunk.expect("chunk");
+        let text = String::from_utf8_lossy(&chunk);
+        for line in text.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("terminal") {
+                        let stream = val.get("stream").and_then(|v| v.as_str()).unwrap_or("stdout");
+                        let data = val.get("data").and_then(|v| v.as_str()).unwrap();
+                        let bytes = B64.decode(data).unwrap();
+                        if stream == "stderr" && bytes == b"ERR" {
+                            rest_seen_err = true;
+                        }
+                        if stream == "stdout" && bytes == b"OUT" {
+                            rest_seen_out = true;
+                        }
+                    }
+                }
+            }
+        }
+        if rest_seen_err && rest_seen_out {
+            break;
+        }
+    }
+
+    assert!(
+        rest_seen_err && rest_seen_out,
+        "REST /pty should stream both frames"
+    );
+
+    handle.abort();
+}

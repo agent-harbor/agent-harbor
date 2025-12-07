@@ -111,6 +111,7 @@ impl MockServerDependencies {
             config,
             session_store,
             task_controller: Some(Arc::new(MockTaskController::default())),
+            agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         };
 
         Ok(Self { state })

@@ -250,6 +250,29 @@ mod tests {
     }
 
     #[test]
+    fn skip_guard_short_circuits() {
+        std::env::set_var(ENV_SKIP, "1");
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
+        assert!(PassthroughConfig::from_env().is_none());
+        std::env::remove_var(ENV_SKIP);
+        std::env::remove_var(ENV_PASSTHROUGH);
+        std::env::remove_var(ENV_SESSION_SOCKET);
+    }
+
+    #[test]
+    fn missing_ah_path_fails_open() {
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
+        // Remove AH path to force default; still should produce config
+        std::env::remove_var(ENV_AH_PATH);
+        let cfg = PassthroughConfig::from_env().expect("config");
+        assert_eq!(cfg.session_socket.to_str().unwrap(), "/tmp/sock");
+        std::env::remove_var(ENV_SESSION_SOCKET);
+        std::env::remove_var(ENV_PASSTHROUGH);
+    }
+
+    #[test]
     fn config_parses_truthy() {
         std::env::set_var(ENV_PASSTHROUGH, "1");
         std::env::set_var(ENV_SESSION_SOCKET, "/tmp/sock");
@@ -260,5 +283,43 @@ mod tests {
         assert!(cfg.parent_socket.is_some());
         // The marker should be cleared so children do not inherit passthrough mode.
         assert!(std::env::var(ENV_PASSTHROUGH).is_err());
+    }
+
+    #[test]
+    fn config_fail_open_without_session_socket() {
+        std::env::set_var(ENV_PASSTHROUGH, "1");
+        std::env::remove_var(ENV_SESSION_SOCKET);
+        let cfg = PassthroughConfig::from_env();
+        assert!(
+            cfg.is_none(),
+            "config should fail open when session socket missing"
+        );
+        std::env::remove_var(ENV_PASSTHROUGH);
+    }
+
+    #[test]
+    fn rewrite_skips_when_already_wrapped() {
+        // Simulate argv starting with "ah agent record" so rewrite should bail.
+        let argv = [
+            CString::new("ah").unwrap(),
+            CString::new("agent").unwrap(),
+            CString::new("record").unwrap(),
+        ];
+        let mut argv_ptrs: Vec<*mut c_char> =
+            argv.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+        argv_ptrs.push(std::ptr::null_mut());
+
+        let env = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        let cfg = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+        };
+
+        unsafe {
+            assert!(cfg.rewrite(argv_ptrs.as_ptr(), env_ptrs.as_ptr()).is_none());
+        }
     }
 }

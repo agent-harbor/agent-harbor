@@ -4,6 +4,7 @@
 //! Server state management
 
 use crate::{config::ServerConfig, dependencies::TaskController, models::SessionStore};
+use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
 use std::sync::Arc;
 
@@ -21,4 +22,7 @@ pub struct AppState {
 
     /// Optional task controller for lifecycle operations
     pub task_controller: Option<Arc<dyn TaskController>>,
+
+    /// Catalog of available agents/models (used for ACP model discovery)
+    pub agent_catalog: Arc<AgentCatalog>,
 }

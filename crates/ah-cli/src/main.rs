@@ -81,6 +81,7 @@ async fn main() -> Result<()> {
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
+            AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => args.clone().run().await,
             AgentCommands::Record(args) => {
                 let deps = get_record_tui_dependencies(&cli, &config_result.config)?;
@@ -91,6 +92,7 @@ async fn main() -> Result<()> {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
         },
+        Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(
                 cli.fs_snapshots,

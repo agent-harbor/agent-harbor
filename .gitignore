@@ -13,6 +13,7 @@ legacy/ruby/test/logs/
 # Test run artifacts
 logs/
 test-runs/
+tests/logs/
 manual-tests/
 
 # Debugger temp files
