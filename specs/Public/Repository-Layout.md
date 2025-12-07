@@ -32,6 +32,8 @@ agent-harbor/
 │  │  └─ recording/              # `ah agent record` integration tests with Scenario-Format.md
 │  ├─ acceptance/
 │  ├─ fixtures/
+│  ├─ fleet-connectivity-harness-local/ # M3 local-process harness crate (test-only)
+│  ├─ fleet-container-harness/          # M4 container harness tests (incus/docker) built atop ah-container-runtime
 │  └─ tools/                     # Testing and debugging utilities
 │     ├─ inspect_ahr.rs          # Tool for inspecting .ahr recording files
 │     └─ mock-agent-acp/         # ACP mock-agent scenarios + runner script for stdio client checks
@@ -119,6 +121,7 @@ agent-harbor/
 │  ├─ ah-fleet/                # Multi-OS fleet orchestration primitives
 │  ├─ ah-workflows/            # Workflow expansion engine (`/cmd`, dynamic instructions)
 │  ├─ ah-schemas/              # Load/validate JSON schemas (e.g., AgentFS control)
+│  ├─ ah-container-runtime/    # Shared container runtime abstraction (docker/podman/incus) for sandboxes/devcontainers/harnesses
 │  ├─ agentfs-core/            # Core FS: VFS, CoW, snapshots/branches, locks, xattrs/ADS
 │  ├─ agentfs-proto/           # Control plane types + validators
 │  ├─ agentfs-client/          # High-level daemon client (handshake/config + control RPCs)

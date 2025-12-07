@@ -427,6 +427,8 @@
                     # Container runtimes for testing container workloads in sandbox
                     pkgs.docker
                     pkgs.podman
+                    pkgs.docker-compose
+                    pkgs.incus
                     # System monitoring tools for performance tests
                     pkgs.procps # ps, top, etc. for memory monitoring
                   ])

@@ -60,7 +60,7 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
 - **Outstanding Tasks**
   - [ ] Replace mock exec/session stubs with real connectivity + scheduler once M2 delivers control-plane crates (deferred to M2 deliverables).
 
-## M2 — Connectivity Core (Control + Tunnel, mock exec)
+## M2 — Connectivity Core (Control + Tunnel, mock exec) ✅
 
 - **Deliverables**
   - Crate `ah-connectivity` providing QUIC control-plane + HTTP CONNECT bridge; path-selection state machine (direct → connect → relay) with RTT capture and events (`connect.path.fixed/degraded/restored`).
@@ -91,34 +91,50 @@ This status file tracks implementation progress for the Multi‑OS Testing and r
   - [x] Crypto provider selection documented/auto-installed; ring fallback validated.
   - [x] Driver integration path for `RealQuicBridge` (env-driven) while retaining mock defaults for tests.
 
-## M3 — Simulation Harness (Local Processes)
+## M3 — Simulation Harness (Local Processes) ✅
 
 - **Deliverables**
   - Crate `ah-harness-local` providing test utilities to spawn access point + followers as local processes running M1 drivers; scripted scenarios for enroll → fleet formation → fan-out mock exec.
   - Helpers to assert event timelines and aggregated run-everywhere outputs.
 - **Verification**
-  - [x] Scenario test: three followers (linux tags) return distinct mock results; aggregate exit non-zero if any fails.
-  - [x] Selector test: `--host` and `--tag` filters select correct subset; empty selection returns defined error.
-  - [x] Concurrency test: multiple execs in flight reuse control connection (mock SSH) without race (no lost events).
+  - [x] Scenario test (`scenario_three_followers_with_failure`): three followers (linux tags) return distinct mock results; aggregate exit non-zero if any fails.
+  - [x] Selector test (`selector_filters_and_empty_selector_errors`): `--host` and `--tag` filters select correct subset; empty selection returns defined error.
+  - [x] Concurrency test (`concurrent_execs_reuse_session_without_event_loss`): multiple execs in flight reuse control connection (mock SSH) without race (no lost events).
 - **Implementation Details**
-  - Added `ah-harness-local` crate that creates temporary repo configs for fleets, relies on prebuilt driver binaries (from `build-rust-test-binaries`) or `CARGO_BIN_EXE_*` env hints, and runs `ah-access-pointd`, `ah-followerd`, and `ah-fleetctl` as child processes with consolidated stdout/stderr logging.
+  - Added `ah-harness-local` crate (now housed under `tests/fleet-connectivity-harness-local`) that creates temporary repo configs for fleets, relies on prebuilt driver binaries (from `build-rust-test-binaries`) or `CARGO_BIN_EXE_*` env hints, and runs `ah-access-pointd`, `ah-followerd`, and `ah-fleetctl` as child processes with consolidated stdout/stderr logging.
   - Event timeline tracks inventory, enrollment, dispatch, and per-host exec completions; aggregate exit codes derive from per-host exits with optional simulated failures to validate fan-out aggregation.
   - Integration tests cover fan-out with simulated failure, selector filtering (host/tag/empty), and concurrent exec invocations sharing session metadata without losing events.
 - **Key Source Files**
-  - `crates/ah-harness-local/src/lib.rs`
-  - `crates/ah-harness-local/tests/local_harness.rs`
+  - `tests/fleet-connectivity-harness-local/src/lib.rs`
+  - `tests/fleet-connectivity-harness-local/tests/local_harness.rs`
 - **Outstanding Tasks**
   - [ ] Extend harness to cover non-Linux adapters once container/VM harnesses (M4/M5) deliver platform mappings.
 
-## M4 — Simulation Harness (Containers: incus/docker)
+## M4 — Simulation Harness (Containers: incus/docker) 🚧
 
 - **Deliverables**
-  - Crate `ah-harness-containers` extending harness to launch followers in incus/docker; network bridge configuration; host-key persistence between runs.
-  - Path mapping configuration seeds for later sync work.
+  - Shared container runtime crate (`ah-container-runtime`) abstracting Docker/Podman/Incus image management, network/volume planning, resource limits, and exposing handles for exec/copy/logs to support both test harnesses and future sandbox/devcontainer profiles.
+  - Crate `ah-harness-containers` that launches access point + followers in Docker (Incus scaffolding in place) using the shared runtime; configures bridge networking and mounts host build artifacts into containers.
+  - Path-mapping seeds and mounts that mirror eventual sandbox profile needs (binaries + repo bind into containers; `/nix/store` RO passthrough when available).
 - **Verification**
-  - Container scenario: enroll all followers, execute mock commands, collect outputs; asserts CONNECT path used.
-  - Network failure test: stop one container mid-run → expect per-host failure, aggregate non-zero, remaining hosts succeed.
-  - Restart test: container restart triggers re-enroll and new path fixation within timeout.
+  - [x] Container scenario (Docker): build base images, create `harbor0` bridge, enroll two followers, `fleetctl exec --all echo ok` returns two host results.
+  - [ ] Network failure test: stop one follower mid-run → per-host failure, aggregate non-zero, others succeed.
+  - [ ] Restart test: follower restart triggers re-enroll and refreshed inventory within timeout.
+- **Implementation Details**
+  - Implemented `ah-container-runtime` with Docker backend (Podman-compatible CLI) plus Incus type stubs; supports image ensure, bridge ensure, container start/stop, bind/tmpfs mounts, port publishing, and `/nix/store` passthrough detection.
+  - `ah-harness-containers` now copies `ah-access-pointd`, `ah-followerd`, and `ah-fleetctl` into a temp `artifacts/` dir, bind-mounts it at `/artifacts`, and bind-mounts the harness workdir at `/repo` so `.agents/config.toml` is visible to the access point.
+  - Robust NDJSON parsing skips structured log lines when reading enrollment, inventory, and exec outcomes; helper tolerates extra logging noise from the drivers.
+  - Docker test harness builds images from `tests/fleet-container-harness/docker/`, provisions the shared `harbor0` bridge, launches one AP + two followers, enrolls both, and asserts run-everywhere results; gated by `AH_CONTAINER_TESTS=1`.
+- **Key Source Files**
+  - `crates/ah-container-runtime/src/lib.rs`
+  - `crates/ah-harness-containers/src/lib.rs`
+  - `tests/fleet-container-harness/docker/Dockerfile`
+  - `tests/fleet-container-harness` (fixtures and context)
+- **Outstanding Tasks**
+  - [ ] Incus backend: image import, profile/bridge creation, cloud-init for host keys; parity with Docker path.
+  - [ ] Failure/restart scenarios and log-per-test wiring for container harness tests.
+  - [ ] Path-mapping configuration for upcoming sync/sandbox profiles (align with `Sandbox-Profiles.md`).
+  - [ ] Container cleanup/GC utilities to avoid harbor0 congestion across repeated runs.
 
 ## M5 — Simulation Harness (Cross-Platform VMs)
 

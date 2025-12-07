@@ -19,7 +19,9 @@ members = [
   "crates/ah-access-pointd",
   "crates/ah-connectivity",
   "crates/ah-ssh-bridge",
-  "crates/ah-harness-local",
+  "tests/fleet-connectivity-harness-local",
+  "crates/ah-container-runtime",
+  "crates/ah-harness-containers",
   "crates/ah-local-db",
   "crates/ah-logging",
   "crates/ah-repo",
@@ -69,7 +71,7 @@ members = [
   "crates/ah-rest-mock-client",
   "crates/ah-mux-core",
   "crates/ah-mux",
-  "crates/ah-harness-local",
+  "tests/fleet-connectivity-harness-local",
   "crates/ah-tui-multiplexer",
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
@@ -136,7 +138,8 @@ ah-repo = { path = "./crates/ah-repo" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
-ah-harness-local = { path = "./crates/ah-harness-local" }
+ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
+ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
