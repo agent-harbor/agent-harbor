@@ -1419,15 +1419,7 @@ async fn handle_terminal_follow(
 
     let notifier = ctx.notifier.clone();
     let update = terminal_follow_params(session_id, execution_id, &cmd, session_socket.as_deref());
-    let _ = send_raw_session_update_ws(sender, update.clone()).await;
-    let _ = notifier
-        .notify(
-            "sessionUpdate",
-            Some(AgentNotification::SessionNotification(
-                session_update_from_json(&update),
-            )),
-        )
-        .await;
+    fanout_terminal_update_ws(sender, &notifier, update.clone()).await;
 
     // Attempt to stream PTY backlog + live updates when available.
     if let Some(controller) = &state.app_state.task_controller {
@@ -1440,11 +1432,12 @@ async fn handle_terminal_follow(
                             | TaskManagerMessage::PtyResize(_)
                             | TaskManagerMessage::CommandChunk(_)
                     ) {
-                        let notif = session_update_from_json(&terminal_to_params(session_id, &msg));
-                        let _ = send_session_notification(notif, &notifier).await;
+                        let params = terminal_to_params(session_id, &msg);
+                        fanout_terminal_update_ws(sender, &notifier, params).await;
                     }
                 }
                 let notifier_clone = notifier.clone();
+                let sender_clone = Arc::clone(sender);
                 let session = session_id.to_string();
                 tokio::spawn(async move {
                     while let Ok(msg) = rx.recv().await {
@@ -1454,9 +1447,8 @@ async fn handle_terminal_follow(
                                 | TaskManagerMessage::PtyResize(_)
                                 | TaskManagerMessage::CommandChunk(_)
                         ) {
-                            let notif =
-                                session_update_from_json(&terminal_to_params(&session, &msg));
-                            let _ = send_session_notification(notif, &notifier_clone).await;
+                            let params = terminal_to_params(&session, &msg);
+                            fanout_terminal_update_ws(&sender_clone, &notifier_clone, params).await;
                         }
                     }
                 });
@@ -1507,9 +1499,7 @@ async fn handle_terminal_follow_stdio(
 
     let notifier = ctx.notifier.clone();
     let update = terminal_follow_params(session_id, execution_id, &cmd, session_socket.as_deref());
-    let follow_notif = session_update_from_json(&update);
-    let _ = send_raw_session_update(writer, update.clone()).await;
-    let _ = send_session_notification(follow_notif, &notifier).await;
+    fanout_terminal_update_stdio(writer, &notifier, update.clone()).await;
 
     if let Some(controller) = &state.app_state.task_controller {
         match controller.subscribe_pty(session_id).await {
@@ -1521,11 +1511,12 @@ async fn handle_terminal_follow_stdio(
                             | TaskManagerMessage::PtyResize(_)
                             | TaskManagerMessage::CommandChunk(_)
                     ) {
-                        let notif = session_update_from_json(&terminal_to_params(session_id, &msg));
-                        let _ = send_session_notification(notif, &notifier).await;
+                        let params = terminal_to_params(session_id, &msg);
+                        fanout_terminal_update_stdio(writer, &notifier, params).await;
                     }
                 }
                 let notifier_clone = notifier.clone();
+                let writer_clone = Arc::clone(writer);
                 let session = session_id.to_string();
                 tokio::spawn(async move {
                     while let Ok(msg) = rx.recv().await {
@@ -1535,9 +1526,9 @@ async fn handle_terminal_follow_stdio(
                                 | TaskManagerMessage::PtyResize(_)
                                 | TaskManagerMessage::CommandChunk(_)
                         ) {
-                            let notif =
-                                session_update_from_json(&terminal_to_params(&session, &msg));
-                            let _ = send_session_notification(notif, &notifier_clone).await;
+                            let params = terminal_to_params(&session, &msg);
+                            fanout_terminal_update_stdio(&writer_clone, &notifier_clone, params)
+                                .await;
                         }
                     }
                 });
@@ -2555,6 +2546,22 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         }),
         _ => json!({}),
     }
+}
+
+async fn fanout_terminal_update_ws(
+    sender: &Arc<Mutex<SplitSink<WebSocket, WsMessage>>>,
+    notifier: &Notifier,
+    params: Value,
+) {
+    let _ = send_raw_session_update_ws(sender, params.clone()).await;
+    let notif = session_update_from_json(&params);
+    let _ = send_session_notification(notif, notifier).await;
+}
+
+async fn fanout_terminal_update_stdio(writer: &AnyWriter, notifier: &Notifier, params: Value) {
+    let _ = send_raw_session_update(writer, params.clone()).await;
+    let notif = session_update_from_json(&params);
+    let _ = send_session_notification(notif, notifier).await;
 }
 
 fn terminal_follow_params(

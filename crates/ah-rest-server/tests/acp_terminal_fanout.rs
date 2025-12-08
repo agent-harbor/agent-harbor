@@ -1,0 +1,199 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod common;
+
+use std::net::TcpListener;
+
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_server::{
+    Server, ServerConfig, config::AcpConfig, models::InMemorySessionStore, state::AppState,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::test_controller::TestTaskController;
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+/// Reuse the minimal server harness from terminal parity tests so we can inject PTY backlog frames.
+fn free_port() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandle<()>) {
+    let rest_addr = free_port();
+    let acp_addr = free_port();
+
+    let acp_cfg = AcpConfig {
+        enabled: true,
+        bind_addr: acp_addr,
+        ..AcpConfig::default()
+    };
+    let config = ServerConfig {
+        bind_addr: rest_addr,
+        api_key: Some("secret".into()),
+        acp: acp_cfg,
+        ..ServerConfig::default()
+    };
+
+    let db = ah_local_db::Database::open_in_memory().expect("db");
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let app_state = AppState {
+        db: Arc::new(db),
+        config: config.clone(),
+        session_store: session_store.clone(),
+        task_controller: Some(Arc::new(controller.clone())),
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+    };
+
+    let server = Server::with_state(config, app_state).await.expect("server");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+
+    (format!("ws://{}/acp/v1/connect", acp_addr), handle)
+}
+
+async fn read_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    target_id: i64,
+) -> Value {
+    while let Some(msg) = socket.next().await {
+        let msg = msg.expect("ws frame");
+        if let WsMessage::Text(text) = msg {
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
+                return value;
+            }
+        }
+    }
+    panic!("response {target_id} not found");
+}
+
+#[tokio::test]
+async fn terminal_follow_replays_backlog_and_live_to_transport() {
+    let controller = TestTaskController::new();
+    let (acp_url, handle) = spawn_test_server(controller.clone()).await;
+
+    let acp_url = format!("{}?api_key=secret", acp_url);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
+
+    // initialize + create session
+    ws.send(WsMessage::Text(
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}}).to_string(),
+    ))
+    .await
+    .expect("init send");
+    read_response(&mut ws, 1).await;
+
+    ws.send(WsMessage::Text(
+        json!({"id":2,"method":"session/new","params":{"prompt":"fanout","agent":"sonnet"}})
+            .to_string(),
+    ))
+    .await
+    .expect("session/new");
+    let created = read_response(&mut ws, 2).await;
+    let session_id = created
+        .pointer("/result/sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // Seed backlog before follow is requested.
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::CommandChunk(ah_core::task_manager_wire::CommandChunkPayload {
+                execution_id: b"exec-1".to_vec(),
+                stream: 1,
+                data: b"BACKLOG-ERR".to_vec(),
+            }),
+        )
+        .await;
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::PtyData(b"BACKLOG-OUT".to_vec()),
+        )
+        .await;
+
+    // Issue follow; this should flush backlog via the transport fanout helper.
+    ws.send(WsMessage::Text(
+        json!({
+            "id":3,
+            "method":"_ah/terminal/follow",
+            "params":{
+                "sessionId":session_id,
+                "executionId":"exec-1",
+                "command":"echo hi"
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("send follow");
+    read_response(&mut ws, 3).await;
+
+    let mut saw_backlog_err = false;
+    let mut saw_backlog_out = false;
+    let mut saw_live = false;
+
+    // Push a live frame after follow to ensure live fanout also works.
+    controller
+        .push(&session_id, TaskManagerMessage::PtyData(b"LIVE".to_vec()))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_backlog_err && saw_backlog_out && saw_live)
+    {
+        if let Some(msg) = ws.next().await {
+            let msg = msg.expect("ws frame");
+            if let WsMessage::Text(text) = msg {
+                let value: Value = serde_json::from_str(&text).expect("json");
+                if value.pointer("/method").and_then(|v| v.as_str()) != Some("session/update") {
+                    continue;
+                }
+                let Some(event) = value.pointer("/params/event") else {
+                    continue;
+                };
+                let Some(stream) = event.get("stream").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(data) = event.get("data").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let bytes = B64.decode(data).expect("b64");
+                if stream == "stderr" && bytes == b"BACKLOG-ERR" {
+                    saw_backlog_err = true;
+                }
+                if stream == "stdout" && bytes == b"BACKLOG-OUT" {
+                    saw_backlog_out = true;
+                }
+                if stream == "stdout" && bytes == b"LIVE" {
+                    saw_live = true;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_backlog_err,
+        "backlog stderr chunk not replayed over transport"
+    );
+    assert!(
+        saw_backlog_out,
+        "backlog stdout chunk not replayed over transport"
+    );
+    assert!(saw_live, "live PTY data not fanned out over transport");
+
+    handle.abort();
+}
