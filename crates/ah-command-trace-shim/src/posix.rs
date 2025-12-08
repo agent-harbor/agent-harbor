@@ -440,7 +440,28 @@ pub unsafe fn extract_command_info(
 
 stackable_hooks::hook! {
     unsafe fn fork() -> libc::pid_t => my_fork {
-        stackable_hooks::call_next!()
+        let pid = stackable_hooks::call_next!();
+
+        // In the child process, re-establish a fresh client connection so
+        // stdout/stderr from forked-but-not-exec'd children are still forwarded.
+        if pid == 0 {
+            // Reset any inherited client handle (sockets are not fork-safe).
+            if let Ok(mut guard) = CLIENT.lock() {
+                *guard = None;
+            }
+
+            // Only attempt to reconnect when the shim is ready; fail open otherwise.
+            if let Some(state_mutex) = crate::core::get_or_initialize_shim_state() {
+                if let Ok(state) = state_mutex.lock() {
+                    if matches!(*state, ShimState::Ready { .. }) {
+                        drop(state);
+                        let _ = initialize_client();
+                    }
+                }
+            }
+        }
+
+        pid
     }
 }
 

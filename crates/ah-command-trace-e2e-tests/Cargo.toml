@@ -22,6 +22,10 @@ name = "mixed_output"
 path = "src/bin/mixed_output.rs"
 
 [[bin]]
+name = "fork_writer"
+path = "src/bin/fork_writer.rs"
+
+[[bin]]
 name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
 

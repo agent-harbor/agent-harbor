@@ -1,0 +1,37 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Helper binary that exercises forked and grandchild output without exec.
+
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
+
+fn main() {
+    println!("parent:before-fork");
+
+    unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            // Child process: spawn a grandchild and emit stdout/stderr before exit.
+            println!("child:direct-stdout");
+            eprintln!("child:direct-stderr");
+
+            let gpid = libc::fork();
+            if gpid == 0 {
+                println!("grandchild:stdout");
+                eprintln!("grandchild:stderr");
+                libc::_exit(0);
+            } else if gpid > 0 {
+                let mut status: libc::c_int = 0;
+                let _ = libc::waitpid(gpid, &mut status, 0);
+            }
+
+            libc::_exit(0);
+        } else if pid > 0 {
+            let mut status: libc::c_int = 0;
+            let _ = libc::waitpid(pid, &mut status, 0);
+            println!("parent:after-wait");
+        } else {
+            eprintln!("fork failed");
+        }
+    }
+}
