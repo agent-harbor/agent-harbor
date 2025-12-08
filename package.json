@@ -12,9 +12,12 @@
     ]
   },
   "scripts": {
-    "knip": "knip"
+    "knip": "knip",
+    "commitlint": "commitlint"
   },
   "devDependencies": {
+    "@commitlint/cli": "^20.2.0",
+    "@commitlint/config-conventional": "^20.2.0",
     "@eslint/js": "^9.39.1",
     "@types/node": "^24.10.1",
     "@typescript-eslint/eslint-plugin": "^8.47.0",
