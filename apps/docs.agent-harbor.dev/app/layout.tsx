@@ -21,6 +21,8 @@ type RootLayoutProps = {
   children: ReactNode;
 };
 
+const LastUpdated = () => <span />;
+
 export default async function RootLayout({ children }: RootLayoutProps) {
   return (
     <html lang="en" dir="ltr" suppressHydrationWarning>
@@ -30,6 +32,7 @@ export default async function RootLayout({ children }: RootLayoutProps) {
           navbar={navbar}
           pageMap={await getPageMap()}
           docsRepositoryBase={docsRepositoryBase}
+          lastUpdated={<LastUpdated />}
         >
           {children}
         </Layout>
