@@ -8,10 +8,34 @@
 //! the `ah agent fs snapshot` CLI (`ah-snapshot-service::take_snapshot`) so the
 //! logic lives in a lower-layer crate and can be shared by other entrypoints.
 
-use ah_rest_api_contract::{Session, SessionEvent, SessionToolStatus};
+use ah_fs_snapshots::{SnapshotRef, provider_for};
+use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
-use tracing::{info, warn};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+use tracing::{debug, info, warn};
+
+const MAX_DIFF_BYTES: usize = 64 * 1024;
+const MAX_DIFF_LINES: usize = 2_000;
+const DIFF_HEAD_LINES: usize = 200;
+const DIFF_TAIL_LINES: usize = 50;
+
+#[derive(Clone, Default)]
+struct SnapshotState {
+    last_snapshot: Option<SnapshotRef>,
+    /// Tracks which snapshot captured the most recent write for a file.
+    file_snapshots: HashMap<String, SnapshotRef>,
+}
+
+fn snapshot_state() -> &'static Mutex<HashMap<String, SnapshotState>> {
+    static STATE: OnceLock<Mutex<HashMap<String, SnapshotState>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Return true when the incoming event should trigger an automatic snapshot.
 pub fn should_snapshot(event: &SessionEvent) -> bool {
@@ -23,14 +47,20 @@ pub fn should_snapshot(event: &SessionEvent) -> bool {
             evt.status,
             SessionToolStatus::Completed | SessionToolStatus::Failed
         ),
+        SessionEvent::Diff(_) => false,
         _ => false,
     }
 }
 
-/// Create a snapshot synchronously for the given event/session.
-pub async fn create_snapshot(session: &Session, event: &SessionEvent) -> Result<()> {
+/// Create a snapshot synchronously for the given event/session and optionally
+/// return an ACP/REST diff event when a file edit can be compared against a
+/// previous snapshot.
+pub async fn create_snapshot(
+    session: &Session,
+    event: &SessionEvent,
+) -> Result<Option<SessionEvent>> {
     if !should_snapshot(event) {
-        return Ok(());
+        return Ok(None);
     }
 
     if session.workspace.mount_path.is_empty() {
@@ -38,14 +68,38 @@ pub async fn create_snapshot(session: &Session, event: &SessionEvent) -> Result<
             session_id = %session.id,
             "Skipping auto snapshot because workspace path is missing"
         );
-        return Ok(());
+        return Ok(None);
     }
+
+    let workspace = PathBuf::from(&session.workspace.mount_path);
+    let previous_snapshot = {
+        let guard = snapshot_state().lock().expect("snapshot state poisoned");
+        guard.get(&session.id).and_then(|state| state.last_snapshot.clone())
+    };
+
+    let diff_plan = match event {
+        SessionEvent::FileEdit(edit) => {
+            build_diff_plan(&workspace, edit, previous_snapshot.as_ref()).await
+        }
+        _ => None,
+    };
 
     let label = build_label(session, event);
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
     request.label = Some(label.clone());
 
     let result = take_snapshot(request).await?;
+    let snapshot = result.snapshot.clone();
+
+    {
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        let entry = guard.entry(session.id.clone()).or_default();
+        entry.last_snapshot = Some(snapshot.clone());
+        if let SessionEvent::FileEdit(edit) = event {
+            let normalized = normalize_path(&workspace, &bytes_to_path(&edit.file_path));
+            entry.file_snapshots.insert(normalized.display().to_string(), snapshot.clone());
+        }
+    }
 
     info!(
         session_id = %session.id,
@@ -54,7 +108,23 @@ pub async fn create_snapshot(session: &Session, event: &SessionEvent) -> Result<
         "Created auto filesystem snapshot"
     );
 
-    Ok(())
+    let diff_event = diff_plan.map(|plan| {
+        SessionEvent::Diff(SessionDiffEvent {
+            path: plan.path.to_string_lossy().into_owned().into_bytes(),
+            tool_execution_id: plan.tool_execution_id.map(|s| s.into_bytes()),
+            old_text: plan.old_text.clone().map(|s| s.into_bytes()),
+            new_text: plan.new_text.clone().map(|s| s.into_bytes()),
+            old_text_head: plan.old_text_head.clone().map(|s| s.into_bytes()),
+            old_text_tail: plan.old_text_tail.clone().map(|s| s.into_bytes()),
+            new_text_head: plan.new_text_head.clone().map(|s| s.into_bytes()),
+            new_text_tail: plan.new_text_tail.clone().map(|s| s.into_bytes()),
+            truncated: plan.truncated,
+            full_diff_url: Some(build_full_diff_url(&session.id, &plan.path).into_bytes()),
+            timestamp: event.timestamp(),
+        })
+    });
+
+    Ok(diff_event)
 }
 
 fn build_label(session: &Session, event: &SessionEvent) -> String {
@@ -62,6 +132,238 @@ fn build_label(session: &Session, event: &SessionEvent) -> String {
         SessionEvent::FileEdit(edit) => format!("auto-fileedit-{}-{}", session.id, edit.timestamp),
         SessionEvent::ToolResult(tool) => format!("auto-tool-{}-{}", session.id, tool.timestamp),
         SessionEvent::ToolUse(tool) => format!("auto-tool-{}-{}", session.id, tool.timestamp),
+        SessionEvent::Diff(diff) => format!("auto-diff-{}-{}", session.id, diff.timestamp),
         _ => format!("auto-{}", session.id),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DiffPlan {
+    path: PathBuf,
+    tool_execution_id: Option<String>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+    old_text_head: Option<String>,
+    old_text_tail: Option<String>,
+    new_text_head: Option<String>,
+    new_text_tail: Option<String>,
+    truncated: bool,
+}
+
+async fn build_diff_plan(
+    workspace: &Path,
+    edit: &ah_rest_api_contract::SessionFileEditEvent,
+    previous_snapshot: Option<&SnapshotRef>,
+) -> Option<DiffPlan> {
+    let previous_snapshot = previous_snapshot?;
+
+    let rel_path = normalize_path(workspace, &bytes_to_path(&edit.file_path));
+    let abs_path = workspace.join(&rel_path);
+
+    let mut old_text: Option<String> = None;
+    if let Ok(provider) = provider_for(workspace) {
+        match provider.mount_readonly(previous_snapshot) {
+            Ok(mount) => {
+                let candidate = mount.join(&rel_path);
+                old_text = read_file_lossy(&candidate);
+            }
+            Err(err) => {
+                debug!(error = %err, snapshot_id = %previous_snapshot.id, "Failed to mount previous snapshot for diff");
+            }
+        }
+    }
+
+    let new_text = read_file_lossy(&abs_path);
+    if new_text.is_none() && old_text.is_none() {
+        debug!(
+            path = %abs_path.display(),
+            "Skipping diff emission because neither snapshot nor workspace contained the file"
+        );
+        return None;
+    }
+
+    let tool_execution_id = None;
+    let diff_parts = compute_diff_blocks(old_text, new_text);
+
+    Some(DiffPlan {
+        path: abs_path,
+        tool_execution_id,
+        old_text: diff_parts.old_text,
+        new_text: diff_parts.new_text,
+        old_text_head: diff_parts.old_head,
+        old_text_tail: diff_parts.old_tail,
+        new_text_head: diff_parts.new_head,
+        new_text_tail: diff_parts.new_tail,
+        truncated: diff_parts.truncated,
+    })
+}
+
+#[derive(Default)]
+struct DiffBlocks {
+    old_text: Option<String>,
+    new_text: Option<String>,
+    old_head: Option<String>,
+    old_tail: Option<String>,
+    new_head: Option<String>,
+    new_tail: Option<String>,
+    truncated: bool,
+}
+
+fn compute_diff_blocks(old_text: Option<String>, new_text: Option<String>) -> DiffBlocks {
+    let old = old_text.unwrap_or_default();
+    let new = new_text.unwrap_or_default();
+
+    let large_payload = old.len() > MAX_DIFF_BYTES
+        || new.len() > MAX_DIFF_BYTES
+        || old.lines().count() > MAX_DIFF_LINES
+        || new.lines().count() > MAX_DIFF_LINES;
+
+    if !large_payload {
+        return DiffBlocks {
+            old_text: Some(old),
+            new_text: Some(new),
+            truncated: false,
+            ..Default::default()
+        };
+    }
+
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+
+    let old_head = slice_head(&old_lines, DIFF_HEAD_LINES);
+    let old_tail = slice_tail(&old_lines, DIFF_TAIL_LINES);
+    let new_head = slice_head(&new_lines, DIFF_HEAD_LINES);
+    let new_tail = slice_tail(&new_lines, DIFF_TAIL_LINES);
+
+    DiffBlocks {
+        old_text: None,
+        new_text: None,
+        old_head: Some(old_head),
+        old_tail: Some(old_tail),
+        new_head: Some(new_head),
+        new_tail: Some(new_tail),
+        truncated: true,
+    }
+}
+
+fn slice_head(lines: &[&str], max: usize) -> String {
+    lines.iter().take(max).cloned().collect::<Vec<&str>>().join("\n")
+}
+
+fn slice_tail(lines: &[&str], max: usize) -> String {
+    let len = lines.len();
+    if len <= max {
+        return lines.join("\n");
+    }
+    lines[len - max..].join("\n")
+}
+
+fn read_file_lossy(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .or_else(|_| fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()))
+        .ok()
+}
+
+fn normalize_path(workspace: &Path, candidate: &Path) -> PathBuf {
+    if candidate.is_absolute() {
+        if let Ok(stripped) = candidate.strip_prefix(workspace) {
+            return stripped.to_path_buf();
+        }
+        return candidate
+            .strip_prefix("/")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| candidate.to_path_buf());
+    }
+    candidate.to_path_buf()
+}
+
+fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).to_string())
+}
+
+fn build_full_diff_url(session_id: &str, path: &Path) -> String {
+    let trimmed = path.strip_prefix("/").unwrap_or(path).to_string_lossy().to_string();
+    format!("/api/v1/sessions/{}/diff/{}", session_id, trimmed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_state() {
+    if let Ok(mut guard) = snapshot_state().lock() {
+        guard.clear();
+    }
+}
+
+/// Return the most recent snapshot captured for the session.
+pub fn last_snapshot(session_id: &str) -> Option<SnapshotRef> {
+    snapshot_state()
+        .lock()
+        .ok()
+        .and_then(|state| state.get(session_id).and_then(|s| s.last_snapshot.clone()))
+}
+
+/// Return the snapshot associated with the latest write to the given file.
+pub fn snapshot_for_file(session_id: &str, path: &Path) -> Option<SnapshotRef> {
+    let key = path.to_string_lossy().to_string();
+    snapshot_state()
+        .lock()
+        .ok()
+        .and_then(|state| state.get(session_id).and_then(|s| s.file_snapshots.get(&key).cloned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_repo::test_helpers::create_git_repo;
+    use ah_rest_api_contract::{Session, SessionEvent};
+    use serde_json::json;
+    use std::fs;
+
+    #[tokio::test]
+    async fn diff_emitted_after_second_file_edit() {
+        reset_snapshot_state();
+        let repo = create_git_repo(None).await.expect("git repo");
+        let file_path = repo.path.join("foo.txt");
+        fs::write(&file_path, "first line").unwrap();
+
+        let session: Session = serde_json::from_value(json!({
+            "id": "s1",
+            "task": { "prompt": "demo" },
+            "agent": {
+                "agent": { "software": "Claude", "version": "latest" },
+                "model": "sonnet"
+            },
+            "runtime": { "type": "local" },
+            "workspace": { "snapshotProvider": "git", "mountPath": repo.path.to_string_lossy() },
+            "vcs": { "repoUrl": null, "branch": null, "commit": null },
+            "status": "running",
+            "links": { "self": "/sessions/s1", "events": "/sessions/s1/events", "logs": "/sessions/s1/logs" }
+        }))
+        .expect("session json");
+
+        let ts = 1;
+        let first_edit = SessionEvent::file_edit("foo.txt".into(), 1, 0, None, ts);
+        let initial = create_snapshot(&session, &first_edit).await.expect("snapshot").is_none();
+        assert!(initial, "first snapshot should not emit diff");
+
+        fs::write(&file_path, "second line\nmore").unwrap();
+        let second_edit = SessionEvent::file_edit("foo.txt".into(), 1, 1, None, ts + 1);
+        let diff_event = create_snapshot(&session, &second_edit)
+            .await
+            .expect("snapshot")
+            .expect("diff event");
+
+        let diff = match diff_event {
+            SessionEvent::Diff(d) => d,
+            _ => panic!("expected diff variant"),
+        };
+
+        assert_eq!(
+            String::from_utf8_lossy(&diff.old_text.clone().expect("old text")),
+            "first line"
+        );
+        assert!(
+            String::from_utf8_lossy(&diff.new_text.clone().expect("new text")).contains("second")
+        );
+        assert!(!diff.truncated);
     }
 }

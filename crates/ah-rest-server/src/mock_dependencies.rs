@@ -344,8 +344,14 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                if let Err(err) = auto_snapshot::create_snapshot(&session.session, &event).await {
-                    warn!(error = %err, "auto snapshot creation failed");
+                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                    Ok(Some(diff_event)) => {
+                        self.push_event(session_id, diff_event).await?;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error = %err, "auto snapshot creation failed");
+                    }
                 }
             }
         }

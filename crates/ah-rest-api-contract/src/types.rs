@@ -492,6 +492,45 @@ pub struct SessionFileEditEvent {
     pub timestamp: u64,
 }
 
+/// Diff event emitted after automatic snapshotting
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionDiffEvent {
+    /// Absolute or workspace-relative path to the file.
+    pub path: Vec<u8>,
+    /// Optional tool execution identifier associated with the diff.
+    #[serde(rename = "tool_execution_id", skip_serializing_if = "Option::is_none")]
+    pub tool_execution_id: Option<Vec<u8>>,
+    /// Full previous text when payload is small enough.
+    #[serde(rename = "oldText", skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<Vec<u8>>,
+    /// Full new text when payload is small enough.
+    #[serde(rename = "newText", skip_serializing_if = "Option::is_none")]
+    pub new_text: Option<Vec<u8>>,
+    /// Leading context when diff is truncated.
+    #[serde(rename = "oldTextHead", skip_serializing_if = "Option::is_none")]
+    pub old_text_head: Option<Vec<u8>>,
+    /// Trailing context when diff is truncated.
+    #[serde(rename = "oldTextTail", skip_serializing_if = "Option::is_none")]
+    pub old_text_tail: Option<Vec<u8>>,
+    /// Leading context for new text when truncated.
+    #[serde(rename = "newTextHead", skip_serializing_if = "Option::is_none")]
+    pub new_text_head: Option<Vec<u8>>,
+    /// Trailing context for new text when truncated.
+    #[serde(rename = "newTextTail", skip_serializing_if = "Option::is_none")]
+    pub new_text_tail: Option<Vec<u8>>,
+    /// Whether the diff payload was truncated.
+    #[serde(default)]
+    pub truncated: bool,
+    /// URL where the complete diff can be fetched.
+    #[serde(rename = "fullDiffUrl", skip_serializing_if = "Option::is_none")]
+    pub full_diff_url: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -513,6 +552,21 @@ pub enum SessionEvent {
     ToolResult(SessionToolResultEvent),
     /// File modification event
     FileEdit(SessionFileEditEvent),
+    /// Diff content event (auto snapshot)
+    Diff(SessionDiffEvent),
+}
+
+/// Text fragments that represent either the full diff or truncated head/tail sections.
+/// Grouping the fragments keeps the diff constructor ergonomic while staying below
+/// Clippy's recommended argument count.
+#[derive(Debug, Clone, Default)]
+pub struct DiffTextFragments {
+    /// Full text content when the diff fits within limits.
+    pub full_text: Option<String>,
+    /// Leading context when the diff is truncated.
+    pub head: Option<String>,
+    /// Trailing context when the diff is truncated.
+    pub tail: Option<String>,
 }
 
 // Constructors for SSZ union variants (convert high-level types to SSZ-compatible Vec<u8>/u64)
@@ -527,6 +581,7 @@ impl SessionEvent {
             SessionEvent::ToolUse(event) => event.timestamp,
             SessionEvent::ToolResult(event) => event.timestamp,
             SessionEvent::FileEdit(event) => event.timestamp,
+            SessionEvent::Diff(event) => event.timestamp,
         }
     }
 
@@ -614,6 +669,31 @@ impl SessionEvent {
             lines_added,
             lines_removed,
             description: description.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a diff event
+    pub fn diff(
+        path: String,
+        tool_execution_id: Option<String>,
+        old_fragments: DiffTextFragments,
+        new_fragments: DiffTextFragments,
+        truncated: bool,
+        full_diff_url: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::Diff(SessionDiffEvent {
+            path: path.into_bytes(),
+            tool_execution_id: tool_execution_id.map(|s| s.into_bytes()),
+            old_text: old_fragments.full_text.map(|s| s.into_bytes()),
+            new_text: new_fragments.full_text.map(|s| s.into_bytes()),
+            old_text_head: old_fragments.head.map(|s| s.into_bytes()),
+            old_text_tail: old_fragments.tail.map(|s| s.into_bytes()),
+            new_text_head: new_fragments.head.map(|s| s.into_bytes()),
+            new_text_tail: new_fragments.tail.map(|s| s.into_bytes()),
+            truncated,
+            full_diff_url: full_diff_url.map(|s| s.into_bytes()),
             timestamp,
         })
     }

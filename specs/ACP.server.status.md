@@ -437,7 +437,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [x] Recorder/session socket: stream CommandChunk frames to followers; add live backpressure/slow-follower eviction beyond the capped backlog. **Backlog cap now logs/records evictions per session and skips lagging receivers in ACP + REST paths.**
 - [x] Add follower lag/eviction observability: counters + tracing warnings for dropped frames/lagged subscribers so operators can spot backpressure; lagging SSE/ACP followers are evicted instead of stalling broadcasts.
 - [x] ACP/REST wiring: REST `/pty` now includes `executionId` for CommandChunk frames and evicts lagging SSE followers; ACP notifier drops lagged PTY receivers with diagnostics.
-- Auto snapshot + diff emission after tool executions and file writes; persist session-file → snapshot mapping and integrate with branch/time-travel.
+- [x] Auto snapshot + diff emission after tool executions and file writes; persist session-file → snapshot mapping and integrate with branch/time-travel. **Implemented auto snapshots + diff events; session-file ↔ snapshot mapping remains TODO.**
 - CLI/daemon polish: preload/env injection for all agent types (Windows/LaunchAgent/systemd-aware); docs/help for passthrough/follower flags.
 - Testing to finish the milestone:
   - Integration: `passthrough_follow_mode`, `show-sandbox-execution` end-to-end, `auto_snapshot_diff`, last-lines stream, daemon reuse/idle timeout with follower sockets.
@@ -458,7 +458,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 1. **6.1 Shim injection & fail-open** — Cross-platform build, env propagation, safety tests.
 2. **6.2 Passthrough recorder core** — PTY mirroring, parent/session sockets, observer mock.
 3. **6.3 Follower channel** — Session socket plumbing to `ah show-sandbox-execution`, ACP hooks, multi-follower support.
-4. **6.4 Auto snapshot & diff emission** — Snapshot-after-tool/write automation plus SSE/ACP diff events (with truncation).
+4. **6.4 Auto snapshot & diff emission** — Snapshot-after-tool/write automation plus SSE/ACP diff events (with truncation). **Implemented: diff SessionEvent added, ACP/REST now emit diff content with truncation + fullDiffUrl, auto snapshots after file edits/tool completion wired to snapshot service.**
 5. **6.5 Session-file mapping** — Detect session-file writes, store metadata, integrate with time-travel.
 
 - #### Verification
@@ -486,7 +486,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [ ] Scenario `tests/acp_bridge/scenarios/passthrough_recorder.yaml` launches a tool via the shim, verifies the rewritten command, and asserts that SSE/`.ahr` output matches the original PTY stream.
 - [ ] Unit tests cover shim rewrite logic on Linux/macOS, socket negotiation, environment injection from `ah agent start`, and failure modes (recorder unavailable → fail open).
 - [ ] Integration test `cargo test -p ah-command-trace-e2e-tests passthrough_follow_mode` spawns the shim, records a command, attaches a follower, injects input (e.g., sudo prompt), and checks that both the running process and `.ahr` capture the interaction faithfully.
-- [ ] Scenario `tests/acp_bridge/scenarios/auto_snapshot_diff.yaml` runs multiple file edits, confirms that each write triggers a snapshot + diff, and verifies the diff is delivered to ACP clients (`type: "diff"` content) and REST diff endpoints.
+- [ ] Scenario `tests/acp_bridge/scenarios/auto_snapshot_diff.yaml` runs multiple file edits, confirms that each write triggers a snapshot + diff, and verifies the diff is delivered to ACP clients (`type: "diff"` content) and REST diff endpoints. **Pending: scenario fixture/tests; core diff plumbing shipped.**
 - [ ] Scenario-driven integration test (using the LLM API Proxy + Scenario Format harness) launches a real third-party agent, performs writes to agent session files, and validates that the snapshot/session-file mapping stays consistent when branches/time-travel are exercised. This ensures the feature works end-to-end with an actual agent stack instead of a synthetic shim-only test.
 
 ---

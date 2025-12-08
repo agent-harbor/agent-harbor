@@ -233,6 +233,19 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::Diff(event) => {
+                let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
+                let tool_execution_id = event
+                    .tool_execution_id
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).to_string());
+                TaskEvent::Log {
+                    level: LogLevel::Info,
+                    message,
+                    tool_execution_id,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

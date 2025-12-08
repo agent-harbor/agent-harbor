@@ -17,7 +17,7 @@ pub enum Msg {
     /// Time tick event (driven by fake time in tests)
     Tick,
     /// Network event (REST results and SSE streams)
-    Net(NetMsg),
+    Net(Box<NetMsg>),
     /// Quit the application
     Quit,
 }
@@ -54,5 +54,11 @@ impl From<CrosstermEvent> for Msg {
             // Other event types could be mapped here if needed
             _ => Msg::Tick, // Default to Tick for now
         }
+    }
+}
+
+impl From<NetMsg> for Msg {
+    fn from(msg: NetMsg) -> Self {
+        Msg::Net(Box::new(msg))
     }
 }

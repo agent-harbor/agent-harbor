@@ -319,6 +319,7 @@ where
                         ah_rest_api_contract::types::SessionEvent::Thought(_) => {
                             "Thought".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::Diff(_) => "Diff".to_string(),
                     };
                     tracing::debug!(
                         "Received session event from recorder for session {}: {}",
@@ -798,6 +799,17 @@ fn session_event_to_task_event(
                 lines_added: event.lines_added,
                 lines_removed: event.lines_removed,
                 description,
+                ts: datetime_ts,
+            })
+        }
+        SessionEvent::Diff(event) => {
+            let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
+            let tool_execution_id =
+                event.tool_execution_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            Some(TaskEvent::Log {
+                level: LogLevel::Info,
+                message,
+                tool_execution_id,
                 ts: datetime_ts,
             })
         }

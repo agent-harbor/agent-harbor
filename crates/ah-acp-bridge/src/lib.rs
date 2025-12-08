@@ -16,7 +16,7 @@ use agent_client_protocol::{
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::task::ToolStatus as DomainToolStatus;
 use ah_rest_api_contract::{
-    Session, SessionEvent, SessionFileEditEvent, SessionLogEvent, SessionStatus,
+    Session, SessionDiffEvent, SessionEvent, SessionFileEditEvent, SessionLogEvent, SessionStatus,
     SessionStatusEvent, SessionThoughtEvent, SessionToolResultEvent, SessionToolStatus,
     SessionToolUseEvent,
 };
@@ -42,6 +42,7 @@ pub fn session_event_to_notification(
         SessionEvent::ToolUse(evt) => tool_use_update(evt),
         SessionEvent::ToolResult(evt) => tool_result_update(evt),
         SessionEvent::FileEdit(evt) => file_edit_update(evt),
+        SessionEvent::Diff(evt) => diff_update(evt),
     };
 
     SessionNotification {
@@ -421,6 +422,16 @@ fn file_edit_update(evt: &SessionFileEditEvent) -> SessionUpdate {
     agent_chunk(&text)
 }
 
+fn diff_update(evt: &SessionDiffEvent) -> SessionUpdate {
+    let path = bytes_to_string(&evt.path);
+    let text = if evt.truncated {
+        format!("[diff] {} (truncated)", path)
+    } else {
+        format!("[diff] {}", path)
+    };
+    agent_chunk(&text)
+}
+
 fn agent_chunk(text: &str) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk {
         content: ContentBlock::Text(TextContent {
@@ -477,6 +488,20 @@ fn session_event_meta(event: &SessionEvent) -> Value {
             "added": evt.lines_added,
             "removed": evt.lines_removed,
             "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
+            "timestamp": evt.timestamp,
+        }),
+        SessionEvent::Diff(evt) => json!({
+            "type": "diff",
+            "path": bytes_to_string(&evt.path),
+            "toolExecutionId": evt.tool_execution_id.as_ref().map(|id| bytes_to_string(id)),
+            "oldText": evt.old_text.as_ref().map(|t| bytes_to_string(t)),
+            "newText": evt.new_text.as_ref().map(|t| bytes_to_string(t)),
+            "oldTextHead": evt.old_text_head.as_ref().map(|t| bytes_to_string(t)),
+            "oldTextTail": evt.old_text_tail.as_ref().map(|t| bytes_to_string(t)),
+            "newTextHead": evt.new_text_head.as_ref().map(|t| bytes_to_string(t)),
+            "newTextTail": evt.new_text_tail.as_ref().map(|t| bytes_to_string(t)),
+            "truncated": evt.truncated,
+            "fullDiffUrl": evt.full_diff_url.as_ref().map(|u| bytes_to_string(u)),
             "timestamp": evt.timestamp,
         }),
     }
