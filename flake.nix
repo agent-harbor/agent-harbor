@@ -341,6 +341,8 @@
                   pkgs.vale
                   pkgs.nodePackages.cspell
                   pkgs.nodePackages.prettier
+                  # Commit message linting
+                  pkgs.nodePackages."@commitlint/cli"
                   pkgs.shfmt
                   pkgs.taplo
                   pkgs.addlicense
