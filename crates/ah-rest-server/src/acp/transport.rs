@@ -57,6 +57,7 @@ use tokio::{
 };
 use tokio_tungstenite;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
+use tracing::warn;
 use url::Url;
 
 type AnyWriter = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
@@ -317,7 +318,8 @@ pub async fn run_stdio(state: AcpTransportState) -> crate::acp::AcpResult<()> {
             _ = tick.tick() => {
                 let mut ctx = context.lock().await;
                 let notifier = ctx.notifier.clone();
-                let flushed_events = flush_session_events_stdio(&mut ctx, &notifier).await;
+                let flushed_events =
+                    flush_session_events_stdio(&mut ctx, &notifier, &state.app_state).await;
                 let flushed_pty = flush_pty_events_stdio(&mut ctx, &notifier).await;
                 if flushed_events || flushed_pty {
                     idle_timer.as_mut().reset(Instant::now() + idle_timeout);
@@ -475,7 +477,8 @@ async fn handle_uds_stream(
             _ = tick.tick() => {
                 let mut ctx = context.lock().await;
                 let notifier = ctx.notifier.clone();
-                let flushed_events = flush_session_events_stdio(&mut ctx, &notifier).await;
+                let flushed_events =
+                    flush_session_events_stdio(&mut ctx, &notifier, &state.app_state).await;
                 let flushed_pty = flush_pty_events_stdio(&mut ctx, &notifier).await;
                 if flushed_events || flushed_pty {
                     idle_timer.as_mut().reset(Instant::now() + idle_timeout);
@@ -647,7 +650,7 @@ async fn handle_socket(
                 let mut ctx_guard = context.lock().await;
                     let notifier = ctx_guard.notifier.clone();
                     let flushed_events =
-                        flush_session_events(&mut ctx_guard, &notifier).await;
+                        flush_session_events(&mut ctx_guard, &notifier, &state.app_state).await;
                     let flushed_pty =
                         flush_pty_events(&mut ctx_guard, &notifier).await;
             drop(ctx_guard);
@@ -1080,6 +1083,17 @@ fn command_from_events(events: &[SessionEvent], execution_id: &str) -> Option<St
     None
 }
 
+async fn session_socket_path_for(app_state: &AppState, session_id: &str) -> Option<String> {
+    if let Some(controller) = &app_state.task_controller {
+        match controller.session_socket_path(session_id).await {
+            Ok(Some(path)) => return Some(path.to_string_lossy().to_string()),
+            Ok(None) => {}
+            Err(err) => warn!(%session_id, error = %err, "failed to resolve session socket path"),
+        }
+    }
+    None
+}
+
 /// When recorder metadata is absent (e.g., synthetic/mock sessions), seed a minimal
 /// tool_use event so follower commands can still be derived without trusting the
 /// raw client-supplied string forever.
@@ -1197,7 +1211,7 @@ async fn handle_session_new(
             .await;
         let models = session_models_for_agent(&state.app_state, &session.session.agent)
             .unwrap_or(Value::Null);
-        Ok(json!({
+        let mut resp = json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
             "tenantId": session.session.tenant_id,
@@ -1205,7 +1219,19 @@ async fn handle_session_new(
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
             "models": models,
-        }))
+        });
+
+        // Surface workspace mount path in ACP extension meta so clients can locate the working dir
+        // when policy allows. Uses `_meta._ah.workspaceDir` per extension naming guidance.
+        if !session.session.workspace.mount_path.is_empty() {
+            resp["_meta"] = json!({
+                "_ah": {
+                    "workspaceDir": session.session.workspace.mount_path.clone()
+                }
+            });
+        }
+
+        Ok(resp)
     } else {
         Err(ServerError::SessionNotFound(session_id))
     }
@@ -1263,7 +1289,7 @@ async fn handle_session_new_stdio(
             .await;
         let models = session_models_for_agent(&state.app_state, &session.session.agent)
             .unwrap_or(Value::Null);
-        Ok(json!({
+        let mut resp = json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
             "tenantId": session.session.tenant_id,
@@ -1271,7 +1297,17 @@ async fn handle_session_new_stdio(
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
             "models": models,
-        }))
+        });
+
+        if !session.session.workspace.mount_path.is_empty() {
+            resp["_meta"] = json!({
+                "_ah": {
+                    "workspaceDir": session.session.workspace.mount_path.clone()
+                }
+            });
+        }
+
+        Ok(resp)
     } else {
         Err(ServerError::SessionNotFound(session_id))
     }
@@ -1373,10 +1409,16 @@ async fn handle_terminal_follow(
             )
         })?;
 
-    let cmd = follower_command(execution_id, session_id, &cmd_string);
+    let session_socket = session_socket_path_for(&state.app_state, session_id).await;
+    let cmd = follower_command(
+        execution_id,
+        session_id,
+        &cmd_string,
+        session_socket.as_deref(),
+    );
 
     let notifier = ctx.notifier.clone();
-    let update = terminal_follow_params(session_id, execution_id, &cmd);
+    let update = terminal_follow_params(session_id, execution_id, &cmd, session_socket.as_deref());
     let _ = send_raw_session_update_ws(sender, update.clone()).await;
     let _ = notifier
         .notify(
@@ -1455,10 +1497,16 @@ async fn handle_terminal_follow_stdio(
             )
         })?;
 
-    let cmd = follower_command(execution_id, session_id, &cmd_string);
+    let session_socket = session_socket_path_for(&state.app_state, session_id).await;
+    let cmd = follower_command(
+        execution_id,
+        session_id,
+        &cmd_string,
+        session_socket.as_deref(),
+    );
 
     let notifier = ctx.notifier.clone();
-    let update = terminal_follow_params(session_id, execution_id, &cmd);
+    let update = terminal_follow_params(session_id, execution_id, &cmd, session_socket.as_deref());
     let follow_notif = session_update_from_json(&update);
     let _ = send_raw_session_update(writer, update.clone()).await;
     let _ = send_session_notification(follow_notif, &notifier).await;
@@ -2236,7 +2284,11 @@ fn session_to_json(session: &Session) -> Value {
     })
 }
 
-async fn flush_session_events(ctx: &mut AcpSessionContext, notifier: &Notifier) -> bool {
+async fn flush_session_events(
+    ctx: &mut AcpSessionContext,
+    notifier: &Notifier,
+    app_state: &AppState,
+) -> bool {
     let mut sent = false;
     let mut dead_sessions = Vec::new();
     let ids: Vec<String> = ctx.receivers.keys().cloned().collect();
@@ -2272,8 +2324,15 @@ async fn flush_session_events(ctx: &mut AcpSessionContext, notifier: &Notifier) 
             if ev.status == SessionToolStatus::Started {
                 if let Some(cmd) = tool_event_command(&ev.tool_name, &ev.tool_args) {
                     let exec_id = String::from_utf8_lossy(&ev.tool_execution_id).to_string();
-                    let follow_cmd = follower_command(&exec_id, &session_id, &cmd);
-                    let follow_update = terminal_follow_params(&session_id, &exec_id, &follow_cmd);
+                    let session_socket = session_socket_path_for(app_state, &session_id).await;
+                    let follow_cmd =
+                        follower_command(&exec_id, &session_id, &cmd, session_socket.as_deref());
+                    let follow_update = terminal_follow_params(
+                        &session_id,
+                        &exec_id,
+                        &follow_cmd,
+                        session_socket.as_deref(),
+                    );
                     let _ = send_session_notification(
                         session_update_from_json(&follow_update),
                         notifier,
@@ -2291,7 +2350,11 @@ async fn flush_session_events(ctx: &mut AcpSessionContext, notifier: &Notifier) 
     sent
 }
 
-async fn flush_session_events_stdio(ctx: &mut AcpSessionContext, notifier: &Notifier) -> bool {
+async fn flush_session_events_stdio(
+    ctx: &mut AcpSessionContext,
+    notifier: &Notifier,
+    app_state: &AppState,
+) -> bool {
     let mut sent = false;
     let mut dead_sessions = Vec::new();
     let ids: Vec<String> = ctx.receivers.keys().cloned().collect();
@@ -2326,8 +2389,15 @@ async fn flush_session_events_stdio(ctx: &mut AcpSessionContext, notifier: &Noti
             if ev.status == SessionToolStatus::Started {
                 if let Some(cmd) = tool_event_command(&ev.tool_name, &ev.tool_args) {
                     let exec_id = String::from_utf8_lossy(&ev.tool_execution_id).to_string();
-                    let follow_cmd = follower_command(&exec_id, &session_id, &cmd);
-                    let follow_update = terminal_follow_params(&session_id, &exec_id, &follow_cmd);
+                    let session_socket = session_socket_path_for(app_state, &session_id).await;
+                    let follow_cmd =
+                        follower_command(&exec_id, &session_id, &cmd, session_socket.as_deref());
+                    let follow_update = terminal_follow_params(
+                        &session_id,
+                        &exec_id,
+                        &follow_cmd,
+                        session_socket.as_deref(),
+                    );
                     let _ = send_session_notification(
                         session_update_from_json(&follow_update),
                         notifier,
@@ -2487,15 +2557,28 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
     }
 }
 
-fn terminal_follow_params(session_id: &str, execution_id: &str, command: &str) -> Value {
+fn terminal_follow_params(
+    session_id: &str,
+    execution_id: &str,
+    command: &str,
+    session_socket: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "type": "terminal_follow",
+        "executionId": execution_id,
+        "command": command,
+        "timestamp": chrono::Utc::now().timestamp_millis(),
+    });
+
+    if let Some(sock) = session_socket {
+        event
+            .as_object_mut()
+            .map(|obj| obj.insert("sessionSocket".to_string(), json!(sock)));
+    }
+
     json!({
         "sessionId": session_id,
-        "event": {
-            "type": "terminal_follow",
-            "executionId": execution_id,
-            "command": command,
-            "timestamp": chrono::Utc::now().timestamp_millis(),
-        }
+        "event": event
     })
 }
 

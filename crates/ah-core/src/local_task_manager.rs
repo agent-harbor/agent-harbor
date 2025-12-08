@@ -504,6 +504,7 @@ where
                     Some(&current_dir),
                     snapshot_id.clone(),
                     task_manager_socket_path.as_deref(),
+                    None,
                 ) {
                     Ok(cmd) => cmd,
                     Err(e) => {

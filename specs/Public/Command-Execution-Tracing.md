@@ -31,6 +31,16 @@ Harbor will now capture **direct** agent-launched tools by rewriting every proce
 
 This passthrough mode gives us byte-perfect recordings for the exact processes the agent launches, without depending on shell heuristics or post-processing.
 
+### ACP server mode (standard terminal/create)
+
+When Harbor is acting as the ACP **Agent** toward an IDE client, we use only the standard ACP terminal methods—no custom notifications. On each shim-detected command start we issue `terminal/create` with the command:
+
+```
+ah show-sandbox-execution "<command…>" --id <execution-id> --session <session-id> --session-socket <path>
+```
+
+The client runs that command locally, which attaches to the recorder’s session socket. Live PTY + piped output continues to flow via the socket; `terminal/output` / `terminal/wait_for_exit` reflect the execution status; and any keystrokes typed in the client’s terminal are forwarded through the session socket back to the running process. This flow relies entirely on ACP’s existing terminal/create lifecycle—the only Harbor-specific element is the follower command string itself.
+
 ### Indirect Child Processes
 
 Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) are still intercepted by the existing interpose shims described below. Their stdout/stderr streams are attributed and forwarded to the same recorder so observers see a complete picture, regardless of whether the bytes originated in the top-level command or a nested child.

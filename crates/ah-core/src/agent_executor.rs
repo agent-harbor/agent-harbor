@@ -98,6 +98,7 @@ impl AgentExecutor {
         with_recording: bool,
         persist_recording: bool,
         task_manager_socket_path: Option<&str>,
+        session_socket_path: Option<&Path>,
     ) -> Result<Vec<String>, String> {
         let exe_path = ah_full_path()?;
 
@@ -159,9 +160,18 @@ impl AgentExecutor {
                 session_id.to_string(),
             ];
 
+            if session_socket_path.is_some() {
+                cmd_parts.push("--passthrough".to_string());
+            }
+
             if let Some(socket_name) = task_manager_socket_path {
                 cmd_parts.push("--task-manager-socket".to_string());
                 cmd_parts.push(socket_name.to_string());
+            }
+
+            if let Some(session_sock) = session_socket_path {
+                cmd_parts.push("--session-socket".to_string());
+                cmd_parts.push(session_sock.to_string_lossy().to_string());
             }
 
             // Add --out-file parameter with the default recordings path only when persistence is requested
@@ -208,6 +218,7 @@ impl AgentExecutor {
         with_recording: bool,
         persist_recording: bool,
         task_manager_socket_path: Option<&str>,
+        session_socket_path: Option<&Path>,
     ) -> Result<String, String> {
         let cmd_args = self.get_agent_command(
             session_id,
@@ -220,6 +231,7 @@ impl AgentExecutor {
             with_recording,
             persist_recording,
             task_manager_socket_path,
+            session_socket_path,
         )?;
 
         Ok(cmd_args
@@ -237,6 +249,7 @@ impl AgentExecutor {
         cwd: Option<&Path>,
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<&str>,
+        session_socket_path: Option<&Path>,
     ) -> Result<Vec<String>, String> {
         let model = &params.models()[0]; // We validated there's at least one model
         let acp_stdio_command = model.acp_stdio_launch_command.as_ref();
@@ -256,6 +269,7 @@ impl AgentExecutor {
             params.record(),
             params.record() && params.record_output().unwrap_or(false),
             task_manager_socket_path,
+            session_socket_path,
         )?;
 
         if let Some(acp_cmd) = acp_stdio_command {
@@ -396,6 +410,7 @@ impl AgentExecutor {
         cwd: Option<&Path>,
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
@@ -403,6 +418,7 @@ impl AgentExecutor {
         let prompt = prompt.to_string();
         let cwd = cwd.map(|p| p.to_path_buf());
         let config_file = self.config.config_file.clone();
+        let session_socket_path = session_socket_path.clone();
 
         // Build the command: ah agent record --session-id <id> -- <agent_command>
         let handle = tokio::spawn(async move {
@@ -430,6 +446,7 @@ impl AgentExecutor {
                         .as_ref()
                         .map(|p| p.to_string_lossy().to_string())
                         .as_deref(),
+                    session_socket_path.as_deref(),
                 ) {
                     Ok(args) => args,
                     Err(e) => {

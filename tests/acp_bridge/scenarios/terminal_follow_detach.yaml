@@ -21,15 +21,7 @@ timeline:
       {
         method: session/update,
         params:
-          {
-            sessionId: '$SESSION_ID',
-            event:
-              {
-                type: terminal_follow,
-                executionId: 'exec-1',
-                command: 'ah show-sandbox-execution "echo hi" --id exec-1 --session $SESSION_ID --follow',
-              },
-          },
+          { sessionId: '$SESSION_ID', event: { type: terminal_follow, executionId: 'exec-1' } },
       }
   - server: { id: 3 }
   - client:

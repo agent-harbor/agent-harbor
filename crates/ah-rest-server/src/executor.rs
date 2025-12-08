@@ -119,6 +119,7 @@ pub struct TaskExecutor {
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
+    session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl TaskExecutor {
@@ -161,6 +162,7 @@ impl TaskExecutor {
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
+            session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -216,6 +218,22 @@ impl TaskExecutor {
         });
 
         Ok(())
+    }
+
+    /// Resolve the session socket path created for the given session, if any.
+    pub async fn session_socket_path(&self, session_id: &str) -> Option<PathBuf> {
+        self.session_socket_paths.lock().await.get(session_id).cloned()
+    }
+
+    /// Remove and unlink the session socket path when a task finishes.
+    async fn cleanup_session_socket(&self, session_id: &str) {
+        let path = {
+            let mut guard = self.session_socket_paths.lock().await;
+            guard.remove(session_id)
+        };
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// Pause a running task by updating its session status to Paused.
@@ -347,6 +365,7 @@ impl TaskExecutor {
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
+            session_socket_paths: Arc::clone(&self.session_socket_paths),
         });
 
         tokio::spawn(async move {
@@ -454,6 +473,19 @@ impl TaskExecutor {
         self.ensure_task_manager_listener().await?;
         let tm_socket = self.task_manager_socket_path.clone();
 
+        // Allocate a follower session socket path for this task. Keep the name short
+        // to satisfy platform sockaddr length limits.
+        let session_socket_path = {
+            let short = session_id.chars().take(20).collect::<String>();
+            let path = socket_dir().join(format!("sess-{short}.sock"));
+            let _ = std::fs::remove_file(&path);
+            {
+                let mut guard = self.session_socket_paths.lock().await;
+                guard.insert(session_id.to_string(), path.clone());
+            }
+            path
+        };
+
         // Start the agent process
         let handle = self
             .agent_executor
@@ -468,6 +500,7 @@ impl TaskExecutor {
                 )),
                 snapshot_id,
                 Some(tm_socket),
+                Some(session_socket_path),
             )
             .await?;
 
@@ -620,6 +653,7 @@ impl TaskExecutor {
 
             // Remove from running tasks
             running_tasks.remove(&session_id);
+            self.cleanup_session_socket(&session_id).await;
 
             // Update session status to completed
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
@@ -645,6 +679,7 @@ impl TaskExecutor {
 
         // Remove from running tasks if present
         self.running_tasks.write().await.remove(session_id);
+        self.cleanup_session_socket(session_id).await;
 
         Ok(())
     }
