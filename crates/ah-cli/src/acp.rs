@@ -60,6 +60,38 @@ pub enum DaemonizeMode {
     Disabled,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct AcpConfigDefaults {
+    pub remote_server: Option<String>,
+    pub endpoint: Option<String>,
+    pub daemonize: Option<DaemonizeMode>,
+}
+
+impl AcpConfigDefaults {
+    pub fn from_sources(remote_server: Option<String>, resolved_json: &Value) -> Self {
+        let acp_cfg = resolved_json.get("acp");
+
+        let daemonize = acp_cfg
+            .and_then(|cfg| first_str(cfg, &["daemonize"]))
+            .and_then(|mode| DaemonizeMode::from_str(&mode, true).ok());
+
+        // Prefer explicit socket path; fall back to ws-url when present.
+        let endpoint = acp_cfg.and_then(|cfg| {
+            first_str(cfg, &["socket-path", "uds_path"]).or_else(|| first_str(cfg, &["ws-url"]))
+        });
+
+        Self {
+            remote_server,
+            endpoint,
+            daemonize,
+        }
+    }
+
+    pub fn from_config(config: &crate::config::Config, resolved_json: &Value) -> Self {
+        Self::from_sources(config.startup().remote_server.clone(), resolved_json)
+    }
+}
+
 #[derive(Debug, clap::Args, Clone)]
 pub struct AcpArgs {
     /// Access point WS URL or UDS path (defaults to platform ACP socket path)
@@ -109,6 +141,24 @@ enum DaemonUpstream {
 }
 
 impl AcpArgs {
+    pub fn apply_config_defaults(mut self, defaults: AcpConfigDefaults) -> Self {
+        if self.remote_server.is_none() {
+            self.remote_server = defaults.remote_server;
+        }
+
+        if self.endpoint.is_none() {
+            self.endpoint = defaults.endpoint;
+        }
+
+        if matches!(self.daemonize, DaemonizeMode::Auto) {
+            if let Some(mode) = defaults.daemonize {
+                self.daemonize = mode;
+            }
+        }
+
+        self
+    }
+
     pub async fn run(self) -> Result<()> {
         #[cfg(unix)]
         if self.daemon_child {
@@ -185,6 +235,11 @@ impl AcpArgs {
             }
         })
     }
+}
+
+fn first_str(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| value.get(*k).and_then(|v| v.as_str()).map(|s| s.to_string()))
 }
 
 #[cfg(test)]
@@ -271,6 +326,57 @@ mod tests {
         assert!(
             matches!(transport, ResolvedTransport::RestBridge(url) if url == "https://harbor.example")
         );
+    }
+
+    fn sample_args() -> AcpArgs {
+        AcpArgs {
+            endpoint: None,
+            ws: false,
+            uds: false,
+            remote_server: None,
+            session: None,
+            daemonize: DaemonizeMode::Auto,
+            idle_timeout: 10,
+            daemon_child: false,
+        }
+    }
+
+    #[test]
+    fn applies_remote_server_default_when_missing() {
+        let defaults = AcpConfigDefaults {
+            remote_server: Some("https://cfg.example".into()),
+            ..Default::default()
+        };
+
+        let args = sample_args().apply_config_defaults(defaults);
+        assert_eq!(args.remote_server.as_deref(), Some("https://cfg.example"));
+    }
+
+    #[test]
+    fn cli_remote_server_wins_over_default() {
+        let defaults = AcpConfigDefaults {
+            remote_server: Some("https://cfg.example".into()),
+            ..Default::default()
+        };
+
+        let args = AcpArgs {
+            remote_server: Some("https://cli.example".into()),
+            ..sample_args()
+        }
+        .apply_config_defaults(defaults);
+
+        assert_eq!(args.remote_server.as_deref(), Some("https://cli.example"));
+    }
+
+    #[test]
+    fn config_daemonize_overrides_auto_default() {
+        let defaults = AcpConfigDefaults {
+            daemonize: Some(DaemonizeMode::Never),
+            ..Default::default()
+        };
+
+        let args = sample_args().apply_config_defaults(defaults);
+        assert_eq!(args.daemonize, DaemonizeMode::Never);
     }
 
     #[tokio::test]
@@ -864,6 +970,9 @@ where
                 if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
                     let uds = path.to_path_buf();
                     spawn_access_point_daemon(uds, upstream, wait_secs).await?;
+                } else {
+                    let uds = path.to_path_buf();
+                    spawn_local_access_point_daemon(uds).await?;
                 }
                 let deadline =
                     tokio::time::Instant::now() + tokio::time::Duration::from_secs(wait_secs);
@@ -991,6 +1100,37 @@ async fn spawn_access_point_daemon(
     }
 
     let _child = cmd.spawn().context("spawning access-point daemon")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn spawn_local_access_point_daemon(path: PathBuf) -> Result<()> {
+    if std::env::var("AH_ACP_TEST_INPROC_DAEMON").is_ok() {
+        // Reuse inline daemon for tests; this path is only used in unit tests.
+        tokio::spawn(async move {
+            let _ = run_inline_access_point(86_400).await;
+        });
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("locating current executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("agent")
+        .arg("access-point")
+        .arg("--acp-uds")
+        .arg(path.to_string_lossy().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let _child = cmd.spawn().context("spawning local access-point daemon")?;
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_cli::{AgentCommands, Cli, Commands, config};
+use ah_cli::{AgentCommands, Cli, Commands, acp::AcpConfigDefaults, config};
 use ah_logging::CliLogLevel;
 use ah_tui::view::TuiDependencies;
 use anyhow::Result;
@@ -78,7 +78,11 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Acp(args) => args.run().await,
+        Commands::Acp(args) => {
+            let defaults =
+                AcpConfigDefaults::from_config(&config_result.config, &config_result.resolved_json);
+            args.apply_config_defaults(defaults).run().await
+        }
         Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
         Commands::Task { subcommand } => {
             let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
