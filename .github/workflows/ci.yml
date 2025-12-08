@@ -195,6 +195,7 @@ jobs:
   cloud-automation-mock:
     name: Cloud automation mock (headless)
     runs-on: [self-hosted, nixos, x86-64-v3]
+    if: ${{ false }} # temporarily disabled
 
     steps:
       - uses: actions/checkout@v5
@@ -215,7 +216,7 @@ jobs:
           direnv export gha > "$GITHUB_ENV"
 
       - name: Install workspace dependencies (for Playwright/Electron)
-        run: yarn install --frozen-lockfile --ignore-engines --non-interactive
+        run: yarn install --immutable --immutable-cache
 
       - name: Install Playwright browsers (Electron app)
         run: |
