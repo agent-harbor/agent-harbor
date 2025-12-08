@@ -270,12 +270,12 @@ impl Multiplexer for TilixMultiplexer {
         );
 
         // Tilix uses actions to split panes within the current session
-        // session-add-right: splits the active terminal horizontally (side by side)
-        // session-add-down: splits the active terminal vertically (top/bottom)
+        // session-add-right: splits the active terminal vertically (side by side)
+        // session-add-down: splits the active terminal horizontally (top/bottom)
         // session-add-auto: splits the active terminal automatically based on content
         let split_action = match dir {
-            SplitDirection::Vertical => "session-add-down",
-            SplitDirection::Horizontal => "session-add-right",
+            SplitDirection::Vertical => "session-add-right",
+            SplitDirection::Horizontal => "session-add-down",
             SplitDirection::Auto => "session-add-auto",
         };
 
