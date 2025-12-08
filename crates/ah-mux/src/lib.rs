@@ -58,6 +58,9 @@ pub use zellij::ZellijMultiplexer;
 
 use ah_mux_core::*;
 
+// Re-export core traits and types
+pub use ah_mux_core::TestMultiplexer;
+
 // Re-export detection functions
 pub use detection::*;
 

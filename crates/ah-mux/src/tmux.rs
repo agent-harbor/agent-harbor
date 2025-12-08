@@ -6,6 +6,7 @@
 //! Implements the Multiplexer trait for tmux using its command-line interface.
 //! Based on the tmux integration guide in specs/Public/Terminal-Multiplexers/tmux.md
 
+use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -373,6 +374,57 @@ impl Multiplexer for TmuxMultiplexer {
         }
 
         Ok(panes)
+    }
+}
+
+impl TestMultiplexer for TmuxMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+
+        // Check if tmux is available
+        let version_check = Command::new("tmux").arg("-V").output().ok()?;
+        if !version_check.status.success() {
+            return None;
+        }
+
+        // Kill any existing session with this name first
+        let _ = Command::new("tmux").args(["kill-session", "-t", name]).output();
+
+        // Give it a moment to clean up
+        thread::sleep(Duration::from_millis(100));
+
+        // Create a new detached session
+        let create_output =
+            Command::new("tmux").args(["new-session", "-d", "-s", name]).output().ok()?;
+
+        if !create_output.status.success() {
+            return None;
+        }
+
+        // Give it a moment to start
+        thread::sleep(Duration::from_millis(200));
+
+        // Verify the session exists
+        let verify_output = Command::new("tmux").args(["has-session", "-t", name]).output().ok()?;
+
+        if verify_output.status.success() {
+            // For tmux, we don't strictly need to set TMUX env var if we use -t session_name
+            // But setting it might help some tools detect we are "inside" tmux.
+            // However, setting TMUX env var usually implies we are INSIDE a client attached to it.
+            // Since we are running outside, let's return empty env vars for now,
+            // as TmuxMultiplexer uses session_name explicit targeting.
+            Some((name.to_string(), Vec::new()))
+        } else {
+            None
+        }
+    }
+
+    fn stop_session(session_id: &str) {
+        use std::process::Command;
+
+        let _ = Command::new("tmux").args(["kill-session", "-t", session_id]).output();
     }
 }
 
