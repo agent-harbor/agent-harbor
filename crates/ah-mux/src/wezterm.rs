@@ -29,6 +29,7 @@ use serde_json::Value;
 use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::MuxError;
+use ah_mux_core::TestMultiplexer;
 
 /// WezTerm multiplexer implementation
 #[derive(Debug)]
@@ -850,6 +851,87 @@ impl Multiplexer for WezTermMultiplexer {
             result.len()
         );
         Ok(result)
+    }
+}
+
+impl TestMultiplexer for WezTermMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+
+        // Check if wezterm is available
+        let version_check = Command::new("wezterm").arg("--version").output().ok()?;
+        if !version_check.status.success() {
+            return None;
+        }
+
+        // Start a new WezTerm process with a named workspace
+        let mut child = Command::new("wezterm")
+            .args(["start", "--always-new-process", "--workspace", name])
+            .spawn()
+            .ok()?;
+
+        // Give WezTerm time to start and establish CLI connection
+        thread::sleep(Duration::from_secs(3));
+
+        // Verify CLI connectivity by listing windows
+        let list_check =
+            Command::new("wezterm").args(["cli", "--prefer-mux", "list"]).output().ok();
+
+        if let Some(output) = list_check {
+            if output.status.success() {
+                // We don't return specific env vars for WezTerm as it typically auto-detects
+                // or uses global configuration. The workspace is passed via commands.
+                return Some((name.to_string(), Vec::new()));
+            }
+        }
+
+        // CLI verification failed - kill the spawned process to prevent leaks
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    fn stop_session(session_id: &str) {
+        use std::process::Command;
+
+        // Try to list all panes and kill them
+        if let Ok(output) = Command::new("wezterm")
+            .args(["cli", "--prefer-mux", "list", "--format", "json"])
+            .output()
+        {
+            if let Ok(json_str) = String::from_utf8(output.stdout) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                    if let Some(windows) = json.as_array() {
+                        for window in windows {
+                            if let Some(workspace) =
+                                window.get("workspace").and_then(|w| w.as_str())
+                            {
+                                if workspace == session_id {
+                                    // Kill this window
+                                    if let Some(window_id) =
+                                        window.get("window_id").and_then(|w| w.as_u64())
+                                    {
+                                        let _ = Command::new("wezterm")
+                                            .args([
+                                                "cli",
+                                                "kill-window",
+                                                "--window-id",
+                                                &window_id.to_string(),
+                                            ])
+                                            .output();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Give it a moment to clean up
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 

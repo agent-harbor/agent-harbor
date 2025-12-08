@@ -24,7 +24,8 @@ use std::process::Command;
 use tracing::{debug, error, info, instrument, warn};
 
 use ah_mux_core::{
-    CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
+    CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, TestMultiplexer, WindowId,
+    WindowOptions,
 };
 
 /// Tilix multiplexer implementation
@@ -380,6 +381,61 @@ impl Multiplexer for TilixMultiplexer {
         Err(MuxError::NotAvailable(
             "Tilix does not support listing panes via CLI",
         ))
+    }
+}
+
+impl TestMultiplexer for TilixMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+
+        // Check if tilix is available
+        if !Self::is_available() {
+            return None;
+        }
+
+        // For Tilix, a "session" is simply a new window
+        // We'll start a Tilix window and return a session ID
+        let session_id = format!("tilix-test-{}", name);
+
+        // Start a new Tilix session with a unique title
+        let start_result = Command::new("tilix")
+            .args(["--title", &session_id, "--action", "app-new-session"])
+            .spawn();
+
+        if start_result.is_err() {
+            return None;
+        }
+
+        // Give Tilix time to start
+        thread::sleep(Duration::from_millis(500));
+
+        // Tilix doesn't provide a way to verify session creation via CLI,
+        // so we assume success if the command didn't fail
+        Some((session_id, Vec::new()))
+    }
+
+    fn stop_session(session_id: &str) {
+        use std::process::Command;
+
+        // Tilix doesn't have a direct way to close windows by session ID via CLI
+        // We can try to use wmctrl (if available) to close the window by title
+        // This is a best-effort cleanup
+
+        // Try using wmctrl to close window by title (X11 only)
+        let _ = Command::new("wmctrl").args(["-c", session_id]).output();
+
+        // Also try xdotool as a fallback
+        // xdotool requires proper command chaining: search finds windows, windowclose operates on them
+        // The %@ placeholder represents all found window IDs from the search command
+        // See: https://github.com/jordansissel/xdotool/blob/master/xdotool.pod#window-stack
+        let _ = Command::new("xdotool")
+            .args(["search", "--name", session_id, "windowclose", "%@"])
+            .output();
+
+        // Give it a moment to close
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

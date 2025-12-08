@@ -519,6 +519,80 @@ impl ScreenMultiplexer {
     }
 }
 
+impl TestMultiplexer for ScreenMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        // Implementation is in the tests module but we need it here
+        // Inline the implementation
+        use std::{process::Command, thread, time::Duration};
+
+        // 1) Check if screen is runnable at all
+        let version_output = Command::new("screen").arg("--version").output().ok()?;
+        debug!(
+            "screen --version: status={:?}, stdout={}, stderr={}",
+            version_output.status,
+            String::from_utf8_lossy(&version_output.stdout),
+            String::from_utf8_lossy(&version_output.stderr),
+        );
+        if !version_output.status.success() {
+            error!("screen --version failed, treating screen as unavailable");
+            return None;
+        }
+
+        // 2) Try to start a detached session
+        let start_output = Command::new("screen").args(["-d", "-m", "-S", name]).output().ok()?;
+        debug!(
+            "screen -d -m -S {}: status={:?}, stdout={}, stderr={}",
+            name,
+            start_output.status,
+            String::from_utf8_lossy(&start_output.stdout),
+            String::from_utf8_lossy(&start_output.stderr),
+        );
+
+        if !start_output.status.success() {
+            error!("Failed to start screen session '{}', skipping test", name);
+            return None;
+        }
+
+        // 3) Give it a moment to start
+        thread::sleep(Duration::from_millis(500));
+
+        // 4) Verify the session exists
+        let ls_output = Command::new("screen").arg("-ls").output().ok()?;
+        debug!(
+            "screen -ls: status={:?}, stdout={}, stderr={}",
+            ls_output.status,
+            String::from_utf8_lossy(&ls_output.stdout),
+            String::from_utf8_lossy(&ls_output.stderr),
+        );
+
+        if !ls_output.status.success() {
+            error!("`screen -ls` failed, treating screen as unavailable");
+            return None;
+        }
+
+        let stdout = String::from_utf8_lossy(&ls_output.stdout);
+        for line in stdout.lines() {
+            if line.contains(name) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if let Some(full_name) = parts.first() {
+                    let env_vars = vec![("STY".to_string(), full_name.to_string())];
+                    return Some((full_name.to_string(), env_vars));
+                }
+            }
+        }
+
+        error!(
+            "screen session '{}' not found in `screen -ls` output, treating as unavailable",
+            name
+        );
+        None
+    }
+
+    fn stop_session(session_id: &str) {
+        let _ = Command::new("screen").args(["-S", session_id, "-X", "quit"]).status();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{thread, time::Duration};
@@ -544,9 +618,9 @@ mod tests {
         });
     }
 
-    /// Helper to start a detached screen session and return its session name (STY)
+    /// Start a detached screen session and return its session name (STY)
     /// Returns None if screen is not available or fails to start
-    fn start_screen_session(name: &str) -> Option<String> {
+    pub(crate) fn start_session(name: &str) -> Option<String> {
         use std::{process::Command, thread, time::Duration};
 
         // 1) Check if screen is runnable at all
@@ -615,8 +689,8 @@ mod tests {
         None
     }
 
-    /// Helper to kill the screen session
-    fn kill_screen_session(sty: &str) {
+    /// Stop and kill the screen session
+    pub(crate) fn stop_session(sty: &str) {
         let _ = Command::new("screen").args(["-S", sty, "-X", "quit"]).status();
     }
 
@@ -822,7 +896,7 @@ mod tests {
         let session_name = format!("test-sendtext-{}", std::process::id());
 
         // Start screen session
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_send_text_integration: screen not available");
@@ -850,7 +924,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -876,7 +950,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-escape-quotes-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_command_escaping_single_quotes: screen not available");
@@ -910,7 +984,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -919,7 +993,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-escape-dollar-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_command_escaping_dollar_signs: screen not available");
@@ -953,7 +1027,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -962,7 +1036,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-escape-backslash-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_command_escaping_backslashes: screen not available");
@@ -996,7 +1070,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1005,7 +1079,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-escape-mixed-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_command_escaping_mixed_special_chars: screen not available");
@@ -1039,7 +1113,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1048,7 +1122,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-split-escape-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_split_pane_escaping_initial_cmd: screen not available");
@@ -1089,7 +1163,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1098,7 +1172,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-split-cwd-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_split_pane_with_cwd: screen not available");
@@ -1151,7 +1225,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1160,7 +1234,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-split-cwd-cmd-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_split_pane_with_cwd_and_initial_cmd: screen not available");
@@ -1202,7 +1276,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1211,7 +1285,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-split-cwd-special-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_split_pane_with_special_chars_in_cwd: screen not available");
@@ -1254,7 +1328,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1288,7 +1362,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-window-title-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_open_window_with_title: screen not available");
@@ -1315,7 +1389,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1324,7 +1398,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-window-no-title-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_open_window_without_title: screen not available");
@@ -1351,7 +1425,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1360,7 +1434,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-window-reuse-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_open_window_reuse_existing: screen not available");
@@ -1392,7 +1466,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1401,7 +1475,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-multiple-windows-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_open_multiple_windows: screen not available");
@@ -1453,7 +1527,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1462,7 +1536,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-window-special-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!(
@@ -1491,7 +1565,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1500,7 +1574,7 @@ mod tests {
         init_tracing();
         let session_name = format!("test-window-idempotent-{}", std::process::id());
 
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_open_window_idempotent: screen not available");
@@ -1533,7 +1607,7 @@ mod tests {
         // Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
     }
 
     #[test]
@@ -1628,7 +1702,7 @@ mod tests {
         let session_name = format!("test-screen-{}", std::process::id());
 
         // 1. Start screen session
-        let sty = match start_screen_session(&session_name) {
+        let sty = match start_session(&session_name) {
             Some(s) => s,
             None => {
                 error!("Skipping test_screen_integration_lifecycle: screen not available");
@@ -1801,7 +1875,7 @@ mod tests {
         // 9. Cleanup
         env::remove_var("STY");
         env::remove_var("WINDOW");
-        kill_screen_session(&sty);
+        stop_session(&sty);
 
         // Verify cleanup
         thread::sleep(Duration::from_millis(200));

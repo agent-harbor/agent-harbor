@@ -36,6 +36,7 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
+use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::process::{Command, Stdio};
 use tracing::{debug, error, info, instrument, warn};
@@ -779,6 +780,112 @@ impl Multiplexer for KittyMultiplexer {
         // This is a simplification - in a real implementation, we might need to
         // track which windows belong to which "logical" panes.
         self.list_windows(None)
+    }
+}
+
+impl TestMultiplexer for KittyMultiplexer {
+    fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+
+        // Check if kitty is available
+        let version_check = Command::new("kitty").arg("--version").output().ok()?;
+        if !version_check.status.success() {
+            return None;
+        }
+
+        // For Kitty, we need to start a new OS window (which is like a session)
+        // We'll use a socket path based on the session name
+        let socket_path = format!("/tmp/kitty-test-{}.sock", name);
+
+        // Remove any existing socket
+        let _ = std::fs::remove_file(&socket_path);
+
+        // Create a temporary config for this test session
+        let config_dir = format!("/tmp/kitty-test-config-{}", name);
+        if std::fs::create_dir_all(&config_dir).is_err() {
+            return None;
+        }
+
+        let config_file = format!("{}/kitty.conf", config_dir);
+        if std::fs::write(
+            &config_file,
+            format!(
+                "allow_remote_control yes\nlisten_on unix:{}\nenabled_layouts splits\n",
+                socket_path
+            ),
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        // Start Kitty in detached/hidden mode
+        let child = Command::new("kitty")
+            .args([
+                "--listen-on",
+                &format!("unix:{}", socket_path),
+                "--start-as=minimized",
+                "--config",
+                &config_file,
+            ])
+            .spawn();
+
+        let mut child = match child {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+
+        // Give Kitty time to start and create socket
+        thread::sleep(Duration::from_secs(2));
+
+        // Verify socket was created
+        if std::path::Path::new(&socket_path).exists() {
+            let session_id = format!("{}::{}", name, socket_path);
+            let env_vars = vec![(
+                "KITTY_LISTEN_ON".to_string(),
+                format!("unix:{}", socket_path),
+            )];
+            Some((session_id, env_vars))
+        } else {
+            // Socket verification failed - clean up the spawned process
+            // to prevent resource leaks
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+
+    fn stop_session(session_id: &str) {
+        // session_id format: "name::socket_path"
+        let parts: Vec<&str> = session_id.split("::").collect();
+        if parts.len() < 2 {
+            return;
+        }
+
+        let socket_path = parts[1];
+
+        // Try to close all kitty windows via the socket
+        let _ = std::process::Command::new("kitty")
+            .args([
+                "@",
+                "--to",
+                &format!("unix:{}", socket_path),
+                "close-window",
+                "--all",
+            ])
+            .output();
+
+        // Give it a moment to close
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // Clean up socket and config
+        let _ = std::fs::remove_file(socket_path);
+        if let Some(name) = parts.first() {
+            let config_dir = format!("/tmp/kitty-test-config-{}", name);
+            let _ = std::fs::remove_dir_all(config_dir);
+        }
     }
 }
 
