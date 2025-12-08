@@ -192,6 +192,15 @@
               pass_filenames = true;
               files = "\\.(md|mdx)$";
             };
+
+            # Commit message linting
+            commitlint = {
+              enable = true;
+              name = "commitlint";
+              entry = "yarn run -T commitlint --edit";
+              language = "system";
+              stages = [ "commit-msg" ];
+            };
           };
 
           tools = {
