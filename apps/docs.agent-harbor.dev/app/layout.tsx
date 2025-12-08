@@ -10,10 +10,12 @@ import { ReactNode } from 'react';
 import { Metadata } from 'next';
 
 import './globals.css';
+import { Logo } from '../components/Logo';
+import { docsRepositoryBase, projectLink } from '../constants';
 
 export const metadata: Metadata = {};
 
-const navbar = <Navbar logo={<b>Nextra</b>} />;
+const navbar = <Navbar logo={<Logo />} projectLink={projectLink} />;
 
 type RootLayoutProps = {
   children: ReactNode;
@@ -27,7 +29,7 @@ export default async function RootLayout({ children }: RootLayoutProps) {
         <Layout
           navbar={navbar}
           pageMap={await getPageMap()}
-          docsRepositoryBase="https://github.com/shuding/nextra/tree/main/docs"
+          docsRepositoryBase={docsRepositoryBase}
         >
           {children}
         </Layout>
