@@ -8,10 +8,15 @@ import { Head } from 'nextra/components';
 import { getPageMap } from 'nextra/page-map';
 import { ReactNode } from 'react';
 import { Metadata } from 'next';
+import { Manrope } from 'next/font/google';
 
 import './globals.css';
 import { Logo } from '../components/Logo';
 import { docsRepositoryBase, projectLink } from '../constants';
+
+const manrope = Manrope({
+  subsets: ['latin'],
+});
 
 export const metadata: Metadata = {};
 
@@ -25,7 +30,7 @@ const LastUpdated = () => <span />;
 
 export default async function RootLayout({ children }: RootLayoutProps) {
   return (
-    <html lang="en" dir="ltr" suppressHydrationWarning>
+    <html lang="en" dir="ltr" suppressHydrationWarning className={manrope.className}>
       <Head />
       <body>
         <Layout
