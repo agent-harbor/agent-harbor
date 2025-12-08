@@ -1,0 +1,17 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-snapshot-service"
+version = "0.1.0"
+edition = "2021"
+description = "Shared snapshot orchestration helpers for Agent Harbor"
+license = "MIT OR Apache-2.0"
+authors = ["Agent Harbor Team"]
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+ah-recorder = { workspace = true }
+tracing = { workspace = true }

@@ -145,7 +145,7 @@ agent-harbor/
 │  │  ├─ src/viewer.rs         # Ratatui viewer rendering from vt100 model
 │  │  ├─ src/ipc.rs            # IPC server for instruction injection with SSZ marshaling
 │  │  └─ src/lib.rs            # Core recording functionality (PTY capture, vt100 parsing)
-  ├─ ah-gui-core/             # (deprecated) previously native addon; to be removed
+│  ├─ ah-snapshot-service/     # Lib: shared snapshot orchestration (provider selection + recorder IPC) reused by CLI/REST/ACP
 │  ├─ ah-gui-webui-manager/    # Lib: WebUI process lifecycle management (native addon)
 │  └─ platform-helpers/        # Per-OS helpers (paths, perms, names)
 ├─ legacy/                     # Temporary home for the Ruby implementation

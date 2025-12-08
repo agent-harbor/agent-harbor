@@ -9,6 +9,7 @@
 
 pub mod acp;
 pub mod auth;
+pub mod auto_snapshot;
 pub mod config;
 pub mod dependencies;
 pub mod error;

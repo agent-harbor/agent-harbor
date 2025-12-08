@@ -31,13 +31,14 @@ async fn passthrough_follow_mode() -> Result<()> {
             .await
             .expect("write backlog");
 
-        // Wait for injected input, then echo it back
-        if let Ok(TaskManagerMessage::InjectInput(bytes)) =
-            TaskManagerMessage::read_from(&mut stream).await
-        {
-            let mut echoed = b"CONFIRM:".to_vec();
-            echoed.extend_from_slice(&bytes);
-            TaskManagerMessage::PtyData(echoed).write_to(&mut stream).await.ok();
+        // Wait for injected input, then echo it back. Ignore other messages (e.g., resizes).
+        while let Ok(msg) = TaskManagerMessage::read_from(&mut stream).await {
+            if let TaskManagerMessage::InjectInput(bytes) = msg {
+                let mut echoed = b"CONFIRM:".to_vec();
+                echoed.extend_from_slice(&bytes);
+                TaskManagerMessage::PtyData(echoed).write_to(&mut stream).await.ok();
+                break;
+            }
         }
     });
 
