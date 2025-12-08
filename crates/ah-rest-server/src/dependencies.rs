@@ -13,7 +13,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::Database;
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
 
 /// Task control surface that can be injected into handlers
@@ -41,6 +41,11 @@ pub trait TaskController: Send + Sync {
     /// Inject raw bytes into the PTY (no newline).
     async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Optional follower session socket path for attaching terminals.
+    async fn session_socket_path(&self, _session_id: &str) -> anyhow::Result<Option<PathBuf>> {
+        Ok(None)
     }
 
     /// Subscribe to PTY stream for a session, returning backlog and a live receiver.
@@ -79,6 +84,10 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn session_socket_path(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
+        Ok(TaskExecutor::session_socket_path(self, session_id).await)
     }
 
     async fn subscribe_pty(

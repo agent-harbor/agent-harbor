@@ -158,6 +158,13 @@ impl TaskController for MockTaskController {
         guard.entry(session_id.to_string()).or_default().push(bytes.to_vec());
         Ok(())
     }
+
+    async fn session_socket_path(
+        &self,
+        _session_id: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]

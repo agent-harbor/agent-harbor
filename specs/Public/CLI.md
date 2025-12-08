@@ -1900,6 +1900,31 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 
+#### ah show-sandbox-execution
+
+```text
+ah show-sandbox-execution <COMMAND> [--id <EXECUTION_ID>] [--session <SESSION_ID|AHR>]
+                          [--session-socket <PATH>] [--follow]
+
+DESCRIPTION
+ Attach to a running recorder session socket and stream output (PTY + piped stdout/stderr) for a single execution. Replays backlog first, then follows live output. Keystrokes are forwarded back to the underlying PTY so you can answer prompts (e.g., sudo). Intended for IDE/TUI follower panes and ACP `terminal/create` follower flows.
+
+OPTIONS
+
+- `--id <EXECUTION_ID>`: Optional execution identifier for telemetry and downstream correlation.
+- `--session <SESSION_ID|AHR>`: Optional session identifier (or .ahr path when replaying offline) for telemetry/UX hints.
+- `--session-socket <PATH>`: Path to the Unix domain session socket exposed by `ah agent record --passthrough --session-socket ...`. When omitted, falls back to `AH_CMDTRACE_SESSION_SOCKET` (required for live attach).
+
+ARGUMENTS
+
+- `COMMAND`: Original command string being followed (display only; does not spawn a new process).
+```
+
+NOTES
+
+- The tool expects an already running recorder session socket; it does not start or manage the recorded command. Use `ah agent record --passthrough --session-socket …` or the ACP gateway’s standard `terminal/create` follower request (which carries the socket path) to obtain it.
+- The follower prints terminal output verbatim (UTF-8) and ignores resize hints unless a session socket provides them. If the socket closes, the follower exits after flushing any remaining backlog.
+
 #### ah agent follow-cloud-task
 
 ```text

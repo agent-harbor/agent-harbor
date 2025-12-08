@@ -9,15 +9,30 @@
 //! reuse a single source of truth.
 
 /// Build the canonical follower command that IDEs should run to attach to a
-/// sandbox execution. This mirrors the design described in
-/// `specs/ACP.server.status.md` (Milestone 5).
-pub fn follower_command(execution_id: &str, session_id: &str, original_cmd: &str) -> String {
-    format!(
-        "ah show-sandbox-execution \"{}\" --id {} --session {} --follow",
-        original_cmd.replace('"', "\\\""),
-        execution_id,
-        session_id
-    )
+/// sandbox execution. When a session socket path is known, include it
+/// explicitly so clients don't rely on inherited environment.
+pub fn follower_command(
+    execution_id: &str,
+    session_id: &str,
+    original_cmd: &str,
+    session_socket: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        "ah".to_string(),
+        "show-sandbox-execution".to_string(),
+        format!("\"{}\"", original_cmd.replace('"', "\\\"")),
+        "--id".to_string(),
+        execution_id.to_string(),
+        "--session".to_string(),
+        session_id.to_string(),
+    ];
+
+    if let Some(sock) = session_socket {
+        parts.push("--session-socket".to_string());
+        parts.push(sock.to_string());
+    }
+
+    parts.join(" ")
 }
 
 #[cfg(test)]
@@ -26,10 +41,11 @@ mod tests {
 
     #[test]
     fn follower_command_formats_expected_invocation() {
-        let cmd = follower_command("exec-123", "sess-abc", "make test");
+        let cmd = follower_command("exec-123", "sess-abc", "make test", Some("/tmp/sock"));
         assert!(cmd.contains("show-sandbox-execution"));
         assert!(cmd.contains("--id exec-123"));
         assert!(cmd.contains("--session sess-abc"));
+        assert!(cmd.contains("--session-socket /tmp/sock"));
         assert!(cmd.contains("make test"));
     }
 }

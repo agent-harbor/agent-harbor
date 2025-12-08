@@ -56,6 +56,13 @@ impl TaskController for TestTaskController {
         Ok(())
     }
 
+    async fn session_socket_path(
+        &self,
+        _session_id: &str,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
     async fn subscribe_pty(
         &self,
         session_id: &str,

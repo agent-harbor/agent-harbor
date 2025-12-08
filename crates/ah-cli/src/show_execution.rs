@@ -17,6 +17,10 @@ pub struct ShowExecArgs {
     #[arg(value_name = "CMD")]
     pub command: String,
 
+    /// Legacy no-op flag kept for compatibility with older helper strings
+    #[arg(long, default_value_t = false, hide = true)]
+    pub follow: bool,
+
     /// Execution id (telemetry only)
     #[arg(long, value_name = "ID")]
     pub id: Option<String>,

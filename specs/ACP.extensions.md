@@ -246,7 +246,7 @@ Harbor-specific analogue of ACP `session/new` that lets the client describe mult
 - `count` spawns multiple identical sessions for that configuration (Harbor assigns separate session IDs). If omitted, defaults to 1.
 - `agentStartOptions` let the client pass through the same flags it would normally provide to `ah agent start` (config path, sandbox profile, working copy overrides, etc.).
 
-Response:
+Response (may include a Harbor-only workspace hint under `_meta._ah`):
 
 ```json
 {
@@ -257,21 +257,28 @@ Response:
       {
         "sessionId": "sess-claude-01HV…",
         "model": { "id": "claude-3-5-sonnet-20241022" },
-        "agentConfig": { "delivery": { "mode": "pr" } }
+        "agentConfig": { "delivery": { "mode": "pr" } },
+        "_meta": { "_ah": { "workspaceDir": "/var/lib/agent-harbor/workspaces/sess-claude-01HV…" } }
       },
       {
         "sessionId": "sess-claude-01HW…",
         "model": { "id": "claude-3-5-sonnet-20241022" },
-        "agentConfig": { "delivery": { "mode": "pr" } }
+        "agentConfig": { "delivery": { "mode": "pr" } },
+        "_meta": { "_ah": { "workspaceDir": "/var/lib/agent-harbor/workspaces/sess-claude-01HW…" } }
       },
       {
         "sessionId": "sess-openhands-01HX…",
-        "model": { "id": "openhands" }
+        "model": { "id": "openhands" },
+        "_meta": {
+          "_ah": { "workspaceDir": "/var/lib/agent-harbor/workspaces/sess-openhands-01HX…" }
+        }
       }
     ]
   }
 }
 ```
+
+`_meta._ah.workspaceDir` is a best-effort hint for co-located tools; it may be omitted when policy forbids exposing mount paths or when the workspace path is unavailable. Clients should not assume the path is accessible over their filesystem unless they run on the same host.
 
 For compatibility, the client can still call the standard ACP `session/new` if it only needs a single session; `_ah/session/new` is optional and gated by the `agentHarborSnapshots` capability block (a client that doesn’t know about it won’t call it). Harbor mirrors the underlying behavior to REST (`POST /api/v1/tasks`), so the IDE sees the same lifecycle as other Agent Harbor entry points.
 

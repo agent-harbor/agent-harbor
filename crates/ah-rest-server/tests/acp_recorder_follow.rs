@@ -5,10 +5,15 @@ use ah_rest_server::acp::recorder::follower_command;
 
 #[test]
 fn follower_command_includes_all_flags() {
-    let cmd = follower_command("exec-001", "sess-999", "npm test");
+    let cmd = follower_command(
+        "exec-001",
+        "sess-999",
+        "npm test",
+        Some("/tmp/session.sock"),
+    );
     assert!(cmd.contains("show-sandbox-execution"));
     assert!(cmd.contains("--id exec-001"));
     assert!(cmd.contains("--session sess-999"));
+    assert!(cmd.contains("--session-socket /tmp/session.sock"));
     assert!(cmd.contains("npm test"));
-    assert!(cmd.ends_with("--follow"));
 }
