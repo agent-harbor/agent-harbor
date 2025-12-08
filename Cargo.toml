@@ -37,6 +37,7 @@ members = [
   "crates/ah-sandbox-linux",
   "crates/ah-sandbox-macos",
   "crates/ah-fs-snapshots-daemon",
+  "crates/ah-snapshot-service",
   "crates/config-core",
   # Sandbox crates
   "crates/sandbox-core",
@@ -145,6 +146,7 @@ ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
 ah-fs-snapshots-btrfs = { path = "./crates/ah-fs-snapshots-btrfs" }
 ah-fs-snapshots-git = { path = "./crates/ah-fs-snapshots-git" }
+ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 agentfs-fskit-sys = { path = "./crates/agentfs-fskit-sys" }
 agentfs-fskit-bridge = { path = "./crates/agentfs-fskit-bridge" }
 ah-sandbox = { path = "./crates/ah-sandbox" }

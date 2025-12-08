@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
+    auto_snapshot,
     config::ServerConfig,
     dependencies::TaskController,
     models::{InMemorySessionStore, InternalSession, SessionStore},
@@ -24,6 +25,7 @@ use tokio::{
     sync::{RwLock, broadcast},
     time::{Duration, sleep},
 };
+use tracing::warn;
 use uuid::Uuid;
 
 /// Options configuring scenario playback for the mock REST server.
@@ -331,7 +333,17 @@ impl SessionStore for ScenarioSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.push_event(session_id, event).await
+        self.push_event(session_id, event.clone()).await?;
+
+        if auto_snapshot::should_snapshot(&event) {
+            if let Some(session) = self.get_session(session_id).await? {
+                if let Err(err) = auto_snapshot::create_snapshot(&session.session, &event).await {
+                    warn!(error = %err, "auto snapshot creation failed");
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()> {

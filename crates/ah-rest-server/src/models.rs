@@ -3,6 +3,7 @@
 
 //! Data models and business logic
 
+use crate::auto_snapshot;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
     Database, SessionRecord, SessionStore as DbSessionStore, TaskRecord, TaskStore as DbTaskStore,
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
+use tracing::warn;
 
 /// Internal session model with additional fields
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,7 +227,17 @@ impl SessionStore for InMemorySessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.push_event(session_id, event).await
+        self.push_event(session_id, event.clone()).await?;
+
+        if auto_snapshot::should_snapshot(&event) {
+            if let Some(session) = self.get_session(session_id).await? {
+                if let Err(err) = auto_snapshot::create_snapshot(&session.session, &event).await {
+                    warn!(error = %err, "auto snapshot creation failed");
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn add_session_log(&self, _session_id: &str, log: LogEntry) -> anyhow::Result<()> {
@@ -681,8 +693,17 @@ impl SessionStore for DatabaseSessionStore {
             events.entry(session_id.to_string()).or_default().push(event.clone());
         }
         if let Some(sender) = self.broadcasters.read().await.get(session_id) {
-            let _ = sender.send(event);
+            let _ = sender.send(event.clone());
         }
+
+        if auto_snapshot::should_snapshot(&event) {
+            if let Some(session) = self.get_session(session_id).await? {
+                if let Err(err) = auto_snapshot::create_snapshot(&session.session, &event).await {
+                    warn!(error = %err, "auto snapshot creation failed");
+                }
+            }
+        }
+
         Ok(())
     }
 

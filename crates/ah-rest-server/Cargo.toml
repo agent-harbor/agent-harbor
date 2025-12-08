@@ -59,6 +59,7 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-acp-bridge = { workspace = true }
+ah-snapshot-service = { workspace = true }
 
 # Core functionality
 ah-core = { workspace = true }

@@ -259,6 +259,7 @@ impl AgentFsCommands {
     /// 1. It's the XDG standard for runtime files
     /// 2. It's per-user and secure (mode 0700)
     /// 3. It's outside `/tmp`, so sandbox `/tmp` isolation won't hide the FUSE mount
+    #[allow(dead_code)]
     fn default_mount_point() -> PathBuf {
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
             PathBuf::from(runtime_dir).join("agentfs")
@@ -269,6 +270,7 @@ impl AgentFsCommands {
     }
 
     /// Get the mount point from an optional override or use the default
+    #[allow(dead_code)]
     fn get_mount_point(mount: Option<PathBuf>) -> PathBuf {
         mount.unwrap_or_else(Self::default_mount_point)
     }
@@ -399,79 +401,24 @@ impl AgentFsCommands {
 
     async fn snapshot(opts: SnapshotOptions) -> Result<()> {
         let repo_path = std::env::current_dir().unwrap();
+        let label = uuid::Uuid::new_v4().to_string();
 
-        // For ZFS testing, create ZFS provider directly (like the integration tests)
-        // Fallback to the generic provider detection
-        let provider = ah_fs_snapshots::provider_for(&repo_path)?;
-        let snapshot_label = uuid::Uuid::new_v4().to_string();
-
-        // Check if we should notify the recorder (via IPC socket parameter)
-        if let Some(recorder_socket) = opts.recorder_socket {
-            // Notify recorder before creating the snapshot (with placeholder ID = 0)
-            match Self::notify_recorder(
-                &recorder_socket,
-                0, // placeholder snapshot ID
-                snapshot_label.as_str(),
-            )
-            .await
-            {
-                Ok(_) => tracing::debug!("DEBUG: Successfully notified recorder"),
-                Err(e) => tracing::debug!("DEBUG: Failed to notify recorder: {}", e),
-            }
+        let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&repo_path);
+        request.label = Some(label.clone());
+        request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
+        if let Some(socket) = opts.recorder_socket {
+            request.recorder_socket = Some(socket.into());
         }
 
-        // Create a minimal PreparedWorkspace for in-place mode
-        use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
-        let workspace = PreparedWorkspace {
-            exec_path: repo_path.clone(),
-            working_copy: WorkingCopyMode::InPlace,
-            provider: provider.kind(),
-            cleanup_token: format!("test:inplace:{}", repo_path.display()),
-        };
+        let result = ah_snapshot_service::take_snapshot(request).await?;
 
-        // Create the actual filesystem snapshot
-        let snapshot_ref = provider.snapshot_now(&workspace, Some(&snapshot_label))?;
-
-        // Output the snapshot information in a format that the mock agent can parse
-        debug!("Snapshot created: {}", snapshot_ref.id);
-        debug!("Provider: {:?}", snapshot_ref.provider);
-        if let Some(label) = &snapshot_ref.label {
+        debug!("Snapshot created: {}", result.snapshot.id);
+        debug!("Provider: {:?}", result.snapshot.provider);
+        if let Some(label) = &result.snapshot.label {
             debug!("Label: {}", label);
         }
 
         Ok(())
-    }
-
-    /// Notify the recorder about a new snapshot via IPC (legacy single-phase)
-    async fn notify_recorder(socket_path: &str, snapshot_id: u64, label: &str) -> Result<()> {
-        use ah_recorder::IpcClient;
-        use std::path::PathBuf;
-
-        let client = IpcClient::new(PathBuf::from(socket_path));
-
-        match client.notify_snapshot(snapshot_id, label.to_string()).await {
-            Ok(response) => {
-                if response.is_success() {
-                    tracing::debug!(
-                        "Notified recorder of snapshot {} at byte offset {}",
-                        snapshot_id,
-                        response.anchor_byte().unwrap_or(0)
-                    );
-                } else if let Some(error_msg) = response.error_message() {
-                    tracing::warn!(
-                        "Recorder returned error for snapshot {}: {}",
-                        snapshot_id,
-                        error_msg
-                    );
-                }
-                Ok(())
-            }
-            Err(e) => {
-                tracing::warn!("Failed to notify recorder: {}", e);
-                // Don't fail the snapshot operation if IPC notification fails
-                Ok(())
-            }
-        }
     }
 
     async fn list_snapshots(opts: SnapshotsOptions) -> Result<()> {
