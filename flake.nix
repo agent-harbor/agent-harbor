@@ -179,6 +179,7 @@
                   ./rustfmt.toml
                   ./src
                   ./crates
+                  ./bins
                   ./tests
                   ./assets
                   ./resources
