@@ -109,7 +109,7 @@
                 codex.packages.${system}.codex-rs
                 nix-ai-tools.packages.${system}.copilot-cli
                 nix-ai-tools.packages.${system}.crush
-                nix-ai-tools.packages.${system}.groq-code-cli
+                # nix-ai-tools.packages.${system}.groq-code-cli
                 nix-ai-tools.packages.${system}.amp
               ];
 

@@ -13,6 +13,7 @@ use ah_acp_bridge::{
     session_snapshot_to_notification,
 };
 use ah_domain_types::AgentChoice;
+use ah_logging::get_standard_log_path_for_component;
 use ah_rest_api_contract::{
     CreateTaskRequest, FilterQuery, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, Session,
     SessionEvent, SessionListResponse, SessionPromptRequest, SessionPromptResponse,
@@ -32,6 +33,7 @@ use async_trait::async_trait;
 use clap::ValueEnum;
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
@@ -304,9 +306,10 @@ mod tests {
         };
 
         let transport = args.resolve_transport().expect("transport");
-        assert!(
-            matches!(transport, ResolvedTransport::Unix(path) if path == PathBuf::from("/tmp/custom-acp.sock"))
-        );
+        assert!(matches!(
+            transport,
+            ResolvedTransport::Unix(path) if path.as_path() == std::path::Path::new("/tmp/custom-acp.sock")
+        ));
     }
 
     #[test]
@@ -989,9 +992,51 @@ where
         }
     }
 
-    let stream = UnixStream::connect(path)
-        .await
-        .with_context(|| format!("failed to connect to {}", path.display()))?;
+    // Attempt to connect; if the socket is stale (ECONNREFUSED) or disappeared (ENOENT)
+    // and mode=auto, treat it as stale/missing, respawn once, and retry.
+    let mut attempts = 0;
+    let stream = loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => break stream,
+            Err(err)
+                if matches!(err.kind(), ErrorKind::ConnectionRefused)
+                    || matches!(err.kind(), ErrorKind::NotFound)
+                        && matches!(mode, DaemonizeMode::Auto) =>
+            {
+                attempts += 1;
+                warn!(attempts, path = %path.display(), "stale ACP socket detected; removing and respawning daemon");
+                let _ = tokio::fs::remove_file(path).await;
+                if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
+                    spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs).await?;
+                } else {
+                    spawn_local_access_point_daemon(path.to_path_buf()).await?;
+                }
+                // Wait for the socket to appear before retrying connect.
+                let deadline =
+                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(wait_secs);
+                loop {
+                    if path.exists() {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(err).with_context(|| {
+                            format!("timed out waiting for access point at {}", path.display())
+                        });
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                }
+                if attempts >= 2 {
+                    return Err(err)
+                        .with_context(|| format!("failed to connect to {}", path.display()));
+                }
+                continue;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to connect to {}", path.display()));
+            }
+        }
+    };
     let (mut uds_reader, mut uds_writer) = stream.into_split();
 
     let stdout_task = tokio::spawn(async move {
@@ -1073,12 +1118,20 @@ async fn spawn_access_point_daemon(
 
     let exe = std::env::current_exe().context("locating current executable")?;
     let mut cmd = Command::new(exe);
-    cmd.arg("acp")
+    let log_file = get_standard_log_path_for_component("acp-access-point");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Global flags must precede the subcommand for clap to parse them.
+    cmd.arg("--log-file")
+        .arg(&log_file)
+        .arg("acp")
         .arg("--daemon-child")
         .arg("--uds")
         .arg(path.to_string_lossy().to_string())
         .arg("--idle-timeout")
         .arg(idle_timeout_secs.to_string())
+        .envs(std::env::vars()) // forward env so PATH/etc are preserved for agent discovery
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1115,10 +1168,18 @@ async fn spawn_local_access_point_daemon(path: PathBuf) -> Result<()> {
 
     let exe = std::env::current_exe().context("locating current executable")?;
     let mut cmd = Command::new(exe);
-    cmd.arg("agent")
+    let log_file = get_standard_log_path_for_component("acp-access-point");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Global flags must precede the subcommand for clap to parse them.
+    cmd.arg("--log-file")
+        .arg(&log_file)
+        .arg("agent")
         .arg("access-point")
         .arg("--acp-uds")
         .arg(path.to_string_lossy().to_string())
+        .envs(std::env::vars())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

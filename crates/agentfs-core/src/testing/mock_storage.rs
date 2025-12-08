@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex};
 pub type FaultPredicate = Arc<dyn Fn(&str, u64) -> Option<FsError> + Send + Sync>;
 
 /// Configurable failure behavior for mock storage operations
+#[derive(Default)]
 pub enum FailureBehavior {
     /// Never fail - all operations succeed
+    #[default]
     AlwaysSucceed,
 
     /// Fail after N successful calls to a specific operation
@@ -48,12 +50,6 @@ pub enum FailureBehavior {
     /// Custom predicate function that determines whether to fail
     /// The function receives (operation_name, call_count) and returns Some(error) to fail
     Custom(FaultPredicate),
-}
-
-impl Default for FailureBehavior {
-    fn default() -> Self {
-        Self::AlwaysSucceed
-    }
 }
 
 /// Mock storage backend that wraps a real backend and injects configurable failures

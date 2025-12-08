@@ -53,7 +53,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/monorepo@workspace:."
   dependencies:
+    "@agentclientprotocol/sdk": "npm:^0.8.0"
     "@eslint/js": "npm:^9.39.1"
+    "@types/node": "npm:^24.10.1"
     "@typescript-eslint/eslint-plugin": "npm:^8.47.0"
     "@typescript-eslint/parser": "npm:^8.47.0"
     eslint: "npm:^9.39.1"
@@ -64,12 +66,23 @@ __metadata:
     knip: "npm:^5.64.1"
     prettier: "npm:3.6.2"
     solid-js: "npm:^1.9.9"
+    tsx: "npm:^4.21.0"
     typescript: "npm:5.9.3"
     typescript-eslint: "npm:^8.47.0"
     vite: "npm:^7.1.9"
     wrangler: "npm:^4.49.1"
+    zod: "npm:^4.1.13"
   languageName: unknown
   linkType: soft
+
+"@agentclientprotocol/sdk@npm:^0.8.0":
+  version: 0.8.0
+  resolution: "@agentclientprotocol/sdk@npm:0.8.0"
+  peerDependencies:
+    zod: ^3.25.0 || ^4.0.0
+  checksum: 10c0/899c83491a80c2227ee54b91ac031e9b75b2c0294951dca24bb358edd316fb5446ace003915fc09ef5e427e2363cdd22531b4fe3b93ffb52a255c4e160fc0da5
+  languageName: node
+  linkType: hard
 
 "@alloc/quick-lru@npm:^5.2.0":
   version: 5.2.0
@@ -4505,7 +4518,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@types/node@npm:*, @types/node@npm:24.10.1, @types/node@npm:^24.6.2":
+"@types/node@npm:*, @types/node@npm:24.10.1, @types/node@npm:^24.10.1, @types/node@npm:^24.6.2":
   version: 24.10.1
   resolution: "@types/node@npm:24.10.1"
   dependencies:
@@ -15611,7 +15624,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tsx@npm:^4.19.1":
+"tsx@npm:^4.19.1, tsx@npm:^4.21.0":
   version: 4.21.0
   resolution: "tsx@npm:4.21.0"
   dependencies:
@@ -17271,7 +17284,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"zod@npm:^3.25.0 || ^4.0.0, zod@npm:^4.1.11":
+"zod@npm:^3.25.0 || ^4.0.0, zod@npm:^4.1.11, zod@npm:^4.1.13":
   version: 4.1.13
   resolution: "zod@npm:4.1.13"
   checksum: 10c0/d7e74e82dba81a91ffc3239cd85bc034abe193a28f7087a94ab258a3e48e9a7ca4141920cac979a0d781495b48fc547777394149f26be04c3dc642f58bbc3941

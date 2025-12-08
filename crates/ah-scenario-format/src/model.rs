@@ -379,6 +379,20 @@ pub fn validate_acp_config(acp: &AcpConfig) -> Result<(), String> {
         }
     }
 
+    // Validate advertised models (optional; uses unstable ACP models)
+    if let Some(models) = &acp.models {
+        for m in models {
+            if m.model_id.trim().is_empty() {
+                return Err("acp.models entries must include a non-empty modelId".to_string());
+            }
+            if let Some(name) = &m.name {
+                if name.trim().is_empty() {
+                    return Err(format!("acp.models entry {} has an empty name", m.model_id));
+                }
+            }
+        }
+    }
+
     // Validate capabilities consistency
     if let Some(capabilities) = &acp.capabilities {
         // Validate MCP capabilities against server configurations
@@ -432,6 +446,8 @@ pub struct AcpConfig {
     pub cwd: Option<String>,
     pub mcp_servers: Option<Vec<McpServerConfig>>,
     pub unstable: Option<bool>,
+    #[serde(default)]
+    pub models: Option<Vec<AcpModelInfo>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -481,6 +497,17 @@ pub struct McpServerConfig {
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
     pub env: Option<HashMap<String, String>>,
+}
+
+/// Optional model catalog advertised by the mock ACP agent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpModelInfo {
+    pub model_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

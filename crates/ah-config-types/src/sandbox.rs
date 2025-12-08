@@ -64,25 +64,21 @@ use serde::{Deserialize, Serialize};
 /// Sandbox operating mode.
 ///
 /// Determines how filesystem access control is handled within the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
     /// Dynamic mode: First access to a non-allowed path blocks; the supervisor
     /// prompts the human to approve/deny. Approvals can be persisted to policy stores.
     /// This is the default mode for interactive sessions.
+    #[default]
     Dynamic,
 
     /// Static mode: Read-only view with configurable blacklist of sensitive directories
     /// and configurable set of writable overlays. No interactive gating; intended for
     /// trusted or non-interactive sessions.
     Static,
-}
-
-impl Default for SandboxMode {
-    fn default() -> Self {
-        // Default to dynamic mode (interactive read allow-list) per spec Section 13
-        Self::Dynamic
-    }
 }
 
 /// Resource limits for sandbox cgroups v2 integration.

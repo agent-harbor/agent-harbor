@@ -92,6 +92,7 @@ sandbox-seccomp = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
+scopeguard = "1.2.0"
 
 # Multiplexer support
 

@@ -1379,6 +1379,18 @@ repomix-command-tracing *args:
 
 # Inspect AHR recording files
 # Usage: just inspect-ahr <path/to/recording.ahr>
+run-raw-acp-client-opencode:
+    RAW_ACP_UPSTREAM_CMD="opencode acp" yarn tsx scripts/raw-acp-client.ts
+
+run-raw-acp-client-goose:
+    RAW_ACP_UPSTREAM_CMD="goose acp" yarn tsx scripts/raw-acp-client.ts
+
+run-raw-acp-client-mock:
+    RAW_ACP_UPSTREAM_CMD="mock-agent --scenario tests/tools/mock-agent-acp/scenarios/acp_round_trip.yaml" yarn tsx scripts/raw-acp-client.ts
+
+run-raw-acp-client-opencode-cwd:
+    RAW_ACP_UPSTREAM_CMD="opencode acp" RAW_ACP_CWD="../acp" yarn tsx scripts/raw-acp-client.ts
+
 inspect-ahr *args:
     @cargo build --quiet --bin inspect_ahr --package ah-recorder --message-format=json \
       | jq -c 'select(.reason=="compiler-message" and .message.level=="error")' \
@@ -1392,3 +1404,7 @@ poc-show-usage-limits:
     @python PoC/agent-limits/codex_usage_verifier.py
     @CURSOR_AUTH_TOKEN="$(cat PoC/agent-limits/cursor_token.txt 2>/dev/null || echo '')" python PoC/agent-limits/cursor_usage_verifier.py
     @python PoC/agent-limits/replit_usage_verifier.py
+
+# Launch minimal raw ACP console client (uses @agentclientprotocol/sdk)
+run-raw-acp-client:
+    yarn tsx scripts/raw-acp-client.ts

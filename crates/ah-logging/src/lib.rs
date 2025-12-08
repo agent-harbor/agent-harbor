@@ -58,7 +58,7 @@ impl std::str::FromStr for LogFormat {
 ///
 /// This enum provides a standardized way to specify log levels via command-line arguments.
 /// It integrates with clap's ValueEnum for automatic help text and validation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CliLogLevel {
     /// Only error conditions
@@ -66,17 +66,12 @@ pub enum CliLogLevel {
     /// Errors and warnings
     Warn,
     /// Errors, warnings, and informational messages
+    #[default]
     Info,
     /// All above plus debug information
     Debug,
     /// All above plus detailed tracing
     Trace,
-}
-
-impl Default for CliLogLevel {
-    fn default() -> Self {
-        Self::Info
-    }
 }
 
 impl From<CliLogLevel> for Level {

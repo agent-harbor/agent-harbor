@@ -282,6 +282,11 @@ expect:
     - Runners MUST validate that any transport used in `mcpServers` is allowed by the advertised `mcpCapabilities`; mismatches are errors.
   - `cwd`: Working directory for the ACP session (absolute path, can be overridden by `--cwd` CLI parameter)
   - `mcpServers[]`: Array of MCP server configurations (same format as ACP protocol, can be overridden by `--mcp-servers` CLI parameter)
+  - `models[]` (**unstable**): Optional model catalog the mock ACP agent should advertise in `session/new` / `session/load`. Each entry:
+    - `modelId` (string, required)
+    - `name` (string, optional; defaults to `modelId`)
+    - `description` (string, optional)
+    - Note: This exercises the unstable ACP model-selection fields; runners SHOULD require `acp.unstable: true` when present.
 - **timeline[]** (unified event sequence):
 
 #### LLM Response Events (`llmResponse`)

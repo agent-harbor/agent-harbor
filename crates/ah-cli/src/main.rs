@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_cli::{AgentCommands, Cli, Commands, acp::AcpConfigDefaults, config};
-use ah_logging::CliLogLevel;
+use ah_logging::{CliLogLevel, get_standard_log_path_for_component};
 use ah_tui::view::TuiDependencies;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
@@ -35,17 +35,29 @@ async fn main() -> Result<()> {
         _ => false,
     };
 
-    // Set up centralized logging using the merged configuration
+    // Determine if we should force log-to-file (ACP access point needs clean stdout)
+    let is_access_point = matches!(
+        cli.command,
+        Commands::Acp(ref args)
+            if args.daemon_child
+                || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
+    ) || matches!(
+        cli.command,
+        Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+    );
+
+    // Set up centralized logging using the merged configuration, with ACP override for log file.
     let default_level = if cfg!(debug_assertions) {
         CliLogLevel::Debug
     } else {
         CliLogLevel::Info
     };
-    config_result.config.logging().to_cli_logging_args().init_with_default_level(
-        "agent-harbor",
-        is_tui_command,
-        default_level,
-    )?;
+    let mut logging_args = config_result.config.logging().to_cli_logging_args();
+    if is_access_point && logging_args.log_file.is_none() && logging_args.log_dir.is_none() {
+        let log_path = get_standard_log_path_for_component("acp-access-point");
+        logging_args.log_file = Some(log_path.to_string_lossy().into_owned());
+    }
+    logging_args.init_with_default_level("agent-harbor", is_tui_command, default_level)?;
 
     // Helper function to get TUI dependencies for record/replay commands
     fn get_record_tui_dependencies(

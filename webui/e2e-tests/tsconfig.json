@@ -16,6 +16,8 @@
   },
   "include": [
     "tests/**/*",
+    "test-helpers/**/*",
+    "reporters/**/*",
     "playwright.config.ts",
     "global.d.ts"
   ],
@@ -23,5 +25,4 @@
     "node_modules"
   ]
 }
-
 

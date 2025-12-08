@@ -485,6 +485,7 @@ dependencies = [
  "sandbox-core",
  "sandbox-seccomp",
  "schemars 0.8.22",
+ "scopeguard",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -121,9 +121,10 @@ pub struct SecurityPolicy {
 }
 
 /// Backstore configuration
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum BackstoreMode {
     /// Store upper layer data in memory (default)
+    #[default]
     InMemory,
     /// Store upper layer data in a host filesystem directory
     HostFs {
@@ -137,12 +138,6 @@ pub enum BackstoreMode {
         /// Size of RAM disk in megabytes
         size_mb: u32,
     },
-}
-
-impl Default for BackstoreMode {
-    fn default() -> Self {
-        Self::InMemory
-    }
 }
 
 /// Overlay configuration
@@ -188,18 +183,13 @@ impl Default for OverlayConfig {
 ///
 /// This controls *per-file* copy-up timing during operations - when a file
 /// in the lower layer should be copied to the upper layer.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum CopyUpMode {
     /// Copy up on first data write only
+    #[default]
     Lazy,
     /// Copy up immediately on any metadata change
     Eager,
-}
-
-impl Default for CopyUpMode {
-    fn default() -> Self {
-        Self::Lazy
-    }
 }
 
 /// Materialization mode for branch creation

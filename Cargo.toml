@@ -309,8 +309,10 @@ tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", bra
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
 
 # ACP runtime
-agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor" }
-agent-client-protocol-schema = "0.4.11"
+agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
+  "unstable",
+] }
+agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 
 # Validation
 validator = { version = "0.20", features = ["derive"] }

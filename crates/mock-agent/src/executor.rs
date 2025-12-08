@@ -6,10 +6,11 @@
 use agent_client_protocol::{Agent, AgentSideConnection, CLIENT_METHOD_NAMES, Client};
 use agent_client_protocol_schema::{
     CancelNotification, CreateTerminalRequest, EnvVariable, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-    PermissionOption, PermissionOptionId, PermissionOptionKind, PromptRequest, PromptResponse,
-    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionRequest, StopReason, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields, WriteTextFileRequest,
+    LoadSessionRequest, LoadSessionResponse, ModelId, ModelInfo as SchemaModelInfo,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionId,
+    PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest, ReadTextFileResponse,
+    RequestPermissionRequest, SessionModelState, StopReason, ToolCallId, ToolCallUpdate,
+    ToolCallUpdateFields, WriteTextFileRequest,
 };
 use agent_client_protocol_schema::{
     ContentBlock, RequestPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
@@ -382,6 +383,7 @@ impl ScenarioExecutor {
             new_session_response: agent_client_protocol_schema::NewSessionResponse {
                 session_id: session_id.clone(),
                 modes: None,
+                models: build_model_state(self.scenario.as_ref()),
                 meta: None,
             },
             cwd_override,
@@ -1740,6 +1742,34 @@ fn merge_capabilities(
         (Some(b), None) => Some(b),
         (None, Some(o)) => Some(o),
     }
+}
+
+fn build_model_state(scenario: &ah_scenario_format::Scenario) -> Option<SessionModelState> {
+    let models = scenario.acp.as_ref().and_then(|a| a.models.as_ref()).cloned()?;
+    if models.is_empty() {
+        return None;
+    }
+
+    let available = models
+        .iter()
+        .map(|m| SchemaModelInfo {
+            model_id: ModelId(m.model_id.clone().into()),
+            name: m.name.clone().unwrap_or_else(|| m.model_id.clone()),
+            description: m.description.clone(),
+            meta: None,
+        })
+        .collect::<Vec<_>>();
+
+    let current = available
+        .first()
+        .map(|m| m.model_id.clone())
+        .unwrap_or_else(|| ModelId("default".into()));
+
+    Some(SessionModelState {
+        current_model_id: current,
+        available_models: available,
+        meta: None,
+    })
 }
 
 fn validate_permission_response(

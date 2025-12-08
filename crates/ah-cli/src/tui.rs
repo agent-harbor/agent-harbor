@@ -66,10 +66,12 @@ pub enum CliMultiplexerArg {
     serde::Serialize,
     serde::Deserialize,
     schemars::JsonSchema,
+    Default,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum FsSnapshotsType {
     /// Auto-detect the best available snapshot provider
+    #[default]
     Auto,
     /// ZFS filesystem snapshots
     Zfs,
@@ -81,12 +83,6 @@ pub enum FsSnapshotsType {
     Git,
     /// Disable filesystem snapshots
     Disable,
-}
-
-impl Default for FsSnapshotsType {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl FsSnapshotsType {

@@ -340,7 +340,7 @@ impl AgentExecutor for CursorAgent {
 
         // Check if we're using a custom HOME directory
         let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            PathBuf::from(system_home) != config.home_dir
+            std::path::Path::new(&system_home) != config.home_dir
         } else {
             true // If no system HOME, we're definitely using custom
         };

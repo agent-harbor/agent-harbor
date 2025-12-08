@@ -30,7 +30,22 @@ export default defineConfig(
       globals: { ...globals.browser, ...globals.node },
       parserOptions: {
         // Suppress noisy multi-project warnings when multiple tsconfig files are present.
-        noWarnOnMultipleProjects: true,
+        projectService: {
+          noWarnOnMultipleProjects: true,
+          allowDefaultProject: ['scripts/*.ts'],
+          defaultProject: 'tsconfig.eslint.json',
+        },
+      },
+    },
+  },
+  {
+    files: ['webui/e2e-tests/**/*.{ts,tsx}'],
+    languageOptions: {
+      parserOptions: {
+        projectService: {
+          noWarnOnMultipleProjects: true,
+          defaultProject: 'webui/e2e-tests/tsconfig.json',
+        },
       },
     },
   },

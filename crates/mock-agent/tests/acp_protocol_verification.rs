@@ -70,6 +70,7 @@ fn scenario_with_acp_caps(
             cwd: Some("/tmp".to_string()),
             mcp_servers: None,
             unstable: None,
+            models: None,
         }),
         rules: None,
         timeline,
@@ -982,6 +983,7 @@ fn test_session_mcp_server_integration() {
             cwd: Some("/tmp".to_string()),
             mcp_servers: Some(mcp_servers.clone()),
             unstable: None,
+            models: None,
         }),
         rules: None,
         timeline,
@@ -1228,6 +1230,7 @@ fn test_acp_session_model_switching() {
             cwd: None,
             mcp_servers: None,
             unstable: Some(true), // Required for setModel
+            models: None,
         }),
         rules: None,
         timeline,
