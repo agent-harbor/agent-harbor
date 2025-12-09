@@ -1,0 +1,192 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Human-readable formatter for console output
+
+use super::HealthFormatter;
+use super::guidance::{get_kitty_configuration_guidance, get_zellij_version_guidance};
+use crate::health::types::{AgentHealthStatus, TerminalEnvironmentInfo};
+use std::collections::HashMap;
+
+/// Human-readable formatter for console output
+pub struct HumanReadableFormatter;
+
+impl HumanReadableFormatter {
+    /// Format the complete health check report with header
+    pub fn format_full_report(
+        &self,
+        environments: &[TerminalEnvironmentInfo],
+        multiplexers: &HashMap<String, String>,
+        agents: &[AgentHealthStatus],
+        with_credentials: bool,
+    ) -> String {
+        let mut output = String::new();
+        output.push_str("🔍 Agent Harbor Health Check\n");
+        output.push_str("==============================\n");
+        output.push('\n');
+
+        output.push_str(&self.format_terminal_info(environments, multiplexers));
+        output.push_str(&self.format_agents_summary(agents, with_credentials));
+
+        output
+    }
+}
+
+impl HealthFormatter for HumanReadableFormatter {
+    fn format_agent_status(&self, status: &AgentHealthStatus, with_credentials: bool) -> String {
+        let mut output = String::new();
+        output.push_str(&format!("{}:\n", status.name));
+
+        // Availability and version
+        if status.available {
+            if let Some(version) = &status.version {
+                output.push_str(&format!("  ✅ Available (v{})\n", version));
+            } else {
+                output.push_str("  ✅ Available\n");
+            }
+        } else {
+            if let Some(error) = &status.error {
+                output.push_str(&format!("  ❌ {}\n", error));
+            } else {
+                output.push_str("  ❌ Not available\n");
+            }
+            return output;
+        }
+
+        // Authentication status
+        if status.authenticated {
+            if let Some(auth_method) = &status.auth_method {
+                output.push_str(&format!("  ✅ Authenticated via {}\n", auth_method));
+            } else {
+                output.push_str("  ✅ Authenticated\n");
+            }
+
+            if let Some(auth_source) = &status.auth_source {
+                if with_credentials {
+                    output.push_str(&format!("  ✅ Authentication source: {}\n", auth_source));
+                } else {
+                    output.push_str("  ✅ Authentication source found (use --with-credentials to display details)\n");
+                }
+            }
+        } else {
+            output.push_str("  ⚠️  Not authenticated");
+            if let Some(error) = &status.error {
+                output.push_str(&format!(" - {}", error));
+            }
+            output.push('\n');
+        }
+
+        // Notes and warnings
+        for note in &status.notes {
+            output.push_str(&format!("  💡 {}\n", note));
+        }
+
+        // Timeout indicator
+        if status.timed_out {
+            output.push_str("  ❌ Status check timed out\n");
+        }
+
+        output
+    }
+
+    fn format_agents_summary(
+        &self,
+        agents: &[AgentHealthStatus],
+        with_credentials: bool,
+    ) -> String {
+        let mut output = String::new();
+        output.push_str(&format!("\n{:-<40}\n", ""));
+        output.push_str("🤖 Agent Health\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        for agent in agents {
+            output.push_str(&self.format_agent_status(agent, with_credentials));
+            output.push('\n');
+        }
+
+        output
+    }
+
+    fn format_terminal_info(
+        &self,
+        environments: &[TerminalEnvironmentInfo],
+        multiplexers: &HashMap<String, String>,
+    ) -> String {
+        let mut output = String::new();
+
+        // Terminal environments
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("📺 Terminal Environment\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        if environments.is_empty() {
+            output.push_str("❌ No terminal environment detected\n");
+        } else {
+            output.push_str("✅ Detected environments (outermost to innermost):\n");
+            for (i, env) in environments.iter().enumerate() {
+                let indent = "  ".repeat(i);
+                output.push_str(&format!("{}{}\n", indent, env.display()));
+            }
+
+            // Check for Kitty-specific configuration guidance
+            if environments.iter().any(|env| env.name.contains("Kitty")) {
+                output.push('\n');
+                output.push_str(&get_kitty_configuration_guidance());
+            }
+
+            // Check for Zellij-specific version guidance
+            if let Some(zellij_env) = environments.iter().find(|env| env.name.contains("Zellij")) {
+                output.push('\n');
+                output.push_str(&get_zellij_version_guidance(zellij_env.version.as_deref()));
+            }
+        }
+        output.push('\n');
+
+        // Multiplexer availability
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("🔧 Terminal Multiplexer Availability\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        let mut zellij_version_for_guidance: Option<String> = None;
+
+        for (name, status) in multiplexers {
+            // Parse status string - it can be "available:version" or just "available"
+            let (base_status, version) = if let Some(colon_pos) = status.find(':') {
+                (&status[..colon_pos], Some(&status[colon_pos + 1..]))
+            } else {
+                (status.as_str(), None)
+            };
+
+            // Capture zellij version for guidance if not already shown in environments
+            if name == "zellij"
+                && version.is_some()
+                && !environments.iter().any(|env| env.name.contains("Zellij"))
+            {
+                zellij_version_for_guidance = version.map(|v| v.to_string());
+            }
+
+            let (emoji, desc) = match base_status {
+                "available" => {
+                    if let Some(ver) = version {
+                        ("✅", format!("Available (v{})", ver))
+                    } else {
+                        ("✅", "Available".to_string())
+                    }
+                }
+                "not_available" => ("❌", "Not available".to_string()),
+                "failed_to_initialize" => ("❌", "Failed to initialize".to_string()),
+                _ => ("❓", "Unknown status".to_string()),
+            };
+            output.push_str(&format!("{} {}: {}\n", emoji, name, desc));
+        }
+
+        // Show Zellij version guidance if available but not running in Zellij environment
+        if let Some(version) = zellij_version_for_guidance {
+            output.push('\n');
+            output.push_str(&get_zellij_version_guidance(Some(&version)));
+        }
+
+        output.push('\n');
+        output
+    }
+}

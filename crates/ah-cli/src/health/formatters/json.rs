@@ -1,0 +1,141 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! JSON formatter for structured output
+
+use crate::health::types::{AgentHealthStatus, TerminalEnvironmentInfo};
+use serde_json::Value as JsonValue;
+use std::collections::HashMap;
+
+/// JSON formatter for structured output
+pub struct JsonFormatter;
+
+impl JsonFormatter {
+    /// Format full health report as JSON
+    pub fn format_full_report(
+        &self,
+        environments: &[TerminalEnvironmentInfo],
+        multiplexers: &HashMap<String, String>,
+        agents: &[AgentHealthStatus],
+        with_credentials: bool,
+    ) -> JsonValue {
+        let mut report = serde_json::Map::new();
+
+        // Add each agent directly at the top level as per spec
+        for agent in agents {
+            let agent_key = agent.name.to_lowercase().replace(" ", "_");
+            report.insert(agent_key, self.format_agent_json(agent, with_credentials));
+        }
+
+        // Also include terminal environment info (not specified in spec but useful)
+        let mut multiplexer_info = serde_json::Map::new();
+        for (name, status) in multiplexers {
+            // Parse status string - it can be "available:version" or just "available"
+            let (base_status, version) = if let Some(colon_pos) = status.find(':') {
+                (&status[..colon_pos], Some(&status[colon_pos + 1..]))
+            } else {
+                (status.as_str(), None)
+            };
+
+            let mut mux_status = serde_json::Map::new();
+            mux_status.insert(
+                "status".to_string(),
+                JsonValue::String(base_status.to_string()),
+            );
+            if let Some(ver) = version {
+                mux_status.insert("version".to_string(), JsonValue::String(ver.to_string()));
+            }
+            multiplexer_info.insert(name.clone(), JsonValue::Object(mux_status));
+        }
+
+        // Convert environments to structured format for JSON
+        let env_json: Vec<JsonValue> = environments
+            .iter()
+            .map(|env| {
+                serde_json::json!({
+                    "name": env.name,
+                    "version": env.version,
+                    "compatibility": env.compatibility
+                })
+            })
+            .collect();
+
+        report.insert(
+            "terminal_environment".to_string(),
+            serde_json::json!({
+                "detected_environments": env_json,
+                "multiplexer_availability": multiplexer_info
+            }),
+        );
+
+        JsonValue::Object(report)
+    }
+
+    /// Format a single agent as JSON
+    fn format_agent_json(&self, status: &AgentHealthStatus, with_credentials: bool) -> JsonValue {
+        let mut agent_json = serde_json::json!({
+            "present": status.available,
+            "authenticated": status.authenticated,
+        });
+
+        if let Some(version) = &status.version {
+            agent_json["version"] = JsonValue::String(version.clone());
+        }
+
+        // Create details object for additional information
+        let mut details = serde_json::Map::new();
+        details.insert(
+            "status_level".to_string(),
+            JsonValue::String(status.status_level().as_str().to_string()),
+        );
+
+        if let Some(auth_method) = &status.auth_method {
+            details.insert(
+                "auth_method".to_string(),
+                JsonValue::String(auth_method.clone()),
+            );
+        }
+
+        if let Some(auth_source) = &status.auth_source {
+            if with_credentials {
+                // When --with-credentials is used, include the actual token/source as per spec
+                agent_json["token"] = JsonValue::String(auth_source.clone());
+                details.insert(
+                    "auth_source".to_string(),
+                    JsonValue::String(auth_source.clone()),
+                );
+            } else {
+                details.insert("auth_source_available".to_string(), JsonValue::Bool(true));
+            }
+        }
+
+        if let Some(error) = &status.error {
+            details.insert("error".to_string(), JsonValue::String(error.clone()));
+        }
+
+        if status.timed_out {
+            details.insert("timed_out".to_string(), JsonValue::Bool(true));
+        }
+
+        if !status.notes.is_empty() {
+            details.insert(
+                "notes".to_string(),
+                JsonValue::Array(
+                    status.notes.iter().map(|note| JsonValue::String(note.clone())).collect(),
+                ),
+            );
+        }
+
+        if !status.metadata.is_empty() {
+            let metadata_json: serde_json::Map<String, JsonValue> = status
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect();
+            details.insert("metadata".to_string(), JsonValue::Object(metadata_json));
+        }
+
+        agent_json["details"] = JsonValue::Object(details);
+        agent_json
+    }
+}
