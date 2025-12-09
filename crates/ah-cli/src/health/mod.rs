@@ -8,12 +8,11 @@ mod types;
 use crate::SubcommandOverrides;
 use ah_mux::ScreenMultiplexer;
 use ah_mux::TmuxMultiplexer;
-use ah_mux::detection::detect_terminal_environments;
 use ah_mux_core::Multiplexer;
 use clap::Args;
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
-use types::{AgentHealthStatus, HealthFormatter, HumanReadableFormatter, JsonFormatter};
+use types::{AgentHealthStatus, HealthFormatter, HumanReadableFormatter, JsonFormatter, TerminalEnvironmentInfo};
 
 /// Arguments for the health command
 #[derive(Args, Debug)]
@@ -48,15 +47,12 @@ impl HealthArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         info!("Starting health check");
 
-        // Collect terminal environment info
-        let environments: Vec<String> = detect_terminal_environments()
-            .iter()
-            .map(|env| env.display_name().to_string())
-            .collect();
+        // Collect terminal environment info with versions
+        let environments = self.get_terminal_environments_with_versions();
         debug!(environments = ?environments, "Detected terminal environments");
 
         let multiplexers = self.get_multiplexer_status();
-        debug!(multiplexers = ?multiplexers, "Checked multiplexer status");
+        debug!(multiplexers = ?multiplexers, "Checked multiplexers status");
 
         // Collect agent health status
         let agent_statuses = self.collect_agent_health().await;
@@ -109,7 +105,89 @@ impl HealthArgs {
         Ok(())
     }
 
-    /// Get terminal multiplexer status
+    /// Get terminal environments with version information
+    fn get_terminal_environments_with_versions(&self) -> Vec<TerminalEnvironmentInfo> {
+        use ah_mux::detection::detect_terminal_environments;
+
+        detect_terminal_environments()
+            .iter()
+            .map(|env| {
+                let name = env.display_name().to_string();
+                let version = self.get_terminal_version(env);
+                TerminalEnvironmentInfo::new(name, version)
+            })
+            .collect()
+    }
+
+    /// Get version for a specific terminal environment using the multiplexer's version() method
+    fn get_terminal_version(&self, env: &ah_mux::detection::TerminalEnvironment) -> Option<String> {
+        use ah_mux::detection::TerminalEnvironment;
+        use ah_mux_core::Multiplexer;
+
+        match env {
+            TerminalEnvironment::Tmux => {
+                TmuxMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Zellij => {
+                ah_mux::ZellijMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Screen => {
+                ScreenMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Kitty => {
+                let mux = ah_mux::KittyMultiplexer::default();
+                Multiplexer::version(&mux)
+            }
+            TerminalEnvironment::Ghostty => {
+                ah_mux::GhosttyMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Tilix => {
+                ah_mux::TilixMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::WezTerm => {
+                ah_mux::WezTermMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Neovim => {
+                ah_mux::NeovimMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Vim => {
+                ah_mux::VimMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::Emacs => {
+                ah_mux::EmacsMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::ITerm2 => {
+                ah_mux::ITerm2Multiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+            TerminalEnvironment::WindowsTerminal => {
+                ah_mux::WindowsTerminalMultiplexer::new()
+                    .ok()
+                    .and_then(|mux| Multiplexer::version(&mux))
+            }
+        }
+    }
+
+    /// Get terminal multiplexer status with version information
     fn get_multiplexer_status(&self) -> HashMap<String, String> {
         debug!("Checking terminal multiplexer availability");
         let mut multiplexers = HashMap::new();
@@ -119,28 +197,42 @@ impl HealthArgs {
             Ok(multiplexer) => {
                 if multiplexer.is_available() {
                     debug!("tmux is available");
-                    "available"
+                    // Get version from the multiplexer trait
+                    if let Some(version) = multiplexer.version() {
+                        format!("available:{}", version)
+                    } else {
+                        "available".to_string()
+                    }
                 } else {
                     debug!("tmux is not available");
-                    "not_available"
+                    "not_available".to_string()
                 }
             }
             Err(e) => {
                 debug!(error = %e, "Failed to initialize tmux multiplexer");
-                "failed_to_initialize"
+                "failed_to_initialize".to_string()
             }
         };
-        multiplexers.insert("tmux".to_string(), tmux_status.to_string());
+        multiplexers.insert("tmux".to_string(), tmux_status);
 
         // Check zellij
         let zellij_status = if which::which("zellij").is_ok() {
             debug!("zellij is available");
-            "available"
+            // Get version from the multiplexer trait
+            if let Ok(mux) = ah_mux::ZellijMultiplexer::new() {
+                if let Some(version) = mux.version() {
+                    format!("available:{}", version)
+                } else {
+                    "available".to_string()
+                }
+            } else {
+                "available".to_string()
+            }
         } else {
             debug!("zellij is not available");
-            "not_available"
+            "not_available".to_string()
         };
-        multiplexers.insert("zellij".to_string(), zellij_status.to_string());
+        multiplexers.insert("zellij".to_string(), zellij_status);
 
         // Check screen
         let screen_status = self.get_screen_health_status();
@@ -243,7 +335,12 @@ impl HealthArgs {
             Ok(mux) => {
                 if mux.is_available() {
                     debug!("GNU Screen is available");
-                    "available".to_string()
+                    // Get version from the multiplexer trait
+                    if let Some(version) = mux.version() {
+                        format!("available:{}", version)
+                    } else {
+                        "available".to_string()
+                    }
                 } else {
                     debug!("GNU Screen is not available");
                     "not_available".to_string()
