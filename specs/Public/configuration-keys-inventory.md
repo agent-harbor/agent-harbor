@@ -31,7 +31,7 @@ Configuration keys:
 
 Configuration keys:
 
-- `terminal-multiplexer` (string: "tmux"|"zellij"|"screen") - Terminal multiplexer
+- `multiplexer` (string: "tmux"|"zellij"|"screen") - Terminal multiplexer
   - **Sources**: Configuration.md (lines 197, 199), CLI.md (line 70)
 - `editor` (string) - Default editor command
   - **Sources**: Configuration.md (line 199)

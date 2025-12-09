@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub struct TuiConfig {
     /// Terminal multiplexer choice
-    pub terminal_multiplexer: Option<String>,
+    pub multiplexer: Option<String>,
     /// Default editor command
     pub editor: Option<String>,
     /// TUI symbol style (unicode/nerdfont/ascii)

@@ -231,7 +231,7 @@ mod tests {
         let json = serde_json::json!({
             "ui": "tui",
             "remote-server": "https://example.com",
-            "terminal-multiplexer": "tmux",
+            "multiplexer": "tmux",
             "editor": "vim",
             "tui-font-style": "nerdfont",
             "tui-font": "Fira Code",
@@ -257,7 +257,7 @@ mod tests {
             config.startup.remote_server.as_deref(),
             Some("https://example.com")
         );
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("tmux"));
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("tmux"));
         assert_eq!(
             config.repo.as_ref().unwrap().supported_agents.as_deref(),
             Some("all")
@@ -276,7 +276,7 @@ mod tests {
                 remote_server: Some("https://test.com".to_string()),
             },
             tui: TuiConfig {
-                terminal_multiplexer: Some("screen".to_string()),
+                multiplexer: Some("screen".to_string()),
                 ..TuiConfig::default()
             },
             repo: Some(RepoConfig {
@@ -320,7 +320,7 @@ mod tests {
             config.startup().remote_server.as_deref(),
             Some("https://test.com")
         );
-        assert_eq!(config.tui().terminal_multiplexer.as_deref(), Some("screen"));
+        assert_eq!(config.tui().multiplexer.as_deref(), Some("screen"));
         assert_eq!(
             config.repo().unwrap().supported_agents.as_deref(),
             Some("all")
@@ -349,7 +349,7 @@ mod tests {
         // Create system-level config
         let system_config = r#"
 ui = "tui"
-terminal-multiplexer = "screen"
+multiplexer = "screen"
 log-level = "warn"
 "#;
         let system_path = temp_dir.path().join("system-config.toml");
@@ -358,7 +358,7 @@ log-level = "warn"
         // Create user-level config (should override system)
         let user_config = r#"
 ui = "webui"
-terminal-multiplexer = "tmux"
+multiplexer = "tmux"
 editor = "vim"
 log-level = "info"
 "#;
@@ -369,7 +369,7 @@ log-level = "info"
         let repo_config = r#"
 repo.supported-agents = "all"
 repo.init.vcs = "git"
-terminal-multiplexer = "zellij"
+multiplexer = "zellij"
 editor = "nano"
 "#;
         let repo_config_path = repo_dir.join(".agents").join("config.toml");
@@ -405,7 +405,7 @@ log-level = "debug"
         assert_eq!(config.startup.ui.as_deref(), Some("webui"));
 
         // Terminal multiplexer: repo "zellij" should override user "tmux"
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("zellij"));
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("zellij"));
 
         // Editor: repo-user "helix" should override repo "nano" and user "vim"
         assert_eq!(config.tui.editor.as_deref(), Some("helix"));
@@ -459,7 +459,7 @@ editor = "vim"
         let repo_config = r#"
 remote-server = "repo-server"  # This should be masked/ignored
 ui = "tui"                     # This can be overridden
-terminal-multiplexer = "tmux"
+multiplexer = "tmux"
 "#;
         let repo_config_path = repo_dir.join(".agents").join("config.toml");
         fs::create_dir_all(repo_config_path.parent().unwrap()).unwrap();
@@ -489,7 +489,7 @@ terminal-multiplexer = "tmux"
 
         // Non-enforced keys should be overridden by lower scopes
         assert_eq!(config.startup.ui.as_deref(), Some("tui")); // repo overrides user
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("tmux")); // from repo
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("tmux")); // from repo
         assert_eq!(config.tui.editor.as_deref(), Some("vim")); // from user
 
         // Verify provenance marks enforced keys
@@ -527,7 +527,7 @@ editor = "vim"
 
         // Create repo-level config (overrides user for some keys)
         let repo_config = r#"
-terminal-multiplexer = "tmux"
+multiplexer = "tmux"
 editor = "nano"  # overrides user
 "#;
         let repo_config_path = repo_dir.join(".agents").join("config.toml");
@@ -544,7 +544,7 @@ log-level = "debug"  # overrides system
 
         // Set environment variables (override repo-user)
         std::env::set_var("AH_UI", "tui");
-        std::env::set_var("AH_TERMINAL_MULTIPLEXER", "screen");
+        std::env::set_var("AH_MULTIPLEXER", "screen");
 
         // Create mock paths
         let mock_paths = config_core::paths::Paths {
@@ -578,8 +578,8 @@ log-level = "debug"  # overrides system
         assert_eq!(editor_changes[2], (RepoUser, serde_json::json!("helix")));
 
         // Terminal multiplexer: set in repo -> env (env wins)
-        assert_eq!(resolved.provenance.winner["terminal-multiplexer"], Env);
-        let tmux_changes = &resolved.provenance.changes["terminal-multiplexer"];
+        assert_eq!(resolved.provenance.winner["multiplexer"], Env);
+        let tmux_changes = &resolved.provenance.changes["multiplexer"];
         assert_eq!(tmux_changes.len(), 2);
         assert_eq!(tmux_changes[0], (Repo, serde_json::json!("tmux")));
         assert_eq!(tmux_changes[1], (Env, serde_json::json!("screen")));
@@ -595,12 +595,12 @@ log-level = "debug"  # overrides system
         let config: Config = serde_json::from_value(resolved.json).unwrap();
         assert_eq!(config.startup.ui.as_deref(), Some("tui")); // env wins
         assert_eq!(config.tui.editor.as_deref(), Some("helix")); // repo-user wins
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("screen")); // env wins
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("screen")); // env wins
         assert_eq!(config.logging.level, Some(CliLogLevel::Debug)); // repo-user wins
 
         // Clean up environment variables
         std::env::remove_var("AH_UI");
-        std::env::remove_var("AH_TERMINAL_MULTIPLEXER");
+        std::env::remove_var("AH_MULTIPLEXER");
     }
 
     #[test]
@@ -712,7 +712,7 @@ fs-snapshots = "zfs"
         let user_config = r#"
 ui = "webui"
 log-level = "info"
-terminal-multiplexer = "tmux"
+multiplexer = "tmux"
 "#;
         let user_path = temp_dir.path().join("user-config.toml");
         fs::write(&user_path, user_config).unwrap();
@@ -755,7 +755,7 @@ editor = "vim"
         assert_eq!(config.startup.ui.as_deref(), Some("tui")); // CLI overrides env
         assert_eq!(config.logging.level, Some(CliLogLevel::Trace)); // CLI overrides env
         assert_eq!(config.fs_snapshots.provider.as_deref(), Some("auto")); // CLI overrides env
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("tmux")); // User overrides system
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("tmux")); // User overrides system
         assert_eq!(config.tui.editor.as_deref(), Some("vim")); // Repo overrides user
 
         // Clean up environment variables
@@ -828,7 +828,7 @@ fs-snapshots = "zfs"
         let user_config = r#"
 log-level = "info"
 fs-snapshots = "zfs"
-terminal-multiplexer = "screen"
+multiplexer = "screen"
 editor = "nano"
 "#;
         let user_path = temp_dir.path().join("user-config.toml");
@@ -846,7 +846,7 @@ editor = "nano"
         // Test partial CLI override - only override some settings
         let cli_overrides = serde_json::json!({
             "log-level": "debug"  // Only override log level
-            // Don't override fs-snapshots, terminal-multiplexer, or editor
+            // Don't override fs-snapshots, multiplexer, or editor
         });
 
         let resolved = load_all(&mock_paths, Some(&cli_overrides)).unwrap();
@@ -856,7 +856,7 @@ editor = "nano"
         assert_eq!(config.logging.level, Some(CliLogLevel::Debug));
         // Other settings should remain from user config
         assert_eq!(config.fs_snapshots.provider.as_deref(), Some("zfs"));
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("screen"));
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("screen"));
         assert_eq!(config.tui.editor.as_deref(), Some("nano"));
     }
 
@@ -920,7 +920,7 @@ log-level = "warn"
         // Create user config
         let user_config = r#"
 ui = "webui"
-terminal-multiplexer = "tmux"
+multiplexer = "tmux"
 "#;
         let user_path = temp_dir.path().join("user-config.toml");
         fs::write(&user_path, user_config).unwrap();
@@ -977,7 +977,7 @@ editor = "vim"
         assert_eq!(config.startup.ui.as_deref(), Some("webui")); // User overrides system
         assert_eq!(config.logging.level, Some(CliLogLevel::Debug)); // CLI overrides env
         assert_eq!(config.fs_snapshots.provider.as_deref(), Some("git")); // CLI adds new
-        assert_eq!(config.tui.terminal_multiplexer.as_deref(), Some("tmux")); // User config
+        assert_eq!(config.tui.multiplexer.as_deref(), Some("tmux")); // User config
         assert_eq!(config.tui.editor.as_deref(), Some("vim")); // Repo config
         assert!(config.repo.is_some());
         assert_eq!(
