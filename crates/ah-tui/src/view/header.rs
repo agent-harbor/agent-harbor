@@ -198,11 +198,64 @@ pub fn render_header(
 
 /// Render the ASCII logo as fallback
 fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
-    // Try to read the ASCII logo from assets
-    let logo_content = include_str!("../../../../assets/agent-harbor-logo-80.ansi");
+    // Create a colorful ASCII logo with circles and text
+    let logo_lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("〇", Style::default().fg(Color::Rgb(100, 149, 237))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
+        ]),
+        Line::from(vec![
+            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::raw(" "),
+            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "    _                    _     _   _            _               ",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "   / \\   __ _  ___ _ __ | |_  | | | | __ _ _ __| |__   ___  _ __ ",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "  / _ \\ / _` |/ _ \\ '_ \\| __| | |_| |/ _` | '__| '_ \\ / _ \\| '__|",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            " / ___ \\ (_| |  __/ | | | |_  |  _  | (_| | |  | |_) | (_) | |   ",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "/_/   \\_\\__, |\\___|_| |_|\\__| |_| |_|\\__,_|_|  |_.__/ \\___/|_|   ",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            "        |___/                                                    ",
+            Style::default().fg(Color::Cyan),
+        )),
+    ];
 
-    // Create a paragraph with the logo, preserving ANSI escape codes
-    let header = Paragraph::new(logo_content)
+    let header = Paragraph::new(logo_lines)
         .style(Style::default())
         .alignment(Alignment::Center);
     frame.render_widget(header, area);
