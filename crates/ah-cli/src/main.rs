@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
     // Determine if this is a TUI command that should log to file
     let is_tui_command = match &cli.command {
         Commands::Tui(_) => true,
+        Commands::Health(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
