@@ -1,20 +1,32 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Renders draft task cards with textarea and control buttons.
+//! Renders draft task cards (Task Entry) using the floating button style shared
+//! with the Agent Activity TUI.
 
-use ratatui::{
-    layout::{Constraint, Direction, Layout},
-    prelude::*,
-    widgets::*,
-};
+use ratatui::{prelude::*, widgets::*};
+use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
-use crate::view_model::TaskEntryViewModel;
-use crate::view_model::task_entry::CardFocusElement;
+use crate::view_model::task_entry::{
+    CardFocusElement, MIN_TEXTAREA_VISIBLE_LINES, TASK_ENTRY_BOTTOM_STACK_HEIGHT,
+    TASK_ENTRY_TOP_BORDER_HEIGHT, TaskEntryViewModel,
+};
 
-/// Fixed spacing between left-aligned buttons (repo, branch, model)
-const BUTTON_SPACING: u16 = 1;
+/// Horizontal padding between the card content and the viewport edges.
+const CARD_HORIZONTAL_PADDING: u16 = 0;
+/// Minimum segment width for floating control boxes.
+const MIN_SEGMENT_WIDTH: usize = 3;
+
+/// Helper to draw a string at a specific position with color
+fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
+    for (i, ch) in s.chars().enumerate() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x + i as u16, y)) {
+            cell.set_char(ch);
+            cell.set_fg(color);
+        }
+    }
+}
 
 /// Geometry describing interactive regions inside a rendered draft card.
 #[derive(Debug, Clone, Copy)]
@@ -27,176 +39,97 @@ pub struct DraftCardLayout {
     pub advanced_options_button: Rect,
 }
 
-/// Render a draft card (exact same as main.rs TaskCard::render with state == Draft)
-/// Returns the textarea area for autocomplete positioning
-pub fn render_draft_card(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    card: &TaskEntryViewModel,
-    theme: &Theme,
-    is_selected: bool,
-) -> DraftCardLayout {
-    // Draft cards have outer border with "New Task" title
-    let border_style = if is_selected {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.border)
-    };
-
-    let title_style = if is_selected {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.border).add_modifier(Modifier::BOLD)
-    };
-
-    let border_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style)
-        .title("┤ New Task ├")
-        .title_alignment(ratatui::layout::Alignment::Left)
-        .title_style(title_style);
-
-    let inner_area = border_block.inner(area);
-    frame.render_widget(border_block, area);
-    render_draft_card_content(frame, inner_area, card, theme, is_selected)
+#[derive(Debug, Clone)]
+struct ControlSegment {
+    content: String,
+    style: Style,
+    width: usize,
 }
 
-/// Render draft card content (exact same as main.rs TaskCard::render_draft_card_content)
-pub fn render_draft_card_content(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    card: &TaskEntryViewModel,
-    theme: &Theme,
-    is_selected: bool,
-) -> DraftCardLayout {
-    let content_height = area.height as usize;
-    const MIN_CONTENT_HEIGHT: usize = 5; // textarea(1) + padding(2) + separator(1) + buttons(1)
-    if content_height < MIN_CONTENT_HEIGHT {
-        return DraftCardLayout {
-            textarea: area,
-            repository_button: Rect::default(),
-            branch_button: Rect::default(),
-            model_button: Rect::default(),
-            go_button: Rect::default(),
-            advanced_options_button: Rect::default(),
-        };
-    }
-
-    // Split the available area between textarea and buttons (exact same as main.rs)
-    let button_height: usize = 1; // Single line for buttons
-    let separator_height: usize = 1; // Empty line between
-    let padding_total = 2; // TEXTAREA_TOP_PADDING + TEXTAREA_BOTTOM_PADDING
-    let available_content = content_height.saturating_sub(button_height + separator_height);
-    let available_inner = available_content.saturating_sub(padding_total).max(1);
-    let desired_lines = card.description.lines().len().max(5); // MIN_TEXTAREA_VISIBLE_LINES = 5
-    let visible_lines = desired_lines.min(available_inner).max(1);
-
-    let textarea_inner_height = visible_lines as u16;
-    let textarea_total_height = (visible_lines + padding_total) as u16;
-
-    // Add configurable left padding for textarea and buttons
-    let textarea_area = Rect {
-        x: area.x + 1,                       // TEXTAREA_LEFT_PADDING
-        y: area.y + 1,                       // TEXTAREA_TOP_PADDING
-        width: area.width.saturating_sub(2), // Left + right padding
-        height: textarea_inner_height,
-    };
-
-    let button_area = Rect {
-        x: area.x, // BUTTON_LEFT_PADDING = 0
-        y: area.y + textarea_total_height + separator_height as u16,
-        width: area.width,
-        height: button_height as u16,
-    };
-
-    // Render padding areas around textarea
-    // Match card surface instead of the global background to blend with card borders
-    let padding_style = Style::default().bg(theme.surface);
-
-    // Top padding
-    let top_padding_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1, // TEXTAREA_TOP_PADDING
-    };
-    frame.render_widget(Paragraph::new("").style(padding_style), top_padding_area);
-
-    // Bottom padding
-    let bottom_padding_area = Rect {
-        x: area.x,
-        y: area.y + 1 + textarea_inner_height, // After top padding + textarea
-        width: area.width,
-        height: 1, // TEXTAREA_BOTTOM_PADDING
-    };
-    frame.render_widget(Paragraph::new("").style(padding_style), bottom_padding_area);
-
-    // Left padding
-    let left_padding_area = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: 1, // TEXTAREA_LEFT_PADDING
-        height: textarea_inner_height,
-    };
-    frame.render_widget(Paragraph::new("").style(padding_style), left_padding_area);
-
-    // Right padding
-    let right_padding_area = Rect {
-        x: area.x + area.width.saturating_sub(1),
-        y: area.y + 1,
-        width: 1, // TEXTAREA_RIGHT_PADDING
-        height: textarea_inner_height,
-    };
-    frame.render_widget(Paragraph::new("").style(padding_style), right_padding_area);
-
-    // Render the textarea
-    frame.render_widget(&card.description, textarea_area);
-
-    // Store textarea area for caret positioning on mouse clicks
-    // Temporarily disabled to avoid borrowing issues - will be re-enabled later
-    // view_model.last_textarea_area = Some(textarea_area);
-
-    // Render separator line
-    if (textarea_total_height as usize + separator_height) < content_height {
-        let separator_area = Rect {
-            x: area.x,
-            y: area.y + textarea_total_height,
-            width: area.width,
-            height: separator_height as u16,
-        };
-        let separator = Paragraph::new("").style(Style::default().bg(theme.bg));
-        frame.render_widget(separator, separator_area);
-    }
-
-    // Render buttons - align repo/branch/models to left, Go to right
-    let has_enumerators =
-        card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
-
-    let repo_button_text = if has_enumerators {
-        if card.repository.is_empty() {
-            Some("📁 Repository".to_string())
-        } else {
-            Some(format!("📁 {}", card.repository))
+impl ControlSegment {
+    fn new(content: impl Into<String>, style: Style) -> Self {
+        let content = content.into();
+        let width = width_of(&content).max(MIN_SEGMENT_WIDTH);
+        Self {
+            content,
+            style,
+            width,
         }
-    } else {
-        None
-    };
+    }
+}
 
-    let branch_button_text = if has_enumerators {
-        if card.branch.is_empty() {
-            Some("🌿 Branch".to_string())
-        } else {
-            Some(format!("🌿 {}", card.branch))
+#[derive(Debug, Clone)]
+struct ControlBoxLines {
+    top: String,
+    mid: Vec<Span<'static>>,
+    bottom: String,
+    width: usize,
+    segment_offsets: Vec<usize>,
+    segment_widths: Vec<usize>,
+}
+
+fn width_of(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+fn build_control_box(segments: &[ControlSegment], border_style: Style) -> ControlBoxLines {
+    let widths: Vec<usize> = segments.iter().map(|s| s.width).collect();
+    let mut top = String::from("╭");
+    let mut bottom = String::from("╰");
+    let mut segment_offsets = Vec::new();
+    let mut cursor = 1; // after the leading corner
+
+    for (idx, width) in widths.iter().enumerate() {
+        if idx > 0 {
+            top.push('┬');
+            bottom.push('┴');
+            cursor += 1;
         }
-    } else {
-        None
-    };
+        top.push_str(&"─".repeat(*width));
+        bottom.push_str(&"─".repeat(*width));
+        segment_offsets.push(cursor);
+        cursor += *width;
+    }
+    top.push('╮');
+    bottom.push('╯');
 
-    let models_button_text = if card.selected_agents.is_empty() {
-        "🤖 Models".to_string()
+    let mut mid = Vec::new();
+    mid.push(Span::styled("┤", border_style));
+    for (idx, seg) in segments.iter().enumerate() {
+        let content_width = width_of(&seg.content);
+        let total_pad = seg.width.saturating_sub(content_width);
+        let pad_left = total_pad / 2;
+        let pad_right = total_pad - pad_left;
+        let padded = format!(
+            "{}{}{}",
+            " ".repeat(pad_left),
+            seg.content,
+            " ".repeat(pad_right)
+        );
+
+        mid.push(Span::styled(padded, seg.style));
+        if idx + 1 != segments.len() {
+            mid.push(Span::styled("│", border_style));
+        }
+    }
+    mid.push(Span::styled("├", border_style));
+
+    let total_width = top.chars().count();
+    ControlBoxLines {
+        top,
+        mid,
+        bottom,
+        width: total_width,
+        segment_offsets,
+        segment_widths: widths,
+    }
+}
+
+fn build_models_label(card: &TaskEntryViewModel) -> String {
+    if card.selected_agents.is_empty() {
+        "🤖 AGENTS".to_string()
     } else {
-        let model_parts: Vec<String> = card
+        let parts: Vec<String> = card
             .selected_agents
             .iter()
             .map(|model| {
@@ -207,221 +140,319 @@ pub fn render_draft_card_content(
                 }
             })
             .collect();
-        format!("🤖 {}", model_parts.join(", "))
-    };
+        format!("🤖 {}", parts.join(", "))
+    }
+}
 
-    // Calculate button positions: left buttons take available space, Go and Advanced Options buttons to the right
-    let go_button_width = 6; // "⏎ Go" width
-    let advanced_options_button_width = 11; // " ≡ Options " width
-    let right_buttons_width = go_button_width + advanced_options_button_width;
-    let left_buttons_width = button_area.width.saturating_sub(right_buttons_width);
+fn build_left_segments(
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+) -> (Vec<ControlSegment>, Option<usize>, Option<usize>, usize) {
+    let has_enumerators =
+        card.repositories_enumerator.is_some() && card.branches_enumerator.is_some();
 
-    let left_buttons_area = Rect {
-        x: button_area.x,
-        y: button_area.y,
-        width: left_buttons_width,
-        height: button_area.height,
-    };
+    let mut segments = Vec::new();
+    let mut repo_idx = None;
+    let mut branch_idx = None;
 
-    let go_button_rect = Rect {
-        x: button_area.x + left_buttons_width,
-        y: button_area.y,
-        width: go_button_width,
-        height: button_area.height,
-    };
-
-    let advanced_options_button_rect = Rect {
-        x: button_area.x + left_buttons_width + go_button_width,
-        y: button_area.y,
-        width: advanced_options_button_width,
-        height: button_area.height,
-    };
-
-    // Create layout for left buttons (repo, branch, models) with fixed spacing
-    let repo_button_width = if has_enumerators {
-        if let Some(ref repo_text) = repo_button_text {
-            (repo_text.len() + 2) as u16 // +2 for padding
+    if has_enumerators {
+        let repo_label = if card.repository.is_empty() {
+            "📁 Repository".to_string()
         } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let branch_button_width = if has_enumerators {
-        if let Some(ref branch_text) = branch_button_text {
-            (branch_text.len() + 2) as u16 // +2 for padding
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let model_button_width = (models_button_text.len() + 2) as u16; // +2 for padding
-
-    // Calculate total width needed for left buttons with spacing
-    let total_left_buttons_width = if has_enumerators {
-        repo_button_width + branch_button_width + model_button_width + (BUTTON_SPACING * 2) // 2 spaces between 3 buttons
-    } else {
-        model_button_width
-    };
-
-    // If we don't have enough space, fall back to equal distribution
-    let left_button_chunks = if total_left_buttons_width <= left_buttons_area.width {
-        // Use fixed widths with spacing
-        let mut x_pos = left_buttons_area.x;
-        let y = left_buttons_area.y;
-        let height = left_buttons_area.height;
-
-        let repo_rect = if repo_button_width > 0 {
-            let rect = Rect::new(x_pos, y, repo_button_width, height);
-            x_pos += repo_button_width + BUTTON_SPACING;
-            rect
-        } else {
-            Rect::default()
+            format!("📁 {}", card.repository)
         };
+        repo_idx = Some(segments.len());
+        let repo_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
+                theme.focused_style()
+            } else {
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            };
+        segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
-        let branch_rect = if branch_button_width > 0 {
-            let rect = Rect::new(x_pos, y, branch_button_width, height);
-            x_pos += branch_button_width + BUTTON_SPACING;
-            rect
+        let branch_label = if card.branch.is_empty() {
+            "🌿 Branch".to_string()
         } else {
-            Rect::default()
+            format!("🌿 {}", card.branch)
         };
+        branch_idx = Some(segments.len());
+        let branch_style =
+            if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
+                theme.focused_style()
+            } else {
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            };
+        segments.push(ControlSegment::new(
+            format!(" {} ", branch_label),
+            branch_style,
+        ));
+    }
 
-        let model_rect = Rect::new(x_pos, y, model_button_width, height);
-
-        vec![repo_rect, branch_rect, model_rect]
-    } else {
-        // Fallback to equal distribution if not enough space
-        let left_button_constraints = if has_enumerators {
-            vec![
-                Constraint::Ratio(1, 3), // Repository
-                Constraint::Ratio(1, 3), // Branch
-                Constraint::Ratio(1, 3), // Models
-            ]
-        } else {
-            vec![Constraint::Ratio(1, 1)] // Models only
-        };
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(left_button_constraints)
-            .split(left_buttons_area)
-            .to_vec()
-    };
-
-    let repo_style =
-        if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
-            theme.focused_style()
-        } else {
-            Style::default()
-                .fg(theme.primary)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD)
-        };
-
-    let branch_style =
-        if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
-            theme.focused_style()
-        } else {
-            Style::default()
-                .fg(theme.primary)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD)
-        };
-
+    let model_label = build_models_label(card);
     let model_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
             theme.focused_style()
         } else {
-            Style::default()
-                .fg(theme.primary)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
         };
+    let model_idx = segments.len();
+    segments.push(ControlSegment::new(
+        format!(" {} ", model_label),
+        model_style,
+    ));
 
+    (segments, repo_idx, branch_idx, model_idx)
+}
+
+fn build_right_segments(
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+) -> Vec<ControlSegment> {
     let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-        Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme.accent).bg(theme.surface).add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
     };
 
-    let advanced_options_style =
+    let options_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::AdvancedOptionsButton) {
             theme.focused_style()
         } else {
-            Style::default()
-                .fg(theme.primary)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
         };
 
-    let mut render_button = |chunk: Rect, label: &str, style: Style, alignment: Alignment| {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(
-                format!(" {} ", label),
-                style,
-            )]))
-            .alignment(alignment)
+    vec![
+        ControlSegment::new(" ⏎ GO ", go_style),
+        ControlSegment::new(" ≡ OPTIONS ", options_style),
+    ]
+}
+
+/// Render a draft card using the shared floating-box treatment.
+pub fn render_draft_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card: &TaskEntryViewModel,
+    theme: &Theme,
+    is_selected: bool,
+) -> DraftCardLayout {
+    let min_height = TASK_ENTRY_TOP_BORDER_HEIGHT
+        + TASK_ENTRY_BOTTOM_STACK_HEIGHT
+        + MIN_TEXTAREA_VISIBLE_LINES as u16;
+    if area.height < min_height {
+        return DraftCardLayout {
+            textarea: area,
+            repository_button: Rect::default(),
+            branch_button: Rect::default(),
+            model_button: Rect::default(),
+            go_button: Rect::default(),
+            advanced_options_button: Rect::default(),
+        };
+    }
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+
+    let border_color = if is_selected {
+        theme.primary
+    } else {
+        theme.dim_border
+    };
+    let border_style = Style::default().fg(border_color);
+    let pad_style = Style::default().bg(theme.bg);
+
+    let w = area.width as usize;
+    let pad_left = CARD_HORIZONTAL_PADDING as usize;
+    let pad_right = CARD_HORIZONTAL_PADDING as usize;
+
+    // Render top border with integrated title box in single pass (three lines)
+    // This follows the pattern from agent_session_view.rs to avoid overwrites
+    let top_y = area.y;
+    let main_y = area.y + 1;
+    let bottom_y = area.y + 2;
+    let border_fg = border_color;
+
+    let mut x = area.x + pad_left as u16;
+
+    // 1) Leading corner fragment
+    // Top: "  "
+    // Mid: "╭─"
+    // Bot: "│ "
+    draw_string_at(frame, x, top_y, "  ", border_fg);
+    draw_string_at(frame, x, main_y, "╭─", border_fg);
+    draw_string_at(frame, x, bottom_y, "│ ", border_fg);
+    x += 2;
+
+    // 2) Title box ("New Task")
+    let title_label = "New Task";
+    let title_width = super::title_box::render_title_box_three_lines(
+        frame,
+        x,
+        top_y,
+        title_label,
+        border_fg,
+        theme.text,
+    );
+    x += title_width;
+
+    // 3) Rest of top border to the right edge
+    let remaining = w.saturating_sub((x - area.x) as usize).saturating_sub(pad_right + 1);
+    draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_fg);
+    draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_fg);
+    x += remaining as u16;
+
+    // 4) Closing corner
+    // Top: " "
+    // Mid: "╮"
+    // Bot: "│"
+    draw_string_at(frame, x, top_y, " ", border_fg);
+    draw_string_at(frame, x, main_y, "╮", border_fg);
+    draw_string_at(frame, x, bottom_y, "│", border_fg);
+
+    // Body area (textarea)
+    let body_height = area
+        .height
+        .saturating_sub(TASK_ENTRY_TOP_BORDER_HEIGHT + TASK_ENTRY_BOTTOM_STACK_HEIGHT);
+    let body_area = Rect {
+        x: area.x + pad_left as u16,
+        y: area.y + TASK_ENTRY_TOP_BORDER_HEIGHT,
+        width: area.width.saturating_sub((pad_left + pad_right) as u16),
+        height: body_height,
+    };
+
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_style(border_style)
             .style(Style::default().bg(theme.bg)),
-            chunk,
-        );
-    };
-
-    // Render left buttons
-    let repository_button_rect = if let Some(ref repo_text) = repo_button_text {
-        render_button(
-            left_button_chunks[0],
-            repo_text,
-            repo_style,
-            Alignment::Left,
-        );
-        left_button_chunks[0]
-    } else {
-        Rect::default()
-    };
-
-    let branch_button_rect = if let Some(ref branch_text) = branch_button_text {
-        render_button(
-            left_button_chunks[1],
-            branch_text,
-            branch_style,
-            Alignment::Left,
-        );
-        left_button_chunks[1]
-    } else {
-        Rect::default()
-    };
-
-    let model_button_rect = {
-        let model_chunk_index = if has_enumerators { 2 } else { 0 };
-        render_button(
-            left_button_chunks[model_chunk_index],
-            &models_button_text,
-            model_style,
-            Alignment::Left,
-        );
-        left_button_chunks[model_chunk_index]
-    };
-
-    // Render Go button to the right
-    render_button(go_button_rect, "⏎ Go", go_style, Alignment::Center);
-
-    // Render Advanced Options button next to Go button
-    render_button(
-        advanced_options_button_rect,
-        "≡ Options",
-        advanced_options_style,
-        Alignment::Center,
+        body_area,
     );
 
+    let content_area = Rect {
+        x: body_area.x + 2, // border + inner padding
+        y: body_area.y,
+        width: body_area.width.saturating_sub(4),
+        height: body_area.height,
+    };
+    frame.render_widget(&card.description, content_area);
+
+    // Floating control boxes
+    let (left_segments, repo_idx, branch_idx, model_idx) =
+        build_left_segments(card, theme, is_selected);
+    let left_box = build_control_box(&left_segments, border_style);
+
+    let right_segments = build_right_segments(card, theme, is_selected);
+    let right_box = build_control_box(&right_segments, border_style);
+
+    let inner_w = w.saturating_sub(pad_left + pad_right + 2); // inside borders
+    let spacer_len = inner_w.saturating_sub(left_box.width + right_box.width + 2);
+
+    // Line 0: top caps of buttons (inside body)
+    let line0 = vec![
+        Span::styled(" ".repeat(pad_left), pad_style),
+        Span::styled("│ ", border_style),
+        Span::styled(left_box.top.clone(), border_style),
+        Span::styled(" ".repeat(spacer_len), pad_style),
+        Span::styled(right_box.top.clone(), border_style),
+        Span::styled(" │", border_style),
+        Span::styled(" ".repeat(pad_right), pad_style),
+    ];
+
+    // Line 1: border with buttons
+    let mut line1 = vec![
+        Span::styled(" ".repeat(pad_left), pad_style),
+        Span::styled("╰─", border_style),
+    ];
+    line1.extend(left_box.mid.clone());
+    line1.push(Span::styled("─".repeat(spacer_len), border_style));
+    line1.extend(right_box.mid.clone());
+    line1.push(Span::styled("─╯", border_style));
+    line1.push(Span::styled(" ".repeat(pad_right), pad_style));
+
+    // Line 2: bottom caps (outside)
+    let line2 = vec![
+        Span::styled(" ".repeat(pad_left), pad_style),
+        Span::styled("  ", pad_style),
+        Span::styled(left_box.bottom.clone(), border_style),
+        Span::styled(" ".repeat(spacer_len), pad_style),
+        Span::styled(right_box.bottom.clone(), border_style),
+        Span::styled("  ", pad_style),
+        Span::styled(" ".repeat(pad_right), pad_style),
+    ];
+
+    let bottom_area = Rect {
+        x: area.x,
+        y: area.y + TASK_ENTRY_TOP_BORDER_HEIGHT + body_height,
+        width: area.width,
+        height: TASK_ENTRY_BOTTOM_STACK_HEIGHT,
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(line0),
+            Line::from(line1),
+            Line::from(line2),
+        ]))
+        .style(Style::default().bg(theme.bg)),
+        bottom_area,
+    );
+
+    // Hit-test rectangles (middle line of the stack)
+    let buttons_y = bottom_area.y + 1;
+    let left_box_start_x = area.x + pad_left as u16 + 2; // after "╰─"
+
+    let repository_button = repo_idx
+        .map(|idx| Rect {
+            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+            y: buttons_y,
+            width: left_box.segment_widths[idx] as u16,
+            height: 1,
+        })
+        .unwrap_or_default();
+
+    let branch_button = branch_idx
+        .map(|idx| Rect {
+            x: left_box_start_x + left_box.segment_offsets[idx] as u16,
+            y: buttons_y,
+            width: left_box.segment_widths[idx] as u16,
+            height: 1,
+        })
+        .unwrap_or_default();
+
+    let model_button = Rect {
+        x: left_box_start_x + left_box.segment_offsets[model_idx] as u16,
+        y: buttons_y,
+        width: left_box.segment_widths[model_idx] as u16,
+        height: 1,
+    };
+
+    let right_box_start_x = left_box_start_x + left_box.width as u16 + spacer_len as u16;
+
+    let go_button = Rect {
+        x: right_box_start_x + right_box.segment_offsets[0] as u16,
+        y: buttons_y,
+        width: right_box.segment_widths[0] as u16,
+        height: 1,
+    };
+
+    let advanced_options_button = if right_box.segment_widths.len() > 1 {
+        Rect {
+            x: right_box_start_x + right_box.segment_offsets[1] as u16,
+            y: buttons_y,
+            width: right_box.segment_widths[1] as u16,
+            height: 1,
+        }
+    } else {
+        Rect::default()
+    };
+
     DraftCardLayout {
-        textarea: textarea_area,
-        repository_button: repository_button_rect,
-        branch_button: branch_button_rect,
-        model_button: model_button_rect,
-        go_button: go_button_rect,
-        advanced_options_button: advanced_options_button_rect,
+        textarea: content_area,
+        repository_button,
+        branch_button,
+        model_button,
+        go_button,
+        advanced_options_button,
     }
 }

@@ -45,7 +45,7 @@ pub fn render_buffer(vm: &AgentSessionViewModel, width: u16, height: u16, theme:
     terminal.backend().buffer().clone()
 }
 
-fn buffer_to_ascii(buffer: &Buffer) -> String {
+pub fn buffer_to_ascii(buffer: &Buffer) -> String {
     framed_ascii(buffer)
 }
 
@@ -230,11 +230,14 @@ fn buffer_to_svg(buffer: &Buffer) -> String {
     out
 }
 
-fn write_svg_sidecar(name: &str, buffer: &Buffer) {
+pub fn write_svg_sidecar(name: &str, buffer: &Buffer) {
     let svg = buffer_to_svg(buffer);
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("snapshots");
-    let _ = fs::create_dir_all(&base);
     let path = base.join(format!("{name}.svg"));
+    // Create parent directories if they don't exist
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let _ = fs::write(path, svg);
 }
 

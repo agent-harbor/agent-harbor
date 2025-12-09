@@ -268,6 +268,35 @@ impl InlineAutocomplete {
         }
     }
 
+    /// Create a minimal InlineAutocomplete for testing (without real dependencies)
+    /// This creates an instance suitable for rendering tests where autocomplete is not actively used
+    ///
+    /// **Note:** This is a test helper method and should only be used in tests
+    pub fn new_for_test() -> Self {
+        use std::sync::Arc;
+
+        Self {
+            vm: InlineMenuViewModel::default(),
+            // Use a stub dependencies that won't be called during rendering
+            dependencies: Arc::new(AutocompleteDependencies {
+                settings: crate::settings::Settings::default(),
+                workspace_files: Arc::new(EmptyWorkspaceFiles),
+                workspace_workflows: Arc::new(EmptyWorkspaceWorkflows),
+                workspace_terms: Arc::new(EmptyWorkspaceTerms),
+            }),
+            show_border: false,
+            terms_menu_enabled: false,
+            suspended: true, // Suspended so it won't try to use dependencies
+            cache_state: Arc::new(std::sync::Mutex::new(CacheState {
+                files: None,
+                workflows: None,
+                refresh_in_progress: false,
+                last_update: None,
+            })),
+            ghost: None,
+        }
+    }
+
     pub fn set_show_border(&mut self, value: bool) {
         self.show_border = value;
     }
@@ -1170,5 +1199,62 @@ fn compute_remainder(candidate: &str, typed_prefix: &str) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+// ========================================================================
+// Test helper stubs
+// ========================================================================
+// Note: These are not marked with #[cfg(test)] because integration tests
+// in the tests/ directory need access to them
+
+/// Empty stub implementation for WorkspaceFilesEnumerator in tests
+struct EmptyWorkspaceFiles;
+
+#[async_trait::async_trait]
+impl ah_core::WorkspaceFilesEnumerator for EmptyWorkspaceFiles {
+    async fn stream_repository_files(
+        &self,
+    ) -> Result<ah_core::FileStream, ah_core::RepositoryError> {
+        // Return an empty stream that terminates immediately
+        use futures::stream;
+        Ok(Box::pin(stream::empty()))
+    }
+}
+
+/// Empty stub implementation for WorkspaceWorkflowsEnumerator in tests
+struct EmptyWorkspaceWorkflows;
+
+#[async_trait::async_trait]
+impl ah_workflows::WorkspaceWorkflowsEnumerator for EmptyWorkspaceWorkflows {
+    async fn enumerate_workflow_commands(
+        &self,
+    ) -> Result<Vec<ah_workflows::WorkflowCommand>, ah_workflows::WorkflowError> {
+        // Return an empty list of workflows
+        Ok(Vec::new())
+    }
+}
+
+/// Empty stub implementation for WorkspaceTermsEnumerator in tests
+struct EmptyWorkspaceTerms;
+
+impl ah_core::WorkspaceTermsEnumerator for EmptyWorkspaceTerms {
+    fn lookup(&self, _prefix: &str, _limit: usize) -> ah_core::LookupOutcome {
+        // Return an empty lookup result using the empty() factory
+        ah_core::LookupOutcome::empty()
+    }
+
+    fn request_refresh(&self) {
+        // Do nothing - no indexing needed for tests
+    }
+
+    fn is_ready(&self) -> bool {
+        // Always report as ready since we have no real data
+        true
+    }
+
+    fn last_updated(&self) -> Option<std::time::Instant> {
+        // No refresh timestamp for test stub
+        None
     }
 }

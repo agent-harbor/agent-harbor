@@ -35,6 +35,13 @@ use ah_domain_types::AgentChoice;
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use std::sync::Arc;
 
+/// Minimum number of textarea lines shown for task entry cards.
+pub const MIN_TEXTAREA_VISIBLE_LINES: usize = 5;
+/// Height of the top border with floating title box in the task entry layout.
+pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 3;
+/// Height of the three-line floating action bar stack.
+pub const TASK_ENTRY_BOTTOM_STACK_HEIGHT: u16 = 3;
+
 // Minor mode for draft task text area editing (full text editing capabilities)
 pub static DRAFT_TEXT_EDITING_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
@@ -189,14 +196,18 @@ impl TaskEntryViewModel {
 
     /// Compute the height of the input textarea area
     pub fn input_height(&self) -> u16 {
-        self.description.lines().len().max(5) as u16 // MIN_TEXTAREA_VISIBLE_LINES = 5
+        self.description.lines().len().max(MIN_TEXTAREA_VISIBLE_LINES) as u16
     }
 
     /// Compute the rendered height of this task entry card
     pub fn full_height(&self) -> u16 {
-        let input_height = self.input_height();
-        let inner_height = input_height + 4; // padding + separator + buttons
-        inner_height + 2 // account for rounded border
+        Self::full_height_for_lines(self.description.lines().len())
+    }
+
+    /// Compute the rendered height given a number of textarea lines.
+    pub fn full_height_for_lines(line_count: usize) -> u16 {
+        let input_height = (line_count.max(MIN_TEXTAREA_VISIBLE_LINES)) as u16;
+        TASK_ENTRY_TOP_BORDER_HEIGHT + input_height + TASK_ENTRY_BOTTOM_STACK_HEIGHT
     }
 
     /// Handle a keyboard operation on the task entry's description textarea

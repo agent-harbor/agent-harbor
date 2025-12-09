@@ -77,6 +77,7 @@ pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
 pub mod session_viewer; // Session viewer rendering components
+pub mod title_box; // Shared floating title boxes
 
 pub use dashboard_view::render;
 pub use hit_test::{HitMatch, HitTestRegistry, HitZone};

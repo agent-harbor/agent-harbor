@@ -6797,9 +6797,12 @@ pub fn create_draft_card_from_task(
     };
 
     // Calculate height dynamically like in main.rs TaskCard::height for Draft
-    let visible_lines = description.lines().len().max(5); // MIN_TEXTAREA_VISIBLE_LINES = 5
-    let inner_height = visible_lines + 1 + 1 + 1 + 1; // TEXTAREA_TOP_PADDING + TEXTAREA_BOTTOM_PADDING + separator + button_row
-    let height = inner_height as u16 + 2; // account for rounded border
+    let visible_lines = description
+        .lines()
+        .len()
+        .max(crate::view_model::task_entry::MIN_TEXTAREA_VISIBLE_LINES);
+    let height =
+        crate::view_model::task_entry::TaskEntryViewModel::full_height_for_lines(visible_lines);
 
     let deps = Arc::new(crate::view_model::autocomplete::AutocompleteDependencies {
         workspace_files,
@@ -6948,10 +6951,14 @@ fn create_draft_card_view_models(
                 },
             };
 
-            // Calculate height dynamically like in main.rs TaskCard::height for Draft
-            let visible_lines = textarea.lines().len().max(5); // MIN_TEXTAREA_VISIBLE_LINES = 5
-            let inner_height = visible_lines + 1 + 1 + 1 + 1; // TEXTAREA_TOP_PADDING + TEXTAREA_BOTTOM_PADDING + separator + button_row
-            let height = inner_height as u16 + 2; // account for rounded border
+            // Calculate height dynamically using shared TaskEntry geometry
+            let visible_lines = textarea
+                .lines()
+                .len()
+                .max(crate::view_model::task_entry::MIN_TEXTAREA_VISIBLE_LINES);
+            let height = crate::view_model::task_entry::TaskEntryViewModel::full_height_for_lines(
+                visible_lines,
+            );
 
             #[allow(unreachable_code)]
             TaskEntryViewModel {
