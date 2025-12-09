@@ -404,7 +404,7 @@ impl TuiArgs {
             (Some(CliMultiplexerArg::Auto), MultiplexerChoice::UnsupportedEnvironment)
             | (None, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
-                let multiplexer = self.create_multiplexer()?;
+                let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
                     &*multiplexer,
                     fs_snapshots,
@@ -414,7 +414,7 @@ impl TuiArgs {
             }
             // Explicit multiplexer type specified - always create/manage session
             (Some(_multiplexer_type), _) => {
-                let multiplexer = self.create_multiplexer()?;
+                let multiplexer = self.create_multiplexer(&tui_config)?;
                 self.create_and_enter_multiplexer_session(
                     &*multiplexer,
                     fs_snapshots,
@@ -426,51 +426,78 @@ impl TuiArgs {
     }
 
     /// Create the appropriate multiplexer instance based on configuration
-    fn create_multiplexer(&self) -> Result<Box<dyn Multiplexer>> {
-        match self.multiplexer {
-            Some(CliMultiplexerArg::Auto) | None => {
-                // For auto/none, use the default multiplexer (which prioritizes tmux)
+    fn create_multiplexer(&self, config: &TuiConfig) -> Result<Box<dyn Multiplexer>> {
+        let selection = match &self.multiplexer {
+            Some(arg) => arg.clone(),
+            None => {
+                if let Some(mux_name) = &config.multiplexer {
+                    match mux_name.to_lowercase().as_str() {
+                        "tmux" => CliMultiplexerArg::Tmux,
+                        "zellij" => CliMultiplexerArg::Zellij,
+                        "screen" => CliMultiplexerArg::Screen,
+                        "iterm2" => CliMultiplexerArg::ITerm2,
+                        "kitty" => CliMultiplexerArg::Kitty,
+                        "wezterm" => CliMultiplexerArg::Wezterm,
+                        "tilix" => CliMultiplexerArg::Tilix,
+                        "windows-terminal" | "windowsterminal" => {
+                            CliMultiplexerArg::WindowsTerminal
+                        }
+                        "ghostty" => CliMultiplexerArg::Ghostty,
+                        "neovim" => CliMultiplexerArg::Neovim,
+                        "vim" => CliMultiplexerArg::Vim,
+                        "emacs" => CliMultiplexerArg::Emacs,
+                        _ => CliMultiplexerArg::Auto,
+                    }
+                } else {
+                    CliMultiplexerArg::Auto
+                }
+            }
+        };
+
+        match selection {
+            CliMultiplexerArg::Auto => {
+                // For auto, use the default multiplexer (which prioritizes tmux)
                 Ok(Box::new(ah_mux::TmuxMultiplexer::default()))
             }
-            Some(CliMultiplexerArg::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
-            Some(CliMultiplexerArg::Kitty) => {
+            CliMultiplexerArg::Tmux => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
+            CliMultiplexerArg::Kitty => {
                 // TODO: Implement KittyMultiplexer
                 anyhow::bail!("Kitty multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::ITerm2) => Ok(Box::new(ah_mux::ITerm2Multiplexer::new()?)),
-            Some(CliMultiplexerArg::Wezterm) => {
+            CliMultiplexerArg::ITerm2 => Ok(Box::new(ah_mux::ITerm2Multiplexer::new()?)),
+            CliMultiplexerArg::Wezterm => {
                 // TODO: Implement WezTermMultiplexer
                 anyhow::bail!("WezTerm multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Zellij) => {
+            CliMultiplexerArg::Zellij => {
                 // TODO: Implement ZellijMultiplexer
                 anyhow::bail!("Zellij multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Screen) => {
+            CliMultiplexerArg::Screen => {
                 // TODO: Implement ScreenMultiplexer
                 anyhow::bail!("Screen multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Tilix) => {
+            CliMultiplexerArg::Tilix => {
                 // TODO: Implement TilixMultiplexer
                 anyhow::bail!("Tilix multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::WindowsTerminal) => {
+            CliMultiplexerArg::WindowsTerminal => {
                 // TODO: Implement WindowsTerminalMultiplexer
                 anyhow::bail!("Windows Terminal multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Ghostty) => {
+            CliMultiplexerArg::Ghostty => {
                 // TODO: Implement GhosttyMultiplexer
                 anyhow::bail!("Ghostty multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Neovim) => {
+            CliMultiplexerArg::Neovim => {
                 // TODO: Implement NeovimMultiplexer
                 anyhow::bail!("Neovim multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Vim) => {
+            CliMultiplexerArg::Vim => {
                 // TODO: Implement VimMultiplexer
                 anyhow::bail!("Vim multiplexer is not yet supported");
             }
-            Some(CliMultiplexerArg::Emacs) => {
+            CliMultiplexerArg::Emacs => {
                 // TODO: Implement EmacsMultiplexer
                 anyhow::bail!("Emacs multiplexer is not yet supported");
             }
@@ -509,11 +536,7 @@ impl TuiArgs {
 
         // Run the dashboard command in the new window
         let dashboard_cmd = self.build_dashboard_command();
-        multiplexer.run_command(
-            &format!("{}-1", window_id),
-            &dashboard_cmd,
-            &Default::default(),
-        )?;
+        multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
 
         // For now, we'll run the dashboard locally instead of trying to exec into multiplexer
         // TODO: Implement proper session attachment
@@ -739,28 +762,42 @@ impl TuiArgs {
             let multiplexer_preference = match multiplexer {
                 Some(multiplexer_type) => multiplexer_type,
                 None => {
-                    // Auto detection: run detection logic
-                    let terminal_envs = detection::detect_terminal_environments();
-                    let choice = ah_core::determine_multiplexer_choice(&terminal_envs);
-                    match choice {
-                        ah_core::MultiplexerChoice::InSupportedMultiplexer(multiplexer_type) => {
-                            tracing::info!(
-                                multiplexer_type = ?multiplexer_type,
-                                "Auto-detected multiplexer for task manager"
-                            );
-                            multiplexer_type
-                        }
-                        ah_core::MultiplexerChoice::InSupportedTerminal => {
-                            tracing::info!(
-                                "Auto-detected supported terminal, using tmux for task manager"
-                            );
-                            ah_domain_types::MultiplexerType::Tmux
-                        }
-                        ah_core::MultiplexerChoice::UnsupportedEnvironment => {
-                            tracing::warn!(
-                                "Unsupported terminal environment, defaulting to tmux for task manager"
-                            );
-                            ah_domain_types::MultiplexerType::Tmux
+                    // Check TUI config for preferred multiplexer
+                    let configured_mux = tui_config
+                        .multiplexer
+                        .as_ref()
+                        .and_then(|s| CliMultiplexerArg::from_str(s, true).ok())
+                        .and_then(|arg| arg.to_core_type());
+
+                    if let Some(mux) = configured_mux {
+                        tracing::info!(multiplexer = ?mux, "Using configured multiplexer");
+                        mux
+                    } else {
+                        // Auto detection: run detection logic
+                        let terminal_envs = detection::detect_terminal_environments();
+                        let choice = ah_core::determine_multiplexer_choice(&terminal_envs);
+                        match choice {
+                            ah_core::MultiplexerChoice::InSupportedMultiplexer(
+                                multiplexer_type,
+                            ) => {
+                                tracing::info!(
+                                    multiplexer_type = ?multiplexer_type,
+                                    "Auto-detected multiplexer for task manager"
+                                );
+                                multiplexer_type
+                            }
+                            ah_core::MultiplexerChoice::InSupportedTerminal => {
+                                tracing::info!(
+                                    "Auto-detected supported terminal, using tmux for task manager"
+                                );
+                                ah_domain_types::MultiplexerType::Tmux
+                            }
+                            ah_core::MultiplexerChoice::UnsupportedEnvironment => {
+                                tracing::warn!(
+                                    "Unsupported terminal environment, defaulting to tmux for task manager"
+                                );
+                                ah_domain_types::MultiplexerType::Tmux
+                            }
                         }
                     }
                 }
