@@ -441,9 +441,16 @@
                   pkgs.zellij
                   pkgs.kitty
                   pkgs.wezterm
+                  pkgs.neovim
+                  pkgs.vim
+                  pkgs.emacs
                 ]
                 ++ pkgs.lib.optionals hostIsLinux [
                   pkgs.tilix
+                  pkgs.ghostty
+                ]
+                ++ pkgs.lib.optionals hostIsDarwin [
+                  pkgs.iterm2
                 ];
 
                 # GUI testing tools for headless environments
