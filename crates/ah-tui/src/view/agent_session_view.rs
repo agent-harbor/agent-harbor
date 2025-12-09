@@ -4,8 +4,9 @@
 //! Agent Activity TUI view (mock mode).
 
 use crate::view::Theme;
-use crate::view::draft_card::DraftCardLayout;
+use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
+use crate::view::title_box::TitleBox;
 use crate::view_model::agent_session_model::{
     AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
 };
@@ -18,7 +19,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
@@ -62,71 +63,6 @@ fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: Color) {
             cell.set_char(ch);
             cell.set_fg(color);
         }
-    }
-}
-
-// TitleBox Component - Floating title that straddles the border
-#[derive(Debug, Clone)]
-pub struct TitleBox {
-    pub label: String,
-}
-
-impl Measureable for TitleBox {
-    fn measure(&self, _available_width: u16) -> Size {
-        // Width = "╭─┤ " + label + " ├" = 4 + label.len() + 2
-        let width = 6 + self.label.len() as u16;
-        Size { width, height: 3 } // Top cap, main line, bottom cap
-    }
-}
-
-impl Renderable for TitleBox {
-    fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let border_color = theme.border;
-
-        // Top cap
-        draw_string_at(frame, area.x, area.y, "╭", border_color);
-        draw_string_at(
-            frame,
-            area.x + 1,
-            area.y,
-            &"─".repeat(self.label.len() + 2),
-            border_color,
-        );
-        draw_string_at(
-            frame,
-            area.x + self.label.len() as u16 + 3,
-            area.y,
-            "╮",
-            border_color,
-        );
-
-        // Main line (straddles the card border)
-        draw_string_at(frame, area.x, area.y + 1, "╭─┤ ", border_color);
-        draw_string_at(frame, area.x + 3, area.y + 1, &self.label, theme.text);
-        draw_string_at(
-            frame,
-            area.x + 3 + self.label.len() as u16,
-            area.y + 1,
-            " ├",
-            border_color,
-        );
-
-        // Bottom cap
-        draw_string_at(frame, area.x + 1, area.y + 2, "╰", border_color);
-        draw_string_at(
-            frame,
-            area.x + 2,
-            area.y + 2,
-            &"─".repeat(self.label.len() + 2),
-            border_color,
-        );
-        draw_string_at(
-            frame,
-            area.x + self.label.len() as u16 + 4,
-            area.y + 2,
-            "╯",
-            border_color,
-        );
     }
 }
 
@@ -315,7 +251,7 @@ impl Renderable for ContentArea {
 // Card Container - Orchestrates the layout of nested components
 #[derive(Debug, Clone)]
 pub struct Card {
-    pub title_box: Option<TitleBox>,
+    pub title_box: Option<TitleBox<'static>>,
     pub control_box: ControlBox,
     pub content_area: ContentArea,
 }
@@ -330,7 +266,10 @@ impl Measureable for Card {
                 width: 0,
                 height: 0,
             },
-            |tb| tb.measure(inner_width),
+            |tb| Size {
+                width: (7 + tb.label.as_ref().chars().count()) as u16,
+                height: 3,
+            },
         );
         let control_size = self.control_box.measure(inner_width);
         let content_size = self
@@ -387,7 +326,7 @@ impl Renderable for Card {
         // 2) & 3) Render title box (if present)
         if let Some(ref title_box) = &self.title_box {
             let label_len = width_of(&title_box.label);
-            let box_width = label_len + 4; // "┤ " + label + " ├"
+            let box_width = label_len + 5; // "┤ " + label + " ├─"
 
             // Top: ╭─────╮
             draw_string_at(frame, x, top_y, "╭", border_color);
@@ -406,10 +345,10 @@ impl Renderable for Card {
                 border_color,
             );
 
-            // Mid: ┤ LABEL ├
+            // Mid: ┤ LABEL ├─
             draw_string_at(frame, x, main_y, "┤ ", border_color);
             draw_string_at(frame, x + 2, main_y, &title_box.label, theme.text);
-            draw_string_at(frame, x + 2 + label_len as u16, main_y, " ├", border_color);
+            draw_string_at(frame, x + 2 + label_len as u16, main_y, " ├─", border_color);
 
             // Bot: ╰─────╯
             draw_string_at(frame, x, bottom_y, "╰", border_color);
@@ -647,69 +586,6 @@ fn format_command_line(
     Line::from(spans)
 }
 
-#[derive(Debug, Clone)]
-struct ControlBoxLines {
-    top: String,
-    mid: Vec<Span<'static>>,
-    bottom: String,
-    width: usize,
-    segment_offsets: Vec<usize>,
-    segment_widths: Vec<usize>,
-}
-
-fn build_control_box(segments: &[ControlSegment], border_style: Style) -> ControlBoxLines {
-    let widths: Vec<usize> = segments.iter().map(|s| s.width).collect();
-    let mut top = String::from("╭");
-    let mut bottom = String::from("╰");
-    let mut segment_offsets = Vec::new();
-    let mut cursor = 1; // after the leading corner
-
-    for (idx, width) in widths.iter().enumerate() {
-        if idx > 0 {
-            top.push('┬');
-            bottom.push('┴');
-            cursor += 1;
-        }
-        top.push_str(&"─".repeat(*width));
-        bottom.push_str(&"─".repeat(*width));
-        segment_offsets.push(cursor);
-        cursor += *width;
-    }
-    top.push('╮');
-    bottom.push('╯');
-
-    let mut mid = Vec::new();
-    mid.push(Span::styled("┤", border_style));
-    for (idx, seg) in segments.iter().enumerate() {
-        let content_width = width_of(&seg.content);
-        let total_pad = seg.width.saturating_sub(content_width);
-        let pad_left = total_pad / 2;
-        let pad_right = total_pad - pad_left;
-        let padded = format!(
-            "{}{}{}",
-            " ".repeat(pad_left),
-            seg.content,
-            " ".repeat(pad_right)
-        );
-
-        mid.push(Span::styled(padded, seg.style));
-        if idx + 1 != segments.len() {
-            mid.push(Span::styled("│", border_style));
-        }
-    }
-    mid.push(Span::styled("├", border_style));
-
-    let total_width = top.chars().count();
-    ControlBoxLines {
-        top,
-        mid,
-        bottom,
-        width: total_width,
-        segment_offsets,
-        segment_widths: widths,
-    }
-}
-
 fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
     match row {
         AgentActivityRow::AgentThought { thought } => Card {
@@ -835,7 +711,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             };
 
             Card {
-                title_box: Some(TitleBox { label }),
+                title_box: Some(TitleBox {
+                    label: label.into(),
+                }),
                 control_box: ControlBox {
                     segments,
                     focused_segment: None,
@@ -867,7 +745,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
             }
 
             Card {
-                title_box: Some(TitleBox { label: title_label }),
+                title_box: Some(TitleBox {
+                    label: title_label.into(),
+                }),
                 control_box: ControlBox {
                     segments,
                     focused_segment: None,
@@ -973,207 +853,7 @@ fn render_task_entry_card(
     theme: &Theme,
     is_selected: bool,
 ) -> DraftCardLayout {
-    frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
-    let instr_theme = theme;
-    let border_color = if is_selected {
-        theme.primary
-    } else {
-        theme.border_focused
-    };
-    let pad_style = Style::default().bg(theme.bg);
-    let border_style = Style::default().fg(border_color);
-
-    let w = area.width as usize;
-    let pad_left = CARD_HORIZONTAL_PADDING as usize;
-    let pad_right = CARD_HORIZONTAL_PADDING as usize;
-
-    // Top Border (Simple)
-    let top_lines = vec![Line::from(vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("╭", border_style),
-        Span::styled(
-            "─".repeat(w.saturating_sub(pad_left + pad_right + 2)),
-            border_style,
-        ),
-        Span::styled("╮", border_style),
-        Span::styled(" ".repeat(pad_right), pad_style),
-    ])];
-    let top_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Text::from(top_lines)).style(Style::default().bg(theme.bg)),
-        top_area,
-    );
-
-    // Body Area
-    let body_height = area.height.saturating_sub(1 + 3); // Top (1) + Bottom (3)
-    let body_area = Rect {
-        x: area.x + pad_left as u16,
-        y: area.y + 1,
-        width: area.width.saturating_sub((pad_left + pad_right) as u16),
-        height: body_height,
-    };
-
-    let block = Block::default()
-        .borders(Borders::LEFT | Borders::RIGHT)
-        .border_style(border_style)
-        .style(Style::default().bg(theme.bg));
-    frame.render_widget(block, body_area);
-
-    let content_area = Rect {
-        x: body_area.x + 2, // Border (1) + Space (1)
-        y: body_area.y,
-        width: body_area.width.saturating_sub(4), // 2 sides * (Border + Space)
-        height: body_area.height,
-    };
-
-    frame.render_widget(&vm.task_entry().description, content_area);
-
-    // Bottom Border with Controls
-    // Left: [ 🤖 MODELS ]
-    // Right: [ ⏎ GO │ ≡ OPTIONS ]
-
-    let left_segments = vec![ControlSegment::new(
-        " 🤖 MODELS ",
-        Style::default().fg(border_color).add_modifier(Modifier::BOLD),
-    )];
-    let left_box = build_control_box(&left_segments, border_style);
-
-    let right_segments = vec![
-        ControlSegment::new(
-            " ⏎ GO ",
-            Style::default().fg(instr_theme.accent).add_modifier(Modifier::BOLD),
-        ),
-        ControlSegment::new(
-            " ≡ OPTIONS ",
-            Style::default().fg(instr_theme.primary).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    let right_box = build_control_box(&right_segments, border_style);
-
-    // Calculate spacing
-    let inner_w = w.saturating_sub(pad_left + pad_right + 2); // Inside vertical borders
-    // We need to fit left_box and right_box inside the bottom border line
-    // Layout: ╰─┤ MODELS ├──────┤ GO │ OPTIONS ├─╯
-
-    // Actually, build_control_box returns the full box string including caps.
-    // But we want to embed them in the border line.
-    // The mockup uses `draw_control_box` which returns top/mid/bot strings.
-    // We need to construct 3 lines for the bottom area:
-    // 1. Top caps of buttons (inside the card body effectively, or just below it?)
-    //    Mockup says: "Line N-1 (Inside - Top Caps of Buttons)"
-    //    "Line N (Bottom Border with Buttons)"
-    //    "Line N+1 (Outside - Bottom Caps of Buttons)"
-
-    // So the bottom area is 3 lines high.
-
-    let spacer_len = inner_w.saturating_sub(left_box.width + right_box.width + 2);
-
-    // Line 0: Top Caps (inside)
-    let line0 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("│ ", border_style), // Left border
-        Span::styled(left_box.top.clone(), border_style),
-        Span::styled(" ".repeat(spacer_len), pad_style), // Spacer is empty space inside
-        Span::styled(right_box.top.clone(), border_style),
-        Span::styled(" │", border_style), // Right border
-        Span::styled(" ".repeat(pad_right), pad_style),
-    ];
-
-    // Line 1: Main Border with Buttons
-    let mut line1 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("╰─", border_style), // Start marker
-    ];
-    line1.extend(left_box.mid.clone());
-    line1.push(Span::styled("─".repeat(spacer_len), border_style)); // Border line connecting boxes
-    line1.extend(right_box.mid.clone());
-    line1.push(Span::styled("─╯", border_style)); // End marker
-    line1.push(Span::styled(" ".repeat(pad_right), pad_style));
-
-    // Line 2: Bottom Caps (outside)
-    let line2 = vec![
-        Span::styled(" ".repeat(pad_left), pad_style),
-        Span::styled("  ", pad_style), // Below start marker
-        Span::styled(left_box.bottom.clone(), border_style),
-        Span::styled(" ".repeat(spacer_len), pad_style), // Below spacer
-        Span::styled(right_box.bottom.clone(), border_style),
-        Span::styled("  ", pad_style), // Below end marker
-        Span::styled(" ".repeat(pad_right), pad_style),
-    ];
-
-    let bottom_area = Rect {
-        x: area.x,
-        y: area.y + 1 + body_height,
-        width: area.width,
-        height: 3,
-    };
-
-    frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::from(line0),
-            Line::from(line1),
-            Line::from(line2),
-        ]))
-        .style(Style::default().bg(theme.bg)),
-        bottom_area,
-    );
-
-    // Calculate button Rects for hit testing
-    let buttons_y = bottom_area.y + 1;
-    let left_box_start_x = area.x + pad_left as u16 + 2; // after "╰─"
-
-    // Model button is the first segment of left_box
-    let model_button = if !left_box.segment_widths.is_empty() {
-        Rect {
-            x: left_box_start_x + left_box.segment_offsets[0] as u16,
-            y: buttons_y,
-            width: left_box.segment_widths[0] as u16,
-            height: 1,
-        }
-    } else {
-        Rect::default()
-    };
-
-    let right_box_start_x = left_box_start_x + left_box.width as u16 + spacer_len as u16;
-
-    // Go button is first segment of right_box
-    let go_button = if !right_box.segment_widths.is_empty() {
-        Rect {
-            x: right_box_start_x + right_box.segment_offsets[0] as u16,
-            y: buttons_y,
-            width: right_box.segment_widths[0] as u16,
-            height: 1,
-        }
-    } else {
-        Rect::default()
-    };
-
-    // Options button is second segment of right_box
-    let advanced_options_button = if right_box.segment_widths.len() > 1 {
-        Rect {
-            x: right_box_start_x + right_box.segment_offsets[1] as u16,
-            y: buttons_y,
-            width: right_box.segment_widths[1] as u16,
-            height: 1,
-        }
-    } else {
-        Rect::default()
-    };
-
-    DraftCardLayout {
-        textarea: content_area,
-        repository_button: Rect::default(),
-        branch_button: Rect::default(),
-        model_button,
-        go_button,
-        advanced_options_button,
-    }
+    draft_card::render_draft_card(frame, area, vm.task_entry(), theme, is_selected)
 }
 #[allow(clippy::needless_option_as_deref)]
 pub fn render_agent_session(

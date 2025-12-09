@@ -62,6 +62,16 @@ enum DisplayItem {
     Spacer,
 }
 
+/// Helper to draw a string at a specific position with color
+fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
+    for (i, ch) in s.chars().enumerate() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x + i as u16, y)) {
+            cell.set_char(ch);
+            cell.set_fg(color);
+        }
+    }
+}
+
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -307,7 +317,7 @@ pub fn render(
     for item in display_items {
         let item_height = match &item {
             DisplayItem::Spacer => 1,
-            DisplayItem::FilterBar => 1,
+            DisplayItem::FilterBar => 3,
             DisplayItem::Task(id) => {
                 // Calculate height based on card content and presentation needs
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
@@ -524,7 +534,7 @@ fn find_textarea_area_for_card(
     ))
 }
 
-/// Render a task card (exact same as main.rs TaskCard::render for Active/Completed/Merged)
+/// Render a task card using single-pass three-line title box rendering
 fn render_task_card(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -532,6 +542,10 @@ fn render_task_card(
     theme: &Theme,
     is_selected: bool,
 ) {
+    // Clear the area and set background
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+
     let display_title = match card.card_type {
         TaskCardType::Active { .. } => {
             // Active cards just show the title
@@ -553,19 +567,150 @@ fn render_task_card(
         }
     };
 
-    let card_block = theme.card_block(&display_title);
-
-    // Apply selection highlighting
-    let final_card_block = if is_selected {
-        card_block.border_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD))
+    let border_color = if is_selected {
+        theme.primary
     } else {
-        card_block
+        theme.dim_border
+    };
+    let border_style = Style::default().fg(border_color);
+
+    // Render top border with integrated title box in single pass (three lines)
+    // This follows the pattern from draft_card.rs to avoid overwrites
+    let top_y = area.y;
+    let main_y = area.y + 1;
+    let bottom_y = area.y + 2;
+    let border_fg = border_color;
+
+    let mut x = area.x;
+
+    // 1) Leading corner fragment
+    // Top: "  "
+    // Mid: "╭─"
+    // Bot: "│ "
+    draw_string_at(frame, x, top_y, "  ", border_fg);
+    draw_string_at(frame, x, main_y, "╭─", border_fg);
+    draw_string_at(frame, x, bottom_y, "│ ", border_fg);
+    x += 2;
+
+    // 2) Title box
+    let title_width = crate::view::title_box::render_title_box_three_lines(
+        frame,
+        x,
+        top_y,
+        &display_title,
+        border_fg,
+        theme.text,
+    );
+    x += title_width;
+
+    // 3) For active cards, render Stop button box on the right
+    let is_active = matches!(
+        card.task.state,
+        TaskState::Queued
+            | TaskState::Provisioning
+            | TaskState::Running
+            | TaskState::Pausing
+            | TaskState::Paused
+            | TaskState::Resuming
+            | TaskState::Stopping
+            | TaskState::Stopped
+    );
+
+    if is_active {
+        // Build Stop button control box
+        let stop_label = " Stop ";
+        let stop_width = stop_label.len();
+        let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
+
+        // Calculate remaining space between title and Stop button
+        // Need space for: stop box (8) + connecting ─ (1) + closing corner ╮ (1)
+        let total_remaining =
+            (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
+        let separator_width = total_remaining.saturating_sub(stop_box_width + 1); // +1 for ─
+
+        // Render separator
+        draw_string_at(frame, x, top_y, &" ".repeat(separator_width), border_fg);
+        draw_string_at(frame, x, main_y, &"─".repeat(separator_width), border_fg);
+        draw_string_at(frame, x, bottom_y, &" ".repeat(separator_width), border_fg);
+        x += separator_width as u16;
+
+        // Render Stop button box (3 lines)
+        let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
+            Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
+        };
+
+        // Top: ╭──────╮
+        let top_cap = format!("╭{}╮", "─".repeat(stop_width));
+        draw_string_at(frame, x, top_y, &top_cap, border_fg);
+
+        // Mid: ┤ Stop ├
+        draw_string_at(frame, x, main_y, "┤", border_fg);
+        // Render Stop label with styling (need to set cell properties manually)
+        for (i, ch) in stop_label.chars().enumerate() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
+                cell.set_char(ch);
+                cell.set_style(stop_style);
+            }
+        }
+        draw_string_at(frame, x + 1 + stop_width as u16, main_y, "├", border_fg);
+
+        // Bot: ╰──────╯
+        let bot_cap = format!("╰{}╯", "─".repeat(stop_width));
+        draw_string_at(frame, x, bottom_y, &bot_cap, border_fg);
+
+        x += stop_box_width as u16;
+
+        // Add connecting line to closing corner
+        draw_string_at(frame, x, main_y, "─", border_fg);
+        x += 1;
+    } else {
+        // Not active - just render separator to the right edge
+        let remaining =
+            (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
+        draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_fg);
+        draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_fg);
+        draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_fg);
+        x += remaining as u16;
+    }
+
+    // 4) Closing corner
+    // Top: " "
+    // Mid: "╮"
+    // Bot: "│"
+    draw_string_at(frame, x, top_y, " ", border_fg);
+    draw_string_at(frame, x, main_y, "╮", border_fg);
+    draw_string_at(frame, x, bottom_y, "│", border_fg);
+
+    // Body area (content)
+    let card_height = calculate_task_card_height(card);
+    let body_height = card_height.saturating_sub(4); // 3 for top, 1 for bottom border
+    let body_area = Rect {
+        x: area.x,
+        y: area.y + 3,
+        width: area.width,
+        height: body_height,
     };
 
-    let inner_area = final_card_block.inner(area);
-    frame.render_widget(final_card_block, area);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_style(border_style)
+            .style(Style::default().bg(theme.bg)),
+        body_area,
+    );
 
-    // Use the same logic as main.rs for different task states
+    // Inner area with padding (1 column left/right, 1 row bottom)
+    // body_area already has left/right borders, so we add padding inside those
+    let inner_area = Rect {
+        x: body_area.x + 1 + 1, // border + padding
+        y: body_area.y,
+        width: body_area.width.saturating_sub(2 + 2), // borders + padding
+        height: body_area.height.saturating_sub(1),   // bottom padding
+    };
+
+    // Render card content based on state
     match card.task.state {
         // Map running/intermediate states to active card rendering
         TaskState::Queued
@@ -580,19 +725,31 @@ fn render_task_card(
         TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
             render_completed_task_card(frame, inner_area, card, theme)
         }
-        TaskState::Merged => render_completed_task_card(frame, inner_area, card, theme), // Same rendering as completed
+        TaskState::Merged => render_completed_task_card(frame, inner_area, card, theme),
         TaskState::Draft => {} // Should not happen for task cards
     }
+
+    // Bottom border
+    let bottom_y = area.y + 3 + body_height;
+    draw_string_at(frame, area.x, bottom_y, "╰", border_fg);
+    draw_string_at(
+        frame,
+        area.x + 1,
+        bottom_y,
+        &"─".repeat(area.width.saturating_sub(2) as usize),
+        border_fg,
+    );
+    draw_string_at(frame, area.x + area.width - 1, bottom_y, "╯", border_fg);
 }
 
-/// Render active task card (exact same as main.rs TaskCard::render_active_card)
+/// Render active task card content (metadata and activity)
 fn render_active_task_card(
     frame: &mut Frame<'_>,
     area: Rect,
     card: &TaskExecutionViewModel,
     theme: &Theme,
 ) {
-    // First line: metadata on left, Stop button on right
+    // First line: metadata with running indicator
     let agents_text = if card.metadata.models.is_empty() {
         "No agents".to_string()
     } else if card.metadata.models.len() == 1 {
@@ -610,7 +767,7 @@ fn render_active_task_card(
         agent_strings.join(", ")
     };
 
-    let metadata_part = vec![
+    let title_line = Line::from(vec![
         Span::styled(
             "● ",
             Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
@@ -622,35 +779,7 @@ fn render_active_task_card(
         Span::styled(&agents_text, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
-    ];
-
-    // Calculate how much space we need for the right-aligned Stop button
-    let metadata_text = format!(
-        "● {} • {} • {} • {}",
-        card.metadata.repository, card.metadata.branch, agents_text, card.metadata.timestamp
-    );
-    let stop_button_text = " Stop ";
-    let total_width = area.width as usize;
-
-    // Create the full line with metadata left-aligned and Stop right-aligned
-    let mut line_spans = metadata_part;
-
-    // Add spacer to push Stop button to the right
-    let used_width = metadata_text.len() + stop_button_text.len();
-    if total_width > used_width {
-        let spacer_width = total_width - used_width;
-        line_spans.push(Span::raw(" ".repeat(spacer_width)));
-    }
-
-    // Add the Stop button with focus styling
-    let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-        Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.error).bg(theme.surface).add_modifier(Modifier::BOLD)
-    };
-    line_spans.push(Span::styled(stop_button_text, stop_style));
-
-    let title_line = Line::from(line_spans);
+    ]);
 
     // Activity lines - display activity entries
     let activity_lines: Vec<Line> = if let TaskCardType::Active {
@@ -935,89 +1064,122 @@ fn render_filter_bar(
     area: Rect,
     view_model: &ViewModel,
     theme: &Theme,
-    cache: &mut ViewCache,
+    _cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    let repo_label = "All".to_string(); // TODO: Get from view_model
-    let status_label = "All".to_string(); // TODO: Get from view_model
-    let creator_label = "All".to_string(); // TODO: Get from view_model
+    let repo_label = "Repo: All".to_string(); // TODO: bind to view_model
+    let status_label = "Status: All".to_string(); // TODO: bind to view_model
+    let creator_label = "Creator: All".to_string(); // TODO: bind to view_model
 
     let is_separator_focused = matches!(
         view_model.focus_element,
         DashboardFocusState::FilterBarSeparator
     );
-    let border_style = if is_separator_focused {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    let border_color = if is_separator_focused {
+        theme.primary
     } else {
-        Style::default().fg(theme.border)
+        theme.border
     };
-    let header_style = Style::default().fg(theme.muted);
+    let border_style = Style::default().fg(border_color);
 
-    fn push_span(spans: &mut Vec<Span>, consumed: &mut usize, text: &str, style: Style) {
-        *consumed += text.len();
-        spans.push(Span::styled(text.to_string(), style));
-    }
+    // Build filter boxes with inner padding (1 char on each side)
+    // Returns: (width, label_span)
+    let build_box = |label: &str, is_active: bool| -> (usize, Span) {
+        let content_width = label.chars().count();
+        let padded_width = content_width + 2; // inner padding
 
-    let mut spans: Vec<Span> = Vec::new();
-    let mut consumed = 0usize;
-    let _start_x = area.x as usize;
+        let label_style = if is_active {
+            theme.focused_style()
+        } else {
+            Style::default().fg(theme.text)
+        };
 
-    push_span(&mut spans, &mut consumed, "─ ", border_style);
-    push_span(
-        &mut spans,
-        &mut consumed,
-        "Existing tasks",
-        header_style.add_modifier(Modifier::BOLD),
-    );
-    push_span(&mut spans, &mut consumed, "  ", Style::default());
+        let label_span = Span::styled(format!(" {} ", label), label_style);
+        (padded_width, label_span)
+    };
 
-    let repo_style = if matches!(view_model.focus_element, DashboardFocusState::Filter(_)) {
-        theme.focused_style()
+    // Determine which filter is active
+    use crate::view_model::FilterControl;
+    let active_filter = if let DashboardFocusState::Filter(filter) = view_model.focus_element {
+        Some(filter)
     } else {
-        Style::default().fg(theme.text)
+        None
     };
-    push_span(&mut spans, &mut consumed, "Repo ", header_style);
-    push_span(
-        &mut spans,
-        &mut consumed,
-        &format!("[{}]", repo_label),
-        repo_style,
+
+    let (repo_w, repo_span) = build_box(
+        &repo_label,
+        active_filter == Some(FilterControl::Repository),
+    );
+    let (status_w, status_span) =
+        build_box(&status_label, active_filter == Some(FilterControl::Status));
+    let (creator_w, creator_span) = build_box(
+        &creator_label,
+        active_filter == Some(FilterControl::Creator),
     );
 
-    push_span(&mut spans, &mut consumed, "  ", Style::default());
+    // Calculate positions - filters are right-aligned
+    // Total width includes the box contents plus the connectors (┤│││├)
+    let filters_width = repo_w + status_w + creator_w + 4; // +4 for ┤ │ │ ├
+    let left_space = (area.width as usize).saturating_sub(filters_width);
 
-    let status_style = Style::default().fg(theme.text); // TODO: match focus
-    push_span(&mut spans, &mut consumed, "Status ", header_style);
-    push_span(
-        &mut spans,
-        &mut consumed,
-        &format!("[{}]", status_label),
-        status_style,
+    let label_text = " Existing Tasks ";
+    let sep_width = left_space.saturating_sub(label_text.len() + 2 + 2); // +2 for leading ──
+
+    // Line 0: top caps of filter boxes (no leading/trailing separators)
+    // Spaces to align filter box with middle line: "──┤" + label + "├" + middle_sep
+    // Filter box caps: "╭─┬─┬─╮"
+    let filter_box_start_offset = 2 + 1 + label_text.len() + 1 + (sep_width.saturating_sub(2));
+    let top_line = format!(
+        "{}╭{}┬{}┬{}╮",
+        " ".repeat(filter_box_start_offset),
+        "─".repeat(repo_w),
+        "─".repeat(status_w),
+        "─".repeat(creator_w)
     );
 
-    push_span(&mut spans, &mut consumed, "  ", Style::default());
+    // Line 1: separator with "Existing Tasks" label on left, filter boxes on right
+    // Left side: separator starts at edge, then "Existing Tasks" label (aligned with title box)
+    // With CARD_HORIZONTAL_PADDING = 0, cards start at position 0: ╭─┤ Title
+    // So we want: ──┤ Existing Tasks ├─ to align the ┤ at position 2 (after ──)
+    let line1_spans = vec![
+        Span::styled("──", border_style), // Leading separator (2 chars)
+        Span::styled("┤", border_style),
+        Span::styled(
+            label_text,
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("├", border_style),
+        // Middle: separator to filters (shortened to make room for trailing separator)
+        Span::styled("─".repeat(sep_width.saturating_sub(2)), border_style), // -2 to make room for trailing separator
+        // Right side: filter boxes with proper separators
+        Span::styled("┤", border_style),
+        repo_span,
+        Span::styled("│", border_style),
+        status_span,
+        Span::styled("│", border_style),
+        creator_span,
+        Span::styled("├", border_style),
+        // Trailing separator (3 chars)
+        Span::styled("───", border_style),
+    ];
 
-    let creator_style = Style::default().fg(theme.text); // TODO: match focus
-    push_span(&mut spans, &mut consumed, "Creator ", header_style);
-    push_span(
-        &mut spans,
-        &mut consumed,
-        &format!("[{}]", creator_label),
-        creator_style,
+    // Line 2: bottom caps of filter boxes (no leading/trailing separators)
+    let bottom_line = format!(
+        "{}╰{}┴{}┴{}╯",
+        " ".repeat(filter_box_start_offset),
+        "─".repeat(repo_w),
+        "─".repeat(status_w),
+        "─".repeat(creator_w)
     );
 
-    let line_width = area.width as usize;
-    if consumed < line_width {
-        let remaining = line_width - consumed + 2;
-        push_span(
-            &mut spans,
-            &mut consumed,
-            cache.get_separator(remaining as u16),
-            border_style,
-        );
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(Span::styled(top_line, border_style)),
+            Line::from(line1_spans),
+            Line::from(Span::styled(bottom_line, border_style)),
+        ])),
+        area,
+    );
 
     hit_registry.register(area, MouseAction::SelectFilterBarLine);
 }

@@ -1240,9 +1240,12 @@ impl SessionViewerViewModel {
         textarea.disable_cursor_rendering();
         textarea.move_cursor(CursorMove::End);
 
-        let visible_lines = textarea.lines().len().max(5); // MIN_TEXTAREA_VISIBLE_LINES = 5
-        let inner_height = visible_lines + 4; // padding + separator + buttons
-        let height = inner_height as u16 + 2; // account for rounded border
+        let visible_lines = textarea
+            .lines()
+            .len()
+            .max(crate::view_model::task_entry::MIN_TEXTAREA_VISIBLE_LINES);
+        let height =
+            crate::view_model::task_entry::TaskEntryViewModel::full_height_for_lines(visible_lines);
 
         TaskEntryViewModel {
             id: format!("instruction-{}", id_suffix),

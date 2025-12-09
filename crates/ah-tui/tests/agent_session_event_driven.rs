@@ -24,7 +24,7 @@ fn assert_snapshots_all_sizes_and_themes(
 fn make_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     settings.set_snapshot_suffix("");
-    settings.set_snapshot_path("{snapshot}.snap.svg");
+    settings.set_snapshot_path("agent_session");
     settings
 }
 
