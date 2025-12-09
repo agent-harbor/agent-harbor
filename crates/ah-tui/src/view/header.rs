@@ -12,17 +12,29 @@ use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::io::Cursor;
 use tracing::warn;
 
+/// Check if we're running in a multiplexer that doesn't support graphics well
+fn is_in_non_graphics_multiplexer() -> bool {
+    // Check for tmux, screen, or other multiplexers that don't support graphics
+    std::env::var("TERM").is_ok_and(|term| term.contains("tmux") || term.contains("screen"))
+        || std::env::var("TMUX").is_ok()
+}
+
 /// Initialize logo rendering components (Picker and StatefulProtocol)
 pub fn initialize_logo_rendering(
     bg_color: ratatui::style::Color,
 ) -> (Option<Picker>, Option<StatefulProtocol>) {
+    // Force ASCII rendering for multiplexers that don't support graphics well
+    if is_in_non_graphics_multiplexer() {
+        return (None, None);
+    }
+
     // Try to create a picker that detects terminal graphics capabilities
     let picker = match Picker::from_query_stdio() {
         Ok(picker) => Some(picker),
         Err(_) => {
-            // If we can't detect terminal capabilities, try with default font size
-            // This allows for basic image processing
-            Some(Picker::from_fontsize((8, 16)))
+            // If we can't detect terminal capabilities, don't try to render images
+            // Fall back to ASCII instead
+            return (None, None);
         }
     };
 
