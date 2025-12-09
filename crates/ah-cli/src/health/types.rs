@@ -3,8 +3,39 @@
 
 //! Common types and abstractions for health check reporting
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
+
+/// Terminal environment information with version and compatibility
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalEnvironmentInfo {
+    /// Display name of the environment (e.g., "Kitty (terminal)", "Tmux (multiplexer)")
+    pub name: String,
+    /// Version string if available
+    pub version: Option<String>,
+    /// Compatibility flag (for now always true)
+    pub compatibility: bool,
+}
+
+impl TerminalEnvironmentInfo {
+    pub fn new(name: String, version: Option<String>) -> Self {
+        Self {
+            name,
+            version,
+            compatibility: true, // For now, all detected environments are compatible
+        }
+    }
+
+    /// Format for human-readable display
+    pub fn display(&self) -> String {
+        if let Some(ref version) = self.version {
+            format!("{} (v{})", self.name, version)
+        } else {
+            self.name.clone()
+        }
+    }
+}
 
 /// Comprehensive health status for an agent
 #[derive(Debug, Clone)]
@@ -152,7 +183,7 @@ pub trait HealthFormatter {
     /// Format terminal environment information
     fn format_terminal_info(
         &self,
-        environments: &[String],
+        environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
     ) -> String;
 }
@@ -288,7 +319,7 @@ impl HealthFormatter for HumanReadableFormatter {
 
     fn format_terminal_info(
         &self,
-        environments: &[String],
+        environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
     ) -> String {
         let mut output = String::new();
@@ -304,11 +335,11 @@ impl HealthFormatter for HumanReadableFormatter {
             output.push_str("✅ Detected environments (outermost to innermost):\n");
             for (i, env) in environments.iter().enumerate() {
                 let indent = "  ".repeat(i);
-                output.push_str(&format!("{}{}\n", indent, env));
+                output.push_str(&format!("{}{}\n", indent, env.display()));
             }
 
             // Check for Kitty-specific configuration guidance
-            if environments.iter().any(|env| env.contains("Kitty")) {
+            if environments.iter().any(|env| env.name.contains("Kitty")) {
                 output.push('\n');
                 output.push_str(&self.get_kitty_configuration_guidance());
             }
@@ -321,11 +352,24 @@ impl HealthFormatter for HumanReadableFormatter {
         output.push_str(&format!("{:-<40}\n", ""));
 
         for (name, status) in multiplexers {
-            let (emoji, desc) = match status.as_str() {
-                "available" => ("✅", "Available"),
-                "not_available" => ("❌", "Not available"),
-                "failed_to_initialize" => ("❌", "Failed to initialize"),
-                _ => ("❓", "Unknown status"),
+            // Parse status string - it can be "available:version" or just "available"
+            let (base_status, version) = if let Some(colon_pos) = status.find(':') {
+                (&status[..colon_pos], Some(&status[colon_pos + 1..]))
+            } else {
+                (status.as_str(), None)
+            };
+
+            let (emoji, desc) = match base_status {
+                "available" => {
+                    if let Some(ver) = version {
+                        ("✅", format!("Available (v{})", ver))
+                    } else {
+                        ("✅", "Available".to_string())
+                    }
+                }
+                "not_available" => ("❌", "Not available".to_string()),
+                "failed_to_initialize" => ("❌", "Failed to initialize".to_string()),
+                _ => ("❓", "Unknown status".to_string()),
             };
             output.push_str(&format!("{} {}: {}\n", emoji, name, desc));
         }
@@ -341,7 +385,7 @@ pub struct JsonFormatter;
 impl JsonFormatter {
     pub fn format_full_report(
         &self,
-        environments: &[String],
+        environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
         with_credentials: bool,
@@ -355,11 +399,40 @@ impl JsonFormatter {
         }
 
         // Also include terminal environment info (not specified in spec but useful)
+        let mut multiplexer_info = serde_json::Map::new();
+        for (name, status) in multiplexers {
+            // Parse status string - it can be "available:version" or just "available"
+            let (base_status, version) = if let Some(colon_pos) = status.find(':') {
+                (&status[..colon_pos], Some(&status[colon_pos + 1..]))
+            } else {
+                (status.as_str(), None)
+            };
+
+            let mut mux_status = serde_json::Map::new();
+            mux_status.insert("status".to_string(), JsonValue::String(base_status.to_string()));
+            if let Some(ver) = version {
+                mux_status.insert("version".to_string(), JsonValue::String(ver.to_string()));
+            }
+            multiplexer_info.insert(name.clone(), JsonValue::Object(mux_status));
+        }
+
+        // Convert environments to structured format for JSON
+        let env_json: Vec<JsonValue> = environments
+            .iter()
+            .map(|env| {
+                serde_json::json!({
+                    "name": env.name,
+                    "version": env.version,
+                    "compatibility": env.compatibility
+                })
+            })
+            .collect();
+
         report.insert(
             "terminal_environment".to_string(),
             serde_json::json!({
-                "detected_environments": environments,
-                "multiplexer_availability": multiplexers
+                "detected_environments": env_json,
+                "multiplexer_availability": multiplexer_info
             }),
         );
 
