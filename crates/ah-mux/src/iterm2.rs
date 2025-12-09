@@ -174,6 +174,14 @@ impl Multiplexer for ITerm2Multiplexer {
         iterm2_available
     }
 
+    fn version(&self) -> Option<String> {
+        // Get iTerm2 version via AppleScript
+        // This returns something like "3.4.19"
+        self.run_applescript(r#"tell application "iTerm2" to version"#)
+            .ok()
+            .map(|v| v.trim().to_string())
+    }
+
     #[instrument(skip(opts))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         debug!("Opening new iTerm2 window");
@@ -464,5 +472,24 @@ mod tests {
         assert_ne!(id1, id2);
         assert!(id1.starts_with("iterm2-pane-"));
         assert!(id2.starts_with("iterm2-pane-"));
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when iTerm2 is available
+        // This is a simple sanity check that the function works
+        let mux = ITerm2Multiplexer::default();
+        let version = mux.version();
+
+        // iTerm2 is macOS-only and uses AppleScript, so we check conditionally
+        // If the command succeeds, we should get a version
+        if let Some(v) = version {
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
     }
 }

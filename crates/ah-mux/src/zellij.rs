@@ -85,6 +85,20 @@ impl Multiplexer for ZellijMultiplexer {
         available
     }
 
+    fn version(&self) -> Option<String> {
+        // Run zellij --version to get version
+        // Output is like "zellij 0.43.1"
+        Command::new("zellij").arg("--version").output().ok().and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version number after "zellij "
+                Some(version_str.trim().trim_start_matches("zellij ").to_string())
+            } else {
+                None
+            }
+        })
+    }
+
     #[instrument(
         skip(self, opts),
         fields(
@@ -640,6 +654,29 @@ mod tests {
     /// Helper to kill the Zellij session
     fn kill_zellij_session(name: &str) {
         let _ = Command::new("zellij").args(["delete-session", name, "--force"]).output();
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when zellij is available
+        // This is a simple sanity check that the function works
+        let mux = ZellijMultiplexer::new().unwrap();
+        let version = mux.version();
+
+        // If zellij is installed, we should get a version
+        if std::process::Command::new("zellij").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when zellij is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
     }
 
     #[test]

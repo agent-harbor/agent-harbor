@@ -77,6 +77,36 @@ impl Multiplexer for GhosttyMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Run ghostty --version to get version
+        // Output format may vary, e.g., "ghostty 1.0.0", "Ghostty 1.0.0", or just "1.0.0"
+        // We extract only the numerical version part
+        std::process::Command::new("ghostty")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    let trimmed = version_str.trim();
+
+                    // If output contains whitespace, extract the numeric part
+                    // (similar to tilix parsing logic)
+                    if trimmed.contains(char::is_whitespace) {
+                        trimmed
+                            .split_whitespace()
+                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                            .map(|s| s.to_string())
+                    } else {
+                        // If no whitespace, the whole output is likely the version
+                        Some(trimmed.to_string())
+                    }
+                } else {
+                    None
+                }
+            })
+    }
+
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         let mut args = vec!["--new-window".to_string()];
 
@@ -175,5 +205,28 @@ impl Multiplexer for GhosttyMultiplexer {
         Err(MuxError::NotAvailable(
             "Ghostty does not support listing panes",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when ghostty is available
+        // This is a simple sanity check that the function works
+        let mux = GhosttyMultiplexer::new().unwrap();
+        let version = mux.version();
+
+        // If ghostty is installed, we should get a version
+        if std::process::Command::new("ghostty").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when ghostty is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+        }
     }
 }

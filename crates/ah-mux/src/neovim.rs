@@ -93,6 +93,28 @@ impl Multiplexer for NeovimMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Run nvim --version to get version
+        // First line is like "NVIM v0.9.5"
+        std::process::Command::new("nvim")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    // Extract version from first line like "NVIM v0.9.5"
+                    version_str.lines().next().and_then(|line| {
+                        line.split_whitespace()
+                            .find(|s| s.starts_with('v'))
+                            .map(|s| s.trim_start_matches('v').to_string())
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
     #[instrument(skip(opts))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         debug!("Opening new Neovim window");
@@ -202,5 +224,33 @@ end
         Err(MuxError::NotAvailable(
             "Neovim pane listing requires RPC integration",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when neovim is available
+        // This is a simple sanity check that the function works
+        let mux = NeovimMultiplexer::new().unwrap();
+        let version = mux.version();
+
+        // If neovim is installed, we should get a version
+        if std::process::Command::new("nvim").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when neovim is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
     }
 }
