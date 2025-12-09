@@ -197,7 +197,10 @@ def determine_core_command(args, repo_dir, user_home_dir, prompt=None):
     else:
         # For real agents, the core command is ah agent start
         cmd = [str(project_root / "target" / binary_dir / "ah"), "agent", "start"]
-        cmd.extend(["--agent", args.agent_type])
+        if args.acp_agent_cmd:
+            cmd.extend(["--agent", "acp"])
+        else:
+            cmd.extend(["--agent", args.agent_type])
 
         if args.non_interactive:
             cmd.append("--non-interactive")
@@ -215,6 +218,9 @@ def determine_core_command(args, repo_dir, user_home_dir, prompt=None):
             "--fs-snapshots", args.fs_snapshots,
             "--cwd", str(repo_dir),
         ])
+
+        if args.acp_agent_cmd:
+            cmd.extend(["--acp-agent-cmd", args.acp_agent_cmd])
 
         return cmd
 
@@ -494,6 +500,20 @@ def run_with_process_compose(args, repo_dir, user_home_dir, agent_version, initi
             env = os.environ.copy()
             env.update(env_vars)  # Add the AH agent environment variables
 
+            # Ensure bun cache is not on ZFS to avoid potential issues
+            bun_cache_dir = Path(tempfile.gettempdir()) / ".ah-bun-cache"
+            bun_cache_dir.mkdir(exist_ok=True)
+            env["BUN_INSTALL_CACHE_DIR"] = str(bun_cache_dir)
+            env["BUN_COPYFILE_DISABLE"] = "1"
+
+            # WORKAROUND: opencode seems to install plugins in XDG_CONFIG_HOME but tries to load them from XDG_CACHE_HOME.
+            if args.acp_agent_cmd or args.agent_type == "acp":
+                ah_home = user_home_dir / ".ah"
+                acp_home = ah_home / "agents" / "acp"
+                shared_dir = acp_home / ".config"
+                env["XDG_CACHE_HOME"] = str(shared_dir)
+                env["XDG_CONFIG_HOME"] = str(shared_dir)
+
             # Set up log file for mock server output
             log_file = user_home_dir / "mock-server.log"
 
@@ -580,6 +600,16 @@ def run_directly(args, core_cmd, repo_dir, user_home_dir, working_dir):
         "AH_HOME": str(user_home_dir / ".ah"),
     }
 
+    # WORKAROUND: opencode seems to install plugins in XDG_CONFIG_HOME but tries to load them from XDG_CACHE_HOME.
+    # We force both to point to the same directory to ensure modules are found.
+    # We assume standard ah directory layout here: AH_HOME/agents/acp
+    if args.acp_agent_cmd or args.agent_type == "acp":
+        acp_home = user_home_dir / ".ah" / "agents" / "acp"
+        # Use .config for both to align with where bun seems to run
+        shared_dir = acp_home / ".config"
+        env_vars["XDG_CACHE_HOME"] = str(shared_dir)
+        env_vars["XDG_CONFIG_HOME"] = str(shared_dir)
+
     # Determine working directory for the command
     # For mock agents, run from the mock-agent directory for proper imports
     if args.agent_type in ["mock", "mock-simple"] and "src.cli" in " ".join(core_cmd):
@@ -602,6 +632,14 @@ def run_directly(args, core_cmd, repo_dir, user_home_dir, working_dir):
         print(f"Running: {cmd_str}")
         env = os.environ.copy()
         env.update(env_vars)
+
+        # Ensure bun cache is not on ZFS to avoid potential issues, or at least force cross-device copy
+        # which might be more reliable than whatever bun tries on ZFS.
+        bun_cache_dir = Path(tempfile.gettempdir()) / ".ah-bun-cache"
+        bun_cache_dir.mkdir(exist_ok=True)
+        env["BUN_INSTALL_CACHE_DIR"] = str(bun_cache_dir)
+        env["BUN_COPYFILE_DISABLE"] = "1"
+
         result = subprocess.run(cmd_str, shell=True, env=env, cwd=cmd_cwd)
         if result.returncode != 0:
             print(f"Command failed with exit code {result.returncode}")
@@ -874,12 +912,30 @@ def create_process_compose_config(args, working_dir, repo_dir, user_home_dir, ag
         "--cwd", str(repo_dir),
     ])
 
+    if args.acp_agent_cmd:
+        ah_cmd.extend(["--acp-agent-cmd", args.acp_agent_cmd])
+
     # Build ah command as string
     ah_command = " ".join(f"'{arg}'" if "'" not in arg and " " in arg else f'"{arg}"' if " " in arg else arg for arg in ah_cmd)
 
     # Environment variables for ah command
+    ah_home = user_home_dir / ".ah"
     env_vars = {
+        "AH_HOME": str(ah_home),
     }
+
+    # Ensure bun cache is not on ZFS to avoid potential issues
+    bun_cache_dir = Path(tempfile.gettempdir()) / ".ah-bun-cache"
+    bun_cache_dir.mkdir(exist_ok=True)
+    env_vars["BUN_INSTALL_CACHE_DIR"] = str(bun_cache_dir)
+    env_vars["BUN_COPYFILE_DISABLE"] = "1"
+
+    # WORKAROUND: opencode seems to install plugins in XDG_CONFIG_HOME but tries to load them from XDG_CACHE_HOME.
+    if args.acp_agent_cmd or args.agent_type == "acp":
+        acp_home = ah_home / "agents" / "acp"
+        shared_dir = acp_home / ".config"
+        env_vars["XDG_CACHE_HOME"] = str(shared_dir)
+        env_vars["XDG_CONFIG_HOME"] = str(shared_dir)
 
     # Create process-compose configuration
     config = {
@@ -1146,6 +1202,12 @@ Examples:
         help="Route traffic through OpenRouter using the specified API key"
     )
 
+    parser.add_argument(
+        "--acp-agent-cmd",
+        nargs='+',
+        help="Command to launch an external ACP-compliant agent"
+    )
+
 
     parser.add_argument(
         "-f", "--foreground",
@@ -1295,6 +1357,10 @@ Examples:
     # Handle prompt as list (from nargs='+') - join back into string
     if initial_prompt and isinstance(initial_prompt, list):
         initial_prompt = ' '.join(initial_prompt)
+
+    # Handle acp-agent-cmd as list (from nargs='+') - join back into string
+    if args.acp_agent_cmd and isinstance(args.acp_agent_cmd, list):
+        args.acp_agent_cmd = ' '.join(args.acp_agent_cmd)
 
     # Setup working directory for all agent types
     repo_dir, user_home_dir = setup_working_directory(scenario_name, working_dir, agent_version)

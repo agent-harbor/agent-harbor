@@ -182,7 +182,12 @@ impl AgentStartArgs {
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
         // Convert CLI agent type to core agent type
-        let agent_type: AgentType = self.agent.clone();
+        let mut agent_type: AgentType = self.agent.clone();
+
+        // If --acp-agent-cmd is provided, force agent type to ACP
+        if self.acp_agent_cmd.is_some() {
+            agent_type = AgentType::Acp;
+        }
 
         // Validate command-line arguments
         self.validate_args()?;
