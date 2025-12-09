@@ -202,61 +202,44 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
     let logo_lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::raw("  "),
-            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("〇", Style::default().fg(Color::Rgb(100, 149, 237))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
-        ]),
-        Line::from(vec![
-            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(135, 206, 250))),
-            Span::raw(" "),
-            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(176, 224, 230))),
-            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
+            Span::raw("    "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(135, 206, 250))),
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("〇", Style::default().fg(Color::Rgb(230, 230, 250))),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(100, 149, 237))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::raw("    "),
+            Span::styled("agent", Style::default().fg(Color::Cyan).bold()),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "    _                    _     _   _            _               ",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            "   / \\   __ _  ___ _ __ | |_  | | | | __ _ _ __| |__   ___  _ __ ",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            "  / _ \\ / _` |/ _ \\ '_ \\| __| | |_| |/ _` | '__| '_ \\ / _ \\| '__|",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            " / ___ \\ (_| |  __/ | | | |_  |  _  | (_| | |  | |_) | (_) | |   ",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            "/_/   \\_\\__, |\\___|_| |_|\\__| |_| |_|\\__,_|_|  |_.__/ \\___/|_|   ",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            "        |___/                                                    ",
-            Style::default().fg(Color::Cyan),
-        )),
+        Line::from(vec![
+            Span::styled("⬤", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(135, 206, 250))),
+            Span::raw("   "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(230, 230, 250))),
+            Span::raw("  "),
+            Span::styled("harbor", Style::default().fg(Color::Cyan).bold()),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(176, 224, 230))),
+            Span::raw(" "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(230, 230, 250))),
+        ]),
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled("⬤", Style::default().fg(Color::Rgb(230, 230, 250))),
+        ]),
     ];
 
-    let header = Paragraph::new(logo_lines)
-        .style(Style::default())
-        .alignment(Alignment::Center);
+    let header = Paragraph::new(logo_lines).style(Style::default()).alignment(Alignment::Left);
     frame.render_widget(header, area);
 }
