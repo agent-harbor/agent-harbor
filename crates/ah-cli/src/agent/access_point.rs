@@ -22,14 +22,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    env,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
 };
-use tokio::{net::UnixListener, process::Command, sync::Mutex};
+use tokio::{
+    net::UnixListener,
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, info, warn};
+
+use crate::sandbox::prepare_workspace_with_fallback;
+use crate::tui::FsSnapshotsType;
+use ah_core::task_manager_wire::TaskManagerMessage;
 
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
@@ -412,6 +422,26 @@ async fn run_prefixed_proxy(
     let prefix = chosen_agent.prefix.clone();
     debug!(prefix = %prefix, "routing session to agent");
 
+    // Prepare isolated workspace for this session (best effort).
+    let mut workspace_dir: Option<PathBuf> = None;
+    if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
+        let cwd_path = PathBuf::from(cwd);
+        match prepare_workspace_with_fallback(&cwd_path, FsSnapshotsType::Auto, None, None).await {
+            Ok(prepared) => {
+                workspace_dir = Some(prepared.exec_path.clone());
+                // Point upstream agent at the isolated workspace.
+                if let Some(params_obj) =
+                    session_msg.get_mut("params").and_then(|v| v.as_object_mut())
+                {
+                    params_obj.insert("cwd".to_string(), json!(prepared.exec_path));
+                }
+            }
+            Err(err) => {
+                warn!(?err, cwd = %cwd_path.display(), "failed to prepare isolated workspace; proceeding without isolation");
+            }
+        }
+    }
+
     // Strip prefix from modelId before forwarding
     if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         if let Some(model_val) =
@@ -462,6 +492,15 @@ async fn run_prefixed_proxy(
         if val.get("id") == Some(&session_id) {
             if let Some(result) = val.get_mut("result") {
                 rewrite_models_with_prefix(result, &prefix, &agents);
+                if let Some(ws) = &workspace_dir {
+                    if let Some(meta) = result.get_mut("_ah") {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("workspaceDir".to_string(), json!(ws));
+                        }
+                    } else {
+                        result["_ah"] = json!({"workspaceDir": ws});
+                    }
+                }
             }
             client_writer.send(val.to_string()).await?;
             break;
@@ -487,7 +526,113 @@ async fn run_prefixed_proxy(
         let mut reader = upstream_reader;
         while let Some(line) = reader.next().await {
             let line = line?;
-            writer.send(line).await?;
+            // Intercept terminal/create requests from upstream agent and rewrite command/cwd for follower mode.
+            match serde_json::from_str::<Value>(&line) {
+                Ok(mut val) => {
+                    if val.get("method").and_then(|m| m.as_str()) == Some("terminal/create") {
+                        if let Some(params) = val.get_mut("params").and_then(|p| p.as_object_mut())
+                        {
+                            let cmd = params
+                                .get("command")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("sh")
+                                .to_string();
+                            let args: Vec<String> = params
+                                .get("args")
+                                .and_then(|a| a.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let joined = if args.is_empty() {
+                                cmd.clone()
+                            } else {
+                                format!("{} {}", cmd, args.join(" "))
+                            };
+
+                            // Execute the command inside the isolated workspace and record its output.
+                            let exec_cwd = params
+                                .get("cwd")
+                                .and_then(|c| c.as_str())
+                                .map(PathBuf::from)
+                                .or_else(|| workspace_dir.clone())
+                                .unwrap_or_else(|| PathBuf::from("/"));
+                            debug!(%joined, cwd = %exec_cwd.display(), "acp terminal/create: launching sandboxed command");
+                            let mut child = Command::new(&cmd);
+                            child.args(&args).current_dir(&exec_cwd);
+                            let output = match child.output().await {
+                                Ok(o) => o,
+                                Err(err) => {
+                                    warn!(?err, cmd = %joined, "terminal command failed to start");
+                                    let patched = serde_json::to_string(&val)?;
+                                    writer.send(patched).await?;
+                                    continue;
+                                }
+                            };
+                            let mut combined = output.stdout;
+                            combined.extend_from_slice(&output.stderr);
+
+                            // Create a follower session socket serving the recorded output.
+                            let sock_dir = tempfile::tempdir().expect("sock tempdir");
+                            let sock_dir_path = sock_dir.keep(); // keep alive for the follower lifetime
+                            let sock_path = sock_dir_path.join("session.sock");
+                            let listener = UnixListener::bind(&sock_path)
+                                .expect("bind session socket for follower");
+                            debug!(cmd = %joined, socket = %sock_path.display(), "terminal/create recorded output available for follower");
+                            tokio::spawn(async move {
+                                let _keep = sock_dir_path; // ensure directory is not removed while serving
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    warn!("follower socket accept timed out; no client connected");
+                                } else {
+                                    match tokio::time::timeout(remaining, listener.accept()).await {
+                                        Ok(Ok((mut stream, _))) => {
+                                            let _ = TaskManagerMessage::PtyData(combined.clone())
+                                                .write_to(&mut stream)
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            warn!(?err, "follower socket accept failed");
+                                        }
+                                        Err(_) => {
+                                            warn!("follower socket timed out waiting for client");
+                                        }
+                                    }
+                                }
+                            });
+
+                            let term_id = format!("term-{}", uuid::Uuid::new_v4());
+                            let follower_cmd = follower_ah_path();
+                            let follower_args = vec![
+                                "show-sandbox-execution".to_string(),
+                                joined.clone(),
+                                "--id".to_string(),
+                                term_id.clone(),
+                                "--session-socket".to_string(),
+                                sock_path.to_string_lossy().to_string(),
+                            ];
+                            params.insert("command".to_string(), json!(follower_cmd));
+                            params.insert("args".to_string(), json!(follower_args));
+                            params.insert("terminalId".to_string(), json!(term_id));
+                            if let Some(ws) = &workspace_dir {
+                                params.insert("cwd".to_string(), json!(ws));
+                            } else {
+                                params.remove("cwd");
+                            }
+                            let patched = serde_json::to_string(&val)?;
+                            writer.send(patched).await?;
+                            continue;
+                        }
+                    }
+                    writer.send(line).await?;
+                }
+                Err(err) => {
+                    warn!(?err, raw = %line, "upstream emitted non-JSON line; dropping");
+                }
+            }
         }
         Result::<(), anyhow::Error>::Ok(())
     };
@@ -496,6 +641,12 @@ async fn run_prefixed_proxy(
     let _ = upstream.kill().await;
     let _ = upstream.wait().await;
     Ok(())
+}
+
+fn follower_ah_path() -> String {
+    env::var("AH_BIN_PATH")
+        .or_else(|_| env::var("CARGO_BIN_EXE_ah"))
+        .unwrap_or_else(|_| "ah".to_string())
 }
 
 fn spawn_agent_process(agent: &AgentDescriptor) -> Result<tokio::process::Child> {

@@ -380,8 +380,6 @@
                   # OpenSSL for Rust crates that require it
                   pkgs.openssl
 
-                  # MITM proxy for inspecting HTTPS traffic
-                  pkgs.mitmproxy
                   # Network utilities for proxy setup
                   pkgs.netcat
                   # Additional compression libraries for mitmproxy addon
@@ -418,8 +416,8 @@
                 ];
 
                 # Linux-specific packages
-                linuxPackages =
-                  (pkgs.lib.optionals hostIsLinux [
+                linuxPackages = (
+                  pkgs.lib.optionals hostIsLinux [
                     # Use Chromium on Linux for mermaid-cli's Puppeteer
                     pkgs.chromium
                     # Linux-only filesystem utilities for snapshot functionality
@@ -431,14 +429,18 @@
                     pkgs.incus
                     # System monitoring tools for performance tests
                     pkgs.procps # ps, top, etc. for memory monitoring
-                  ])
-                  ++ (pkgs.lib.optionals hostIsLinux [
+                    # TODO: it should be possible to enable mitmproxy on macOS, but there
+                    #       is a wrong definition in the upstream derivations at the moment
+                    #      (this was broken in a flake update in December 2025; Recheck on the next update)
+                    # MITM proxy for inspecting HTTPS traffic
+                    pkgs.mitmproxy
                     # Seccomp library for sandboxing functionality
                     pkgs.libseccomp # Required for seccomp-based sandboxing
                     pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
                     # User-mode networking for sandboxed processes
                     pkgs.slirp4netns # Required for --allow-network in sandbox
-                  ]);
+                  ]
+                );
 
                 # macOS-specific packages
                 darwinPackages = pkgs.lib.optionals hostIsDarwin [

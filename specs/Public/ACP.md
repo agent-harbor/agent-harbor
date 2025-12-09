@@ -1,0 +1,90 @@
+# Agent Harbor ACP Behavior (Authoritative Reference)
+
+This document captures how Agent Harbor implements the Agent Client Protocol (ACP) when acting as an **access point** (server) or as an **ACP-aware client**. It consolidates requirements from `ACP.server.status.md`, `ACP.client.status.md`, `ACP.extensions.md`, and the sandbox / FS snapshot specs to describe the expected end-to-end behavior going forward.
+
+---
+
+## Roles and Transports
+
+- **Access point (server):** `ah agent access-point` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
+- **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
+
+---
+
+## Session Creation & Workspace Preparation
+
+1. **When `session/new` arrives** (from an ACP client):
+   - The access point selects the downstream agent (by model prefix or default).
+   - It **prepares a writable workspace** for the session using `prepare_workspace_with_fallback` (FS snapshots spec):
+     - Provider chosen automatically (ZFS/Btrfs/AgentFS/Git; falls back to in-place only if explicitly configured).
+     - The working copy is mounted so the agent **sees the original repo path** (Cow overlay) whenever supported; otherwise a worktree path is used.
+     - A `cleanup_token` is recorded to allow deterministic teardown.
+   - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
+2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the access point still records that choice but does not copy the FS.
+
+---
+
+## Sandboxing & the “Illusion”
+
+- Commands initiated by downstream agents **run inside Harbor’s sandbox**, mirroring `ah agent start` defaults:
+  - Process isolation, PID limits, network off by default, opt-in `allow-network`, optional container/VM/KVM allowances per config.
+  - Filesystem illusion: paths inside the sandbox match the user’s repo path; build caches are mounted read-only unless explicitly allowed.
+  - Interactive read allow-list (dynamic mode) is enforced when configured; approvals flow through ACP permission requests.
+- Sandbox configuration derives from Harbor policy (config/env/CLI flags) rather than from the downstream ACP agent.
+
+---
+
+## Command Execution & Terminals
+
+1. **terminal/create from the downstream agent** is intercepted by the access point and executed **inside the session sandbox**:
+   - The command is launched via the **Passthrough recorder**, so recorder captures PTY output and metadata.
+   - Immediately after launch, the access point sends the ACP client a `terminal/create` response whose command is:
+     - `ah show-sandbox-execution "<original command>" --id <execution_id>`
+     - This is the follower command the ACP client runs locally; it replays the live sandbox PTY stream.
+2. **terminal/output / wait_for_exit / kill / release** are served from the recorder’s live PTY; exit codes come from the sandboxed process.
+3. **session/update** events include recorder-driven tool/terminal updates so ACP clients see real-time progress without trusting downstream agent stdout.
+
+---
+
+## File System Operations
+
+- **Edits are applied by the access point**, not by the downstream agent process:
+  - ACP `fs/*` requests are fulfilled directly against the session’s workspace branch.
+  - Writes respect the sandboxed working copy (snapshot provider) and are captured in the recorder / change tracker.
+  - Snapshot provider keeps isolation: CoW overlays or worktrees prevent mutation of the user’s original working copy unless `workingCopy=in-place` is explicitly selected.
+
+---
+
+## Model Discovery & Routing
+
+- On startup the access point probes each downstream agent (`initialize` + `session/new` probe) and collects their `availableModels`.
+- It advertises a combined list where **each modelId is prefixed with the agent name** (from `agentInfo.name`, or executable basename if absent), e.g. `opencode/grok-code-fast-1`.
+- When an ACP client requests `session/new` with a prefixed modelId, the access point routes to that agent and strips the prefix before forwarding.
+
+---
+
+## Logging & Clean Shutdown
+
+- Access point and daemon log to the standard Harbor log location (file) by default; stdout is reserved for JSON-RPC only.
+- On client disconnect or idle timeout:
+  - All sandboxed terminals/processes for the session are terminated.
+  - `cleanup_prepared_workspace` is called with the stored `cleanup_token`.
+  - UDS/WebSocket listeners are closed; stale sockets are removed on next launch.
+
+---
+
+## Behavioral Guarantees (What to Test)
+
+- `session/new` creates a sandboxed, path-preserving workspace when CoW is available; falls back to worktree or in-place per config.
+- `terminal/create` returns a `show-sandbox-execution` follower command and the sandboxed process is recorded via passthrough recorder.
+- `fs/*` methods mutate only the session workspace branch; snapshots remain isolated from the user’s original tree.
+- Model list is aggregated and prefixed; routing honors the prefix.
+- Daemonize auto: if the UDS is missing/stale, `ah acp` respawns the access-point daemon and retries.
+
+---
+
+## Open Items / Future Work
+
+- Formalize policy mapping (allow-network/containers/KVM) from Harbor config into ACP capability advertisement.
+- Expose snapshot metadata (`provider`, `workingCopy`) in ACP `_meta` fields of `session/new` responses.
+- Add GC for leaked workspaces using `cleanup_token` telemetry.

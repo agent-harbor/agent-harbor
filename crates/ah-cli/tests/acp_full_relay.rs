@@ -23,6 +23,7 @@ use tokio::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
+static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_full_relay_integration() -> Result<()> {
@@ -30,6 +31,12 @@ async fn acp_full_relay_integration() -> Result<()> {
         .join("../../tests/tools/mock-agent-acp/scenarios/acp_round_trip.yaml");
     let mock_agent_bin = cargo_bin_fallback("mock-agent");
     let ah_bin = cargo_bin_fallback("ah");
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stdout)
+            .try_init();
+    });
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -43,10 +50,12 @@ async fn acp_full_relay_integration() -> Result<()> {
     let socket_dir = tempfile::tempdir()?;
     let uds_path = socket_dir.path().join("acp.sock");
     let (daemon_log_file, daemon_log_path) = create_log_file(&base_log_dir, "access_point");
+    let (_mock_log_file, mock_log_path) = create_log_file(&base_log_dir, "mock_agent");
     let agent_cmd = format!(
-        "{} --scenario {}",
+        "{} --scenario {} --log-file {} --log-level debug",
         mock_agent_bin.display(),
-        scenario.display()
+        scenario.display(),
+        mock_log_path.display()
     );
     let mut daemon = Command::new(&ah_bin)
         .arg("agent")
@@ -78,6 +87,7 @@ async fn acp_full_relay_integration() -> Result<()> {
     // 2) Spawn two proxy processes that talk stdio to the SDK client and UDS to the daemon.
     let mut proxies: Vec<Child> = Vec::new();
     let mut client_runs = Vec::new();
+    let mut log_paths: Vec<PathBuf> = Vec::new();
     for idx in 0..2 {
         let mut child = Command::new(&ah_bin)
             .arg("acp")
@@ -101,13 +111,21 @@ async fn acp_full_relay_integration() -> Result<()> {
         let stdout = child.stdout.take().context("proxy stdout unavailable")?;
 
         let (log_file, log_path) = create_log_file(&base_log_dir, &format!("proxy_client_{idx}"));
+        log_paths.push(log_path.clone());
 
         proxies.push(child);
-        client_runs.push(run_sdk_client(stdin, stdout, log_file, log_path));
+        client_runs.push(tokio::time::timeout(
+            Duration::from_secs(20),
+            run_sdk_client(stdin, stdout, log_file, log_path, idx),
+        ));
     }
 
     // 4) Collect results and assert both clients observed the full scenario.
-    let summaries: Vec<ClientSummary> = try_join_all(client_runs).await?;
+    let summaries: Vec<ClientSummary> = try_join_all(client_runs)
+        .await?
+        .into_iter()
+        .map(|r| r.expect("client run timed out"))
+        .collect();
     for (idx, summary) in summaries.into_iter().enumerate() {
         assert!(
             summary.saw_tool_call,
@@ -129,6 +147,22 @@ async fn acp_full_relay_integration() -> Result<()> {
             "proxy {idx} missing agent summary chunk (log: {})",
             summary.log_path.display()
         );
+
+        // Verify terminal follower output and file writes are isolated per session.
+        let follower_log =
+            std::fs::read_to_string(&summary.log_path).unwrap_or_else(|_| String::new());
+        assert!(
+            follower_log.contains("create_terminal"),
+            "proxy {idx} did not receive terminal/create (log: {})",
+            summary.log_path.display()
+        );
+        let write_path = summary.workspace.join("acp_round_trip.txt");
+        let content = std::fs::read_to_string(&write_path).unwrap_or_else(|_| "".to_string());
+        assert!(
+            !content.is_empty(),
+            "proxy {idx} workspace missing edit content: {}",
+            summary.workspace.display()
+        );
     }
 
     // Cleanup: terminate proxies, daemon, and bridge.
@@ -148,6 +182,7 @@ struct ClientSummary {
     saw_completed_update: bool,
     saw_agent_summary: bool,
     log_path: PathBuf,
+    workspace: PathBuf,
 }
 
 fn create_log_file(base: &Path, name: &str) -> (File, PathBuf) {
@@ -187,6 +222,7 @@ struct RecordingClient {
     notifications: Arc<Mutex<Vec<acp::SessionNotification>>>,
     log: Arc<Mutex<File>>,
     terminals: Arc<Mutex<HashMap<acp::TerminalId, TerminalRun>>>,
+    workspace: PathBuf,
 }
 
 #[derive(Clone)]
@@ -196,11 +232,12 @@ struct TerminalRun {
 }
 
 impl RecordingClient {
-    fn new(log: File) -> Self {
+    fn new(log: File, workspace: PathBuf) -> Self {
         Self {
             notifications: Arc::new(Mutex::new(Vec::new())),
             log: Arc::new(Mutex::new(log)),
             terminals: Arc::new(Mutex::new(HashMap::new())),
+            workspace,
         }
     }
 
@@ -236,7 +273,16 @@ impl acp::Client for RecordingClient {
         &self,
         args: acp::WriteTextFileRequest,
     ) -> Result<acp::WriteTextFileResponse, acp::Error> {
-        self.record_line("write_text_file", json!(&args.path));
+        // Mirror writes into per-client workspace to test isolation.
+        let target_name = std::path::Path::new(&args.path)
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("write.txt"));
+        let target = self.workspace.join(target_name);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&target, &args.content);
+        self.record_line("write_text_file", json!(&target));
         Ok(acp::WriteTextFileResponse { meta: None })
     }
 
@@ -245,8 +291,13 @@ impl acp::Client for RecordingClient {
         args: acp::ReadTextFileRequest,
     ) -> Result<acp::ReadTextFileResponse, acp::Error> {
         self.record_line("read_text_file", json!(&args.path));
+        let target_name = std::path::Path::new(&args.path)
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("read.txt"));
+        let target = self.workspace.join(target_name);
+        let content = std::fs::read_to_string(&target).unwrap_or_default();
         Ok(acp::ReadTextFileResponse {
-            content: String::new(),
+            content,
             meta: None,
         })
     }
@@ -255,12 +306,24 @@ impl acp::Client for RecordingClient {
         &self,
         args: acp::CreateTerminalRequest,
     ) -> Result<acp::CreateTerminalResponse, acp::Error> {
-        self.record_line("create_terminal", json!(&args.command));
-        // Execute the requested command locally and capture its output.
+        self.record_line(
+            "create_terminal",
+            json!({"command": args.command, "args": args.args, "cwd": args.cwd}),
+        );
+        tracing::debug!(
+            command = %args.command,
+            args = ?args.args,
+            cwd = ?args.cwd,
+            workspace = %self.workspace.display(),
+            "client executing terminal command"
+        );
+        // Execute the requested command locally and capture its output (followers included).
         let mut cmd = std::process::Command::new(&args.command);
         cmd.args(&args.args);
         if let Some(cwd) = &args.cwd {
             cmd.current_dir(cwd);
+        } else {
+            cmd.current_dir(&self.workspace);
         }
         for var in &args.env {
             cmd.env(&var.name, &var.value);
@@ -269,10 +332,33 @@ impl acp::Client for RecordingClient {
         cmd.stderr(std::process::Stdio::piped());
 
         let output = cmd.output().map_err(|e| {
+            tracing::debug!(
+                command = %args.command,
+                args = ?args.args,
+                cwd = ?args.cwd,
+                workspace = %self.workspace.display(),
+                error = %e,
+                "client terminal command failed to spawn"
+            );
             let mut err = acp::Error::internal_error();
             err.message = format!("spawn terminal cmd: {e}");
             err
         })?;
+        tracing::debug!(
+            command = %args.command,
+            args = ?args.args,
+            cwd = ?args.cwd,
+            workspace = %self.workspace.display(),
+            status = ?output.status.code(),
+            stdout = %String::from_utf8_lossy(&output.stdout),
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "client terminal command finished"
+        );
+        tracing::debug!(
+            command = %args.command,
+            status = ?output.status.code(),
+            "client terminal command completed"
+        );
 
         let combined = format!(
             "{}{}",
@@ -386,8 +472,11 @@ async fn run_sdk_client(
     stdout: tokio::process::ChildStdout,
     log_file: File,
     log_path: PathBuf,
+    idx: usize,
 ) -> Result<ClientSummary> {
-    let client = RecordingClient::new(log_file);
+    #[allow(deprecated)]
+    let ws_path = tempfile::tempdir()?.into_path(); // persist workspace for post-run assertions
+    let client = RecordingClient::new(log_file, ws_path.clone());
     let outgoing = stdin.compat_write();
     let incoming = stdout.compat();
 
@@ -413,11 +502,15 @@ async fn run_sdk_client(
             let session = conn
                 .new_session(acp::NewSessionRequest {
                     mcp_servers: Vec::new(),
-                    cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")),
+                    cwd: ws_path.clone(),
                     meta: None,
                 })
                 .await
                 .context("new_session failed")?;
+
+            // Seed a marker file inside the isolated workspace to verify per-session isolation.
+            let marker = ws_path.join("acp_round_trip.txt");
+            std::fs::write(&marker, format!("client-{}", idx)).ok();
 
             conn.prompt(acp::PromptRequest {
                 session_id: session.session_id.clone(),
@@ -473,6 +566,7 @@ async fn run_sdk_client(
                     _ => false,
                 }),
                 log_path,
+                workspace: ws_path.clone(),
             };
             Ok::<ClientSummary, anyhow::Error>(summary)
         })

@@ -1,4 +1,4 @@
-1390
+1394
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -561,6 +561,7 @@ doctested
 doctests
 dogpile
 dogtail
+domcontentloaded
 dpkg
 drah
 driverkit
@@ -688,6 +689,7 @@ getsockopt
 gettime
 getuid
 getxattr
+giacomodebidda
 gitattributes
 gitlink
 gitmodules
@@ -1075,6 +1077,7 @@ reqwest
 rescan
 resolv
 respawn
+respawns
 retarget
 returncode
 reventsp
@@ -1149,6 +1152,7 @@ shellwords
 shlex
 signtool
 silgen
+simonwillison
 simulable
 sixel
 slirp

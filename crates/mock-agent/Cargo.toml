@@ -26,6 +26,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
 base64 = "0.21"
+ah-logging = { path = "../ah-logging" }
 
 # TODO: Add ACP Rust SDK dependency when available
 # acp-rust-sdk = { path = "../../vendor/acp-rust-sdk" }

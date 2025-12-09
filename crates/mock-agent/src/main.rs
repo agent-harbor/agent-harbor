@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol::AgentSideConnection;
+use ah_logging::{self, CliLogLevel, Level, LogFormat};
 use ah_scenario_format::{
     AcpCapabilities, AcpMcpCapabilities, AcpPromptCapabilities, Scenario, ScenarioLoader,
     ScenarioSource,
@@ -68,12 +69,24 @@ struct Args {
     /// When set, runCmd will execute the raw command under `sh -c`, closer to a standard ACP agent.
     #[arg(long)]
     disable_follower: bool,
+
+    /// Optional log file (defaults to standard component log path).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+
+    /// Log level (default: info)
+    #[arg(long, value_enum)]
+    log_level: Option<CliLogLevel>,
+
+    /// Log format (default: plaintext)
+    #[arg(long, value_enum)]
+    log_format: Option<LogFormat>,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
     let args = Args::parse();
+    init_logging(&args)?;
 
     if args.scenario.is_empty() {
         anyhow::bail!("--scenario is required");
@@ -136,6 +149,17 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
 
+    Ok(())
+}
+
+fn init_logging(args: &Args) -> anyhow::Result<()> {
+    let level: Level = args.log_level.unwrap_or(CliLogLevel::Info).into();
+    let format = args.log_format.unwrap_or(LogFormat::Plaintext);
+    if let Some(path) = &args.log_file {
+        ah_logging::init_to_file("mock-agent", level, format, path)?;
+    } else {
+        ah_logging::init_to_standard_file("mock-agent", level, format)?;
+    }
     Ok(())
 }
 
