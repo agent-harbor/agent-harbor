@@ -3707,7 +3707,7 @@ pub fn test_unicode_cfstring_extraction() {
 
     // Test vectors as suggested in the implementation plan
     // Note: We test with filesystem representations (NFD normalized on macOS)
-    let test_cases = vec![
+    let test_cases = [
         ("ascii.txt", "ascii.txt"),
         ("name with spaces.txt", "name with spaces.txt"),
         ("café.txt", "cafe\u{0301}.txt"), // NFC input -> NFD filesystem representation

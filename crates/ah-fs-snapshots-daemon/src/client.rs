@@ -16,8 +16,43 @@ pub use crate::types::{
 };
 use tracing::warn;
 
-/// Default path to the daemon socket.
+/// Default path to the daemon socket on Linux.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon";
+
+/// Get the platform-specific default socket path for the daemon.
+///
+/// On macOS, the socket is located in the user's cache directory to avoid conflicts
+/// with sandboxed processes. On Linux, it uses a traditional /tmp location or XDG runtime dir.
+///
+/// The path can be overridden via the `AH_FS_SNAPSHOTS_DAEMON_SOCKET` environment variable.
+fn get_default_socket_path() -> String {
+    if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+        return socket_path;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, use ~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon
+        // This matches the path used by scripts/start-ah-fs-snapshots-daemon.sh
+        if let Ok(home) = std::env::var("HOME") {
+            return format!(
+                "{}/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon",
+                home
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, prefer XDG_RUNTIME_DIR if available
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            return format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir);
+        }
+    }
+
+    // Fallback to hardcoded default
+    DEFAULT_SOCKET_PATH.to_string()
+}
 
 /// Client for communicating with the filesystem snapshots daemon.
 #[derive(Clone, Debug)]
@@ -29,8 +64,7 @@ impl DaemonClient {
     /// Create a new daemon client with the default socket path.
     pub fn new() -> Self {
         Self {
-            socket_path: std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string()),
+            socket_path: get_default_socket_path(),
         }
     }
 
@@ -385,14 +419,21 @@ mod tests {
     #[test]
     fn test_client_creation() {
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::remove_var("HOME");
+
         let client = DaemonClient::new();
+        // On macOS/Linux with HOME set, it should use platform-specific path
+        // Without HOME set, it falls back to DEFAULT_SOCKET_PATH
         assert_eq!(client.socket_path, DEFAULT_SOCKET_PATH);
 
+        // Test environment variable override
         std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", "/tmp/custom.sock");
         let override_client = DaemonClient::new();
         assert_eq!(override_client.socket_path, "/tmp/custom.sock");
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
 
+        // Test custom path via constructor
         let custom_path = "/tmp/custom/socket";
         let custom_client = DaemonClient::with_socket_path(custom_path);
         assert_eq!(custom_client.socket_path, custom_path);

@@ -301,6 +301,16 @@ fn test_btrfs_provider_matrix() {
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn test_agentfs_provider_matrix() {
+    // Check if daemon socket exists before running test
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    let client = DaemonClient::new();
+    if !client.socket_exists() {
+        tracing::info!(
+            "Skipping AgentFS provider matrix test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
+        );
+        return;
+    }
+
     let shim_path = assert_interpose_shim_exists().expect("interpose shim not found");
 
     let driver = assert_driver_exists().expect("harness driver binary not found");

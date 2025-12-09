@@ -430,6 +430,16 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
+    // Check if daemon socket exists before running test
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    let client = DaemonClient::new();
+    if !client.socket_exists() {
+        info!(
+            "Skipping AgentFS provider matrix smoke test: daemon socket not available. Start daemon with: just start-ah-fs-snapshots-daemon"
+        );
+        return Ok(());
+    }
+
     let shim_path = assert_interpose_shim_exists()?;
 
     let driver = assert_driver_exists()?;
