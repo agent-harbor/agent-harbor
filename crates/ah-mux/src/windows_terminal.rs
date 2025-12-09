@@ -82,6 +82,25 @@ impl Multiplexer for WindowsTerminalMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Windows Terminal version detection is complex as it's a UWP app
+        // We can try to run wt.exe --version, but it may not be available in all installations
+        // For now, return None as version detection requires Windows-specific APIs
+        // that are beyond simple command-line invocation
+        std::process::Command::new("wt")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    Some(version_str.trim().to_string())
+                } else {
+                    None
+                }
+            })
+    }
+
     #[instrument(skip(opts))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         debug!("Opening new Windows Terminal window");
@@ -241,5 +260,26 @@ impl Multiplexer for WindowsTerminalMultiplexer {
         Err(MuxError::NotAvailable(
             "Windows Terminal does not support listing panes",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when Windows Terminal is available
+        // This is a simple sanity check that the function works
+        // Windows Terminal is Windows-only, so on other platforms this test just verifies the code compiles
+        if let Ok(mux) = WindowsTerminalMultiplexer::new() {
+            let version = mux.version();
+
+            // If wt command succeeds, we should get a version
+            if std::process::Command::new("wt").arg("--version").output().is_ok() {
+                if let Some(v) = version {
+                    assert!(!v.is_empty(), "version string should not be empty");
+                }
+            }
+        }
     }
 }

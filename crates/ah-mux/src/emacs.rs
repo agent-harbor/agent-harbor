@@ -86,6 +86,28 @@ impl Multiplexer for EmacsMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Run emacs --version to get version
+        // First line is like "GNU Emacs 29.1"
+        std::process::Command::new("emacs")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    // Extract version from first line like "GNU Emacs 29.1"
+                    version_str.lines().next().and_then(|line| {
+                        line.split_whitespace()
+                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                            .map(|s| s.to_string())
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         let default_title = format!("ah-task-{}", std::process::id());
         let title = opts.title.unwrap_or(&default_title);
@@ -216,5 +238,33 @@ impl Multiplexer for EmacsMultiplexer {
         Err(MuxError::NotAvailable(
             "Emacs pane listing requires advanced Elisp integration",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when emacs is available
+        // This is a simple sanity check that the function works
+        let mux = EmacsMultiplexer::new().unwrap();
+        let version = mux.version();
+
+        // If emacs is installed, we should get a version
+        if std::process::Command::new("emacs").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when emacs is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
     }
 }

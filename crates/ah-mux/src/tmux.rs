@@ -153,6 +153,20 @@ impl Multiplexer for TmuxMultiplexer {
         available
     }
 
+    fn version(&self) -> Option<String> {
+        // Run tmux -V to get version
+        // Output is like "tmux 3.5a" or "tmux 3.4"
+        std::process::Command::new("tmux").arg("-V").output().ok().and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version number after "tmux "
+                Some(version_str.trim().trim_start_matches("tmux ").to_string())
+            } else {
+                None
+            }
+        })
+    }
+
     #[instrument(skip(self), fields(component = "ah_mux", operation = "open_window", session = %self.session_name, title = ?opts.title, focus = %opts.focus))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         info!("Opening new tmux window");
@@ -432,6 +446,29 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when tmux is available
+        // This is a simple sanity check that the function works
+        let mux = TmuxMultiplexer::default();
+        let version = mux.version();
+
+        // If tmux is installed, we should get a version
+        if Command::new("tmux").arg("-V").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when tmux is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
+    }
     use std::path::Path;
     use std::thread;
     use std::time::Duration;

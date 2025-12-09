@@ -142,6 +142,28 @@ impl Multiplexer for VimMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Run vim --version to get version
+        // First line is like "VIM - Vi IMproved 9.0"
+        std::process::Command::new("vim")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    // Extract version from first line like "VIM - Vi IMproved 9.0"
+                    version_str.lines().next().and_then(|line| {
+                        line.split_whitespace()
+                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                            .map(|s| s.to_string())
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
     #[instrument(skip(opts))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         debug!("Opening new Vim window");
@@ -265,5 +287,33 @@ file {}
         Err(MuxError::NotAvailable(
             "Vim pane listing requires advanced RPC integration",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when vim is available
+        // This is a simple sanity check that the function works
+        let mux = VimMultiplexer::new().unwrap();
+        let version = mux.version();
+
+        // If vim is installed, we should get a version
+        if std::process::Command::new("vim").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when vim is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
+        }
     }
 }

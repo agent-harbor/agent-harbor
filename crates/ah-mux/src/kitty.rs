@@ -573,6 +573,30 @@ impl Multiplexer for KittyMultiplexer {
         true
     }
 
+    fn version(&self) -> Option<String> {
+        // Run kitty --version to get version
+        // Output format: "kitty 0.35.2" or "kitty 0.35.2 created by Kovid Goyal"
+        // We extract only the numerical version part
+        std::process::Command::new("kitty")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    let trimmed = version_str.trim();
+
+                    // Extract version number: find the token that starts with a digit
+                    trimmed
+                        .split_whitespace()
+                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+    }
+
     #[instrument(skip(self), fields(component = "ah_mux", operation = "open_window", title = ?opts.title, focus = %opts.focus))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         info!("Opening new kitty window");
@@ -2210,6 +2234,29 @@ mod tests {
                 );
             }
             _ => panic!("Expected MuxError::CommandFailed"),
+        }
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when kitty is available
+        // This is a simple sanity check that the function works
+        let mux = KittyMultiplexer::default();
+        let version = mux.version();
+
+        // If kitty is installed, we should get a version
+        if std::process::Command::new("kitty").arg("--version").output().is_ok() {
+            assert!(
+                version.is_some(),
+                "version() should return Some when kitty is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit
+            assert!(
+                v.chars().any(|c| c.is_numeric()),
+                "version should contain numbers"
+            );
         }
     }
 }

@@ -137,6 +137,28 @@ impl Multiplexer for ScreenMultiplexer {
         available
     }
 
+    fn version(&self) -> Option<String> {
+        // Run screen --version to get version
+        // Output is like "Screen version 4.09.00 (GNU) 30-Jan-22" or "Screen version 5.0.1 (GNU) 01-Dec-24"
+        Command::new("screen").arg("--version").output().ok().and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version number from "Screen version X.Y.Z"
+                if let Some(start) = version_str.find("version ") {
+                    let rest = &version_str[start + 8..];
+                    // Find the end of the version (space, newline, or end of string)
+                    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+                    if end > 0 {
+                        return Some(rest[..end].to_string());
+                    }
+                }
+                None
+            } else {
+                None
+            }
+        })
+    }
+
     #[instrument(skip(self, opts), fields(component = "ah-mux", operation = "open_window", window_title = opts.title))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         // Initialize the agent-harbor layout once
@@ -616,6 +638,30 @@ mod tests {
                     .ok(); // Ignore errors if already initialized
             }
         });
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when screen is available
+        // This is a simple sanity check that the function works
+
+        // If screen is installed, we should get a version
+        if Command::new("screen").arg("--version").output().is_ok() {
+            if let Ok(mux) = ScreenMultiplexer::new() {
+                let version = mux.version();
+                assert!(
+                    version.is_some(),
+                    "version() should return Some when screen is available"
+                );
+                let v = version.unwrap();
+                assert!(!v.is_empty(), "version string should not be empty");
+                // Version should contain at least one digit
+                assert!(
+                    v.chars().any(|c| c.is_numeric()),
+                    "version should contain numbers"
+                );
+            }
+        }
     }
 
     /// Start a detached screen session and return its session name (STY)

@@ -548,6 +548,15 @@ impl Multiplexer for WezTermMultiplexer {
         available
     }
 
+    fn version(&self) -> Option<String> {
+        // Use the existing check_version method which already parses the version
+        // Output is like "wezterm 20230712-072601-f4abf8fd"
+        Self::check_version().ok().and_then(|v| {
+            // Extract just the version part (first token after "wezterm")
+            v.split_whitespace().nth(1).map(|s| s.to_string())
+        })
+    }
+
     #[instrument(skip(self))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         // Multiplexer "window" corresponds to WezTerm "tab"
@@ -1730,5 +1739,30 @@ mod tests {
             count_before - 1,
             "Pane count should decrease by one after kill"
         );
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when wezterm is available
+        // This is a simple sanity check that the function works
+        use ah_mux_core::Multiplexer;
+
+        // If wezterm is installed, we should get a version
+        if std::process::Command::new("wezterm").arg("--version").output().is_ok() {
+            let mux = WezTermMultiplexer::new().expect("Should create WezTerm multiplexer");
+            let version = Multiplexer::version(&mux);
+
+            assert!(
+                version.is_some(),
+                "version() should return Some when wezterm is available"
+            );
+            let v = version.unwrap();
+            assert!(!v.is_empty(), "version string should not be empty");
+            // Version should contain at least one digit or dash (build date format)
+            assert!(
+                v.chars().any(|c| c.is_numeric() || c == '-'),
+                "version should contain numbers or dashes"
+            );
+        }
     }
 }

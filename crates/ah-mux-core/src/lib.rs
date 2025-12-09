@@ -70,6 +70,9 @@ pub trait Multiplexer {
     /// Check whether the implementation is available and usable on this system.
     fn is_available(&self) -> bool;
 
+    /// Get the version of the multiplexer implementation if available.
+    /// Returns None if version detection is not supported or fails.
+    fn version(&self) -> Option<String>;
     /// Open a new top-level window/tab. Returns its WindowId.
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError>;
 

@@ -136,6 +136,27 @@ impl Multiplexer for TilixMultiplexer {
         Self::is_available()
     }
 
+    fn version(&self) -> Option<String> {
+        // Run tilix --version to get version
+        // Output is like "Tilix 1.9.5" or similar
+        std::process::Command::new("tilix")
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| {
+                if output.status.success() {
+                    let version_str = String::from_utf8_lossy(&output.stdout);
+                    // Extract version number from output like "Tilix X.Y.Z"
+                    version_str
+                        .split_whitespace()
+                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+    }
+
     #[instrument(skip(opts))]
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
         debug!(
@@ -822,6 +843,30 @@ mod tests {
                 !unsupported_ops.is_empty(),
                 "Should have unsupported operations listed"
             );
+        }
+    }
+
+    #[test]
+    fn test_version_returns_value() {
+        // Test that version() returns Some value when tilix is available
+        // This is a simple sanity check that the function works
+        if let Ok(mux) = TilixMultiplexer::new() {
+            let version = mux.version();
+
+            // If tilix is installed, we should get a version
+            if std::process::Command::new("tilix").arg("--version").output().is_ok() {
+                assert!(
+                    version.is_some(),
+                    "version() should return Some when tilix is available"
+                );
+                let v = version.unwrap();
+                assert!(!v.is_empty(), "version string should not be empty");
+                // Version should contain at least one digit
+                assert!(
+                    v.chars().any(|c| c.is_numeric()),
+                    "version should contain numbers"
+                );
+            }
         }
     }
 }
