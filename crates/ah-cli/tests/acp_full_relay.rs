@@ -122,7 +122,7 @@
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
 use anyhow::{Context, Result, bail};
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -293,11 +293,45 @@ async fn acp_full_relay_integration() -> Result<()> {
     // - File edits were applied to isolated workspaces
     //
     debug!("Waiting for {} client runs", client_runs.len());
-    let summaries: Vec<ClientSummary> = try_join_all(client_runs)
-        .await?
-        .into_iter()
-        .map(|r| r.expect("client run timed out"))
-        .collect();
+    let results: Vec<_> = join_all(client_runs).await;
+    let mut summaries: Vec<ClientSummary> = Vec::new();
+    let mut first_error: Option<String> = None;
+
+    for (idx, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(Ok(summary)) => {
+                debug!("Client {} completed successfully", idx);
+                summaries.push(summary);
+            }
+            Ok(Err(e)) => {
+                // Client finished but returned an error
+                tracing::error!("CLIENT {} FAILED: {}", idx, e);
+                if first_error.is_none() {
+                    first_error = Some(format!("Client {} failed: {}", idx, e));
+                }
+            }
+            Err(_elapsed) => {
+                // Timeout occurred
+                tracing::error!("CLIENT {} TIMED OUT (20s)", idx);
+                if first_error.is_none() {
+                    first_error = Some(format!("Client {} timed out after 20 seconds", idx));
+                }
+            }
+        }
+    }
+
+    // If any client failed, print all log file locations and fail
+    if let Some(error_msg) = first_error {
+        tracing::error!("LOG FILES FOR DEBUGGING:");
+        tracing::error!("  Access point: {}", daemon_log_path.display());
+        tracing::error!("  Mock agent: {}", mock_log_path.display());
+        for (i, path) in log_paths.iter().enumerate() {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            tracing::error!("  Client {}: {} ({} bytes)", i, path.display(), size);
+        }
+        bail!("{}. See log files above for debugging.", error_msg);
+    }
+
     debug!("All client runs completed");
 
     for (idx, summary) in summaries.into_iter().enumerate() {
@@ -832,6 +866,7 @@ async fn run_sdk_client(
             debug!("Client {} prompt complete", idx);
 
             let deadline = Instant::now() + Duration::from_secs(10);
+            let mut last_status_log = Instant::now();
             while Instant::now() < deadline {
                 sleep(Duration::from_millis(50)).await;
                 let guard = notifications.lock().unwrap();
@@ -839,29 +874,70 @@ async fn run_sdk_client(
                     .iter()
                     .filter(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))
                     .count();
-                if tool_call_count >= 3
-                    && guard.iter().any(|n| matches!(n.update, acp::SessionUpdate::Plan { .. }))
-                    && guard.iter().any(|n| {
-                        matches!(
-                            n.update,
-                            acp::SessionUpdate::ToolCallUpdate(ref u)
-                                if u.fields.status
-                                    == Some(acp::ToolCallStatus::Completed)
-                        )
-                    })
-                    && guard.iter().any(|n| {
-                        matches!(
-                            &n.update,
-                            acp::SessionUpdate::AgentMessageChunk { content }
-                                if matches!(content, acp::ContentBlock::Text(t) if t.text.contains("Check completed"))
-                        )
-                    })
-                {
+                let has_plan = guard
+                    .iter()
+                    .any(|n| matches!(n.update, acp::SessionUpdate::Plan { .. }));
+                let has_completed = guard.iter().any(|n| {
+                    matches!(
+                        n.update,
+                        acp::SessionUpdate::ToolCallUpdate(ref u)
+                            if u.fields.status == Some(acp::ToolCallStatus::Completed)
+                    )
+                });
+                let has_agent_summary = guard.iter().any(|n| {
+                    matches!(
+                        &n.update,
+                        acp::SessionUpdate::AgentMessageChunk { content }
+                            if matches!(content, acp::ContentBlock::Text(t) if t.text.contains("Check completed"))
+                    )
+                });
+
+                // Log status every 2 seconds for debugging
+                if last_status_log.elapsed() > Duration::from_secs(2) {
+                    debug!(
+                        "Client {} waiting: tool_calls={}/3, plan={}, completed={}, summary={}",
+                        idx, tool_call_count, has_plan, has_completed, has_agent_summary
+                    );
+                    last_status_log = Instant::now();
+                }
+
+                if tool_call_count >= 3 && has_plan && has_completed && has_agent_summary {
+                    debug!(
+                        "Client {} received all expected notifications: tool_calls={}, plan={}, completed={}, summary={}",
+                        idx, tool_call_count, has_plan, has_completed, has_agent_summary
+                    );
                     break;
                 }
             }
 
             let guard = notifications.lock().unwrap();
+
+            // Log final status if we timed out
+            let tool_call_count = guard
+                .iter()
+                .filter(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))
+                .count();
+            let has_plan = guard
+                .iter()
+                .any(|n| matches!(n.update, acp::SessionUpdate::Plan { .. }));
+            let has_completed = guard.iter().any(|n| {
+                matches!(
+                    n.update,
+                    acp::SessionUpdate::ToolCallUpdate(ref u)
+                        if u.fields.status == Some(acp::ToolCallStatus::Completed)
+                )
+            });
+            let has_agent_summary = guard.iter().any(|n| {
+                matches!(
+                    &n.update,
+                    acp::SessionUpdate::AgentMessageChunk { content }
+                        if matches!(content, acp::ContentBlock::Text(t) if t.text.contains("Check completed"))
+                )
+            });
+            debug!(
+                "Client {} final status: tool_calls={}/3, plan={}, completed={}, summary={}, total_notifications={}",
+                idx, tool_call_count, has_plan, has_completed, has_agent_summary, guard.len()
+            );
             let tool_executions_seen = guard
                 .iter()
                 .filter(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))

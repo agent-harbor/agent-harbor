@@ -15,6 +15,8 @@
 
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
 use ah_domain_types::AcpLaunchCommand;
+use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use futures_util::{SinkExt, future::try_join};
@@ -422,8 +424,20 @@ fn spawn_agent_message_router(
             };
 
             // Track state changes based on message content
-            let method = val.get("method").and_then(|m| m.as_str());
-            if method == Some("session/request_permission") {
+            let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
+            let is_terminal_create = method.as_deref() == Some("terminal/create");
+            let is_permission_request = method.as_deref() == Some("session/request_permission");
+
+            if is_terminal_create {
+                debug!(
+                    session_id = %session_id,
+                    workspace = ?session_entry.workspace_dir,
+                    socket_dir = ?session_entry.session_socket_dir,
+                    "Received terminal/create for session"
+                );
+            }
+
+            if is_permission_request {
                 session_entry.set_state(SessionState::WaitingForInput).await;
             } else if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
                 if session_entry.get_state().await == SessionState::WaitingForInput {
@@ -437,10 +451,245 @@ fn spawn_agent_message_router(
                 }
             }
 
+            // Intercept terminal/create requests: execute command via passthrough recorder
+            // and rewrite the request to use show-sandbox-execution follower command
+            let mut val = val; // Make mutable for potential rewriting
+            let mut terminal_create_rewritten = false;
+            if is_terminal_create {
+                if let Some(params) = val.get("params") {
+                    // Extract command and args from the terminal/create request
+                    let command = params.get("command").and_then(|c| c.as_str()).unwrap_or("");
+                    let args: Vec<String> = params
+                        .get("args")
+                        .and_then(|a| a.as_array())
+                        .map(|arr| {
+                            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+                        })
+                        .unwrap_or_default();
+
+                    // Build full command string for display
+                    let full_command = if args.is_empty() {
+                        command.to_string()
+                    } else {
+                        format!("{} {}", command, args.join(" "))
+                    };
+
+                    // Generate execution ID
+                    let execution_id = uuid::Uuid::new_v4().to_string();
+
+                    // Create session socket path
+                    let session_socket_path = session_entry
+                        .session_socket_dir
+                        .as_ref()
+                        .map(|dir| dir.join(format!("{}.sock", execution_id)));
+
+                    // Extract working directory from request or use session workspace
+                    let cwd = params
+                        .get("cwd")
+                        .and_then(|c| c.as_str())
+                        .map(PathBuf::from)
+                        .or_else(|| session_entry.workspace_dir.clone());
+
+                    // Start passthrough recorder if we have a valid command and socket path
+                    if !command.is_empty() {
+                        if let Some(ref socket_path) = session_socket_path {
+                            debug!(
+                                session_id = %session_id,
+                                workspace = ?session_entry.workspace_dir,
+                                socket_path = %socket_path.display(),
+                                command = %full_command,
+                                "Starting passthrough recorder for terminal/create"
+                            );
+                            let recorder_config = PassthroughRecorderConfig {
+                                command: command.to_string(),
+                                args: args.clone(),
+                                env_vars: vec![],
+                                session_socket_path: Some(socket_path.clone()),
+                                pty_cols: 120,
+                                pty_rows: 40,
+                                out_file: None,
+                                // Use a longer grace period (30 seconds) to allow late-joining
+                                // followers sufficient time to connect after command completion.
+                                // This is important when multiple sessions are active and the
+                                // test executor processes commands sequentially.
+                                session_socket_grace_period_ms: 30_000,
+                                ..Default::default()
+                            };
+
+                            // Clone values for the spawned thread
+                            let cwd_clone = cwd.clone();
+                            let full_cmd_clone = full_command.clone();
+                            let exec_id_clone = execution_id.clone();
+
+                            // Use a oneshot channel to signal when the recorder has started and the socket is ready
+                            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
+
+                            // Spawn passthrough recorder in a dedicated thread with its own runtime
+                            // PassthroughRecorder uses non-Send types internally, so it cannot
+                            // be spawned with tokio::spawn in the multi-threaded runtime
+                            std::thread::spawn(move || {
+                                let rt = match tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                {
+                                    Ok(rt) => rt,
+                                    Err(e) => {
+                                        error!(
+                                            execution_id = %exec_id_clone,
+                                            error = %e,
+                                            "Failed to create runtime for passthrough recorder"
+                                        );
+                                        let _ = ready_tx.send(false);
+                                        return;
+                                    }
+                                };
+
+                                rt.block_on(async {
+                                    // Change to working directory if specified
+                                    if let Some(ref dir) = cwd_clone {
+                                        if let Err(e) = std::env::set_current_dir(dir) {
+                                            warn!(
+                                                execution_id = %exec_id_clone,
+                                                cwd = %dir.display(),
+                                                error = %e,
+                                                "Failed to set working directory for terminal execution"
+                                            );
+                                        }
+                                    }
+
+                                    match PassthroughRecorder::start(recorder_config.clone()).await {
+                                        Ok(mut recorder) => {
+                                            // Verify socket file exists before signaling readiness
+                                            let socket_ready = if let Some(ref socket_path) =
+                                                recorder_config.session_socket_path
+                                            {
+                                                if socket_path.exists() {
+                                                    debug!(
+                                                        execution_id = %exec_id_clone,
+                                                        socket_path = %socket_path.display(),
+                                                        "Session socket file verified to exist"
+                                                    );
+                                                    true
+                                                } else {
+                                                    error!(
+                                                        execution_id = %exec_id_clone,
+                                                        socket_path = %socket_path.display(),
+                                                        "Session socket file does not exist after recorder start"
+                                                    );
+                                                    false
+                                                }
+                                            } else {
+                                                true
+                                            };
+
+                                            debug!(
+                                                execution_id = %exec_id_clone,
+                                                command = %full_cmd_clone,
+                                                socket_ready = socket_ready,
+                                                "Started passthrough recorder for terminal/create"
+                                            );
+                                            // Signal that the recorder (and socket) is ready
+                                            let _ = ready_tx.send(socket_ready);
+                                            if let Err(e) = recorder.run().await {
+                                                warn!(
+                                                    execution_id = %exec_id_clone,
+                                                    error = %e,
+                                                    "Passthrough recorder error"
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            error!(
+                                                execution_id = %exec_id_clone,
+                                                command = %full_cmd_clone,
+                                                error = %e,
+                                                "Failed to start passthrough recorder"
+                                            );
+                                            let _ = ready_tx.send(false);
+                                        }
+                                    }
+                                });
+                            });
+
+                            // Wait for the recorder to start and socket to be created (with async timeout)
+                            // Using tokio::time::timeout to avoid blocking the async runtime
+                            let recorder_ready =
+                                tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx)
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .unwrap_or(false);
+
+                            if !recorder_ready {
+                                warn!(
+                                    execution_id = %execution_id,
+                                    command = %full_command,
+                                    "Passthrough recorder failed to start, forwarding original terminal/create"
+                                );
+                                // Don't rewrite the terminal/create if recorder failed
+                                // The original command will be sent to the client
+                            } else {
+                                // Track the terminal execution
+                                {
+                                    let mut executions =
+                                        session_entry.terminal_executions.lock().await;
+                                    executions.insert(
+                                        execution_id.clone(),
+                                        TerminalExecution {
+                                            execution_id: execution_id.clone(),
+                                            session_socket_path: socket_path.clone(),
+                                            original_command: full_command.clone(),
+                                        },
+                                    );
+                                }
+
+                                // Rewrite terminal/create params to use follower command
+                                let follower_cmd = follower_command(
+                                    &execution_id,
+                                    &session_entry.session_id,
+                                    &full_command,
+                                    Some(&socket_path.to_string_lossy()),
+                                );
+
+                                // Build rewritten params with follower command
+                                if let Some(params_obj) =
+                                    val.get_mut("params").and_then(|p| p.as_object_mut())
+                                {
+                                    // Set command to "ah" and args to the follower command parts
+                                    params_obj.insert("command".to_string(), json!("ah"));
+                                    params_obj.insert(
+                                        "args".to_string(),
+                                        json!([
+                                            "show-sandbox-execution",
+                                            full_command,
+                                            "--id",
+                                            execution_id,
+                                            "--session",
+                                            session_entry.session_id,
+                                            "--session-socket",
+                                            socket_path.to_string_lossy()
+                                        ]),
+                                    );
+
+                                    debug!(
+                                        session_id = %session_entry.session_id,
+                                        execution_id = %execution_id,
+                                        original_command = %full_command,
+                                        follower_command = %follower_cmd,
+                                        "Rewrote terminal/create with follower command"
+                                    );
+                                    terminal_create_rewritten = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Handle bidirectional request ID rewriting and sessionId rewriting
             let mut broadcast_line = line.clone();
             let mut modified_val = val.clone();
-            let mut needs_serialization = false;
+            let mut needs_serialization = terminal_create_rewritten;
 
             // Rewrite sessionId if agent is using its original sessionId
             if let Some(ref agent_sid) = session_entry.agent_session_id {
@@ -614,6 +863,17 @@ impl SessionRegistry {
     }
 }
 
+/// Tracks a running terminal execution started via passthrough recorder
+#[allow(dead_code)]
+struct TerminalExecution {
+    /// Execution ID (UUID)
+    execution_id: String,
+    /// Path to session socket for follower connections
+    session_socket_path: PathBuf,
+    /// Original command that was executed
+    original_command: String,
+}
+
 /// Entry for a single agent session with potentially multiple attached clients
 struct SessionEntry {
     /// Unique session identifier (UUID)
@@ -654,6 +914,13 @@ struct SessionEntry {
     /// Agent's original sessionId (if different from ours)
     /// Used to rewrite agent messages that use the agent's sessionId to use our generated one
     agent_session_id: Option<String>,
+
+    /// Active terminal executions (execution_id -> TerminalExecution)
+    /// Used to track passthrough recorder instances for terminal/create interception
+    terminal_executions: Arc<Mutex<HashMap<String, TerminalExecution>>>,
+
+    /// Directory for session socket files
+    session_socket_dir: Option<PathBuf>,
 }
 
 impl SessionEntry {
@@ -665,6 +932,12 @@ impl SessionEntry {
         agent_session_id: Option<String>,
     ) -> Self {
         let (broadcast_tx, _) = broadcast::channel(1024);
+
+        // Create session socket directory for terminal executions
+        let session_socket_dir = workspace_dir.as_ref().map(|ws| ws.join(".ah-sockets"));
+        if let Some(ref dir) = session_socket_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
 
         Self {
             session_id,
@@ -679,6 +952,8 @@ impl SessionEntry {
             last_activity: Arc::new(Mutex::new(Instant::now())),
             request_id_mappings: Arc::new(Mutex::new(HashMap::new())),
             agent_session_id,
+            terminal_executions: Arc::new(Mutex::new(HashMap::new())),
+            session_socket_dir,
         }
     }
 
@@ -1560,24 +1835,16 @@ async fn join_existing_session(
 }
 
 // NOTE: The broadcast_agent_messages function was removed during agent pooling refactoring.
-// It has been replaced by spawn_agent_message_router (see access_point.rs:246).
+// It has been replaced by spawn_agent_message_router.
 //
-// REMOVED FUNCTIONALITY:
-// The old function had special handling for terminal/create requests that:
-// 1. Executed commands in isolated workspace
-// 2. Captured output and served it via follower sockets
-// 3. Rewrote terminal/create params to point at follower viewers
-//
-// This terminal/create follower logic may need to be ported to spawn_agent_message_router
-// if multi-follower terminal support is required. The logic can be found in git history
-// prior to this refactoring.
-
-// Removed function signature for reference:
-// async fn broadcast_agent_messages(
-//     session_entry: Arc<SessionEntry>,
-//     mut agent_reader: FramedRead<ChildStdout, LinesCodec>,
-//     workspace_dir: Option<PathBuf>,
-// )
+// TERMINAL/CREATE INTERCEPTION (RE-IMPLEMENTED):
+// The terminal/create follower logic has been re-implemented in spawn_agent_message_router.
+// When an agent sends a terminal/create request:
+// 1. The access-point intercepts the request
+// 2. Executes the command via PassthroughRecorder with a session socket
+// 3. Rewrites the terminal/create params to use "ah show-sandbox-execution" follower command
+// 4. The client executes the follower command to attach to the session socket and view output
+// Multiple followers can connect to the same session socket simultaneously.
 
 /// Periodically clean up stale sessions that have been idle for too long
 ///
