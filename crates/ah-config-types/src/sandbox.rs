@@ -294,6 +294,15 @@ pub struct SandboxConfig {
     /// Controls PIDs, memory, CPU, and I/O limits via cgroups v2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<SandboxLimits>,
+
+    /// Policy for executable memory mappings (file-map-executable).
+    /// Defaults to `allow` for developer compatibility.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmap_exec_policy: Option<MmapExecPolicy>,
+
+    /// Allowlisted executables for mmap when policy is deny-with-allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mmap_exec_allowlist: Vec<String>,
 }
 
 impl SandboxConfig {
@@ -340,6 +349,16 @@ impl SandboxConfig {
     /// Get the effective resource limits, using defaults where not configured.
     pub fn effective_limits(&self) -> SandboxLimits {
         self.limits.clone().unwrap_or_default()
+    }
+
+    /// Effective exec mmap policy (default: allow).
+    pub fn effective_mmap_exec_policy(&self) -> MmapExecPolicy {
+        self.mmap_exec_policy.unwrap_or_default()
+    }
+
+    /// Effective exec mmap allowlist.
+    pub fn effective_mmap_exec_allowlist(&self) -> Vec<String> {
+        self.mmap_exec_allowlist.clone()
     }
 
     /// Merge another config into this one, with the other config taking precedence.
@@ -396,6 +415,12 @@ impl SandboxConfig {
             }
             self.limits = Some(limits);
         }
+        if other.mmap_exec_policy.is_some() {
+            self.mmap_exec_policy = other.mmap_exec_policy;
+        }
+        if !other.mmap_exec_allowlist.is_empty() {
+            self.mmap_exec_allowlist = other.mmap_exec_allowlist.clone();
+        }
     }
 
     /// Validate the configuration, returning an error if any values are invalid.
@@ -439,8 +464,33 @@ impl SandboxConfig {
             return Err(SandboxConfigError::AllowKvmRequiresVm);
         }
 
+        if let Some(MmapExecPolicy::DenyWithAllowlist) = self.mmap_exec_policy {
+            for path in &self.mmap_exec_allowlist {
+                if !std::path::Path::new(path).is_absolute() {
+                    return Err(SandboxConfigError::InvalidMmapExecAllowlistPath {
+                        value: path.clone(),
+                    });
+                }
+            }
+        }
+
         Ok(())
     }
+}
+
+/// Policy for executable mmap handling.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum MmapExecPolicy {
+    /// Allow executable mmaps globally (default for developer compatibility).
+    #[default]
+    Allow,
+    /// Deny by default, but allow specific executables via allowlist.
+    DenyWithAllowlist,
+    /// Deny executable mmaps entirely.
+    Deny,
 }
 
 /// Errors that can occur during sandbox configuration validation.
@@ -456,6 +506,8 @@ pub enum SandboxConfigError {
     InvalidCpuMax { value: String, reason: String },
     /// allow-kvm requires vm to be enabled
     AllowKvmRequiresVm,
+    /// mmap allowlist entry must be absolute
+    InvalidMmapExecAllowlistPath { value: String },
 }
 
 impl std::fmt::Display for SandboxConfigError {
@@ -475,6 +527,9 @@ impl std::fmt::Display for SandboxConfigError {
             }
             Self::AllowKvmRequiresVm => {
                 write!(f, "allow-kvm requires vm to be enabled")
+            }
+            Self::InvalidMmapExecAllowlistPath { value } => {
+                write!(f, "mmap-exec allowlist entry must be absolute: {}", value)
             }
         }
     }
@@ -703,6 +758,8 @@ mod tests {
             overlay_paths: vec!["/usr/local".to_string()],
             blacklist_paths: vec!["/home/user/.ssh".to_string()],
             tmpfs_size: Some("512m".to_string()),
+            mmap_exec_policy: Some(MmapExecPolicy::Allow),
+            mmap_exec_allowlist: Vec::new(),
             limits: Some(SandboxLimits {
                 pids_max: Some(2048),
                 memory_max: Some("4G".to_string()),

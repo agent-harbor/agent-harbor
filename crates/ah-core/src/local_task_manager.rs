@@ -348,6 +348,12 @@ where
                 Ok(TaskManagerMessage::PtyExit(_)) => {
                     // Exit notification for followers; local manager doesn't need this
                 }
+                Ok(TaskManagerMessage::Signal(_)) => {
+                    // control path not used in local manager
+                }
+                Ok(TaskManagerMessage::ExitStatus(_)) => {
+                    // exit reporting not handled here
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,

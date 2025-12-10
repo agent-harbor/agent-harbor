@@ -18,11 +18,22 @@ use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
 #[cfg(target_os = "macos")]
+use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+#[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
 use clap::Args;
 #[cfg(target_os = "linux")]
 use sandbox_core::{AgentFsOverlayConfig, ProcessConfig};
+#[cfg(target_os = "macos")]
+use signal_hook::{
+    consts::{SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
+    iterator::Signals,
+};
+#[cfg(target_os = "macos")]
+use ssz::Decode;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 /// Filesystem provider argument for internal use
@@ -110,6 +121,16 @@ pub struct SandboxRunArgs {
     #[allow(unused)]
     pub debug: Option<String>,
 
+    /// Policy for executable mmaps (file-map-executable)
+    #[arg(long = "mmap-exec-policy", value_enum)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmap_exec_policy: Option<MmapExecPolicyArg>,
+
+    /// Allowlist entries for mmap when policy is deny-with-allowlist
+    #[arg(long = "mmap-exec-allow", value_name = "PATH")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mmap_exec_allow: Vec<PathBuf>,
+
     /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G")
     #[arg(long = "tmpfs-size")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,6 +203,25 @@ pub enum SandboxModeArg {
     Static,
 }
 
+/// mmap exec policy argument
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MmapExecPolicyArg {
+    Allow,
+    DenyWithAllowlist,
+    Deny,
+}
+
+impl From<MmapExecPolicyArg> for ah_config_types::sandbox::MmapExecPolicy {
+    fn from(arg: MmapExecPolicyArg) -> Self {
+        match arg {
+            MmapExecPolicyArg::Allow => Self::Allow,
+            MmapExecPolicyArg::DenyWithAllowlist => Self::DenyWithAllowlist,
+            MmapExecPolicyArg::Deny => Self::Deny,
+        }
+    }
+}
+
 impl From<SandboxModeArg> for SandboxMode {
     fn from(arg: SandboxModeArg) -> Self {
         match arg {
@@ -228,6 +268,24 @@ impl SubcommandOverrides for SandboxRunArgs {
             if let Ok(val) = parse_bool_flag(debug) {
                 map.insert("debug".to_string(), serde_json::Value::Bool(val));
             }
+        }
+
+        if let Some(policy) = &self.mmap_exec_policy {
+            map.insert(
+                "mmap-exec-policy".to_string(),
+                serde_json::to_value(policy).unwrap_or_default(),
+            );
+        }
+
+        if !self.mmap_exec_allow.is_empty() {
+            let paths: Vec<String> =
+                self.mmap_exec_allow.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            map.insert(
+                "mmap-exec-allowlist".to_string(),
+                serde_json::Value::Array(
+                    paths.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
         }
 
         if let Some(tmpfs_size) = &self.tmpfs_size {
@@ -335,6 +393,15 @@ impl SandboxRunArgs {
             }
         }
 
+        if let Some(policy) = self.mmap_exec_policy {
+            effective.mmap_exec_policy = Some(policy.into());
+        }
+
+        if !self.mmap_exec_allow.is_empty() {
+            effective.mmap_exec_allowlist =
+                self.mmap_exec_allow.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        }
+
         if let Some(ref tmpfs_size) = self.tmpfs_size {
             effective.tmpfs_size = Some(tmpfs_size.clone());
         }
@@ -430,6 +497,23 @@ impl SandboxRunArgs {
             effective_config.overlay_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
         let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
+        #[allow(unused_variables)]
+        let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
+        #[allow(unused_variables)]
+        let mmap_exec_allowlist = effective_config.effective_mmap_exec_allowlist();
+
+        #[cfg(target_os = "macos")]
+        let mmap_exec_policy_launcher: ah_macos_launcher::MmapExecPolicy = match mmap_exec_policy {
+            ah_config_types::sandbox::MmapExecPolicy::Allow => {
+                ah_macos_launcher::MmapExecPolicy::Allow
+            }
+            ah_config_types::sandbox::MmapExecPolicy::DenyWithAllowlist => {
+                ah_macos_launcher::MmapExecPolicy::DenyWithAllowlist
+            }
+            ah_config_types::sandbox::MmapExecPolicy::Deny => {
+                ah_macos_launcher::MmapExecPolicy::Deny
+            }
+        };
 
         // Log effective configuration
         tracing::info!(
@@ -439,6 +523,7 @@ impl SandboxRunArgs {
             allow_containers = allow_containers,
             allow_kvm = allow_kvm,
             tmpfs_size = %tmpfs_size,
+            mmap_exec_policy = ?mmap_exec_policy,
             "Sandbox effective configuration"
         );
 
@@ -453,6 +538,8 @@ impl SandboxRunArgs {
             &mount_rw,
             &overlay,
             &tmpfs_size,
+            &mmap_exec_policy,
+            &mmap_exec_allowlist,
         );
 
         if command.is_empty() {
@@ -503,7 +590,9 @@ impl SandboxRunArgs {
         let cleanup_token = prepared_workspace.cleanup_token.clone();
         let provider_kind = prepared_workspace.provider;
         #[allow(unused)]
-        let env_vars: Vec<(String, String)> = std::env::vars().collect();
+        let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
+        #[allow(unused_mut)]
+        let mut command = command;
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
@@ -609,6 +698,247 @@ impl SandboxRunArgs {
             use ah_macos_launcher::launch_in_sandbox;
 
             let exec_dir = prepared_workspace.exec_path.clone();
+            let mut launcher_mounts = mount_rw.to_vec();
+            let tools_dir = discover_sandbox_tools_dir();
+            let original_path = std::env::var("PATH").unwrap_or_default();
+            command =
+                rewrite_command_with_sandbox_tools(command, tools_dir.as_deref(), &original_path);
+            // Prefer running commands from the prepared workspace. This path is
+            // also used as the default workdir when no chroot is requested.
+            let mut chroot_workdir: Option<PathBuf> = Some(exec_dir.clone());
+            // The daemon (running as root) can chroot even when the CLI is
+            // unprivileged. Track a daemon chroot separately from the local
+            // launcher so fallback execution can still succeed without chroot.
+            let mut daemon_chroot_root: Option<PathBuf> = None;
+            let mut launcher_chroot_root: Option<PathBuf> = None;
+            let mut extra_rw: Vec<PathBuf> = Vec::new();
+            let mut unix_socket_allow: Vec<PathBuf> = Vec::new();
+            let socket_parent = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+                .ok()
+                .and_then(|p| PathBuf::from(p).parent().map(PathBuf::from));
+            if let Some(dir) = tools_dir.as_ref() {
+                let bin = dir.join("bin");
+                if let Some(bin_str) = bin.to_str() {
+                    // Prepend tools bin to PATH for the sandboxed process
+                    let new_path = if original_path.is_empty() {
+                        bin_str.to_string()
+                    } else {
+                        format!("{}:{}", bin_str, original_path)
+                    };
+                    std::env::set_var("PATH", &new_path);
+                    // Ensure exec is allowed for tools dir
+                    launcher_mounts.push(bin.clone());
+                }
+                // Export for child processes to discover
+                std::env::set_var("AH_SANDBOX_TOOLS_DIR", dir);
+
+                // Prepare a chroot that keeps the AgentFS runtime and socket reachable while
+                // ensuring SIP-safe binaries are used from process start.
+                //
+                // Use a dedicated temp directory for chroot artifacts to avoid polluting
+                // the workspace (especially important when running from source tree).
+                let chroot_staging_dir = std::env::var("AH_SANDBOX_CHROOT_STAGING")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir().join("ah-sandbox-chroot"));
+
+                let mut candidate_root = exec_dir.clone();
+                if let Some(parent) = socket_parent.as_ref() {
+                    candidate_root = common_prefix_path(&candidate_root, parent);
+                }
+
+                if candidate_root != Path::new("/") {
+                    // Create chroot structure in staging directory instead of polluting workspace
+                    let staging_root =
+                        chroot_staging_dir.join(format!("sandbox-{}", std::process::id()));
+                    let _ = std::fs::create_dir_all(&staging_root);
+
+                    // 1) symlink ./bin -> <tools>/bin if missing
+                    let branch_bin = staging_root.join("bin");
+                    if !branch_bin.exists() {
+                        let _ = symlink(&bin, &branch_bin);
+                    }
+                    let branch_usr = staging_root.join("usr");
+                    let branch_usr_bin = branch_usr.join("bin");
+                    if !branch_usr_bin.exists() {
+                        std::fs::create_dir_all(&branch_usr).ok();
+                        let _ = symlink("../bin", &branch_usr_bin);
+                    }
+
+                    // 2) mirror the absolute path of exec_dir inside the chroot so absolute host paths resolve.
+                    if let Ok(abs_exec) = exec_dir.canonicalize() {
+                        if let Err(err) = mirror_absolute_path(&staging_root, &abs_exec) {
+                            tracing::warn!(error = %err, "Failed to mirror absolute exec path inside chroot");
+                        }
+                    }
+
+                    // 3) mirror the original candidate_root (workspace) inside staging
+                    if let Ok(abs_workspace) = candidate_root.canonicalize() {
+                        if let Err(err) = mirror_absolute_path(&staging_root, &abs_workspace) {
+                            tracing::warn!(error = %err, "Failed to mirror workspace path inside chroot staging");
+                        }
+                    }
+
+                    // Provide /tmp within the chroot to keep common tools working.
+                    let _ = std::fs::create_dir_all(staging_root.join("tmp"));
+                    let branch_private_tmp = staging_root.join("private").join("tmp");
+                    if !branch_private_tmp.exists() {
+                        if let Some(parent) = branch_private_tmp.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = symlink("../tmp", &branch_private_tmp);
+                    }
+
+                    // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
+                    chroot_workdir = exec_dir
+                        .canonicalize()
+                        .ok()
+                        .map(|abs| Path::new("/").join(abs.strip_prefix("/").unwrap_or(&abs)));
+                    daemon_chroot_root = Some(staging_root.clone());
+
+                    tracing::debug!(
+                        staging_root = %staging_root.display(),
+                        chroot_workdir = ?chroot_workdir,
+                        "Using chroot staging directory"
+                    );
+
+                    if unsafe { libc::geteuid() } == 0 {
+                        launcher_chroot_root = daemon_chroot_root.clone();
+                    } else {
+                        tracing::info!(
+                            "Skipping local chroot: process not running as root; daemon will chroot on our behalf"
+                        );
+                    }
+                }
+            }
+
+            let chroot_env_value = daemon_chroot_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "disabled".to_string());
+            env_vars.retain(|(k, _)| k != "AH_SANDBOX_CHROOT_ROOT");
+            env_vars.push(("AH_SANDBOX_CHROOT_ROOT".into(), chroot_env_value.clone()));
+            std::env::set_var("AH_SANDBOX_CHROOT_ROOT", &chroot_env_value);
+
+            // Ensure AgentFS interpose env vars point to a path reachable from potential chroots.
+            // Use the workspace-local .agentfs-runtime by default, and keep a symlink to the
+            // actual daemon socket if it already exists elsewhere.
+            let hinted_runtime = workspace_path.join(".agentfs-runtime");
+            let _ = std::fs::create_dir_all(&hinted_runtime);
+            let hinted_socket = hinted_runtime.join("agentfs.sock");
+            if let Ok(existing_sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                let existing_path = PathBuf::from(existing_sock);
+                if existing_path != hinted_socket {
+                    let _ = std::fs::remove_file(&hinted_socket);
+                    let _ = std::os::unix::fs::symlink(&existing_path, &hinted_socket);
+                }
+            }
+            tracing::info!(
+                hinted_runtime = %hinted_runtime.display(),
+                hinted_socket = %hinted_socket.display(),
+                "Prepared workspace-local AgentFS runtime hint"
+            );
+
+            // Allow shim to talk to interpose socket/runtime
+            let mut record_socket_path = |socket: &Path| {
+                if let Some(parent) = socket.parent() {
+                    extra_rw.push(parent.to_path_buf());
+                }
+                extra_rw.push(socket.to_path_buf());
+                unix_socket_allow.push(socket.to_path_buf());
+
+                // Seatbelt resolves symlinks, so also allow the canonical target to
+                // avoid AF_UNIX connect denials when we point a workspace-local
+                // stub at the real daemon socket.
+                if let Ok(target) = socket.read_link().or_else(|_| socket.canonicalize()) {
+                    if target != *socket {
+                        if let Some(parent) = target.parent() {
+                            extra_rw.push(parent.to_path_buf());
+                        }
+                        extra_rw.push(target.clone());
+                        unix_socket_allow.push(target);
+                    }
+                }
+            };
+
+            if let Ok(socket_path) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                record_socket_path(&PathBuf::from(socket_path));
+            }
+            if let Ok(runtime_dir) = std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR") {
+                extra_rw.push(PathBuf::from(runtime_dir));
+            }
+
+            // Sync env_vars with any late-bound AgentFS variables so the child sees them.
+            for key in [
+                "AGENTFS_INTERPOSE_SOCKET",
+                "AGENTFS_INTERPOSE_RUNTIME_DIR",
+                "AGENTFS_BRANCH_ID",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    env_vars.retain(|(k, _)| k != key);
+                    env_vars.push((key.to_string(), val));
+                }
+            }
+
+            // Final guard: ensure interpose envs are present even if earlier steps were skipped.
+            if std::env::var("AGENTFS_INTERPOSE_SOCKET").is_err() {
+                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &hinted_socket);
+            }
+            if std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR").is_err() {
+                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+            }
+            env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_SOCKET");
+            env_vars.push((
+                "AGENTFS_INTERPOSE_SOCKET".into(),
+                hinted_socket.to_string_lossy().into_owned(),
+            ));
+            env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_RUNTIME_DIR");
+            env_vars.push((
+                "AGENTFS_INTERPOSE_RUNTIME_DIR".into(),
+                hinted_runtime.to_string_lossy().into_owned(),
+            ));
+            if let Ok(sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                unix_socket_allow.push(PathBuf::from(sock));
+            }
+
+            // Default daemon control socket for macOS interpose if not provided.
+            if std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET").is_err() {
+                if let Ok(home) = std::env::var("HOME") {
+                    let default_socket = PathBuf::from(home)
+                        .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon");
+                    std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &default_socket);
+                    env_vars.push((
+                        "AH_FS_SNAPSHOTS_DAEMON_SOCKET".into(),
+                        default_socket.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+
+            // For AgentFS interpose, ensure the shim is injected so file I/O
+            // is redirected to the AgentFS daemon branch. The harness already
+            // sets AGENTFS_INTERPOSE_SOCKET and AGENTFS_BRANCH_ID; we add the
+            // dylib injection here.
+            if provider_kind == SnapshotProviderKind::AgentFs {
+                if let Some(shim_path) = find_agentfs_interpose_shim() {
+                    let shim = shim_path.to_string_lossy().into_owned();
+                    env_vars.retain(|(k, _)| k != "DYLD_INSERT_LIBRARIES");
+                    env_vars.push(("DYLD_INSERT_LIBRARIES".into(), shim));
+                    std::env::set_var("DYLD_INSERT_LIBRARIES", shim_path);
+                } else {
+                    tracing::warn!(
+                        "AgentFS interpose shim not found; DYLD_INSERT_LIBRARIES not set"
+                    );
+                }
+                env_vars.push(("AGENTFS_INTERPOSE_ENABLED".into(), "1".into()));
+                std::env::set_var("AGENTFS_INTERPOSE_ENABLED", "1");
+            }
+
+            tracing::info!(
+                agentfs_socket_env = ?std::env::var("AGENTFS_INTERPOSE_SOCKET"),
+                agentfs_runtime_env = ?std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR"),
+                agentfs_branch_env = ?std::env::var("AGENTFS_BRANCH_ID"),
+                dyld_env = ?std::env::var("DYLD_INSERT_LIBRARIES"),
+                "mac sandbox env before launch"
+            );
 
             tracing::info!(
                 workspace_path = %exec_dir.display(),
@@ -617,19 +947,82 @@ impl SandboxRunArgs {
                 "Running command inside macOS sandbox workspace"
             );
 
+            let command_for_daemon = command.clone();
+            let daemon_chroot_root_clone = daemon_chroot_root.clone();
+
             let launcher_config = configure_macos_launcher(
                 command,
                 allow_network,
-                Some(exec_dir.as_path()),
-                &mount_rw,
+                chroot_workdir.as_deref(),
+                daemon_chroot_root.as_deref(),
+                &launcher_mounts,
+                mmap_exec_policy_launcher,
+                &mmap_exec_allowlist,
+                &extra_rw,
+                &unix_socket_allow,
             );
 
-            // Launch the process in sandbox (this replaces the current process)
-            let launch_result = launch_in_sandbox(launcher_config);
+            let mut launcher_config = launcher_config;
+            if let Some(dir) = tools_dir {
+                if let Some(bin_str) = dir.join("bin").to_str() {
+                    launcher_config = launcher_config.allow_exec(bin_str);
+                }
+                if let Some(root) = daemon_chroot_root.as_ref() {
+                    launcher_config = launcher_config.root(root.to_string_lossy().to_string());
+                }
+            }
 
-            // If we get here, launch failed - clean up workspace
+            // Fallback configuration must not attempt a chroot when the CLI is
+            // unprivileged; otherwise the local launcher will fail after daemon
+            // fallback. Keep the daemon configuration (with chroot) intact.
+            let mut fallback_launcher_config = launcher_config.clone();
+            if launcher_chroot_root.is_none() {
+                fallback_launcher_config.root = None;
+                fallback_launcher_config.workdir = Some(exec_dir.to_string_lossy().into_owned());
+            }
+
+            // Prefer daemon-launched trampoline (root) when available; fall back to in-process launcher.
+            // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
+            // causing the request to hang. Guard the daemon path with a short timeout so tests remain
+            // responsive and we still exercise the local launcher when the daemon is unhealthy.
+            let daemon_result = {
+                use std::sync::mpsc;
+                use std::time::Duration;
+
+                let session_server = SessionServer::start()?;
+                let session_socket_path = session_server.socket_path.clone();
+                let request = build_macos_launch_request(
+                    &command_for_daemon,
+                    &env_vars,
+                    chroot_workdir.as_deref(),
+                    daemon_chroot_root_clone.as_deref(),
+                    &launcher_config,
+                    Some(&session_socket_path),
+                );
+
+                request.and_then(|req| {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let res = launch_via_daemon(req, session_server)
+                            .map_err(|err| anyhow::anyhow!(format!("daemon launch failed: {err}")));
+                        let _ = tx.send(res);
+                    });
+
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon launch timed out")))
+                })
+            };
+
+            let result = match daemon_result {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Daemon launch unavailable; falling back to local launcher");
+                    launch_in_sandbox(fallback_launcher_config)
+                }
+            };
+
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
-            launch_result
+            result
         };
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -698,11 +1091,66 @@ pub async fn prepare_workspace_with_fallback(
 
                 let provider = ah_fs_snapshots::AgentFsProvider::new();
 
+                // Hint the interpose daemon to place its runtime/socket inside the prepared
+                // workspace so a future chroot can still reach the socket path. This also keeps
+                // socket paths stable for tests that want to assert location.
+                #[cfg(target_os = "macos")]
+                {
+                    use std::fs;
+                    let hinted_runtime = workspace_path.join(".agentfs-runtime");
+                    if let Err(err) = fs::create_dir_all(&hinted_runtime) {
+                        tracing::warn!(
+                            error = %err,
+                            path = %hinted_runtime.display(),
+                            "Failed to create hinted AgentFS runtime directory"
+                        );
+                    } else {
+                        let hinted_socket = hinted_runtime.join("agentfs.sock");
+                        // If a daemon is already running at a different socket path, add a
+                        // symlink so the hinted path resolves inside potential chroots.
+                        if let Ok(existing_sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                            let existing_path = PathBuf::from(existing_sock);
+                            if hinted_socket != existing_path {
+                                if let Some(parent) = hinted_socket.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::remove_file(&hinted_socket);
+                                if let Err(err) =
+                                    std::os::unix::fs::symlink(&existing_path, &hinted_socket)
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        from = %existing_path.display(),
+                                        to = %hinted_socket.display(),
+                                        "Failed to create socket symlink for chroot visibility"
+                                    );
+                                }
+                            }
+                        }
+
+                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+                        std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &hinted_socket);
+                        tracing::info!(
+                            runtime_dir = %hinted_runtime.display(),
+                            socket = %hinted_socket.display(),
+                            "Hinting AgentFS interpose daemon to use workspace-local runtime"
+                        );
+                    }
+                }
+
                 if let Some(socket_path) = agentfs_socket {
+                    let effective_socket: PathBuf = socket_path.to_path_buf();
+
+                    // Export the supplied socket so downstream steps (hints, shim) see it.
+                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                    if let Some(parent) = effective_socket.parent() {
+                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                    }
+
                     // Use existing daemon socket
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
-                        socket = %socket_path.display(),
+                        socket = %effective_socket.display(),
                         transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
                         "Connecting to existing AgentFS daemon"
                     );
@@ -710,9 +1158,17 @@ pub async fn prepare_workspace_with_fallback(
                     match provider.prepare_writable_workspace_with_socket(
                         workspace_path,
                         mode,
-                        socket_path,
+                        &effective_socket,
                     ) {
                         Ok(workspace) => {
+                            // Propagate the actual socket/runtime into the parent env so the
+                            // shim sees it even if the original env lacked these vars.
+                            if effective_socket != socket_path {
+                                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                            }
+                            if let Some(parent) = effective_socket.parent() {
+                                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                            }
                             tracing::info!(
                                 target: "ah::sandbox::agentfs",
                                 provider = "AgentFS",
@@ -1399,20 +1855,48 @@ pub fn create_sandbox_from_args(
 
 /// Configure a macOS launcher with standard sandbox rules
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub fn configure_macos_launcher(
     command: Vec<String>,
     allow_network: bool,
     working_dir: Option<&std::path::Path>,
+    root: Option<&std::path::Path>,
     mount_rw: &[PathBuf],
+    mmap_exec_policy: ah_macos_launcher::MmapExecPolicy,
+    mmap_exec_allowlist: &[String],
+    extra_allow_rw: &[PathBuf],
+    unix_connect_paths: &[PathBuf],
 ) -> ah_macos_launcher::LauncherConfig {
     use ah_macos_launcher::LauncherConfig;
 
-    let mut config = LauncherConfig::new(command).allow_network(allow_network).harden_process(true); // Always harden process for security
+    let mut config = LauncherConfig::new(command)
+        .allow_network(allow_network)
+        .harden_process(true)
+        .mmap_exec_policy(mmap_exec_policy)
+        // Needed for AF_UNIX socket metadata access used by the interpose daemon handshake.
+        .allow_file_map();
+
+    if let Some(root) = root {
+        let root_string = root.to_string_lossy().to_string();
+        // Scope read/write to the chroot root rather than "/".
+        config = config
+            .root(root_string.clone())
+            .workdir("/".to_string())
+            .allow_read(root_string.clone())
+            .allow_write(root_string.clone());
+    }
 
     // Add working directory allowance if specified
     if let Some(wd) = working_dir {
         let wd_string = wd.to_string_lossy().to_string();
         config = config.workdir(wd_string.clone()).allow_write(wd_string);
+    }
+
+    // Add explicit read/write allowances for runtime/socket paths needed by the shim
+    for p in extra_allow_rw {
+        if let Some(p_str) = p.to_str() {
+            config = config.allow_read(p_str).allow_write(p_str);
+        }
     }
 
     // Add basic read/write/exec allowances
@@ -1447,7 +1931,626 @@ pub fn configure_macos_launcher(
         }
     }
 
+    for socket_path in unix_connect_paths {
+        if let Some(sock_str) = socket_path.to_str() {
+            config = config.allow_unix_socket(sock_str);
+        }
+    }
+
+    if let ah_macos_launcher::MmapExecPolicy::DenyWithAllowlist = mmap_exec_policy {
+        config = config.mmap_exec_allowlist(mmap_exec_allowlist.iter().cloned());
+    }
+
     config
+}
+
+/// Discover a SIP-safe tools directory for sandbox PATH overrides.
+#[cfg(target_os = "macos")]
+fn discover_sandbox_tools_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("AH_SANDBOX_TOOLS_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    if let Some(default_dir) = option_env!("AH_SANDBOX_TOOLS_DIR_DEFAULT") {
+        if !default_dir.is_empty() {
+            return Some(PathBuf::from(default_dir));
+        }
+    }
+
+    // Fallback for dev shells where the wrapper did not set AH_SANDBOX_TOOLS_DIR:
+    // attempt to locate a nix-store sandbox-tools package. This keeps mac interpose
+    // tests working even when the binary is built directly with `cargo build`.
+    if let Ok(entries) = std::fs::read_dir("/nix/store") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                if name.contains("sandbox-tools") && !name.ends_with(".drv") {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve the executable path of `candidate` using the provided PATH string.
+#[cfg(target_os = "macos")]
+fn resolve_command_path(candidate: &str, path_var: &str) -> Option<PathBuf> {
+    if candidate.contains('/') {
+        return Some(PathBuf::from(candidate));
+    }
+
+    for dir in path_var.split(':').filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(dir).join(candidate);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn is_executable_file(path: &Path) -> bool {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return false;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        return meta.permissions().mode() & 0o111 != 0;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn common_prefix_path(a: &Path, b: &Path) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    for (comp_a, comp_b) in a.components().zip(b.components()) {
+        if comp_a == comp_b {
+            prefix.push(comp_a.as_os_str());
+        } else {
+            break;
+        }
+    }
+
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        prefix
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+struct SessionServer {
+    _tmpdir: tempfile::TempDir,
+    socket_path: PathBuf,
+    exit_rx: std::sync::mpsc::Receiver<i32>,
+    handle: std::thread::JoinHandle<()>,
+    tx: std::sync::mpsc::Sender<ah_core::task_manager_wire::TaskManagerMessage>,
+    followers: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    backlog: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct SessionSender {
+    tx: std::sync::mpsc::Sender<ah_core::task_manager_wire::TaskManagerMessage>,
+}
+
+#[cfg(target_os = "macos")]
+impl SessionSender {
+    fn send(&self, msg: ah_core::task_manager_wire::TaskManagerMessage) {
+        let _ = self.tx.send(msg);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_winsize() -> Option<(u16, u16)> {
+    use std::mem::MaybeUninit;
+
+    let mut ws = MaybeUninit::<libc::winsize>::zeroed();
+    // Safety: ioctl fills the winsize struct when the call succeeds.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
+    if rc == 0 {
+        let ws = unsafe { ws.assume_init() };
+        if ws.ws_col > 0 && ws.ws_row > 0 {
+            return Some((ws.ws_col, ws.ws_row));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_signal_forwarder(sender: SessionSender) {
+    std::thread::spawn(move || {
+        if let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGQUIT]) {
+            for sig in signals.forever() {
+                sender.send(ah_core::task_manager_wire::TaskManagerMessage::Signal(
+                    sig as u32,
+                ));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_resize_forwarder(sender: SessionSender) {
+    // Send an initial size eagerly so the daemon can configure the PTY.
+    if let Some((cols, rows)) = current_winsize() {
+        sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
+            cols, rows,
+        )));
+    }
+
+    std::thread::spawn(move || {
+        if let Ok(mut signals) = Signals::new([SIGWINCH]) {
+            for _ in signals.forever() {
+                if let Some((cols, rows)) = current_winsize() {
+                    sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
+                        cols, rows,
+                    )));
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+impl SessionServer {
+    fn start() -> Result<Self> {
+        use std::os::unix::net::UnixListener;
+        let tmpdir = tempfile::tempdir().context("session socket tempdir")?;
+        let socket_path = tmpdir.path().join("session.sock");
+        let listener = UnixListener::bind(&socket_path).context("bind session socket")?;
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        let (msg_tx, msg_rx) =
+            std::sync::mpsc::channel::<ah_core::task_manager_wire::TaskManagerMessage>();
+        let followers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backlog: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let followers_for_return = followers.clone();
+        let backlog_for_return = backlog.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            // First connection is the daemon (producer); additional connections are followers.
+            let mut daemon_writer: Option<std::os::unix::net::UnixStream> = None;
+            // Single receiver consumed once daemon connects.
+            let mut ctrl_rx = Some(msg_rx);
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut is_daemon = false;
+                if daemon_writer.is_none() {
+                    // Treat first connector as daemon.
+                    is_daemon = true;
+                    daemon_writer = stream.try_clone().ok();
+                    if let (Some(mut writer_stream), Some(rx_inner)) = (
+                        daemon_writer.as_ref().and_then(|w| w.try_clone().ok()),
+                        ctrl_rx.take(),
+                    ) {
+                        std::thread::spawn(move || {
+                            while let Ok(msg) = rx_inner.recv() {
+                                let framed = msg.to_length_prefixed_bytes();
+                                if writer_stream.write_all(&framed).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // If this is a follower, send backlog immediately.
+                if !is_daemon {
+                    if let Ok(guard) = backlog.lock() {
+                        for frame in guard.iter() {
+                            let _ = stream.write_all(frame);
+                        }
+                    }
+                    followers.lock().unwrap().push(stream.try_clone().expect("clone follower"));
+                }
+
+                // Reader loop for this stream.
+                let followers_ref = followers.clone();
+                let backlog_ref = backlog.clone();
+                let tx_exit = tx.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        match read_task_message(&mut stream) {
+                            Ok(ref frame @ ah_core::task_manager_wire::TaskManagerMessage::CommandChunk(ref chunk)) => {
+                                {
+                                    let mut bg = backlog_ref.lock().unwrap();
+                                    bg.push(frame.to_length_prefixed_bytes());
+                                }
+                                if chunk.stream == 0 {
+                                    let _ = std::io::stdout().write_all(&chunk.data);
+                                    let _ = std::io::stdout().flush();
+                                } else {
+                                    let _ = std::io::stderr().write_all(&chunk.data);
+                                    let _ = std::io::stderr().flush();
+                                }
+                                let mut followers_guard = followers_ref.lock().unwrap();
+                                for f in followers_guard.iter_mut() {
+                                    let _ = f.write_all(&frame.to_length_prefixed_bytes());
+                                }
+                            }
+                            Ok(ref frame @ ah_core::task_manager_wire::TaskManagerMessage::PtyData(ref buf)) => {
+                                {
+                                    let mut bg = backlog_ref.lock().unwrap();
+                                    bg.push(frame.to_length_prefixed_bytes());
+                                }
+                                let _ = std::io::stdout().write_all(buf);
+                                let _ = std::io::stdout().flush();
+                                let mut followers_guard = followers_ref.lock().unwrap();
+                                for f in followers_guard.iter_mut() {
+                                    let _ = f.write_all(&frame.to_length_prefixed_bytes());
+                                }
+                            }
+                            Ok(ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code)) => {
+                                let _ = tx_exit.send(code as i32);
+                                let mut followers_guard = followers_ref.lock().unwrap();
+                                for f in followers_guard.iter_mut() {
+                                    let _ = f.write_all(
+                                        &ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code)
+                                            .to_length_prefixed_bytes(),
+                                    );
+                                }
+                                break;
+                            }
+                            Ok(other) => {
+                                // Forward other frames (resize/signal) to followers for consistency.
+                                let framed = other.to_length_prefixed_bytes();
+                                {
+                                    let mut bg = backlog_ref.lock().unwrap();
+                                    bg.push(framed.clone());
+                                }
+                                let mut followers_guard = followers_ref.lock().unwrap();
+                                for f in followers_guard.iter_mut() {
+                                    let _ = f.write_all(&framed);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            _tmpdir: tmpdir,
+            socket_path,
+            exit_rx: rx,
+            handle,
+            tx: msg_tx,
+            followers: followers_for_return,
+            backlog: backlog_for_return,
+        })
+    }
+
+    fn wait_exit(self, fallback: i32) -> i32 {
+        use std::time::Duration;
+        let status = self.exit_rx.recv_timeout(Duration::from_secs(20)).unwrap_or(fallback);
+        let _ = self.handle.join();
+        status
+    }
+
+    fn clone_for_send(&self) -> SessionSender {
+        SessionSender {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_task_message(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> std::io::Result<ah_core::task_manager_wire::TaskManagerMessage> {
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use std::io::Read;
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    TaskManagerMessage::from_ssz_bytes(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{:?}", e)))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_launch_request(
+    command: &[String],
+    env_vars: &[(String, String)],
+    workdir: Option<&Path>,
+    chroot_root: Option<&Path>,
+    launcher_config: &ah_macos_launcher::LauncherConfig,
+    session_socket: Option<&Path>,
+) -> Result<MacosLaunchRequest> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Trim environment to a minimal, deterministic allowlist to keep the daemon
+    // launch payload small and avoid leaking host-specific noise.
+    fn filter_env(env: &[(String, String)]) -> Vec<(String, String)> {
+        const ALLOWED_KEYS: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "PWD",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "AH_SANDBOX_TOOLS_DIR",
+            "AH_SANDBOX_CHROOT_ROOT",
+            "AGENTFS_INTERPOSE_SOCKET",
+            "AGENTFS_INTERPOSE_RUNTIME_DIR",
+            "AGENTFS_BRANCH_ID",
+            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+            "XDG_RUNTIME_DIR",
+        ];
+
+        env.iter()
+            .filter(|(k, _)| {
+                ALLOWED_KEYS.contains(&k.as_str())
+                    || k.starts_with("AH_")
+                    || k.starts_with("AGENTFS_")
+                    || k.starts_with("NIX_")
+            })
+            .cloned()
+            .collect()
+    }
+
+    let filtered_env = filter_env(env_vars);
+
+    let argv: Vec<Vec<u8>> = command.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let env: Vec<(Vec<u8>, Vec<u8>)> = filtered_env
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect();
+
+    let allow_read = launcher_config.allow_read.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let allow_write = launcher_config.allow_write.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let allow_exec = launcher_config.allow_exec.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let allow_unix_sockets = launcher_config
+        .allow_unix_sockets
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let mmap_exec_allowlist = launcher_config
+        .mmap_exec_allowlist
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let mmap_exec_policy = match launcher_config.mmap_exec_policy {
+        ah_macos_launcher::MmapExecPolicy::Allow => 0,
+        ah_macos_launcher::MmapExecPolicy::DenyWithAllowlist => 1,
+        ah_macos_launcher::MmapExecPolicy::Deny => 2,
+    };
+
+    let workdir_bytes = workdir
+        .unwrap_or_else(|| std::path::Path::new("/"))
+        .as_os_str()
+        .as_bytes()
+        .to_vec();
+    let chroot_bytes = chroot_root.map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();
+    let use_pty_mode = session_socket.is_some();
+    let session_socket: Vec<u8> =
+        session_socket.map(|p| p.as_os_str().as_bytes().to_vec()).unwrap_or_default();
+
+    // Testing escape hatches: allow disabling seatbelt and chroot via env to
+    // isolate PTY/data-plane issues without sandbox policy noise.
+    let apply_seatbelt = std::env::var("AH_MACOS_DISABLE_SEATBELT")
+        .map(|v| v != "1" && v.to_lowercase() != "true")
+        .unwrap_or(true);
+    let apply_chroot = std::env::var("AH_MACOS_DISABLE_CHROOT")
+        .map(|v| v != "1" && v.to_lowercase() != "true")
+        .unwrap_or(true);
+
+    // Prefer PTY mode when a session socket is available to provide proper
+    // line discipline, resize handling, and follower replay. Fall back to 3-FD
+    // passthrough when no session socket is requested.
+    let (stdio_mode, fd_count) = if use_pty_mode { (2u8, 1u8) } else { (1u8, 3u8) };
+
+    Ok(MacosLaunchRequest {
+        argv,
+        env,
+        workdir: workdir_bytes,
+        chroot: chroot_bytes,
+        uid: unsafe { libc::geteuid() },
+        gid: unsafe { libc::getegid() },
+        allow_read,
+        allow_write,
+        allow_exec,
+        allow_unix_sockets,
+        allow_network: launcher_config.allow_network,
+        allow_file_map: launcher_config.allow_file_map,
+        mmap_exec_policy,
+        mmap_exec_allowlist,
+        harden_process: launcher_config.harden_process,
+        apply_seatbelt,
+        session_socket,
+        stdio_mode,
+        fd_count,
+        apply_chroot,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer) -> Result<()> {
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    match std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
+        Ok(path) => {
+            tracing::info!(target: "ah_cli::sandbox", socket = %path, "Using macOS snapshots daemon socket")
+        }
+        Err(_) => {
+            tracing::info!(target: "ah_cli::sandbox", "Using default macOS snapshots daemon socket")
+        }
+    }
+
+    // Forward terminal signals and resizes to the daemon so the child sees
+    // Ctrl+C/Ctrl+\\ and window size changes just like a local process.
+    let signal_session = session_server.clone_for_send();
+    spawn_signal_forwarder(signal_session);
+    let resize_session = session_server.clone_for_send();
+    spawn_resize_forwarder(resize_session);
+
+    // Forward stdin to daemon via session socket in the background.
+    let input_session = session_server.clone_for_send();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            input_session.send(ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                buf[..n].to_vec(),
+            ));
+        }
+    });
+
+    let client = DaemonClient::new();
+    let stdio_mode = request.stdio_mode;
+    let result = if stdio_mode == 1 {
+        let fds: [std::os::unix::io::RawFd; 3] = [
+            unsafe { libc::dup(std::io::stdin().as_raw_fd()) },
+            unsafe { libc::dup(std::io::stdout().as_raw_fd()) },
+            unsafe { libc::dup(std::io::stderr().as_raw_fd()) },
+        ];
+        client.launch_agentfs_sandbox_with_fds(request, &fds)?
+    } else {
+        client.launch_agentfs_sandbox(request)?
+    };
+
+    std::io::stdout().write_all(&result.stdout)?;
+    std::io::stderr().write_all(&result.stderr)?;
+
+    let fallback_status: i32 = if result.status == u32::MAX {
+        -1
+    } else {
+        result.status as i32
+    };
+
+    let status_code = session_server.wait_exit(fallback_status);
+
+    if status_code == 0 {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(format!(
+            "daemon-launched process exited with status {status}",
+            status = status_code
+        )))
+    }
+}
+
+/// Prefer the sandbox-tools binary for SIP-protected commands so DYLD shim injection works.
+#[cfg(target_os = "macos")]
+fn rewrite_command_with_sandbox_tools(
+    mut command: Vec<String>,
+    tools_dir: Option<&Path>,
+    original_path: &str,
+) -> Vec<String> {
+    let tools_dir = match tools_dir {
+        Some(dir) => dir,
+        None => return command,
+    };
+
+    if command.is_empty() {
+        return command;
+    }
+
+    let resolved = resolve_command_path(&command[0], original_path);
+    let is_sip_tool = resolved
+        .as_ref()
+        .map(|p| p.starts_with("/bin") || p.starts_with("/usr/bin"))
+        .unwrap_or(false);
+
+    if is_sip_tool {
+        if let Some(name) = resolved
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .or_else(|| Path::new(&command[0]).file_name())
+        {
+            let candidate = tools_dir.join("bin").join(name);
+            if is_executable_file(&candidate) {
+                command[0] = candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn mirror_absolute_path(chroot_root: &Path, abs_target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    // abs_target like /Users/…/workspace
+    let mut cursor = PathBuf::from(chroot_root);
+    // skip root component
+    for comp in abs_target.components() {
+        match comp {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(c) => {
+                cursor.push(c);
+            }
+            _ => continue,
+        }
+    }
+
+    if let Some(parent) = cursor.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if cursor.exists() {
+        return Ok(());
+    }
+
+    // create a symlink at the absolute path inside chroot pointing to "/" (chroot root)
+    symlink("/", &cursor)
+}
+
+/// Locate the AgentFS interpose shim dylib produced by the workspace build.
+/// We mirror the search strategy used by the interpose e2e tests: prefer
+/// `target/<profile>/libagentfs_interpose_shim.dylib`, then fall back to
+/// `target/<profile>/deps/`.
+#[cfg(target_os = "macos")]
+fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join(&profile);
+
+    let direct = root.join("libagentfs_interpose_shim.dylib");
+    if direct.exists() {
+        return Some(direct);
+    }
+
+    let deps_dir = root.join("deps");
+    if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                if name.starts_with("libagentfs_interpose_shim") && name.ends_with(".dylib") {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Configuration for macOS sandbox
@@ -1665,6 +2768,107 @@ mod tests {
         println!(
             "   Note: Full sandbox execution requires ZFS/Btrfs/AgentFS providers and proper permissions"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_server_forwards_control_frames() {
+        use ah_core::task_manager_wire::TaskManagerMessage;
+        use std::os::unix::net::UnixStream;
+
+        let server = SessionServer::start().expect("session server");
+        let path = server.socket_path.clone();
+        let sender = server.clone_for_send();
+
+        let reader = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(path).expect("connect session socket");
+            let first = read_task_message(&mut stream).expect("first frame");
+            let second = read_task_message(&mut stream).expect("second frame");
+            (first, second)
+        });
+
+        sender.send(TaskManagerMessage::PtyResize((123, 45)));
+        sender.send(TaskManagerMessage::Signal(libc::SIGTERM as u32));
+
+        let (first, second) = reader.join().expect("reader thread");
+        match first {
+            TaskManagerMessage::PtyResize((c, r)) => {
+                assert_eq!(c, 123);
+                assert_eq!(r, 45);
+            }
+            other => panic!("unexpected first frame {:?}", other),
+        }
+        match second {
+            TaskManagerMessage::Signal(sig) => assert_eq!(sig as i32, libc::SIGTERM),
+            other => panic!("unexpected second frame {:?}", other),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_exec_stub(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rewrite_command_uses_sandbox_tools_for_sip_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let tools_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&tools_bin).unwrap();
+        let sandbox_bash = create_exec_stub(&tools_bin, "bash");
+
+        let rewritten = rewrite_command_with_sandbox_tools(
+            vec!["/bin/bash".into(), "-c".into(), "echo".into()],
+            Some(temp.path()),
+            "/bin:/usr/bin",
+        );
+
+        assert_eq!(rewritten[0], sandbox_bash.to_string_lossy());
+        assert_eq!(rewritten[1], "-c");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rewrite_command_leaves_non_sip_binary_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let homebrew_bin = temp.path().join("homebrew").join("bin");
+        std::fs::create_dir_all(&homebrew_bin).unwrap();
+        create_exec_stub(&homebrew_bin, "bash");
+
+        let rewritten = rewrite_command_with_sandbox_tools(
+            vec!["bash".into()],
+            Some(temp.path()),
+            &format!("{}:/bin", homebrew_bin.to_string_lossy()),
+        );
+
+        assert_eq!(rewritten[0], "bash");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discover_sandbox_tools_dir_finds_nix_store_bundle() {
+        // Skip if no sandbox-tools package is present (e.g., CI without nix store)
+        if !std::path::Path::new("/nix/store").exists() {
+            return;
+        }
+
+        let dir = discover_sandbox_tools_dir();
+        if let Some(path) = dir {
+            assert!(
+                path.to_string_lossy().contains("sandbox-tools"),
+                "expected sandbox-tools path, got {}",
+                path.display()
+            );
+        } else {
+            panic!("sandbox-tools dir not discovered from /nix/store");
+        }
     }
 
     #[test]

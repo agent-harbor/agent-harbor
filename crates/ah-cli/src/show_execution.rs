@@ -70,6 +70,12 @@ impl ShowExecArgs {
                         debug!(exit_code = code, "Received PtyExit from recorder");
                         break;
                     }
+                    Ok(TaskManagerMessage::ExitStatus(_)) => {
+                        break;
+                    }
+                    Ok(TaskManagerMessage::Signal(_)) => {
+                        // Signals are control plane only; ignore on follower
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }

@@ -218,7 +218,7 @@ impl AgentStartArgs {
         if self.sandbox {
             #[cfg(target_os = "macos")]
             {
-                use ah_macos_launcher::launch_in_sandbox;
+                use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
 
                 // Prepare command to get env vars and args
                 let cmd = agent.prepare_launch(config.clone()).await?;
@@ -240,12 +240,18 @@ impl AgentStartArgs {
                 // Construct full command vector (program + args)
                 let mut full_cmd = vec![program];
                 full_cmd.extend(args);
+                let unix_socket_allow: Vec<std::path::PathBuf> = Vec::new();
 
                 let launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
                     self.allow_network.unwrap_or(false),
                     Some(&config.working_dir),
+                    None,
                     &self.mount_rw,
+                    MmapExecPolicy::Allow,
+                    &[],
+                    &[],
+                    &unix_socket_allow,
                 );
 
                 // Launch in sandbox

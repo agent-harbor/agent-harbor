@@ -31,8 +31,11 @@ mod tests {
     fn test_ping_response() {
         let request = Request::ping();
         let state = DaemonState::default();
-        let response =
-            tokio_test::block_on(state.process_request(request, "test-session".to_string()));
+        let response = tokio_test::block_on(state.process_request(
+            request,
+            "test-session".to_string(),
+            Vec::new(),
+        ));
         match response {
             Response::Success(_) => {} // Expected
             _ => panic!("Expected Success response"),

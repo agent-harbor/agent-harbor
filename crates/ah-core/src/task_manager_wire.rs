@@ -34,6 +34,10 @@ pub enum TaskManagerMessage {
     /// for the socket to close (which may be delayed by grace period).
     /// The value is the exit code, or `u32::MAX` if the exit code is unknown.
     PtyExit(u32),
+    /// Task manager → recorder: deliver a POSIX signal number to the child.
+    Signal(u32),
+    /// Recorder → task manager (and followers): child exit status (waitpid-style).
+    ExitStatus(u32),
 }
 
 /// Payload for non-PTY command output chunks.
@@ -166,5 +170,23 @@ mod tests {
         resize.write_to(&mut a).await.expect("write resize");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read resize");
         assert_eq!(decoded, resize);
+
+        let pty_exit = TaskManagerMessage::PtyExit(0);
+        let (mut a, mut b) = duplex(1024);
+        pty_exit.write_to(&mut a).await.expect("write pty_exit");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read pty_exit");
+        assert_eq!(decoded, pty_exit);
+
+        let sig = TaskManagerMessage::Signal(15);
+        let (mut a, mut b) = duplex(1024);
+        sig.write_to(&mut a).await.expect("write sig");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read sig");
+        assert_eq!(decoded, sig);
+
+        let status = TaskManagerMessage::ExitStatus(42);
+        let (mut a, mut b) = duplex(1024);
+        status.write_to(&mut a).await.expect("write status");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read status");
+        assert_eq!(decoded, status);
     }
 }

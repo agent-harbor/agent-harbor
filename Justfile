@@ -35,6 +35,7 @@ CARGO_BUILD_AGENTFS_INTERPOSE_SHIM := "-p agentfs-interpose-shim"
 CARGO_BUILD_E2E_CALL_REAL_SHIM := "-p e2e-call-real-shim"
 CARGO_BUILD_E2E_SHIM_A := "-p e2e-shim-a"
 CARGO_BUILD_E2E_SHIM_B := "-p e2e-shim-b"
+CARGO_BUILD_E2E_STACKABLE_HOOKS_B := "-p e2e-stackable-hooks-b"
 CARGO_BUILD_E2E_STACKABLE_HOOKS := "-p e2e-stackable-hooks --bins"
 CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
@@ -418,8 +419,9 @@ build-stackable-interpose-test-binaries:
       {{CARGO_BUILD_E2E_CALL_REAL_SHIM}} \
       {{CARGO_BUILD_E2E_SHIM_A}} \
       {{CARGO_BUILD_E2E_SHIM_B}} \
+      {{CARGO_BUILD_E2E_STACKABLE_HOOKS_B}} \
       {{CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM}}
-    cargo build {{CARGO_BUILD_E2E_STACKABLE_HOOKS}} --bins
+    cargo build {{CARGO_BUILD_E2E_STACKABLE_HOOKS}}
 
 # Build command trace shim library needed for e2e tests
 build-command-trace-shim:

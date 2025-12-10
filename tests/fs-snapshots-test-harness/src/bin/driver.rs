@@ -3,8 +3,6 @@
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
-use anyhow::Context;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fs_snapshots_test_harness::agentfs::{self, Transport};
@@ -100,17 +98,23 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     let shim_path = assert_interpose_shim_exists()?;
                     env::set_var("DYLD_INSERT_LIBRARIES", &shim_path);
                     env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                    // Create a socket directory hint for the harness to use when mounting.
+                    // IMPORTANT: We use a separate HINT env var instead of AGENTFS_INTERPOSE_SOCKET
+                    // because setting AGENTFS_INTERPOSE_SOCKET would activate the interpose shim
+                    // (via DYLD_INSERT_LIBRARIES) before the daemon is ready, causing broken pipe errors.
+                    // The harness will set AGENTFS_INTERPOSE_SOCKET after the daemon is confirmed ready.
                     let socket_dir =
                         env::temp_dir().join(format!("agentfs-driver-{}", std::process::id()));
                     fs::create_dir_all(&socket_dir)?;
                     let socket_path = socket_dir.join("agentfs.sock");
                     let _ = fs::remove_file(&socket_path);
-                    env::set_var("AGENTFS_INTERPOSE_SOCKET", &socket_path);
-                    let exe_path =
-                        env::current_exe().context("failed to resolve driver executable path")?;
-                    env::set_var("AGENTFS_INTERPOSE_EXE", &exe_path);
+                    env::set_var("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
+                    // Note: AGENTFS_INTERPOSE_EXE is NOT set here intentionally.
+                    // The harness will set it after the daemon is ready. Setting it now
+                    // (combined with AGENTFS_INTERPOSE_SOCKET) would prematurely activate the shim.
                     info!(path = %shim_path.display(), "AgentFS interpose shim configured for matrix run");
                     info!(flag = ?env::var("AH_ENABLE_AGENTFS_PROVIDER").ok(), "AgentFS provider opt-in flag set");
+                    info!(socket_hint = %socket_path.display(), "AgentFS socket hint set (not AGENTFS_INTERPOSE_SOCKET)");
                 }
 
                 #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
