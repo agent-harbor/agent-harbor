@@ -397,6 +397,21 @@ impl SessionSocket {
         }
         let _ = self.tx.send(framed);
     }
+
+    /// Broadcast PTY exit event to all connected followers.
+    /// This notifies followers that the command has completed so they can exit
+    /// immediately rather than waiting for the socket to close (which may be
+    /// delayed by the grace period).
+    fn broadcast_exit(&self, exit_code: Option<u32>) {
+        // Use u32::MAX to represent unknown/missing exit code
+        let code = exit_code.unwrap_or(u32::MAX);
+        let msg = TaskManagerMessage::PtyExit(code);
+        let framed = msg.to_length_prefixed_bytes();
+        if let Ok(mut bg) = self.backlog.lock() {
+            bg.push(framed.clone());
+        }
+        let _ = self.tx.send(framed);
+    }
 }
 
 /// Exit status of the recorded command
@@ -555,6 +570,11 @@ impl PassthroughRecorder {
                         Some(PtyEvent::Exit { code }) => {
                             info!(?code, "Process exited");
                             exit_status = ExitStatus { code };
+                            // Notify followers that command has exited so they can terminate
+                            // immediately rather than waiting for the socket to close.
+                            if let Some(sock) = self.session_socket.as_ref() {
+                                sock.broadcast_exit(code);
+                            }
                             break;
                         }
                         Some(PtyEvent::Error(err)) => {

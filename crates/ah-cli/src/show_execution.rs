@@ -66,6 +66,10 @@ impl ShowExecArgs {
                         let _ = stdout.write_all(&chunk.data).await;
                         let _ = stdout.flush().await;
                     }
+                    Ok(TaskManagerMessage::PtyExit(code)) => {
+                        debug!(exit_code = code, "Received PtyExit from recorder");
+                        break;
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }

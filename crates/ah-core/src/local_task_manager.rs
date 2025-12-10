@@ -345,6 +345,9 @@ where
                 Ok(TaskManagerMessage::CommandChunk(_)) => {
                     // piped output not handled in local manager yet
                 }
+                Ok(TaskManagerMessage::PtyExit(_)) => {
+                    // Exit notification for followers; local manager doesn't need this
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,

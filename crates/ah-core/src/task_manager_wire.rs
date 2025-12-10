@@ -29,6 +29,11 @@ pub enum TaskManagerMessage {
     /// Recorder → task manager: piped command output chunk (non-PTY)
     /// `stream` is 0 = stdout, 1 = stderr.
     CommandChunk(CommandChunkPayload),
+    /// Recorder → follower: command has exited with the given code.
+    /// When received, followers should exit immediately rather than waiting
+    /// for the socket to close (which may be delayed by grace period).
+    /// The value is the exit code, or `u32::MAX` if the exit code is unknown.
+    PtyExit(u32),
 }
 
 /// Payload for non-PTY command output chunks.

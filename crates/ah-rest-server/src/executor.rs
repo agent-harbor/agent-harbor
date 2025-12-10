@@ -765,6 +765,10 @@ async fn handle_recorder_connection(
                 let log_evt = SessionEvent::log(level, message, Some(tool_execution_id), ts);
                 let _ = session_store.add_session_event(&session_id, log_evt).await;
             }
+            Ok(TaskManagerMessage::PtyExit(code)) => {
+                // Fanout exit notification to terminal followers
+                hub.record(&session_id, TaskManagerMessage::PtyExit(code)).await;
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;
