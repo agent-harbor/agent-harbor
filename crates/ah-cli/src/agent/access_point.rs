@@ -21,25 +21,721 @@ use futures_util::{SinkExt, future::try_join};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    env,
+    collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
 };
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     net::UnixListener,
-    process::Command,
-    sync::Mutex,
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{Mutex, RwLock, broadcast},
     time::{Duration, Instant},
 };
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
-use ah_core::task_manager_wire::TaskManagerMessage;
+
+/// Type alias for pending request tracking: maps internal UUID to (original_request_id, response channel)
+type PendingRequests = HashMap<String, (serde_json::Value, tokio::sync::oneshot::Sender<String>)>;
+
+/// State of an agent session in its lifecycle
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    /// Agent is active and processing requests
+    Active,
+    /// Agent is waiting for user input (e.g., permission request response)
+    WaitingForInput,
+    /// Agent has completed successfully (exit code 0)
+    Completed,
+    /// Agent has failed (non-zero exit code or crash)
+    Failed,
+}
+
+/// A shared agent process that can handle multiple sessions
+///
+/// ACP agents like opencode/goose are designed to manage multiple sessions
+/// within a single process. This structure represents one agent process instance.
+struct AgentProcess {
+    /// Agent descriptor (for identification)
+    agent: AgentDescriptor,
+
+    /// Agent process handle
+    process: Arc<Mutex<Child>>,
+
+    /// Writer to agent stdin (shared among all sessions on this agent)
+    stdin_writer: Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>>,
+
+    /// Set of active session IDs handled by this agent
+    active_sessions: Arc<RwLock<HashSet<String>>>,
+
+    /// Last activity timestamp (any message from any session)
+    last_activity: Arc<Mutex<Instant>>,
+
+    /// Channel for notifying when agent process exits
+    exit_notifier: tokio::sync::broadcast::Sender<()>,
+
+    /// Pending request responses (for routing responses before sessionId is established)
+    /// Maps internal UUID to (original_request_id, oneshot sender)
+    /// We use UUIDs to avoid collisions when multiple connections send requests with the same ID
+    pending_requests: Arc<Mutex<PendingRequests>>,
+
+    /// Request ID to session ID mappings for routing responses without sessionId
+    /// Maps internal request UUID to session ID for response routing
+    request_to_session: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl AgentProcess {
+    /// Create a new agent process wrapper with separated stdin/stdout
+    ///
+    /// Note: This doesn't spawn the reader task yet. Call spawn_message_router after creation.
+    fn new(
+        agent: AgentDescriptor,
+        process: Child,
+        stdin_writer: FramedWrite<ChildStdin, LinesCodec>,
+    ) -> Self {
+        let (exit_tx, _) = tokio::sync::broadcast::channel(16);
+
+        Self {
+            agent,
+            process: Arc::new(Mutex::new(process)),
+            stdin_writer: Arc::new(Mutex::new(stdin_writer)),
+            active_sessions: Arc::new(RwLock::new(HashSet::new())),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
+            exit_notifier: exit_tx,
+            pending_requests: Arc::new(Mutex::new(HashMap::new())),
+            request_to_session: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Register a pending request that expects a response
+    /// Returns a unique internal request ID (UUID) to use for this request
+    async fn register_pending_request(
+        &self,
+        original_request_id: serde_json::Value,
+        tx: tokio::sync::oneshot::Sender<String>,
+    ) -> String {
+        let internal_id = uuid::Uuid::new_v4().to_string();
+        let mut pending = self.pending_requests.lock().await;
+        pending.insert(internal_id.clone(), (original_request_id, tx));
+        internal_id
+    }
+
+    /// Try to complete a pending request with a response
+    /// If found, restores the original request ID in the response and sends it through the channel
+    /// Returns true if a pending request was found and completed
+    async fn try_complete_pending_request(
+        &self,
+        internal_id: &serde_json::Value,
+        response_line: String,
+    ) -> bool {
+        let Some(internal_id_str) = internal_id.as_str() else {
+            return false;
+        };
+
+        let mut pending = self.pending_requests.lock().await;
+        let Some((original_request_id, tx)) = pending.remove(internal_id_str) else {
+            return false;
+        };
+
+        // Restore the original request ID in the response
+        if let Ok(mut response_val) = serde_json::from_str::<Value>(&response_line) {
+            if let Some(obj) = response_val.as_object_mut() {
+                obj.insert("id".to_string(), original_request_id);
+                let modified_response =
+                    serde_json::to_string(&response_val).unwrap_or(response_line);
+                let _ = tx.send(modified_response);
+                return true;
+            }
+        }
+
+        // Fallback: send original response if JSON parsing fails
+        let _ = tx.send(response_line);
+        true
+    }
+
+    /// Register a request ID to session ID mapping for response routing
+    async fn register_request_session(&self, request_id: String, session_id: String) {
+        let mut mappings = self.request_to_session.lock().await;
+        mappings.insert(request_id, session_id);
+    }
+
+    /// Look up and remove a session ID by request ID
+    /// Returns the session ID if found
+    async fn take_request_session(&self, request_id: &str) -> Option<String> {
+        let mut mappings = self.request_to_session.lock().await;
+        mappings.remove(request_id)
+    }
+
+    async fn add_session(&self, session_id: String) {
+        let mut sessions = self.active_sessions.write().await;
+        sessions.insert(session_id);
+    }
+
+    async fn remove_session(&self, session_id: &str) {
+        let mut sessions = self.active_sessions.write().await;
+        sessions.remove(session_id);
+    }
+
+    #[allow(dead_code)]
+    async fn session_count(&self) -> usize {
+        self.active_sessions.read().await.len()
+    }
+
+    async fn update_activity(&self) {
+        *self.last_activity.lock().await = Instant::now();
+    }
+
+    /// Send a message to the agent process
+    async fn send_message(&self, message: String) -> Result<()> {
+        let mut writer = self.stdin_writer.lock().await;
+        writer.send(message).await.context("send message to agent")?;
+        self.update_activity().await;
+        Ok(())
+    }
+}
+
+/// Pool of shared agent processes
+///
+/// Manages agent process instances, allowing multiple sessions to share
+/// the same agent process. Each agent binary (e.g., opencode, goose) has
+/// at most one running process at a time.
+#[derive(Clone)]
+struct AgentProcessPool {
+    /// Map of agent prefix to shared process
+    processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
+
+    /// Idle timeout for agent processes with no active sessions
+    #[allow(dead_code)]
+    idle_timeout: Duration,
+}
+
+impl AgentProcessPool {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            processes: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout,
+        }
+    }
+
+    /// Get or spawn an agent process for the given agent descriptor
+    ///
+    /// This method ensures only one process per agent binary is running.
+    /// The session_registry is used for message routing.
+    async fn get_or_spawn(
+        &self,
+        agent: &AgentDescriptor,
+        init_params: &Value,
+        session_registry: &SessionRegistry,
+    ) -> Result<Arc<AgentProcess>> {
+        let prefix = &agent.prefix;
+
+        // Check if agent already exists in pool
+        {
+            let processes = self.processes.read().await;
+            if let Some(agent_proc) = processes.get(prefix) {
+                debug!(prefix = %prefix, "reusing existing agent process from pool");
+                return Ok(agent_proc.clone());
+            }
+        }
+
+        // Spawn new agent process
+        info!(prefix = %prefix, "spawning new agent process");
+        let mut process = spawn_agent_process(agent)?;
+
+        // Separate stdin/stdout from process
+        let stdout = process.stdout.take().context("agent stdout")?;
+        let stdin = process.stdin.take().context("agent stdin")?;
+        let mut stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+
+        // Send initialize to the new agent
+        let upstream_init = json!({
+            "jsonrpc": "2.0",
+            "id": 99999,
+            "method": "initialize",
+            "params": init_params,
+        });
+        stdin_writer
+            .send(upstream_init.to_string())
+            .await
+            .context("send initialize to agent")?;
+
+        // Read and discard initialize response
+        let mut stdout_reader = FramedRead::new(stdout, LinesCodec::new());
+        if let Some(response) = stdout_reader.next().await {
+            match response {
+                Ok(line) => {
+                    debug!(prefix = %prefix, "agent initialized: {}", line);
+                }
+                Err(err) => {
+                    bail!("failed to read initialize response: {}", err);
+                }
+            }
+        } else {
+            bail!("agent process closed before sending initialize response");
+        }
+
+        // Create AgentProcess with the separated stdin_writer
+        let agent_process = Arc::new(AgentProcess::new(agent.clone(), process, stdin_writer));
+
+        // Spawn message router task for this agent
+        spawn_agent_message_router(
+            agent_process.clone(),
+            stdout_reader,
+            session_registry.clone(),
+        );
+
+        // Register in pool so subsequent sessions can reuse this agent
+        {
+            let mut processes = self.processes.write().await;
+            processes.insert(prefix.clone(), agent_process.clone());
+        }
+
+        Ok(agent_process)
+    }
+
+    #[allow(dead_code)]
+    async fn remove(&self, prefix: &str) -> Option<Arc<AgentProcess>> {
+        let mut processes = self.processes.write().await;
+        processes.remove(prefix)
+    }
+}
+
+/// Spawns a background task that routes agent messages to the appropriate sessions
+///
+/// This task reads all messages from the shared agent process stdout and demultiplexes
+/// them by sessionId, forwarding each message to the correct session's broadcast channel.
+/// It also tracks session state transitions based on message content.
+fn spawn_agent_message_router(
+    agent_process: Arc<AgentProcess>,
+    mut agent_reader: FramedRead<ChildStdout, LinesCodec>,
+    session_registry: SessionRegistry,
+) {
+    tokio::spawn(async move {
+        let agent_name = &agent_process.agent.agent_name;
+        let agent_prefix = &agent_process.agent.prefix;
+
+        while let Some(line_result) = agent_reader.next().await {
+            let line = match line_result {
+                Ok(line) => line,
+                Err(err) => {
+                    error!(agent = ?agent_name, prefix = %agent_prefix, "error reading from agent: {}", err);
+                    break;
+                }
+            };
+
+            // Update agent activity timestamp
+            agent_process.update_activity().await;
+
+            // Parse message
+            let val: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => {
+                    warn!(agent = ?agent_name, prefix = %agent_prefix, "received non-JSON message from agent: {}", line);
+                    continue;
+                }
+            };
+
+            // Check if this is a response to a pending request (has "id" but no "method")
+            // These are responses to requests like session/new before sessionId is established
+            if let Some(response_id) = val.get("id") {
+                if val.get("method").is_none() {
+                    // This is a response, not a request/notification
+                    if agent_process.try_complete_pending_request(response_id, line.clone()).await {
+                        // Successfully routed to pending request handler (with ID translation)
+                        continue;
+                    }
+                    // Otherwise fall through to sessionId-based routing
+                }
+            }
+
+            // Extract sessionId from message (check both params and result)
+            // Notifications/requests have sessionId in params
+            // Responses have sessionId in result
+            let session_id_from_message = val
+                .get("params")
+                .and_then(|p| p.get("sessionId"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    val.get("result").and_then(|r| r.get("sessionId")).and_then(|s| s.as_str())
+                })
+                .map(|s| s.to_string());
+
+            // If no sessionId in message, try to look up by request ID (for responses)
+            let session_id: String = if let Some(sid) = session_id_from_message {
+                sid
+            } else if let Some(response_id) = val.get("id").and_then(|id| id.as_str()) {
+                // This is a response without sessionId - look up session by request ID
+                if let Some(sid) = agent_process.take_request_session(response_id).await {
+                    debug!(
+                        agent = ?agent_name,
+                        prefix = %agent_prefix,
+                        request_id = %response_id,
+                        session_id = %sid,
+                        "routed response by request ID"
+                    );
+                    sid
+                } else {
+                    debug!(agent = ?agent_name, prefix = %agent_prefix, "message without sessionId and unknown request ID: {}", line);
+                    continue;
+                }
+            } else {
+                debug!(agent = ?agent_name, prefix = %agent_prefix, "message without sessionId: {}", line);
+                continue;
+            };
+
+            // Look up session in registry
+            // First try with the sessionId as-is
+            let mut session_entry = session_registry.get(&session_id).await;
+
+            // If not found, the agent might be using its original sessionId
+            // Search ONLY this agent's sessions for one with matching agent_session_id
+            if session_entry.is_none() {
+                let active_sessions = agent_process.active_sessions.read().await;
+                for our_session_id in active_sessions.iter() {
+                    if let Some(potential_session) = session_registry.get(our_session_id).await {
+                        if let Some(ref agent_sid) = potential_session.agent_session_id {
+                            if *agent_sid == session_id {
+                                session_entry = Some(potential_session);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let session_entry = match session_entry {
+                Some(entry) => entry,
+                None => {
+                    warn!(
+                        agent = ?agent_name,
+                        prefix = %agent_prefix,
+                        session_id = %session_id,
+                        "message for unknown session"
+                    );
+                    continue;
+                }
+            };
+
+            // Track state changes based on message content
+            let method = val.get("method").and_then(|m| m.as_str());
+            if method == Some("session/request_permission") {
+                session_entry.set_state(SessionState::WaitingForInput).await;
+            } else if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+                if session_entry.get_state().await == SessionState::WaitingForInput {
+                    if let Some(session_update) =
+                        update.get("sessionUpdate").and_then(|s| s.as_str())
+                    {
+                        if session_update == "tool_call_update" {
+                            session_entry.set_state(SessionState::Active).await;
+                        }
+                    }
+                }
+            }
+
+            // Handle bidirectional request ID rewriting and sessionId rewriting
+            let mut broadcast_line = line.clone();
+            let mut modified_val = val.clone();
+            let mut needs_serialization = false;
+
+            // Rewrite sessionId if agent is using its original sessionId
+            if let Some(ref agent_sid) = session_entry.agent_session_id {
+                if session_id == *agent_sid {
+                    // Agent is using its original sessionId, rewrite to our generated one
+                    let our_session_id = &session_entry.session_id;
+
+                    if let Some(params) =
+                        modified_val.get_mut("params").and_then(|p| p.as_object_mut())
+                    {
+                        params.insert("sessionId".to_string(), json!(our_session_id));
+                        needs_serialization = true;
+                    }
+                    if let Some(result) =
+                        modified_val.get_mut("result").and_then(|r| r.as_object_mut())
+                    {
+                        result.insert("sessionId".to_string(), json!(our_session_id));
+                        needs_serialization = true;
+                    }
+                }
+            }
+
+            // Rewrite request IDs
+            if modified_val.get("method").is_some() {
+                // This is a REQUEST from agent to client (e.g., permission request)
+                // Rewrite the ID to prevent collisions when multiple sessions trigger similar requests
+                if let Some(original_id) = modified_val.get("id") {
+                    let uuid = session_entry.register_request_id(original_id.clone()).await;
+                    if let Some(obj) = modified_val.as_object_mut() {
+                        obj.insert("id".to_string(), json!(uuid));
+                        needs_serialization = true;
+                    }
+                }
+            } else if modified_val.get("id").is_some() {
+                // This is a RESPONSE from agent to client
+                // Restore original request ID if this was a client request we rewrote
+                if let Some(response_id) = modified_val.get("id") {
+                    let original_id = session_entry.try_restore_request_id(response_id).await;
+                    if original_id != *response_id {
+                        // ID was a UUID that we generated, restore it
+                        if let Some(obj) = modified_val.as_object_mut() {
+                            obj.insert("id".to_string(), original_id);
+                            needs_serialization = true;
+                        }
+                    }
+                }
+            }
+
+            // Serialize modified message if needed
+            if needs_serialization {
+                broadcast_line = serde_json::to_string(&modified_val).unwrap_or(line.clone());
+            }
+
+            // Add to backlog and broadcast
+            session_entry.add_to_backlog(broadcast_line.clone()).await;
+            let _ = session_entry.agent_broadcast.send(broadcast_line);
+        }
+
+        // Agent stdout closed - process has exited
+        info!(agent = ?agent_name, prefix = %agent_prefix, "agent process stdout closed");
+
+        // Wait for process to fully exit and get status
+        let exit_status = {
+            let mut process = agent_process.process.lock().await;
+            match process.wait().await {
+                Ok(status) => status,
+                Err(err) => {
+                    error!(agent = ?agent_name, prefix = %agent_prefix, "error waiting for agent process: {}", err);
+
+                    // Notify all active sessions of the error
+                    let sessions = agent_process.active_sessions.read().await;
+                    for session_id in sessions.iter() {
+                        if let Some(session_entry) = session_registry.get(session_id).await {
+                            session_entry.set_state(SessionState::Failed).await;
+
+                            let error_msg = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "session_ended",
+                                        "reason": "process_error",
+                                        "message": format!("Agent process error: {}", err)
+                                    }
+                                }
+                            })
+                            .to_string();
+
+                            session_entry.add_to_backlog(error_msg.clone()).await;
+                            let _ = session_entry.agent_broadcast.send(error_msg);
+                        }
+                    }
+
+                    return;
+                }
+            }
+        };
+
+        // Notify all active sessions of process completion
+        let final_state = if exit_status.success() {
+            SessionState::Completed
+        } else {
+            SessionState::Failed
+        };
+
+        let sessions = agent_process.active_sessions.read().await;
+        for session_id in sessions.iter() {
+            if let Some(session_entry) = session_registry.get(session_id).await {
+                session_entry.set_state(final_state).await;
+
+                let completion_msg = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "session_ended",
+                            "exitCode": exit_status.code(),
+                            "success": exit_status.success()
+                        }
+                    }
+                })
+                .to_string();
+
+                session_entry.add_to_backlog(completion_msg.clone()).await;
+                let _ = session_entry.agent_broadcast.send(completion_msg);
+            }
+        }
+
+        // Notify via exit notifier
+        let _ = agent_process.exit_notifier.send(());
+    });
+}
+
+/// Registry tracking active agent sessions for multi-client support
+///
+/// This registry allows multiple IDE clients to connect to and observe the same
+/// agent session, enabling collaborative workflows and session persistence across
+/// client disconnections.
+#[derive(Clone)]
+struct SessionRegistry {
+    /// Map of session ID to session entry
+    sessions: Arc<RwLock<HashMap<String, Arc<SessionEntry>>>>,
+
+    /// Default idle timeout for sessions with no attached clients
+    idle_timeout: Duration,
+}
+
+impl SessionRegistry {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout,
+        }
+    }
+
+    async fn insert(&self, session_id: String, entry: SessionEntry) {
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(session_id, Arc::new(entry));
+    }
+
+    async fn get(&self, session_id: &str) -> Option<Arc<SessionEntry>> {
+        let sessions = self.sessions.read().await;
+        sessions.get(session_id).cloned()
+    }
+
+    async fn remove(&self, session_id: &str) -> Option<Arc<SessionEntry>> {
+        let mut sessions = self.sessions.write().await;
+        sessions.remove(session_id)
+    }
+}
+
+/// Entry for a single agent session with potentially multiple attached clients
+struct SessionEntry {
+    /// Unique session identifier (UUID)
+    session_id: String,
+
+    /// Shared agent process (multiple sessions may use the same agent)
+    agent_process: Arc<AgentProcess>,
+
+    /// Broadcast channel for agent stdout messages
+    /// All attached clients subscribe to this channel
+    agent_broadcast: broadcast::Sender<String>,
+
+    /// Agent descriptor (for model prefixing)
+    agent: AgentDescriptor,
+
+    /// Workspace directory prepared for this session
+    workspace_dir: Option<PathBuf>,
+
+    /// Message history for late joiners (backlog)
+    /// Stores all messages from agent (notifications and responses)
+    message_backlog: Arc<Mutex<VecDeque<String>>>,
+    max_backlog_messages: usize,
+
+    /// Current state of the session
+    state: Arc<Mutex<SessionState>>,
+
+    /// Creation timestamp
+    #[allow(dead_code)]
+    created_at: Instant,
+
+    /// Last activity timestamp (for cleanup)
+    last_activity: Arc<Mutex<Instant>>,
+
+    /// Request ID mappings for this session (UUID -> original_request_id)
+    /// Used to restore original IDs when routing responses back to clients
+    request_id_mappings: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+
+    /// Agent's original sessionId (if different from ours)
+    /// Used to rewrite agent messages that use the agent's sessionId to use our generated one
+    agent_session_id: Option<String>,
+}
+
+impl SessionEntry {
+    fn new(
+        session_id: String,
+        agent_process: Arc<AgentProcess>,
+        agent: AgentDescriptor,
+        workspace_dir: Option<PathBuf>,
+        agent_session_id: Option<String>,
+    ) -> Self {
+        let (broadcast_tx, _) = broadcast::channel(1024);
+
+        Self {
+            session_id,
+            agent_process,
+            agent_broadcast: broadcast_tx,
+            agent,
+            workspace_dir,
+            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
+            max_backlog_messages: 1000,
+            state: Arc::new(Mutex::new(SessionState::Active)),
+            created_at: Instant::now(),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
+            request_id_mappings: Arc::new(Mutex::new(HashMap::new())),
+            agent_session_id,
+        }
+    }
+
+    async fn update_activity(&self) {
+        *self.last_activity.lock().await = Instant::now();
+    }
+
+    async fn get_state(&self) -> SessionState {
+        *self.state.lock().await
+    }
+
+    /// Register a request ID mapping and return the UUID to use
+    async fn register_request_id(&self, original_id: serde_json::Value) -> String {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let mut mappings = self.request_id_mappings.lock().await;
+        mappings.insert(uuid.clone(), original_id);
+        uuid
+    }
+
+    /// Try to restore original request ID from UUID
+    /// Returns the original ID if found, otherwise returns the input unchanged
+    async fn try_restore_request_id(&self, uuid_id: &serde_json::Value) -> serde_json::Value {
+        if let Some(uuid_str) = uuid_id.as_str() {
+            let mut mappings = self.request_id_mappings.lock().await;
+            if let Some(original_id) = mappings.remove(uuid_str) {
+                return original_id;
+            }
+        }
+        uuid_id.clone()
+    }
+
+    async fn set_state(&self, new_state: SessionState) {
+        let mut state = self.state.lock().await;
+        if *state != new_state {
+            info!(
+                session_id = %self.session_id,
+                old_state = ?*state,
+                new_state = ?new_state,
+                "session state transition"
+            );
+            *state = new_state;
+        }
+    }
+
+    async fn add_to_backlog(&self, message: String) {
+        let mut backlog = self.message_backlog.lock().await;
+        backlog.push_back(message);
+        if backlog.len() > self.max_backlog_messages {
+            backlog.pop_front();
+        }
+    }
+
+    async fn get_backlog(&self) -> Vec<String> {
+        let backlog = self.message_backlog.lock().await;
+        backlog.iter().cloned().collect()
+    }
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
@@ -82,13 +778,29 @@ impl AccessPointArgs {
         let agents = Arc::new(agents);
         let idx = Arc::new(Mutex::new(0usize));
 
+        // Create session registry for multi-client session support
+        let registry = SessionRegistry::new(Duration::from_secs(300)); // 5 minute idle timeout
+        info!("Session registry initialized with 5 minute idle timeout");
+
+        // Create agent process pool for sharing agent processes across sessions
+        let agent_pool = AgentProcessPool::new(Duration::from_secs(600)); // 10 minute idle timeout
+        info!("Agent process pool initialized with 10 minute idle timeout");
+
+        // Spawn cleanup task for stale sessions
+        let registry_cleanup = registry.clone();
+        tokio::spawn(async move {
+            cleanup_stale_sessions(registry_cleanup).await;
+        });
+
         loop {
             let (stream, _) = listener.accept().await?;
             let cmds = agents.clone();
             let idx = idx.clone();
+            let registry = registry.clone();
+            let pool = agent_pool.clone();
             tokio::spawn(async move {
                 debug!("accepted ACP client connection");
-                if let Err(err) = handle_connection(stream, cmds, idx).await {
+                if let Err(err) = handle_connection(stream, cmds, idx, registry, pool).await {
                     warn!(?err, "access-point connection closed with error");
                 }
             });
@@ -206,6 +918,8 @@ async fn handle_connection(
     stream: tokio::net::UnixStream,
     agents: Arc<Vec<AgentDescriptor>>,
     idx: Arc<Mutex<usize>>,
+    registry: SessionRegistry,
+    agent_pool: AgentProcessPool,
 ) -> Result<()> {
     // Derive next agent in round-robin as default for sessions that do not
     // specify a prefixed model.
@@ -216,7 +930,7 @@ async fn handle_connection(
         cmd
     };
 
-    run_prefixed_proxy(stream, agents, default_agent).await
+    run_prefixed_proxy(stream, agents, default_agent, registry, agent_pool).await
 }
 
 async fn probe_agent_models(
@@ -345,6 +1059,8 @@ async fn run_prefixed_proxy(
     stream: tokio::net::UnixStream,
     agents: Arc<Vec<AgentDescriptor>>,
     default_agent: AgentDescriptor,
+    registry: SessionRegistry,
+    agent_pool: AgentProcessPool,
 ) -> Result<()> {
     let (client_read, client_write) = stream.into_split();
     let mut client_reader = FramedRead::new(client_read, LinesCodec::new());
@@ -383,7 +1099,7 @@ async fn run_prefixed_proxy(
         "result": {
             "protocolVersion": protocol_version,
             "agentCapabilities": {
-                "loadSession": false,
+                "loadSession": true,
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
                 "mcpCapabilities": {"http": false, "sse": false}
             },
@@ -392,21 +1108,22 @@ async fn run_prefixed_proxy(
     });
     client_writer.send(init_resp.to_string()).await?;
 
-    // Await session/new to determine target agent
-    // --- Handshake: session/new ---
-    let mut session_msg: Value = loop {
+    // Await either session/new or session/load
+    // --- Handshake: session/new or session/load ---
+    let session_msg: Value = loop {
         let Some(line) = client_reader.next().await.transpose()? else {
             return Ok(());
         };
         match serde_json::from_str::<Value>(&line) {
             Ok(val) => {
-                if val.get("method").and_then(|m| m.as_str()) == Some("session/new") {
+                let method = val.get("method").and_then(|m| m.as_str());
+                if method == Some("session/new") || method == Some("session/load") {
                     break val;
                 }
                 send_invalid_request(
                     &mut client_writer,
                     val.get("id").cloned(),
-                    "expected session/new method",
+                    "expected session/new or session/load method",
                 )
                 .await?;
             }
@@ -415,12 +1132,51 @@ async fn run_prefixed_proxy(
             }
         }
     };
+    // Route to appropriate handler based on method
+    let method = session_msg.get("method").and_then(|m| m.as_str());
+    match method {
+        Some("session/new") => {
+            create_new_session(
+                session_msg,
+                client_reader,
+                client_writer,
+                agents,
+                default_agent,
+                registry,
+                agent_pool,
+                init_params,
+            )
+            .await
+        }
+        Some("session/load") => {
+            join_existing_session(session_msg, client_reader, client_writer, registry).await
+        }
+        _ => {
+            let session_id = session_msg.get("id").cloned();
+            send_invalid_request(&mut client_writer, session_id, "invalid method").await?;
+            Ok(())
+        }
+    }
+}
+
+/// Create a new agent session and register it for multi-client access
+#[allow(clippy::too_many_arguments)]
+async fn create_new_session(
+    mut session_msg: Value,
+    client_reader: FramedRead<OwnedReadHalf, LinesCodec>,
+    mut client_writer: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    agents: Arc<Vec<AgentDescriptor>>,
+    default_agent: AgentDescriptor,
+    registry: SessionRegistry,
+    agent_pool: AgentProcessPool,
+    init_params: Value,
+) -> Result<()> {
     let session_id = session_msg.get("id").cloned().unwrap_or(json!(null));
     let session_params_readonly = session_msg.get("params").and_then(|v| v.as_object());
 
     let chosen_agent = choose_agent(session_params_readonly, &agents, &default_agent);
     let prefix = chosen_agent.prefix.clone();
-    debug!(prefix = %prefix, "routing session to agent");
+    debug!(prefix = %prefix, "creating new session with agent");
 
     // Prepare isolated workspace for this session (best effort).
     let mut workspace_dir: Option<PathBuf> = None;
@@ -453,200 +1209,408 @@ async fn run_prefixed_proxy(
         }
     }
 
-    // Spawn upstream agent
-    let mut upstream = spawn_agent_process(chosen_agent)?;
+    // Generate a unique session ID to prevent collisions with pooled agents
+    // Some agents (like mock-agent with fixed scenarios) may return the same sessionId,
+    // so we inject a unique one via meta. The agent should use this sessionId for routing.
+    let generated_session_id = uuid::Uuid::new_v4().to_string();
 
-    // Send initialize downstream (internal id)
-    let mut upstream_writer = FramedWrite::new(
-        upstream.stdin.take().context("agent stdin")?,
-        LinesCodec::new(),
-    );
-    let mut upstream_reader = FramedRead::new(
-        upstream.stdout.take().context("agent stdout")?,
-        LinesCodec::new(),
-    );
-
-    let upstream_init = json!({
-        "jsonrpc": "2.0",
-        "id": 99999,
-        "method": "initialize",
-        "params": init_params,
-    });
-    upstream_writer
-        .send(upstream_init.to_string())
-        .await
-        .context("send upstream initialize")?;
-    let _ = upstream_reader.next().await; // ignore init response
-
-    // Forward session/new to upstream
-    upstream_writer
-        .send(session_msg.to_string())
-        .await
-        .context("forward session/new to upstream")?;
-
-    // Wait for upstream response matching the session/new id
-    while let Some(line) = upstream_reader.next().await {
-        let line = line?;
-        let mut val: Value = serde_json::from_str(&line).context("parse upstream response")?;
-
-        if val.get("id") == Some(&session_id) {
-            if let Some(result) = val.get_mut("result") {
-                rewrite_models_with_prefix(result, &prefix, &agents);
-                if let Some(ws) = &workspace_dir {
-                    if let Some(meta) = result.get_mut("_ah") {
-                        if let Some(obj) = meta.as_object_mut() {
-                            obj.insert("workspaceDir".to_string(), json!(ws));
-                        }
-                    } else {
-                        result["_ah"] = json!({"workspaceDir": ws});
-                    }
-                }
-            }
-            client_writer.send(val.to_string()).await?;
-            break;
-        } else {
-            // Forward any notifications before the session response
-            client_writer.send(line).await?;
+    // Inject sessionId into session/new _meta field (required by multi-session agents)
+    // Note: The schema uses "_meta" as the JSON field name (serde rename from "meta")
+    if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
+        // Add _meta with sessionId if not present
+        let meta = params_obj.entry("_meta").or_insert_with(|| json!({})).as_object_mut();
+        if let Some(meta_obj) = meta {
+            meta_obj.insert("sessionId".to_string(), json!(generated_session_id));
         }
     }
 
-    // Bridge remaining messages verbatim
-    let client_to_upstream = async {
-        let mut upstream_writer = upstream_writer;
+    // Get or spawn agent from pool
+    let agent_process = agent_pool
+        .get_or_spawn(chosen_agent, &init_params, &registry)
+        .await
+        .context("get or spawn agent from pool")?;
+
+    // Use the generated sessionId for this session
+    let new_session_id = generated_session_id.clone();
+
+    // IMPORTANT: Register the session entry BEFORE sending session/new to the agent.
+    // The agent may send notifications (historical updates) during new_session processing,
+    // so the session must be registered before those notifications arrive.
+    // We set agent_session_id to None initially; it will typically remain None since
+    // we inject our sessionId into the request meta and the agent should use it.
+    let session_entry = SessionEntry::new(
+        new_session_id.clone(),
+        agent_process.clone(),
+        chosen_agent.clone(),
+        workspace_dir.clone(),
+        None, // agent_session_id - will be None since we inject sessionId via meta
+    );
+
+    registry.insert(new_session_id.clone(), session_entry).await;
+    agent_process.add_session(new_session_id.clone()).await;
+
+    // Get the entry back from registry
+    let session_entry = registry.get(&new_session_id).await.expect("session just inserted");
+    info!(session_id = %new_session_id, prefix = %prefix, "registered new session");
+
+    // Subscribe to broadcast channel for future messages (before sending to agent)
+    let mut agent_rx = session_entry.agent_broadcast.subscribe();
+
+    // Create oneshot channel to receive the session/new response
+    // (routing by request ID, before sessionId is established)
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+    // Register pending request and get a unique internal request ID
+    // This prevents collisions when multiple connections send requests with the same ID
+    let internal_request_id =
+        agent_process.register_pending_request(session_id.clone(), response_tx).await;
+
+    debug!(
+        session_id = %new_session_id,
+        internal_request_id = %internal_request_id,
+        "registered pending request for session/new"
+    );
+
+    // Rewrite the request to use the internal ID (will be restored in the response)
+    if let Some(obj) = session_msg.as_object_mut() {
+        obj.insert("id".to_string(), json!(internal_request_id));
+    }
+
+    // Send session/new to the agent
+    debug!(
+        session_id = %new_session_id,
+        internal_request_id = %internal_request_id,
+        "sending session/new to agent"
+    );
+    agent_process
+        .send_message(session_msg.to_string())
+        .await
+        .context("send session/new to agent")?;
+
+    // Wait for response via the pending request channel
+    debug!(
+        session_id = %new_session_id,
+        internal_request_id = %internal_request_id,
+        "waiting for session/new response"
+    );
+    let response_line = response_rx.await.context("agent did not respond to session/new")?;
+
+    debug!(
+        session_id = %new_session_id,
+        internal_request_id = %internal_request_id,
+        "received session/new response"
+    );
+
+    let mut response_val: Value =
+        serde_json::from_str(&response_line).context("parse session/new response")?;
+
+    // Apply model prefix rewriting and workspace metadata to the response
+    if let Some(result) = response_val.get_mut("result") {
+        // Ensure the sessionId in the response matches what we're using
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("sessionId".to_string(), json!(new_session_id));
+        }
+
+        rewrite_models_with_prefix(result, &prefix, &agents);
+        if let Some(ws) = &workspace_dir {
+            if let Some(meta) = result.get_mut("_ah") {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("workspaceDir".to_string(), json!(ws));
+                }
+            } else {
+                result["_ah"] = json!({"workspaceDir": ws});
+            }
+        }
+    }
+
+    // Send response to client
+    client_writer.send(response_val.to_string()).await?;
+
+    // Bridge client messages to agent
+    let client_to_agent = async {
+        let agent_process = session_entry.agent_process.clone();
+        let session_entry = session_entry.clone();
+        let session_id_for_routing = new_session_id.clone();
         let mut reader = client_reader;
         while let Some(line) = reader.next().await {
             let line = line?;
-            upstream_writer.send(line).await?;
+            session_entry.update_activity().await;
+
+            // Parse message and handle bidirectional request ID rewriting
+            let mut rewritten_line = line.clone();
+            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+                if val.get("method").is_some() {
+                    // This is a REQUEST from client to agent
+                    if let Some(original_id) = val.get("id").cloned() {
+                        // Rewrite to UUID to prevent ID collisions across multiple clients
+                        let uuid = session_entry.register_request_id(original_id).await;
+                        // Also register in agent process for response routing (responses may not have sessionId)
+                        agent_process
+                            .register_request_session(uuid.clone(), session_id_for_routing.clone())
+                            .await;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), json!(uuid));
+                            rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
+                        }
+                    }
+                } else if val.get("id").is_some() {
+                    // This is a RESPONSE from client to agent (e.g., permission response)
+                    // Restore original request ID that the agent sent
+                    if let Some(response_id) = val.get("id") {
+                        let original_id = session_entry.try_restore_request_id(response_id).await;
+                        if original_id != *response_id {
+                            // ID was a UUID that we generated for agent's request, restore it
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("id".to_string(), original_id);
+                                rewritten_line =
+                                    serde_json::to_string(&val).unwrap_or(line.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            agent_process.send_message(rewritten_line).await?;
         }
         Result::<(), anyhow::Error>::Ok(())
     };
 
-    let upstream_to_client = async {
+    // Bridge agent messages to client
+    let agent_to_client = async {
         let mut writer = client_writer;
-        let mut reader = upstream_reader;
+        while let Ok(msg) = agent_rx.recv().await {
+            writer.send(msg).await?;
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    let _ = try_join(client_to_agent, agent_to_client).await;
+    debug!(session_id = %new_session_id, "client disconnected from session");
+    Ok(())
+}
+
+/// Join an existing session by subscribing to its broadcast channel
+async fn join_existing_session(
+    session_msg: Value,
+    client_reader: FramedRead<OwnedReadHalf, LinesCodec>,
+    mut client_writer: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    registry: SessionRegistry,
+) -> Result<()> {
+    let request_id = session_msg.get("id").cloned().unwrap_or(json!(null));
+    let params = session_msg.get("params").and_then(|v| v.as_object());
+
+    // Extract session ID from params
+    let Some(target_session_id) = params.and_then(|p| p.get("sessionId")).and_then(|v| v.as_str())
+    else {
+        send_invalid_request(
+            &mut client_writer,
+            Some(request_id),
+            "session/load requires sessionId parameter",
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Look up session in registry
+    let Some(session_entry) = registry.get(target_session_id).await else {
+        let error_resp = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {
+                "code": -32001,
+                "message": format!("session not found: {}", target_session_id),
+            }
+        });
+        client_writer.send(error_resp.to_string()).await?;
+        return Ok(());
+    };
+
+    let session_state = session_entry.get_state().await;
+    debug!(
+        session_id = %target_session_id,
+        state = ?session_state,
+        "client joining existing session"
+    );
+
+    // Send success response with session metadata, including state
+    let response = json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {
+            "sessionId": target_session_id,
+            "agent": session_entry.agent.agent_name,
+            "state": match session_state {
+                SessionState::Active => "active",
+                SessionState::WaitingForInput => "waiting_for_input",
+                SessionState::Completed => "completed",
+                SessionState::Failed => "failed",
+            },
+            "_ah": {
+                "workspaceDir": session_entry.workspace_dir,
+            }
+        }
+    });
+    client_writer.send(response.to_string()).await?;
+
+    // Send backlog to catch up the client
+    let backlog = session_entry.get_backlog().await;
+    info!(
+        session_id = %target_session_id,
+        backlog_size = backlog.len(),
+        state = ?session_state,
+        "sending backlog to joining client"
+    );
+    for msg in backlog {
+        client_writer.send(msg).await?;
+    }
+
+    // For completed/failed sessions, we're done - no live updates
+    if matches!(
+        session_state,
+        SessionState::Completed | SessionState::Failed
+    ) {
+        info!(
+            session_id = %target_session_id,
+            state = ?session_state,
+            "session has ended; client received complete history"
+        );
+        return Ok(());
+    }
+
+    // For active/waiting sessions, subscribe to live updates
+    let mut agent_rx = session_entry.agent_broadcast.subscribe();
+
+    // Bridge client messages to agent
+    let client_to_agent = async {
+        let agent_process = session_entry.agent_process.clone();
+        let session_entry = session_entry.clone();
+        let session_id_for_routing = target_session_id.to_string();
+        let mut reader = client_reader;
         while let Some(line) = reader.next().await {
             let line = line?;
-            // Intercept terminal/create requests from upstream agent and rewrite command/cwd for follower mode.
-            match serde_json::from_str::<Value>(&line) {
-                Ok(mut val) => {
-                    if val.get("method").and_then(|m| m.as_str()) == Some("terminal/create") {
-                        if let Some(params) = val.get_mut("params").and_then(|p| p.as_object_mut())
-                        {
-                            let cmd = params
-                                .get("command")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("sh")
-                                .to_string();
-                            let args: Vec<String> = params
-                                .get("args")
-                                .and_then(|a| a.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let joined = if args.is_empty() {
-                                cmd.clone()
-                            } else {
-                                format!("{} {}", cmd, args.join(" "))
-                            };
+            session_entry.update_activity().await;
 
-                            // Execute the command inside the isolated workspace and record its output.
-                            let exec_cwd = params
-                                .get("cwd")
-                                .and_then(|c| c.as_str())
-                                .map(PathBuf::from)
-                                .or_else(|| workspace_dir.clone())
-                                .unwrap_or_else(|| PathBuf::from("/"));
-                            debug!(%joined, cwd = %exec_cwd.display(), "acp terminal/create: launching sandboxed command");
-                            let mut child = Command::new(&cmd);
-                            child.args(&args).current_dir(&exec_cwd);
-                            let output = match child.output().await {
-                                Ok(o) => o,
-                                Err(err) => {
-                                    warn!(?err, cmd = %joined, "terminal command failed to start");
-                                    let patched = serde_json::to_string(&val)?;
-                                    writer.send(patched).await?;
-                                    continue;
-                                }
-                            };
-                            let mut combined = output.stdout;
-                            combined.extend_from_slice(&output.stderr);
-
-                            // Create a follower session socket serving the recorded output.
-                            let sock_dir = tempfile::tempdir().expect("sock tempdir");
-                            let sock_dir_path = sock_dir.keep(); // keep alive for the follower lifetime
-                            let sock_path = sock_dir_path.join("session.sock");
-                            let listener = UnixListener::bind(&sock_path)
-                                .expect("bind session socket for follower");
-                            debug!(cmd = %joined, socket = %sock_path.display(), "terminal/create recorded output available for follower");
-                            tokio::spawn(async move {
-                                let _keep = sock_dir_path; // ensure directory is not removed while serving
-                                let deadline = Instant::now() + Duration::from_secs(5);
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    warn!("follower socket accept timed out; no client connected");
-                                } else {
-                                    match tokio::time::timeout(remaining, listener.accept()).await {
-                                        Ok(Ok((mut stream, _))) => {
-                                            let _ = TaskManagerMessage::PtyData(combined.clone())
-                                                .write_to(&mut stream)
-                                                .await;
-                                        }
-                                        Ok(Err(err)) => {
-                                            warn!(?err, "follower socket accept failed");
-                                        }
-                                        Err(_) => {
-                                            warn!("follower socket timed out waiting for client");
-                                        }
-                                    }
-                                }
-                            });
-
-                            let term_id = format!("term-{}", uuid::Uuid::new_v4());
-                            let follower_cmd = follower_ah_path();
-                            let follower_args = vec![
-                                "show-sandbox-execution".to_string(),
-                                joined.clone(),
-                                "--id".to_string(),
-                                term_id.clone(),
-                                "--session-socket".to_string(),
-                                sock_path.to_string_lossy().to_string(),
-                            ];
-                            params.insert("command".to_string(), json!(follower_cmd));
-                            params.insert("args".to_string(), json!(follower_args));
-                            params.insert("terminalId".to_string(), json!(term_id));
-                            if let Some(ws) = &workspace_dir {
-                                params.insert("cwd".to_string(), json!(ws));
-                            } else {
-                                params.remove("cwd");
-                            }
-                            let patched = serde_json::to_string(&val)?;
-                            writer.send(patched).await?;
-                            continue;
+            // Parse message and handle bidirectional request ID rewriting
+            let mut rewritten_line = line.clone();
+            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+                if val.get("method").is_some() {
+                    // This is a REQUEST from client to agent
+                    if let Some(original_id) = val.get("id").cloned() {
+                        // Rewrite to UUID to prevent ID collisions across multiple clients
+                        let uuid = session_entry.register_request_id(original_id).await;
+                        // Also register in agent process for response routing (responses may not have sessionId)
+                        agent_process
+                            .register_request_session(uuid.clone(), session_id_for_routing.clone())
+                            .await;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), json!(uuid));
+                            rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
                         }
                     }
-                    writer.send(line).await?;
+                } else if val.get("id").is_some() {
+                    // This is a RESPONSE from client to agent (e.g., permission response)
+                    // Restore original request ID that the agent sent
+                    if let Some(response_id) = val.get("id") {
+                        let original_id = session_entry.try_restore_request_id(response_id).await;
+                        if original_id != *response_id {
+                            // ID was a UUID that we generated for agent's request, restore it
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("id".to_string(), original_id);
+                                rewritten_line =
+                                    serde_json::to_string(&val).unwrap_or(line.clone());
+                            }
+                        }
+                    }
                 }
-                Err(err) => {
-                    warn!(?err, raw = %line, "upstream emitted non-JSON line; dropping");
+            }
+
+            agent_process.send_message(rewritten_line).await?;
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    // Bridge agent messages to client (will terminate when session ends)
+    let agent_to_client = async {
+        let mut writer = client_writer;
+        while let Ok(msg) = agent_rx.recv().await {
+            // Check if this is a session_ended message before sending
+            let is_session_ended = if let Ok(val) = serde_json::from_str::<Value>(&msg) {
+                if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+                    update.get("sessionUpdate").and_then(|s| s.as_str()) == Some("session_ended")
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+
+            writer.send(msg).await?;
+
+            if is_session_ended {
+                debug!(session_id = %target_session_id, "received session_ended notification");
+                break;
             }
         }
         Result::<(), anyhow::Error>::Ok(())
     };
 
-    let _ = try_join(client_to_upstream, upstream_to_client).await;
-    let _ = upstream.kill().await;
-    let _ = upstream.wait().await;
+    let _ = try_join(client_to_agent, agent_to_client).await;
+    debug!(session_id = %target_session_id, "client disconnected from session");
     Ok(())
 }
 
-fn follower_ah_path() -> String {
-    env::var("AH_BIN_PATH")
-        .or_else(|_| env::var("CARGO_BIN_EXE_ah"))
-        .unwrap_or_else(|_| "ah".to_string())
+// NOTE: The broadcast_agent_messages function was removed during agent pooling refactoring.
+// It has been replaced by spawn_agent_message_router (see access_point.rs:246).
+//
+// REMOVED FUNCTIONALITY:
+// The old function had special handling for terminal/create requests that:
+// 1. Executed commands in isolated workspace
+// 2. Captured output and served it via follower sockets
+// 3. Rewrote terminal/create params to point at follower viewers
+//
+// This terminal/create follower logic may need to be ported to spawn_agent_message_router
+// if multi-follower terminal support is required. The logic can be found in git history
+// prior to this refactoring.
+
+// Removed function signature for reference:
+// async fn broadcast_agent_messages(
+//     session_entry: Arc<SessionEntry>,
+//     mut agent_reader: FramedRead<ChildStdout, LinesCodec>,
+//     workspace_dir: Option<PathBuf>,
+// )
+
+/// Periodically clean up stale sessions that have been idle for too long
+///
+/// This task runs in the background and removes sessions from the registry
+/// when they have exceeded the idle timeout with no client activity.
+async fn cleanup_stale_sessions(registry: SessionRegistry) {
+    let check_interval = Duration::from_secs(60); // Check every minute
+    loop {
+        tokio::time::sleep(check_interval).await;
+
+        let sessions = registry.sessions.read().await;
+        let mut stale_session_ids = Vec::new();
+
+        for (session_id, entry) in sessions.iter() {
+            let last_activity = *entry.last_activity.lock().await;
+            let idle_duration = Instant::now().saturating_duration_since(last_activity);
+
+            if idle_duration > registry.idle_timeout {
+                stale_session_ids.push(session_id.clone());
+            }
+        }
+        drop(sessions); // Release read lock before acquiring write lock
+
+        // Remove stale sessions
+        for session_id in stale_session_ids {
+            if let Some(entry) = registry.remove(&session_id).await {
+                info!(session_id = %session_id, "cleaning up stale session");
+                // Remove session from agent's active sessions list
+                // The agent process will be cleaned up separately if all sessions are idle
+                entry.agent_process.remove_session(&session_id).await;
+            }
+        }
+    }
 }
 
 fn spawn_agent_process(agent: &AgentDescriptor) -> Result<tokio::process::Child> {

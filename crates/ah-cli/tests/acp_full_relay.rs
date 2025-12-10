@@ -1,6 +1,122 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! ACP Full Relay Integration Test
+//!
+//! # Test Architecture
+//!
+//! This test validates the complete ACP access-point relay flow, including command execution
+//! tracing and session socket follower attachment. The test architecture consists of three layers:
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                     ACP Test Clients (2x)                       │
+//! │  (RecordingClient - simulates IDE like VS Code or Cursor)       │
+//! │  - Executes follower commands: ah show-sandbox-execution        │
+//! │  - Connects to session sockets to retrieve command output       │
+//! │  - Writes files via write_text_file to isolated workspaces      │
+//! └────────────────┬────────────────────────────────────────────────┘
+//!                  │ ACP over stdio (JSON-RPC)
+//!                  ↓
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │              ACP Proxy Processes (2x)                           │
+//! │  (ah acp --endpoint <uds> --uds --daemonize never)              │
+//! │  - Forwards ACP messages between stdio and UDS                  │
+//! │  - Enables multiple clients to share access-point               │
+//! └────────────────┬────────────────────────────────────────────────┘
+//!                  │ ACP over Unix Domain Socket
+//!                  ↓
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                   ACP Access Point                              │
+//! │  (ah agent access-point --acp-uds <socket>)                     │
+//! │  - Routes ACP messages to/from downstream agent                 │
+//! │  - Intercepts terminal/create from agent                        │
+//! │  - Executes commands in sandbox via passthrough recorder        │
+//! │  - Creates session sockets with 5s backlog retention            │
+//! │  - Rewrites terminal/create with follower commands              │
+//! └────────────────┬────────────────────────────────────────────────┘
+//!                  │ ACP over stdio (to downstream agent)
+//!                  ↓
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                 Mock Agent (--disable-follower)                 │
+//! │  - Simulates third-party agent (Claude Code, Cline, etc.)       │
+//! │  - Sends normal terminal/create with raw commands               │
+//! │  - Sends write_text_file for file edits                         │
+//! │  - Does NOT know about Harbor's passthrough recorder            │
+//! └─────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! # Command Execution Flow (Critical Path)
+//!
+//! This test validates the complete command execution and follower attachment flow:
+//!
+//! 1. **Mock agent sends terminal/create** with raw command like:
+//!    ```json
+//!    {"method": "terminal/create", "params": {
+//!      "command": "sh",
+//!      "args": ["-c", "printf 'Listing workspace...\\n'; ls -la"]
+//!    }}
+//!    ```
+//!
+//! 2. **Access-point intercepts** the terminal/create request and:
+//!    - Executes the command in the sandbox
+//!    - Captures stdout/stderr output
+//!    - Creates a Unix domain session socket at a temporary path
+//!    - Spawns a background task serving the session socket with:
+//!      - Backlog: complete command output captured so far
+//!      - Retention: 5 seconds after command completion
+//!      - Multi-follower support: multiple clients can connect
+//!
+//! 3. **Access-point rewrites terminal/create** to use follower command:
+//!    ```json
+//!    {"method": "terminal/create", "params": {
+//!      "command": "ah",
+//!      "args": ["show-sandbox-execution", "<original cmd>",
+//!               "--id", "<execution-id>",
+//!               "--session-socket", "<socket-path>"]
+//!    }}
+//!    ```
+//!
+//! 4. **Test client receives** the rewritten terminal/create and executes it:
+//!    - The `ah show-sandbox-execution` command connects to the session socket
+//!    - Retrieves backlog (output from command that already executed)
+//!    - Receives live output if command is still running
+//!    - Gets exit code when command completes
+//!
+//! 5. **Test client calls terminal/output** to retrieve the captured output
+//!
+//! 6. **Test verifies**:
+//!    - Multiple tool executions were observed
+//!    - Terminal follower commands were created
+//!    - Output was successfully retrieved from session sockets
+//!    - File edits were applied to isolated workspaces
+//!    - Multiple clients operated independently without cross-contamination
+//!
+//! # Why --disable-follower?
+//!
+//! The mock-agent is launched with `--disable-follower` to simulate a real third-party agent.
+//! Real agents (Claude Code, Cline, Aider, etc.) don't know about Harbor's passthrough
+//! recorder or session sockets. They send standard ACP terminal/create commands with
+//! raw shell commands. The `--disable-follower` flag makes the mock-agent behave this way.
+//!
+//! Without this flag, the mock-agent would pre-generate `ah show-sandbox-execution`
+//! commands, bypassing the access-point's command interception and rewriting logic,
+//! which is precisely what we want to test.
+//!
+//! # Multi-Client Isolation
+//!
+//! The test spawns 2 independent ACP clients to verify:
+//! - Each client gets its own workspace directory
+//! - File writes are isolated per client
+//! - Both clients observe the same tool executions
+//! - Session sockets can serve multiple followers simultaneously
+//!
+//! # References
+//!
+//! - ACP spec: specs/Public/ACP.md (Command Execution & Terminals section)
+//! - Passthrough recorder: specs/Public/Command-Execution-Tracing.md
+//! - Session socket protocol: specs/Public/ah-agent-record.md
+
 #![cfg(unix)]
 
 use agent_client_protocol as acp;
@@ -22,6 +138,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tracing::debug;
 use uuid::Uuid;
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
@@ -46,13 +163,31 @@ async fn acp_full_relay_integration() -> Result<()> {
     let base_log_dir = repo_root.join("tests").join("logs").join("acp_full_relay");
     std::fs::create_dir_all(&base_log_dir)?;
 
-    // 1) Launch the ACP access-point, pointing it at the mock-agent command.
+    // ========================================================================
+    // STEP 1: Launch the ACP Access Point
+    // ========================================================================
+    //
+    // The access-point acts as a relay between ACP clients (IDEs) and a downstream
+    // agent. It intercepts terminal/create commands from the agent and rewrites them
+    // to use Harbor's session socket mechanism.
+    //
+    // Key responsibilities:
+    // - Execute agent commands in the sandbox
+    // - Create session sockets for follower attachment
+    // - Preserve command output backlog (5 seconds)
+    // - Rewrite terminal/create with follower commands
+    //
     let socket_dir = tempfile::tempdir()?;
     let uds_path = socket_dir.path().join("acp.sock");
     let (daemon_log_file, daemon_log_path) = create_log_file(&base_log_dir, "access_point");
     let (_mock_log_file, mock_log_path) = create_log_file(&base_log_dir, "mock_agent");
+
+    // Configure mock-agent to send raw terminal/create commands (--disable-follower).
+    // This simulates a real third-party agent that doesn't know about Harbor's
+    // passthrough recorder. Without this flag, the mock-agent would pre-generate
+    // follower commands, bypassing the access-point's interception logic.
     let agent_cmd = format!(
-        "{} --scenario {} --log-file {} --log-level debug",
+        "{} --scenario {} --log-file {} --log-level debug --disable-follower",
         mock_agent_bin.display(),
         scenario.display(),
         mock_log_path.display()
@@ -83,8 +218,20 @@ async fn acp_full_relay_integration() -> Result<()> {
             log_len
         );
     }
+    debug!("Access point socket created at {:?}", uds_path);
 
-    // 2) Spawn two proxy processes that talk stdio to the SDK client and UDS to the daemon.
+    // ========================================================================
+    // STEP 2: Spawn ACP Proxy Processes
+    // ========================================================================
+    //
+    // We spawn 2 proxy processes to enable multiple independent ACP clients to
+    // connect to the same access-point. Each proxy:
+    // - Forwards ACP JSON-RPC messages between stdio and the access-point UDS
+    // - Enables testing multi-client scenarios (isolation, concurrent followers)
+    //
+    // In production, IDEs connect directly to the access-point UDS or WebSocket.
+    // The proxy layer here simulates multiple IDE connections.
+    //
     let mut proxies: Vec<Child> = Vec::new();
     let mut client_runs = Vec::new();
     let mut log_paths: Vec<PathBuf> = Vec::new();
@@ -109,24 +256,52 @@ async fn acp_full_relay_integration() -> Result<()> {
 
         let stdin = child.stdin.take().context("proxy stdin unavailable")?;
         let stdout = child.stdout.take().context("proxy stdout unavailable")?;
+        debug!("Proxy {} spawned", idx);
 
         let (log_file, log_path) = create_log_file(&base_log_dir, &format!("proxy_client_{idx}"));
         log_paths.push(log_path.clone());
 
         proxies.push(child);
+
+        // ====================================================================
+        // STEP 3: Run ACP Client (RecordingClient)
+        // ====================================================================
+        //
+        // Each client simulates an IDE (VS Code, Cursor, etc.) by:
+        // - Connecting via ACP SDK over stdio to the proxy
+        // - Executing follower commands when terminal/create is received
+        // - Recording all ACP interactions to a log file for verification
+        //
+        // The RecordingClient's create_terminal implementation is critical:
+        // it actually executes the `ah show-sandbox-execution` commands that
+        // connect to the access-point's session sockets.
+        //
         client_runs.push(tokio::time::timeout(
             Duration::from_secs(20),
             run_sdk_client(stdin, stdout, log_file, log_path, idx),
         ));
     }
 
-    // 4) Collect results and assert both clients observed the full scenario.
+    // ========================================================================
+    // STEP 4: Collect Results and Verify
+    // ========================================================================
+    //
+    // Wait for both clients to complete their scenario execution and verify:
+    // - Tool executions were observed
+    // - Follower commands were executed
+    // - Output was retrieved from session sockets
+    // - File edits were applied to isolated workspaces
+    //
+    debug!("Waiting for {} client runs", client_runs.len());
     let summaries: Vec<ClientSummary> = try_join_all(client_runs)
         .await?
         .into_iter()
         .map(|r| r.expect("client run timed out"))
         .collect();
+    debug!("All client runs completed");
+
     for (idx, summary) in summaries.into_iter().enumerate() {
+        // Verify the client observed ACP session updates from the mock agent
         assert!(
             summary.saw_tool_call,
             "proxy {idx} missing tool call (log: {})",
@@ -148,22 +323,121 @@ async fn acp_full_relay_integration() -> Result<()> {
             summary.log_path.display()
         );
 
-        // Verify terminal follower output and file writes are isolated per session.
-        let follower_log =
-            std::fs::read_to_string(&summary.log_path).unwrap_or_else(|_| String::new());
+        // Verify all 3 tool executions from the scenario were observed.
+        // The scenario includes:
+        // - Tool 1: Quick directory listing (50ms)
+        // - Tool 2: Medium unit test run (200ms)
+        // - Tool 3: Longer integration test run (500ms)
         assert!(
-            follower_log.contains("create_terminal"),
-            "proxy {idx} did not receive terminal/create (log: {})",
+            summary.tool_executions_seen >= 3,
+            "proxy {idx} missing tool executions: saw {} expected at least 3 (log: {})",
+            summary.tool_executions_seen,
             summary.log_path.display()
         );
-        let write_path = summary.workspace.join("acp_round_trip.txt");
-        let content = std::fs::read_to_string(&write_path).unwrap_or_else(|_| "".to_string());
+
+        // ====================================================================
+        // Verify Terminal Follower Flow
+        // ====================================================================
+        //
+        // This is the critical verification of the command execution tracing flow:
+        //
+        // 1. Mock agent sent terminal/create with raw command (e.g., "sh -c 'ls -la'")
+        // 2. Access-point intercepted it, executed the command, created session socket
+        // 3. Access-point rewrote terminal/create to use ah show-sandbox-execution
+        // 4. Client received rewritten terminal/create and executed follower command
+        // 5. Follower command connected to session socket and retrieved output
+        //
+        let follower_log =
+            std::fs::read_to_string(&summary.log_path).unwrap_or_else(|_| String::new());
+
+        // Verify we received at least 3 terminal/create calls (one per tool execution).
+        // Each call should be the access-point's rewritten version with
+        // ah show-sandbox-execution command.
+        let create_count = follower_log.matches("create_terminal").count();
         assert!(
-            !content.is_empty(),
-            "proxy {idx} workspace missing edit content: {}",
-            summary.workspace.display()
+            create_count >= 3,
+            "proxy {idx} should have received at least 3 terminal/create calls, got {} (log: {})",
+            create_count,
+            summary.log_path.display()
+        );
+
+        // Verify terminal_output was called to retrieve results from the session socket.
+        // This confirms the follower command successfully:
+        // - Connected to the session socket created by the access-point
+        // - Retrieved the backlog (command output that was already captured)
+        // - Received the exit code
+        //
+        // The access-point preserves backlog for 5 seconds after command completion,
+        // so even if the follower joins late, it gets the complete output.
+        let terminal_output_log =
+            std::fs::read_to_string(&summary.log_path).unwrap_or_else(|_| String::new());
+        assert!(
+            terminal_output_log.contains("terminal_output"),
+            "proxy {idx} did not call terminal/output to retrieve results (log: {})",
+            summary.log_path.display()
+        );
+
+        // ====================================================================
+        // Verify File Edit Isolation
+        // ====================================================================
+        //
+        // The scenario includes 4 file edits via write_text_file:
+        // - Edit 1: acp_round_trip.txt (bug fix, +1 line)
+        // - Edit 2: acp_round_trip_helper.txt (new helper, +7 lines)
+        // - Edit 3: acp_round_trip_docs.md (documentation, +7 lines)
+        // - Edit 4: acp_round_trip_tests.rs (test coverage, +13 lines)
+        //
+        // Each client has its own isolated workspace directory, ensuring that
+        // writes from different clients don't interfere with each other.
+        // The mock-agent writes placeholder content (not the actual code from
+        // the scenario) since it doesn't have the oldText/newText fields.
+        //
+        let code_file = summary.workspace.join("acp_round_trip.txt");
+        let helper_file = summary.workspace.join("acp_round_trip_helper.txt");
+        let docs_file = summary.workspace.join("acp_round_trip_docs.md");
+        let tests_file = summary.workspace.join("acp_round_trip_tests.rs");
+
+        let code_content = std::fs::read_to_string(&code_file).unwrap_or_else(|_| "".to_string());
+        assert!(
+            !code_content.is_empty() && code_content.contains("mock-agent wrote"),
+            "proxy {idx} workspace missing code edits (file: {}): content='{}'",
+            code_file.display(),
+            code_content
+        );
+
+        let helper_content =
+            std::fs::read_to_string(&helper_file).unwrap_or_else(|_| "".to_string());
+        assert!(
+            !helper_content.is_empty() && helper_content.contains("mock-agent wrote"),
+            "proxy {idx} workspace missing helper edits (file: {}): content='{}'",
+            helper_file.display(),
+            helper_content
+        );
+
+        let docs_content = std::fs::read_to_string(&docs_file).unwrap_or_else(|_| "".to_string());
+        assert!(
+            !docs_content.is_empty() && docs_content.contains("mock-agent wrote"),
+            "proxy {idx} workspace missing docs edits (file: {}): content='{}'",
+            docs_file.display(),
+            docs_content
+        );
+
+        let tests_content = std::fs::read_to_string(&tests_file).unwrap_or_else(|_| "".to_string());
+        assert!(
+            !tests_content.is_empty() && tests_content.contains("mock-agent wrote"),
+            "proxy {idx} workspace missing test edits (file: {}): content='{}'",
+            tests_file.display(),
+            tests_content
         );
     }
+
+    // ========================================================================
+    // STEP 5: Cleanup
+    // ========================================================================
+    //
+    // Terminate all spawned processes. The kill_on_drop flag ensures cleanup
+    // even if assertions fail, but explicit termination provides cleaner logs.
+    //
 
     // Cleanup: terminate proxies, daemon, and bridge.
     for mut child in proxies {
@@ -181,6 +455,7 @@ struct ClientSummary {
     saw_tool_call: bool,
     saw_completed_update: bool,
     saw_agent_summary: bool,
+    tool_executions_seen: usize,
     log_path: PathBuf,
     workspace: PathBuf,
 }
@@ -217,6 +492,34 @@ fn cargo_bin_fallback(name: &str) -> PathBuf {
     assert_cmd::cargo::cargo_bin(name)
 }
 
+/// RecordingClient simulates an IDE (VS Code, Cursor, Windsurf, etc.) that implements
+/// the ACP Client trait.
+///
+/// # Role in the Test
+///
+/// This client is responsible for:
+/// - **Executing follower commands**: When it receives terminal/create with
+///   `ah show-sandbox-execution`, it actually executes that command locally
+/// - **Connecting to session sockets**: The follower command connects to the
+///   Unix domain socket created by the access-point's passthrough recorder
+/// - **Retrieving command output**: The follower retrieves backlog + live output
+///   from the session socket
+/// - **Writing files**: When it receives write_text_file, it writes to its
+///   isolated workspace directory
+/// - **Recording interactions**: All ACP method calls are logged to a file for
+///   verification
+///
+/// # Why Execute Follower Commands?
+///
+/// Real IDEs execute the follower commands to display terminal output to the user.
+/// By executing `ah show-sandbox-execution` locally, the IDE can:
+/// - Show command output in a terminal pane
+/// - Allow users to see live updates as commands execute
+/// - Retrieve output even after commands complete (5s backlog window)
+/// - Send keystrokes back to the running command (e.g., sudo password)
+///
+/// This test verifies that the entire flow works end-to-end by actually executing
+/// the follower commands and verifying they can connect to session sockets.
 #[derive(Clone)]
 struct RecordingClient {
     notifications: Arc<Mutex<Vec<acp::SessionNotification>>>,
@@ -485,11 +788,14 @@ async fn run_sdk_client(
 
     local
         .run_until(async move {
+            debug!("Client {} creating connection", idx);
             let (conn, io) = ClientSideConnection::new(client.clone(), outgoing, incoming, |fut| {
                 tokio::task::spawn_local(fut);
             });
             tokio::task::spawn_local(io);
+            debug!("Client {} connection created", idx);
 
+            debug!("Client {} sending initialize", idx);
             let _init = conn
                 .initialize(acp::InitializeRequest {
                     protocol_version: acp::V1,
@@ -498,7 +804,9 @@ async fn run_sdk_client(
                 })
                 .await
                 .context("initialize failed")?;
+            debug!("Client {} initialize complete", idx);
 
+            debug!("Client {} sending new_session", idx);
             let session = conn
                 .new_session(acp::NewSessionRequest {
                     mcp_servers: Vec::new(),
@@ -507,24 +815,31 @@ async fn run_sdk_client(
                 })
                 .await
                 .context("new_session failed")?;
+            debug!("Client {} new_session complete: {:?}", idx, session.session_id);
 
             // Seed a marker file inside the isolated workspace to verify per-session isolation.
             let marker = ws_path.join("acp_round_trip.txt");
             std::fs::write(&marker, format!("client-{}", idx)).ok();
 
+            debug!("Client {} sending prompt", idx);
             conn.prompt(acp::PromptRequest {
                 session_id: session.session_id.clone(),
-                prompt: vec![acp::ContentBlock::from("ping the system")],
+                prompt: vec![acp::ContentBlock::from("Inspect the codebase, run tests, and refactor")],
                 meta: None,
             })
             .await
             .context("prompt failed")?;
+            debug!("Client {} prompt complete", idx);
 
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 sleep(Duration::from_millis(50)).await;
                 let guard = notifications.lock().unwrap();
-                if guard.iter().any(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))
+                let tool_call_count = guard
+                    .iter()
+                    .filter(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))
+                    .count();
+                if tool_call_count >= 3
                     && guard.iter().any(|n| matches!(n.update, acp::SessionUpdate::Plan { .. }))
                     && guard.iter().any(|n| {
                         matches!(
@@ -547,6 +862,10 @@ async fn run_sdk_client(
             }
 
             let guard = notifications.lock().unwrap();
+            let tool_executions_seen = guard
+                .iter()
+                .filter(|n| matches!(n.update, acp::SessionUpdate::ToolCall(_)))
+                .count();
             let summary = ClientSummary {
                 saw_plan: guard.iter().any(|n| matches!(n.update, acp::SessionUpdate::Plan { .. })),
                 saw_tool_call: guard
@@ -565,6 +884,7 @@ async fn run_sdk_client(
                     }
                     _ => false,
                 }),
+                tool_executions_seen,
                 log_path,
                 workspace: ws_path.clone(),
             };

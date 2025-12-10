@@ -9,7 +9,6 @@ use ah_core::task_manager::TaskEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
-use tempfile::tempdir;
 
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -18,6 +17,23 @@ fn scenario_path(name: &str) -> PathBuf {
         ))
         .canonicalize()
         .unwrap_or_else(|e| panic!("canonicalize scenario {name}: {e}"))
+}
+
+/// Create a test-runs directory for a specific test, using the repo root's test-runs folder.
+/// Returns the path to the created directory.
+fn create_test_run_dir(test_name: &str) -> PathBuf {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .to_path_buf();
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let test_run_dir = repo_root.join(format!("test-runs/{test_name}_{run_id}"));
+    std::fs::create_dir_all(&test_run_dir).expect("create test-runs dir");
+    test_run_dir
 }
 
 fn parse_task_events_from_stdout(stdout: &str) -> Vec<TaskEvent> {
@@ -32,23 +48,34 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
         events.iter().position(pred).unwrap_or_else(|| panic!("expected {label} event"))
     };
 
+    // The scenario has 5 plan steps: workspace check, unit tests, integration tests,
+    // file edits, and summary report
     pos(
-        |ev| matches!(ev, TaskEvent::Thought { thought, .. } if thought.contains("Plan (3 steps)")),
+        |ev| matches!(ev, TaskEvent::Thought { thought, .. } if thought.contains("Plan (5 steps)")),
         "plan thought",
     );
 
+    // Tool 1: list-dir (directory listing)
     pos(
-        |ev| matches!(ev, TaskEvent::ToolUse { tool_execution_id, .. } if tool_execution_id == "run-check"),
-        "tool use run-check",
+        |ev| matches!(ev, TaskEvent::ToolUse { tool_execution_id, .. } if tool_execution_id == "list-dir"),
+        "tool use list-dir",
     );
 
+    // Scenario has 4 file edits, including acp_round_trip.txt
     pos(
-        |ev| matches!(ev, TaskEvent::FileEdit { file_path, .. } if file_path.contains("acp_round_trip.txt")),
+        |ev| matches!(ev, TaskEvent::FileEdit { file_path, .. } if file_path.contains("acp_round_trip")),
         "file edit marker file",
     );
 
+    // Tool result from any of the 3 tools
     pos(
-        |ev| matches!(ev, TaskEvent::ToolResult { tool_execution_id, .. } if tool_execution_id == "run-check"),
+        |ev| {
+            matches!(ev, TaskEvent::ToolResult { tool_execution_id, .. } if
+                tool_execution_id == "list-dir" ||
+                tool_execution_id == "run-unit-tests" ||
+                tool_execution_id == "run-integration-tests"
+            )
+        },
         "tool result",
     );
 
@@ -69,6 +96,7 @@ fn acp_round_trip_json_normalized() {
     #[allow(deprecated)]
     let mock_agent_bin = assert_cmd::cargo::cargo_bin("mock-agent");
     let scenario = scenario_path("acp_round_trip");
+    let test_run_dir = create_test_run_dir("acp_round_trip_json_normalized");
 
     let output = Command::new(&ah_bin)
         .arg("tui")
@@ -81,6 +109,7 @@ fn acp_round_trip_json_normalized() {
         ))
         .arg("--prompt")
         .arg("ping the system")
+        .current_dir(&test_run_dir)
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000")
         .output()
         .expect("failed to run acp client");
@@ -120,11 +149,12 @@ fn acp_round_trip_recording() {
     let mock_agent_bin = assert_cmd::cargo::cargo_bin("mock-agent");
     let scenario = scenario_path("acp_round_trip");
 
-    let tmp = tempdir().expect("tmpdir");
-    let ahr_path = tmp.path().join("acp_round_trip.ahr");
+    let test_run_dir = create_test_run_dir("acp_round_trip_recording");
+    let ahr_path = test_run_dir.join("acp_round_trip.ahr");
 
     let mut cmd = Command::new(&ah_bin);
-    cmd.arg("agent")
+    cmd.current_dir(&test_run_dir)
+        .arg("agent")
         .arg("record")
         .arg("--out-file")
         .arg(&ahr_path)
