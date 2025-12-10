@@ -214,6 +214,10 @@ static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToPreviousField,
     KeyboardOperation::MoveForwardOneCharacter,
     KeyboardOperation::MoveBackwardOneCharacter,
+    KeyboardOperation::NavigateUp,
+    KeyboardOperation::NavigateDown,
+    KeyboardOperation::NavigateLeft,
+    KeyboardOperation::NavigateRight,
     KeyboardOperation::DismissOverlay,
     KeyboardOperation::DraftNewTask,
     KeyboardOperation::ActivateCurrentItem,
@@ -3106,25 +3110,17 @@ impl ViewModel {
                 // Shift+Tab key: move backward between controls within current focus element
                 self.focus_previous_control()
             }
-            KeyboardOperation::MoveForwardOneCharacter => {
+            KeyboardOperation::NavigateRight
+            | KeyboardOperation::MoveForwardOneCharacter
+            | KeyboardOperation::IncrementValue => {
                 // Right arrow: handle filter navigation or draft card navigation
 
-                // Handle filter navigation
+                // Handle filter bar navigation with wrapping
                 match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
-                        self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
-                        return true;
-                    }
-                    DashboardFocusState::Filter(control) => {
-                        // Navigate between filter controls
-                        let next = match control {
-                            FilterControl::Repository => FilterControl::Status,
-                            FilterControl::Status => FilterControl::Creator,
-                            FilterControl::Creator => FilterControl::Repository, // Wrap around
-                        };
-                        self.change_focus(DashboardFocusState::Filter(next));
-                        return true;
+                    DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::FilterBarLine
+                    | DashboardFocusState::Filter(_) => {
+                        return self.navigate_right_within_filter_bar();
                     }
                     DashboardFocusState::DraftTask(_) => {
                         // Right arrow in draft card: same as Tab
@@ -3135,55 +3131,17 @@ impl ViewModel {
 
                 false
             }
-            KeyboardOperation::MoveBackwardOneCharacter => {
+            KeyboardOperation::NavigateLeft
+            | KeyboardOperation::MoveBackwardOneCharacter
+            | KeyboardOperation::DecrementValue => {
                 // Left arrow: handle filter navigation or draft card navigation
 
-                // Handle filter navigation
+                // Handle filter bar navigation with wrapping
                 match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
-                        self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
-                        return true;
-                    }
-                    DashboardFocusState::Filter(control) => {
-                        // Navigate backwards through filter controls
-                        let next = match control {
-                            FilterControl::Repository => FilterControl::Creator, // Wrap backwards
-                            FilterControl::Status => FilterControl::Repository,
-                            FilterControl::Creator => FilterControl::Status,
-                        };
-                        self.change_focus(DashboardFocusState::Filter(next));
-                        return true;
-                    }
-                    DashboardFocusState::DraftTask(_) => {
-                        // Left arrow in draft card: same as Shift+Tab
-                        return self.focus_previous_control();
-                    }
-                    _ => {}
-                }
-
-                // Task entry handling is now done by early delegation
-                false
-            }
-            KeyboardOperation::DecrementValue => {
-                // Left arrow: handle filter navigation (same as MoveBackwardOneCharacter)
-
-                // Handle filter navigation
-                match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
-                        self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
-                        return true;
-                    }
-                    DashboardFocusState::Filter(control) => {
-                        // Navigate backwards through filter controls
-                        let next = match control {
-                            FilterControl::Repository => FilterControl::Creator, // Wrap backwards
-                            FilterControl::Status => FilterControl::Repository,
-                            FilterControl::Creator => FilterControl::Status,
-                        };
-                        self.change_focus(DashboardFocusState::Filter(next));
-                        return true;
+                    DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::FilterBarLine
+                    | DashboardFocusState::Filter(_) => {
+                        return self.navigate_left_within_filter_bar();
                     }
                     DashboardFocusState::DraftTask(_) => {
                         // Left arrow in draft card: same as Shift+Tab
@@ -5729,9 +5687,9 @@ impl ViewModel {
             }
             DashboardFocusState::DraftTask(idx) => {
                 if idx >= self.draft_cards.len() - 1 {
-                    // Last draft, go to filter separator if we have existing tasks
+                    // Last draft, go to filter bar line if we have existing tasks
                     if !self.task_cards.is_empty() {
-                        DashboardFocusState::FilterBarSeparator
+                        DashboardFocusState::FilterBarLine
                     } else {
                         // No existing tasks, wrap to settings
                         DashboardFocusState::SettingsButton
@@ -5772,6 +5730,70 @@ impl ViewModel {
                 }
             }
 
+            self.focus_element = new_focus;
+            self.update_footer();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Navigate right within the filter bar (separator label → filters)
+    pub fn navigate_right_within_filter_bar(&mut self) -> bool {
+        let new_focus = match self.focus_element {
+            DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
+                // From label or line, go to first filter
+                DashboardFocusState::Filter(FilterControl::Repository)
+            }
+            DashboardFocusState::Filter(FilterControl::Repository) => {
+                // From Repository, go to Status
+                DashboardFocusState::Filter(FilterControl::Status)
+            }
+            DashboardFocusState::Filter(FilterControl::Status) => {
+                // From Status, go to Creator
+                DashboardFocusState::Filter(FilterControl::Creator)
+            }
+            DashboardFocusState::Filter(FilterControl::Creator) => {
+                // From Creator, wrap back to separator label
+                DashboardFocusState::FilterBarSeparator
+            }
+            // Not in filter bar, no change
+            other => other,
+        };
+
+        if new_focus != self.focus_element {
+            self.focus_element = new_focus;
+            self.update_footer();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Navigate left within the filter bar (filters → separator label)
+    pub fn navigate_left_within_filter_bar(&mut self) -> bool {
+        let new_focus = match self.focus_element {
+            DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
+                // From label or line, wrap to last filter
+                DashboardFocusState::Filter(FilterControl::Creator)
+            }
+            DashboardFocusState::Filter(FilterControl::Repository) => {
+                // From Repository, go back to separator label
+                DashboardFocusState::FilterBarSeparator
+            }
+            DashboardFocusState::Filter(FilterControl::Status) => {
+                // From Status, go to Repository
+                DashboardFocusState::Filter(FilterControl::Repository)
+            }
+            DashboardFocusState::Filter(FilterControl::Creator) => {
+                // From Creator, go to Status
+                DashboardFocusState::Filter(FilterControl::Status)
+            }
+            // Not in filter bar, no change
+            other => other,
+        };
+
+        if new_focus != self.focus_element {
             self.focus_element = new_focus;
             self.update_footer();
             true

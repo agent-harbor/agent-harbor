@@ -625,6 +625,177 @@ mod keyboard {
     }
 
     #[test]
+    fn navigate_right_operation_cycles_filter_controls() {
+        use ah_tui::settings::KeyboardOperation;
+
+        let mut vm = new_view_model();
+        vm.focus_element = DashboardFocusState::FilterBarLine;
+
+        // Verify that NavigateRight operation is bound to Right arrow
+        let key_event = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
+        let keymap = vm.settings.keymap();
+        assert!(
+            keymap.matches(KeyboardOperation::NavigateRight, &key_event),
+            "Right arrow should be bound to NavigateRight operation"
+        );
+
+        // Test that NavigateRight cycles through filter controls
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Repository)
+        );
+
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Status)
+        );
+
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Creator)
+        );
+
+        // Verify wrapping
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Repository)
+        );
+    }
+
+    #[test]
+    fn navigate_left_operation_cycles_filter_controls_backwards() {
+        use ah_tui::settings::KeyboardOperation;
+
+        let mut vm = new_view_model();
+        vm.focus_element = DashboardFocusState::Filter(FilterControl::Repository);
+
+        // Verify that NavigateLeft operation is bound to Left arrow
+        let key_event = KeyEvent::new(KeyCode::Left, KeyModifiers::empty());
+        let keymap = vm.settings.keymap();
+        assert!(
+            keymap.matches(KeyboardOperation::NavigateLeft, &key_event),
+            "Left arrow should be bound to NavigateLeft operation"
+        );
+
+        // Test that NavigateLeft cycles backwards through filter controls
+        send_key(&mut vm, KeyCode::Left, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Creator)
+        );
+
+        send_key(&mut vm, KeyCode::Left, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Status)
+        );
+
+        send_key(&mut vm, KeyCode::Left, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(FilterControl::Repository)
+        );
+    }
+
+    #[test]
+    fn default_state_down_then_right_navigates_to_filters() {
+        use ah_tui::view_model::task_entry::CardFocusElement;
+
+        // This test simulates the real user interaction from the default dashboard state
+        let mut vm = new_view_model();
+
+        // Verify starting state: focus should be on first draft card with textarea focused
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+        if let Some(card) = vm.draft_cards.first() {
+            assert_eq!(card.focus_element, CardFocusElement::TaskDescription);
+        }
+
+        // Add an existing task so the filter bar is navigable
+        // Based on existing test patterns at line 1707-1736
+        use ah_domain_types::{DeliveryStatus, TaskExecution, TaskState};
+        use ah_tui::view_model::{
+            TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel, TaskMetadataViewModel,
+        };
+
+        let task = TaskExecution {
+            id: "test-task-1".to_string(),
+            repository: "test-repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![],
+            state: TaskState::Running,
+            timestamp: "2025-01-01".to_string(),
+            activity: vec![],
+            delivery_status: vec![DeliveryStatus::BranchCreated],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: "task-1".to_string(),
+                task: task.clone(),
+                title: "Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                height: 2,
+                card_type: TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                },
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+
+        // Press Down from draft card - should go to FilterBarSeparator
+        send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::FilterBarLine,
+            "Down from draft card should move to FilterBarLine (the separator line)"
+        );
+
+        // Press Right from FilterBarLine - should go to first filter
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(ah_tui::view_model::FilterControl::Repository),
+            "Right from FilterBarLine should move to Repository filter"
+        );
+
+        // Press Right again - should go to Status filter
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(ah_tui::view_model::FilterControl::Status),
+            "Right from Repository filter should move to Status filter"
+        );
+
+        // Press Right again - should go to Creator filter
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(ah_tui::view_model::FilterControl::Creator),
+            "Right from Status filter should move to Creator filter"
+        );
+
+        // Press Right again - should wrap back to FilterBarSeparator
+        send_key(&mut vm, KeyCode::Right, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::Filter(ah_tui::view_model::FilterControl::Repository),
+            "Right from Creator filter should wrap to Repository filter"
+        );
+    }
+
+    #[test]
     fn filter_control_enum_properties() {
         use ah_tui::view_model::FilterControl;
 

@@ -432,7 +432,7 @@ impl ViewModel {
                     self.change_focus(DashboardFocusState::DraftTask(0));
                     true
                 } else if !self.task_cards.is_empty() {
-                    self.change_focus(DashboardFocusState::FilterBarSeparator);
+                    self.change_focus(DashboardFocusState::FilterBarLine);
                     true
                 } else {
                     false // Stay on settings if nothing else
@@ -925,7 +925,7 @@ impl ViewModel {
                     self.change_focus(DashboardFocusState::DraftTask(0));
                     true
                 } else if !self.task_cards.is_empty() {
-                    self.change_focus(DashboardFocusState::FilterBarSeparator);
+                    self.change_focus(DashboardFocusState::FilterBarLine);
                     true
                 } else {
                     false // Stay on settings if nothing else
@@ -3902,8 +3902,9 @@ impl ViewModel {
 
                 // Handle filter navigation
                 match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
+                    DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::FilterBarLine => {
+                        // Move from separator line/label to first filter control
                         self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
                         return true;
                     }
@@ -3931,8 +3932,9 @@ impl ViewModel {
 
                 // Handle filter navigation
                 match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
+                    DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::FilterBarLine => {
+                        // Move from separator line/label to first filter control
                         self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
                         return true;
                     }
@@ -3961,8 +3963,9 @@ impl ViewModel {
 
                 // Handle filter navigation
                 match self.focus_element {
-                    DashboardFocusState::FilterBarLine => {
-                        // Move from separator line to first filter control
+                    DashboardFocusState::FilterBarSeparator
+                    | DashboardFocusState::FilterBarLine => {
+                        // Move from separator line/label to first filter control
                         self.change_focus(DashboardFocusState::Filter(FilterControl::Repository));
                         return true;
                     }
@@ -6605,11 +6608,11 @@ impl ViewModel {
     pub fn navigate_up_hierarchy(&mut self) -> bool {
         let new_focus = match self.focus_element {
             DashboardFocusState::SettingsButton => {
-                // At top, wrap to bottom (last existing task or filter separator or last draft)
+                // At top, wrap to bottom (last existing task or filter bar line or last draft)
                 if !self.task_cards.is_empty() {
                     DashboardFocusState::ExistingTask(self.task_cards.len() - 1)
                 } else if self.draft_cards.is_empty() {
-                    DashboardFocusState::FilterBarSeparator
+                    DashboardFocusState::FilterBarLine
                 } else {
                     DashboardFocusState::DraftTask(self.draft_cards.len() - 1)
                 }
@@ -6623,8 +6626,8 @@ impl ViewModel {
                     DashboardFocusState::DraftTask(idx - 1)
                 }
             }
-            DashboardFocusState::FilterBarSeparator => {
-                // From filter separator, go to last draft or settings
+            DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
+                // From filter separator/line, go to last draft or settings
                 if !self.draft_cards.is_empty() {
                     DashboardFocusState::DraftTask(self.draft_cards.len() - 1)
                 } else {
@@ -6633,11 +6636,19 @@ impl ViewModel {
             }
             DashboardFocusState::ExistingTask(idx) => {
                 if idx == 0 {
-                    // First existing task, go to filter separator
-                    DashboardFocusState::FilterBarSeparator
+                    // First existing task, go to filter bar line
+                    DashboardFocusState::FilterBarLine
                 } else {
                     // Previous existing task
                     DashboardFocusState::ExistingTask(idx - 1)
+                }
+            }
+            DashboardFocusState::Filter(_) => {
+                // From any filter control, go up to last draft or filter bar line or settings
+                if !self.draft_cards.is_empty() {
+                    DashboardFocusState::DraftTask(self.draft_cards.len() - 1)
+                } else {
+                    DashboardFocusState::FilterBarLine
                 }
             }
             // Other focus elements stay the same
@@ -6666,20 +6677,20 @@ impl ViewModel {
     pub fn navigate_down_hierarchy(&mut self) -> bool {
         let new_focus = match self.focus_element {
             DashboardFocusState::SettingsButton => {
-                // From settings, go to first draft or filter separator or first existing
+                // From settings, go to first draft or filter bar line or first existing
                 if !self.draft_cards.is_empty() {
                     DashboardFocusState::DraftTask(0)
                 } else if !self.task_cards.is_empty() {
-                    DashboardFocusState::FilterBarSeparator
+                    DashboardFocusState::FilterBarLine
                 } else {
                     DashboardFocusState::ExistingTask(0)
                 }
             }
             DashboardFocusState::DraftTask(idx) => {
                 if idx >= self.draft_cards.len() - 1 {
-                    // Last draft, go to filter separator if we have existing tasks
+                    // Last draft, go to filter bar line if we have existing tasks
                     if !self.task_cards.is_empty() {
-                        DashboardFocusState::FilterBarSeparator
+                        DashboardFocusState::FilterBarLine
                     } else {
                         // No existing tasks, wrap to settings
                         DashboardFocusState::SettingsButton
@@ -6689,8 +6700,8 @@ impl ViewModel {
                     DashboardFocusState::DraftTask(idx + 1)
                 }
             }
-            DashboardFocusState::FilterBarSeparator => {
-                // From filter separator, go to first existing task or wrap to settings
+            DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
+                // From filter separator/line, go to first existing task or wrap to settings
                 if !self.task_cards.is_empty() {
                     DashboardFocusState::ExistingTask(0)
                 } else {
@@ -6704,6 +6715,14 @@ impl ViewModel {
                 } else {
                     // Next existing task
                     DashboardFocusState::ExistingTask(idx + 1)
+                }
+            }
+            DashboardFocusState::Filter(_) => {
+                // From any filter control, go down to first existing task or wrap to settings
+                if !self.task_cards.is_empty() {
+                    DashboardFocusState::ExistingTask(0)
+                } else {
+                    DashboardFocusState::SettingsButton
                 }
             }
             // Other focus elements stay the same

@@ -133,6 +133,12 @@ pub enum KeyboardOperation {
     SelectWordUnderCursor,
     SelectAll,
 
+    // Navigation
+    NavigateUp,
+    NavigateDown,
+    NavigateLeft,
+    NavigateRight,
+
     // Application Actions
     DraftNewTask,
     ShowLaunchOptions,
@@ -221,6 +227,10 @@ impl KeyboardOperation {
             KeyboardOperation::SetMark => "shortcut-set-mark",
             KeyboardOperation::SelectAll => "shortcut-select-all",
             KeyboardOperation::SelectWordUnderCursor => "shortcut-select-word-under-cursor",
+            KeyboardOperation::NavigateUp => "shortcut-navigate-up",
+            KeyboardOperation::NavigateDown => "shortcut-navigate-down",
+            KeyboardOperation::NavigateLeft => "shortcut-navigate-left",
+            KeyboardOperation::NavigateRight => "shortcut-navigate-right",
             KeyboardOperation::DraftNewTask => "shortcut-draft-new-task",
             KeyboardOperation::ShowLaunchOptions => "shortcut-show-launch-options",
             KeyboardOperation::LaunchAndFocus => "shortcut-launch-and-focus",
@@ -306,6 +316,10 @@ impl KeyboardOperation {
             KeyboardOperation::SetMark => "Set mark for selection",
             KeyboardOperation::SelectAll => "Select all text",
             KeyboardOperation::SelectWordUnderCursor => "Select word under cursor",
+            KeyboardOperation::NavigateUp => "Navigate up",
+            KeyboardOperation::NavigateDown => "Navigate down",
+            KeyboardOperation::NavigateLeft => "Navigate left",
+            KeyboardOperation::NavigateRight => "Navigate right",
             KeyboardOperation::DraftNewTask => "Create new draft task",
             KeyboardOperation::ShowLaunchOptions => "Show advanced launch options",
             KeyboardOperation::LaunchAndFocus => "Launch task and focus",
@@ -973,6 +987,20 @@ impl KeymapConfig {
                 KeyboardOperation::Underline,
                 vec!["Ctrl+U".to_string()],
             ),
+            // Navigation
+            KeyboardOperationDefinition::new(KeyboardOperation::NavigateUp, vec!["Up".to_string()]),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::NavigateDown,
+                vec!["Down".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::NavigateLeft,
+                vec!["Left".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::NavigateRight,
+                vec!["Right".to_string()],
+            ),
             // Application Actions
             KeyboardOperationDefinition::new(
                 KeyboardOperation::DraftNewTask,
@@ -1108,6 +1136,10 @@ impl KeymapConfig {
             KeyboardOperation::SelectAll => &self.select_all,
             KeyboardOperation::IncrementValue => &self.increment_value,
             KeyboardOperation::DecrementValue => &self.decrement_value,
+            KeyboardOperation::NavigateUp => &self.navigate_up,
+            KeyboardOperation::NavigateDown => &self.navigate_down,
+            KeyboardOperation::NavigateLeft => &self.navigate_left,
+            KeyboardOperation::NavigateRight => &self.navigate_right,
         };
 
         if let Some(bindings) = bindings {
@@ -1289,6 +1321,10 @@ impl KeymapConfig {
             KeyboardOperation::SelectAll => self.select_all.clone().unwrap_or_default(),
             KeyboardOperation::IncrementValue => self.increment_value.clone().unwrap_or_default(),
             KeyboardOperation::DecrementValue => self.decrement_value.clone().unwrap_or_default(),
+            KeyboardOperation::NavigateUp => self.navigate_up.clone().unwrap_or_default(),
+            KeyboardOperation::NavigateDown => self.navigate_down.clone().unwrap_or_default(),
+            KeyboardOperation::NavigateLeft => self.navigate_left.clone().unwrap_or_default(),
+            KeyboardOperation::NavigateRight => self.navigate_right.clone().unwrap_or_default(),
         }
     }
 }
@@ -1381,6 +1417,10 @@ impl Default for KeymapConfig {
             select_all: None,
             increment_value: None,
             decrement_value: None,
+            navigate_up: None,
+            navigate_down: None,
+            navigate_left: None,
+            navigate_right: None,
             draft_new_task: None,
             show_launch_options: None,
             launch_and_focus: None,
@@ -1570,6 +1610,10 @@ impl Default for KeymapConfig {
                     KeyboardOperation::SelectAll => config.select_all = Some(matchers),
                     KeyboardOperation::IncrementValue => config.increment_value = Some(matchers),
                     KeyboardOperation::DecrementValue => config.decrement_value = Some(matchers),
+                    KeyboardOperation::NavigateUp => config.navigate_up = Some(matchers),
+                    KeyboardOperation::NavigateDown => config.navigate_down = Some(matchers),
+                    KeyboardOperation::NavigateLeft => config.navigate_left = Some(matchers),
+                    KeyboardOperation::NavigateRight => config.navigate_right = Some(matchers),
                 }
             }
         }
@@ -1664,6 +1708,12 @@ pub struct KeymapConfig {
     pub select_all: Option<Vec<KeyMatcher>>,
     pub increment_value: Option<Vec<KeyMatcher>>,
     pub decrement_value: Option<Vec<KeyMatcher>>,
+
+    // Navigation
+    pub navigate_up: Option<Vec<KeyMatcher>>,
+    pub navigate_down: Option<Vec<KeyMatcher>>,
+    pub navigate_left: Option<Vec<KeyMatcher>>,
+    pub navigate_right: Option<Vec<KeyMatcher>>,
 
     // Application Actions
     pub draft_new_task: Option<Vec<KeyMatcher>>,

@@ -8,15 +8,31 @@ use ratatui::{prelude::*, widgets::*};
 use unicode_width::UnicodeWidthStr;
 
 use super::Theme;
+use super::colors::brighten_color;
 use crate::view_model::task_entry::{
     CardFocusElement, MIN_TEXTAREA_VISIBLE_LINES, TASK_ENTRY_BOTTOM_STACK_HEIGHT,
     TASK_ENTRY_TOP_BORDER_HEIGHT, TaskEntryViewModel,
 };
 
+// ============================================================================
+// CONTROL CONSTANTS
+// ============================================================================
+
+/// Controls whether non-selected buttons use bold text
+const BOLD_UNSELECTED_BUTTONS: bool = false;
+
+// ============================================================================
+// LAYOUT CONSTANTS
+// ============================================================================
+
 /// Horizontal padding between the card content and the viewport edges.
 const CARD_HORIZONTAL_PADDING: u16 = 0;
 /// Minimum segment width for floating control boxes.
 const MIN_SEGMENT_WIDTH: usize = 3;
+
+// ============================================================================
+// HELPER FUNCTIONS
+// ============================================================================
 
 /// Helper to draw a string at a specific position with color
 fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::style::Color) {
@@ -165,9 +181,15 @@ fn build_left_segments(
         repo_idx = Some(segments.len());
         let repo_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::RepositorySelector) {
-                theme.focused_style()
+                // Use brightened version of primary color when selected
+                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                // Non-selected state: optionally bold based on constant
+                let mut style = Style::default().fg(theme.primary);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
             };
         segments.push(ControlSegment::new(format!(" {} ", repo_label), repo_style));
 
@@ -179,9 +201,15 @@ fn build_left_segments(
         branch_idx = Some(segments.len());
         let branch_style =
             if is_selected && matches!(card.focus_element, CardFocusElement::BranchSelector) {
-                theme.focused_style()
+                // Use brightened version of primary color when selected
+                Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                // Non-selected state: optionally bold based on constant
+                let mut style = Style::default().fg(theme.primary);
+                if BOLD_UNSELECTED_BUTTONS {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
             };
         segments.push(ControlSegment::new(
             format!(" {} ", branch_label),
@@ -192,9 +220,15 @@ fn build_left_segments(
     let model_label = build_models_label(card);
     let model_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::ModelSelector) {
-            theme.focused_style()
+            // Use brightened version of primary color when selected
+            Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            // Non-selected state: optionally bold based on constant
+            let mut style = Style::default().fg(theme.primary);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
         };
     let model_idx = segments.len();
     segments.push(ControlSegment::new(
@@ -211,16 +245,28 @@ fn build_right_segments(
     is_selected: bool,
 ) -> Vec<ControlSegment> {
     let go_style = if is_selected && matches!(card.focus_element, CardFocusElement::GoButton) {
-        Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)
+        // Use brightened version of accent color when selected (no underline)
+        Style::default().fg(brighten_color(theme.accent)).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        // Non-selected state: optionally bold based on constant
+        let mut style = Style::default().fg(theme.accent);
+        if BOLD_UNSELECTED_BUTTONS {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
     };
 
     let options_style =
         if is_selected && matches!(card.focus_element, CardFocusElement::AdvancedOptionsButton) {
-            theme.focused_style()
+            // Use brightened version of primary color when selected
+            Style::default().fg(brighten_color(theme.primary)).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            // Non-selected state: optionally bold based on constant
+            let mut style = Style::default().fg(theme.primary);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
         };
 
     vec![

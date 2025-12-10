@@ -39,6 +39,7 @@
 //! - **Testable**: Rendering logic can be tested independently
 
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
+use crate::view::colors::brighten_color;
 use crate::view::draft_card;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
@@ -53,6 +54,23 @@ use ah_domain_types::task::ToolStatus;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
 use tracing::{debug, warn};
+
+// ============================================================================
+// CONTROL CONSTANTS
+// ============================================================================
+
+/// Controls empty lines before/after filter bar
+const DRAW_FILTER_BAR_SPACING: bool = true;
+/// Controls whether to draw top/bottom caps on filter bar
+const DRAW_FILTER_CAPS: bool = false;
+/// Controls empty lines above/below caps (only effective when DRAW_FILTER_CAPS=true)
+const DRAW_CAP_PADDING: bool = false;
+/// Controls whether non-selected buttons use bold text
+const BOLD_UNSELECTED_BUTTONS: bool = false;
+
+// ============================================================================
+// HELPER FUNCTIONS
+// ============================================================================
 
 /// Display item types (exact same as main.rs)
 #[derive(Debug, Clone)]
@@ -291,11 +309,17 @@ pub fn render(
     // Add draft cards first
     for card in &view_model.draft_cards {
         display_items.push(DisplayItem::Task(card.id.clone()));
-        display_items.push(DisplayItem::Spacer);
+        if DRAW_FILTER_BAR_SPACING {
+            display_items.push(DisplayItem::Spacer);
+        }
     }
 
     display_items.push(DisplayItem::FilterBar);
-    display_items.push(DisplayItem::Spacer);
+
+    // Add spacer after filter bar if enabled
+    if DRAW_FILTER_BAR_SPACING {
+        display_items.push(DisplayItem::Spacer);
+    }
 
     // Add task cards
     for card in &view_model.task_cards {
@@ -310,6 +334,18 @@ pub fn render(
         display_items.pop();
     }
 
+    // Calculate filter bar height based on control variables
+    let filter_bar_height = {
+        let mut height = 1; // Middle line always present
+        if DRAW_FILTER_CAPS {
+            height += 2; // Top and bottom caps
+        }
+        if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
+            height += 2; // Empty lines above and below
+        }
+        height
+    };
+
     // Simple layout for MVVM testing - just stack items without scrolling
     let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
     let mut screen_y = tasks_area.y;
@@ -317,7 +353,7 @@ pub fn render(
     for item in display_items {
         let item_height = match &item {
             DisplayItem::Spacer => 1,
-            DisplayItem::FilterBar => 3,
+            DisplayItem::FilterBar => filter_bar_height,
             DisplayItem::Task(id) => {
                 // Calculate height based on card content and presentation needs
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
@@ -1074,6 +1110,8 @@ fn render_filter_bar(
     let is_separator_focused = matches!(
         view_model.focus_element,
         DashboardFocusState::FilterBarSeparator
+            | DashboardFocusState::FilterBarLine
+            | DashboardFocusState::Filter(_)
     );
     let border_color = if is_separator_focused {
         theme.primary
@@ -1089,9 +1127,15 @@ fn render_filter_bar(
         let padded_width = content_width + 2; // inner padding
 
         let label_style = if is_active {
-            theme.focused_style()
+            // Use brightened version of the base color when active
+            Style::default().fg(brighten_color(theme.text)).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.text)
+            // Non-active state: optionally bold based on constant
+            let mut style = Style::default().fg(theme.text);
+            if BOLD_UNSELECTED_BUTTONS {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style
         };
 
         let label_span = Span::styled(format!(" {} ", label), label_style);
@@ -1125,13 +1169,15 @@ fn render_filter_bar(
     let label_text = " Existing Tasks ";
     let sep_width = left_space.saturating_sub(label_text.len() + 2 + 2); // +2 for leading ──
 
-    // Line 0: top caps of filter boxes (no leading/trailing separators)
-    // Spaces to align filter box with middle line: "──┤" + label + "├" + middle_sep
-    // Filter box caps: "╭─┬─┬─╮"
-    let filter_box_start_offset = 2 + 1 + label_text.len() + 1 + (sep_width.saturating_sub(2));
+    // Line 0: top caps for "Existing Tasks" box and filter boxes
+    // "Existing Tasks" box starts at position 2, filter boxes align with line 1
+    let label_box_top = format!("╭{}╮", "─".repeat(label_text.len()));
+    // Filter boxes in line 1 start at: 2 + 1 + 17 + 1 + (sep_width - 2) + 1 = 20 + sep_width
+    let space_between = sep_width.saturating_sub(2);
     let top_line = format!(
-        "{}╭{}┬{}┬{}╮",
-        " ".repeat(filter_box_start_offset),
+        "  {}{}╭{}┬{}┬{}╮",
+        label_box_top,
+        " ".repeat(space_between),
         "─".repeat(repo_w),
         "─".repeat(status_w),
         "─".repeat(creator_w)
@@ -1163,23 +1209,39 @@ fn render_filter_bar(
         Span::styled("───", border_style),
     ];
 
-    // Line 2: bottom caps of filter boxes (no leading/trailing separators)
+    // Line 2: bottom caps for "Existing Tasks" box and filter boxes
+    let label_box_bottom = format!("╰{}╯", "─".repeat(label_text.len()));
     let bottom_line = format!(
-        "{}╰{}┴{}┴{}╯",
-        " ".repeat(filter_box_start_offset),
+        "  {}{}╰{}┴{}┴{}╯",
+        label_box_bottom,
+        " ".repeat(space_between),
         "─".repeat(repo_w),
         "─".repeat(status_w),
         "─".repeat(creator_w)
     );
 
-    frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::from(Span::styled(top_line, border_style)),
-            Line::from(line1_spans),
-            Line::from(Span::styled(bottom_line, border_style)),
-        ])),
-        area,
-    );
+    // Build the lines based on control variables
+    let mut lines = Vec::new();
+
+    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
+        lines.push(Line::from("")); // Empty line above
+    }
+
+    if DRAW_FILTER_CAPS {
+        lines.push(Line::from(Span::styled(top_line, border_style)));
+    }
+
+    lines.push(Line::from(line1_spans));
+
+    if DRAW_FILTER_CAPS {
+        lines.push(Line::from(Span::styled(bottom_line, border_style)));
+    }
+
+    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
+        lines.push(Line::from("")); // Empty line below
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
 
     hit_registry.register(area, MouseAction::SelectFilterBarLine);
 }
