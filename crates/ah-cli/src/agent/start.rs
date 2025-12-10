@@ -655,7 +655,28 @@ impl AgentStartArgs {
         let mut mcp_servers = Vec::new();
 
         if let Some(config_path) = &self.mcp_config {
-            match load_mcp_config_file(config_path) {
+            // Expand tilde in path (e.g., ~/file.json -> /home/user/file.json)
+            let path_str = config_path.to_string_lossy();
+            let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
+                if let Some(home) = dirs::home_dir() {
+                    home.join(stripped)
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "Cannot expand ~ in path '{}': home directory not found",
+                        config_path.display()
+                    ));
+                }
+            } else if path_str == "~" {
+                if let Some(home) = dirs::home_dir() {
+                    home
+                } else {
+                    return Err(anyhow::anyhow!("Cannot expand ~: home directory not found"));
+                }
+            } else {
+                config_path.clone()
+            };
+
+            match load_mcp_config_file(&expanded_path) {
                 Ok(servers) => mcp_servers = servers,
                 Err(e) => {
                     return Err(anyhow::anyhow!("Failed to load MCP config file: {}", e));
@@ -853,5 +874,149 @@ mod tests {
         } else {
             std::env::remove_var("AH_CMDTRACE_SHIM_PATH");
         }
+    }
+
+    #[test]
+    fn test_mcp_config_tilde_expansion() {
+        // Create a temporary MCP config file in home directory
+        let home = dirs::home_dir().expect("Home directory should be available in tests");
+        let test_file = home.join("test_mcp_config_tilde.json");
+
+        let mcp_config = r#"{
+  "mcpServers": {
+    "test": {
+      "type": "http",
+      "url": "http://localhost:8080",
+      "timeout": 30000
+    }
+  }
+}"#;
+        std::fs::write(&test_file, mcp_config).expect("Failed to write test config");
+
+        // Manually construct AgentStartArgs with minimal fields
+        let args = AgentStartArgs {
+            agent: AgentType::Claude,
+            non_interactive: false,
+            output: OutputFormat::Text,
+            llm_api: None,
+            llm_api_key: None,
+            llm_api_proxy_url: None,
+            working_copy: WorkingCopyMode::Auto,
+            fs_snapshots: FsSnapshotsType::Auto,
+            cwd: None,
+            acp_agent_cmd: None,
+            from_snapshot: None,
+            sandbox: false,
+            sandbox_type: "local".to_string(),
+            allow_network: None,
+            allow_containers: None,
+            allow_kvm: None,
+            seccomp: None,
+            seccomp_debug: None,
+            allow_web_search: false,
+            model: None,
+            codex_model: None,
+            copilot_model: None,
+            claude_model: None,
+            gemini_model: None,
+            mount_rw: vec![],
+            overlay: vec![],
+            prompt: Some("test".to_string()),
+            agent_flags: None,
+            mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
+        };
+
+        let result = args.build_agent_config(AgentType::Claude);
+
+        // Clean up
+        std::fs::remove_file(&test_file).ok();
+
+        // Verify the config loaded successfully
+        assert!(
+            result.is_ok(),
+            "Should successfully load config with tilde path: {:?}",
+            result.err()
+        );
+        let config = result.unwrap();
+        assert_eq!(
+            config.mcp_servers.len(),
+            1,
+            "Should have loaded 1 MCP server"
+        );
+        assert_eq!(config.mcp_servers[0].name, "test");
+    }
+
+    #[test]
+    fn test_mcp_config_absolute_path() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        // Create a temporary MCP config file
+        let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let mcp_config = r#"{
+  "mcpServers": {
+    "test": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["server.js"]
+    }
+  }
+}"#;
+        temp_file
+            .write_all(mcp_config.as_bytes())
+            .expect("Failed to write to temp file");
+        temp_file.flush().expect("Failed to flush temp file");
+
+        let config_path = temp_file.path().to_path_buf();
+
+        // Manually construct AgentStartArgs with minimal fields
+        let args = AgentStartArgs {
+            agent: AgentType::Claude,
+            non_interactive: false,
+            output: OutputFormat::Text,
+            llm_api: None,
+            llm_api_key: None,
+            llm_api_proxy_url: None,
+            working_copy: WorkingCopyMode::Auto,
+            fs_snapshots: FsSnapshotsType::Auto,
+            cwd: None,
+            acp_agent_cmd: None,
+            from_snapshot: None,
+            sandbox: false,
+            sandbox_type: "local".to_string(),
+            allow_network: None,
+            allow_containers: None,
+            allow_kvm: None,
+            seccomp: None,
+            seccomp_debug: None,
+            allow_web_search: false,
+            model: None,
+            codex_model: None,
+            copilot_model: None,
+            claude_model: None,
+            gemini_model: None,
+            mount_rw: vec![],
+            overlay: vec![],
+            prompt: Some("test".to_string()),
+            agent_flags: None,
+            mcp_config: Some(config_path),
+        };
+
+        let result = args.build_agent_config(AgentType::Claude);
+
+        // Verify the config loaded successfully
+        assert!(
+            result.is_ok(),
+            "Should successfully load config with absolute path: {:?}",
+            result.err()
+        );
+        let config = result.unwrap();
+        assert_eq!(
+            config.mcp_servers.len(),
+            1,
+            "Should have loaded 1 MCP server"
+        );
+        assert_eq!(config.mcp_servers[0].name, "test");
+        assert_eq!(config.mcp_servers[0].command, Some("node".to_string()));
     }
 }
