@@ -15,10 +15,17 @@ use tracing::warn;
 /// Check if we're running in a multiplexer that doesn't support graphics well
 fn is_in_non_graphics_multiplexer() -> bool {
     // Check for tmux, screen, zellij - multiplexers that don't support graphics
-    // Also check for kitty - while it supports graphics, stdio querying doesn't work in TUI mode
+    // Also check for kitty and tilix - while they support graphics, stdio querying doesn't work in TUI mode
     std::env::var("TERM").is_ok_and(|term| {
-        term.contains("tmux") || term.contains("screen") || term.contains("kitty")
+        term.contains("tmux")
+            || term.contains("screen")
+            || term.contains("kitty")
+            || term.contains("zelij")
+            || term.contains("TILIX_ID")
     }) || std::env::var("TMUX").is_ok()
+        || std::env::var("SCREEN").is_ok()
+        || std::env::var("KITTY").is_ok()
+        || std::env::var("TILIX_ID").is_ok()
         || std::env::var("ZELLIJ").is_ok()
 }
 
@@ -209,7 +216,6 @@ fn render_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
     let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
     // Check if running in kitty which has different font rendering
     let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
-
     // Use basic cyan/blue colors for Screen, RGB gradient for others
     let (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12) = if in_screen {
         // Use 256-color palette indices that closely match the RGB gradient
