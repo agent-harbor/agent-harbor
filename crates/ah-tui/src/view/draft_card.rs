@@ -59,6 +59,13 @@ pub fn render_draft_card(
 
     let inner_area = border_block.inner(area);
     frame.render_widget(border_block, area);
+
+    // Fill the entire inner area with surface color before rendering content
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.surface)),
+        inner_area,
+    );
+
     render_draft_card_content(frame, inner_area, card, theme, is_selected)
 }
 
@@ -150,6 +157,10 @@ pub fn render_draft_card_content(
     };
     frame.render_widget(Paragraph::new("").style(padding_style), right_padding_area);
 
+    // Render textarea background to ensure consistent color
+    let textarea_bg = Paragraph::new("").style(Style::default().bg(theme.surface));
+    frame.render_widget(textarea_bg, textarea_area);
+
     // Render the textarea
     frame.render_widget(&card.description, textarea_area);
 
@@ -165,7 +176,7 @@ pub fn render_draft_card_content(
             width: area.width,
             height: separator_height as u16,
         };
-        let separator = Paragraph::new("").style(Style::default().bg(theme.bg));
+        let separator = Paragraph::new("").style(Style::default().bg(theme.surface));
         frame.render_widget(separator, separator_area);
     }
 
@@ -364,7 +375,7 @@ pub fn render_draft_card_content(
                 style,
             )]))
             .alignment(alignment)
-            .style(Style::default().bg(theme.bg)),
+            .style(Style::default().bg(theme.surface)),
             chunk,
         );
     };
