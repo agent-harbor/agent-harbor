@@ -62,6 +62,15 @@
 //! │  - Executes scenario (tool calls, file edits, etc.)             │
 //! │  - Sends updates that get broadcast to all clients              │
 //! │  - Creates terminal/create for commands                         │
+//! └────────────────┬────────────────────────────────────────────────┘
+//!                  │ Commands executed via passthrough recorder
+//!                  ↓
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │              Session Sockets (per terminal)                     │
+//! │  - Accept multiple concurrent follower connections              │
+//! │  - Serve backlog to late joiners                                │
+//! │  - Forward input from all followers to PTY                      │
+//! │  - Broadcast output to all connected followers                  │
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -74,20 +83,235 @@
 //!
 //! - Verify the session exists in the session registry
 //! - Attach the second client to the existing agent connection
-//! - Send a session snapshot (backlog) to the joining client
+//! - Send a session snapshot (current state) to the joining client
 //! - Start broadcasting future updates to both clients
 //!
-//! ## 2. Session Load After Completion
+//! **Session Snapshot Contents:**
+//! - Current workspace path and snapshot provider
+//! - Agent plan (current todo list state)
+//! - Tool calls executed so far (with status)
+//! - File edits applied
+//! - Terminal IDs for active/completed commands
 //!
-//! A client can load a session that has already ended. The access-point:
-//! - Returns the complete backlog of the session
-//! - Indicates the session state (completed/failed)
-//! - Does not subscribe to live updates (session is finished)
+//! ## 2. Backlog Delivery to Joining Client
+//!
+//! When client 2 joins after client 1 has already started work:
+//!
+//! **Immediate snapshot delivery:**
+//! - Session metadata (workspace, status)
+//! - Agent plan updates
+//! - All tool calls that have completed
+//! - All file edits that have been applied
+//! - All terminal/create notifications (with follower commands)
+//!
+//! **Terminal output backlog:**
+//! - When client 2 executes follower commands (ah show-sandbox-execution)
+//! - Connects to session socket created by access-point
+//! - Receives backlog of all output from that terminal (up to 5s window)
+//! - Receives live output if command is still running
+//!
+//! ## 3. Real-Time Update Broadcasting
+//!
+//! After the joining client receives the snapshot, both clients receive real-time
+//! updates via `session/update` notifications:
+//!
+//! - New tool calls: both clients see ToolCall updates
+//! - Tool progress: both clients see ToolCallUpdate with status changes
+//! - File edits: both clients see WriteTextFile requests
+//! - Agent messages: both clients see AgentMessageChunk
+//! - Terminal creation: both clients receive terminal/create
+//!
+//! ## 4. Terminal Command Interception
+//!
+//! The access-point intercepts `terminal/create` requests from the downstream agent:
+//!
+//! **Command rewriting:**
+//! - Raw commands from agent (e.g., `ls -la`, `cargo test`) are intercepted
+//! - Access-point creates a session socket for the command
+//! - Command is rewritten to follower format: `ah show-sandbox-execution <cmd> --session-socket <path>`
+//! - Client receives the rewritten command in `terminal/create`
+//!
+//! **Follower execution:**
+//! - Client executes the follower command locally
+//! - Follower connects to the session socket on the access-point
+//! - Receives PTY output from the passthrough recorder
+//! - Receives exit code when command completes
+//!
+//! Note: Concurrent multi-follower support (multiple clients observing the same terminal)
+//! is tested separately in `passthrough_recorder_multi_follower.rs`.
+//!
+//! ## 5. Workspace Isolation vs Sharing
+//!
+//! **Isolated client workspaces (current):**
+//! - Each client calling session/new gets its own workspace snapshot
+//! - File writes from one client don't affect the other
+//! - Used for independent development sessions
+//!
+//! **Shared session workspace (session/load):**
+//! - Client 2 joins the same session as client 1
+//! - Both observe the same workspace state
+//! - Both see file edits applied by the agent
+//! - Workspace path is the same (from session snapshot)
+//!
+//! # Test Scenarios
+//!
+//! ## Scenario 1: Basic Session Join (Early Joiner) - `basic_session_join_early`
+//!
+//! 1. Start access-point with mock-agent
+//! 2. Client 1: initialize → session/new (no prompt yet)
+//! 3. Client 2: initialize → session/load (joins immediately)
+//! 4. Verify client 2 successfully connects to the session
+//!
+//! **Verified:**
+//! - Client 2 can join a session immediately after creation
+//! - Session/load returns successfully with session state
+//!
+//! ## Scenario 2: Late Session Join (After Work Started) - `late_session_join_after_work`
+//!
+//! 1. Start access-point with mock-agent
+//! 2. Client 1: initialize → session/new → prompt → wait for completion
+//! 3. Verify client 1 received tool calls, plan updates, and terminal commands
+//! 4. Verify terminal commands are rewritten to follower format by access-point
+//! 5. Verify follower commands executed and produced output from passthrough recorder
+//! 6. Client 2: initialize → session/load (joins after work complete)
+//! 7. Verify client 2 receives backlog notifications
+//!
+//! **Verified:**
+//! - Client 1 receives all session updates (tool calls, plan, terminal/create)
+//! - Access-point intercepts terminal/create and rewrites commands to follower format
+//! - Follower commands connect to session sockets and receive PTY output
+//! - Client 2 receives historical backlog when joining completed session
+//!
+//! ## Scenario 3: Multi-Follower Session Observation - `multi_follower_session_observation`
+//!
+//! 1. Start access-point with mock-agent
+//! 2. Client 1: creates session, sends prompt, waits for completion
+//! 3. Verify client 1 received tool call updates
+//! 4. Client 2: joins completed session
+//! 5. Verify client 2 receives tool calls in backlog
+//!
+//! **Verified:**
+//! - Both clients receive tool call updates (client 1 live, client 2 from backlog)
+//! - Session update broadcasting delivers consistent state to late joiners
+//!
+//! ## Scenario 4: Client Disconnect and Rejoin - `client_disconnect_and_rejoin`
+//!
+//! 1. Client 1 creates session, sends prompt, completes work
+//! 2. Client 2 joins session, receives backlog
+//! 3. Client 1 disconnects (proxy killed)
+//! 4. Client 1 reconnects via new proxy and rejoins same session
+//! 5. Verify client 1 receives backlog from rejoin
+//!
+//! **Verified:**
+//! - Session persists after client disconnect
+//! - Reconnecting client can rejoin via session/load
+//! - Rejoining client receives complete backlog
+//!
+//! ## Scenario 5: Session Load After Completion - `session_load_after_completion`
+//!
+//! 1. Client 1 creates session, runs to completion, disconnects
+//! 2. Client 2 loads the completed session
+//! 3. Verify client 2 receives complete session history
+//!
+//! **Verified:**
+//! - Completed sessions remain loadable after creator disconnects
+//! - Late clients receive full history of completed sessions
+//!
+//! ## Scenario 6: Session State Consistency - `session_state_consistency`
+//!
+//! 1. Client 1 creates session, runs to completion, disconnects
+//! 2. Client 2 loads completed session, receives backlog
+//! 3. Client 2 disconnects
+//! 4. Client 3 loads same completed session
+//! 5. Verify clients 2 and 3 received consistent state (tool calls, plan)
+//!
+//! **Verified:**
+//! - Multiple late joiners receive consistent session state
+//! - Backlog delivery is deterministic across clients
+//!
+//! ## Scenario 7: Session Load Nonexistent - `session_load_nonexistent`
+//!
+//! 1. Client attempts to load a non-existent session ID
+//! 2. Verify appropriate error is returned
+//!
+//! **Verified:**
+//! - Loading invalid session IDs returns an error (not a crash)
+//!
+//! # Implementation Notes
+//!
+//! ## Session Registry
+//!
+//! The access-point maintains a registry mapping session IDs to session entries:
+//!
+//! ```text
+//! SessionRegistry {
+//!     sessions: HashMap<SessionId, SessionEntry>,
+//! }
+//!
+//! SessionEntry {
+//!     session_id: String,
+//!     agent_connection: AgentConnection,  // stdio to downstream agent
+//!     attached_clients: Vec<ClientConnection>,  // multiple clients can attach
+//!     backlog: Vec<SessionNotification>,  // all updates for late joiners
+//!     workspace_path: PathBuf,
+//!     created_at: Instant,
+//! }
+//! ```
+//!
+//! ## session/load Method Handler
+//!
+//! When a client calls session/load:
+//!
+//! 1. Look up session in registry
+//! 2. Attach this client to the session
+//! 3. Build session snapshot from backlog
+//! 4. Return snapshot to client
+//! 5. Start forwarding future updates
+//!
+//! ## Update Broadcasting
+//!
+//! When the agent sends a `session/update` notification, the access-point:
+//!
+//! 1. Appends update to session backlog (for future joiners)
+//! 2. Forwards update to ALL attached clients
+//!
+//! ## Test Infrastructure
+//!
+//! These tests reuse and extend the infrastructure from `acp_full_relay.rs`:
+//!
+//! - `spawn_access_point()`: Launch access-point daemon
+//! - `spawn_acp_proxy()`: Spawn proxy process for a client
+//! - `RecordingClient`: ACP client implementation that tracks all updates
+//! - Log file management and verification helpers
+//!
+//! New additions:
+//! - `wait_for_session_updates()`: Wait for client to receive specific updates
+//! - `compare_client_states()`: Verify two clients saw the same updates
+//! - `extract_session_id()`: Get session ID from session/new response
+//!
+//! ## Test Organization
+//!
+//! Each test follows this pattern:
+//!
+//! 1. **Setup**: Start access-point, spawn proxies, create clients
+//! 2. **Client 1 Action**: Create session, start work
+//! 3. **Client 2 Action**: Join session (with optional delay)
+//! 4. **Verification**: Compare what both clients observed
+//! 5. **Cleanup**: Terminate processes, check logs
+//!
+//! ## Debugging Aids
+//!
+//! - Each test creates unique log files for all components
+//! - On success: minimal output to avoid flooding AI context
+//! - On failure: print log paths and file sizes
+//! - RecordingClient logs all ACP method calls and notifications
+//! - Assertions include log file references for easy debugging
 //!
 //! # References
 //!
 //! - ACP spec: specs/Public/ACP.md (Session Management section)
 //! - Command execution: specs/Public/Command-Execution-Tracing.md
+//! - Passthrough recorder tests: crates/ah-cli/tests/passthrough_recorder_multi_follower.rs
 //! - Full relay test: crates/ah-cli/tests/acp_full_relay.rs
 
 #![cfg(unix)]
