@@ -6746,7 +6746,8 @@ impl ViewModel {
 fn create_draft_card_textarea(text: &str) -> tui_textarea::TextArea<'static> {
     let mut textarea =
         tui_textarea::TextArea::new(text.lines().map(|s| s.to_string()).collect::<Vec<String>>());
-    // Remove underline styling from textarea
+    // Remove underline styling from textarea and set transparent background
+    // The background will be rendered by the draft_card view layer
     textarea.set_style(Style::default().remove_modifier(Modifier::UNDERLINED));
     textarea.set_cursor_line_style(Style::default());
     // Disable cursor rendering since we use real terminal cursor
