@@ -191,6 +191,28 @@
                 };
                 hostIsLinux = pkgs.stdenv.hostPlatform.isLinux;
 
+                # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
+                sandbox-tools = pkgs.symlinkJoin {
+                  name = "sandbox-tools";
+                  paths = with pkgs; [
+                    bashInteractive
+                    coreutils
+                    findutils
+                    gnugrep
+                    gawk
+                    gnused
+                    gnutar
+                    gzip
+                    xz
+                    which
+                    gitMinimal
+                  ];
+                  meta = with pkgs.lib; {
+                    description = "Non-SIP toolchain for AgentFS sandbox (bash/coreutils/findutils/grep/sed/tar/git)";
+                    license = licenses.gpl3Plus;
+                  };
+                };
+
                 # Build the ah and ah-fs-snapshot-daemon binaries from the workspace
                 ah-binary = pkgs.rustPlatform.buildRustPackage rec {
                   pname = "agent-harbor-cli";
@@ -204,7 +226,10 @@
                       "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
                     };
                   };
-                  nativeBuildInputs = [ pkgs.pkg-config ];
+                  nativeBuildInputs = [
+                    pkgs.pkg-config
+                    pkgs.makeWrapper
+                  ];
                   buildInputs = [
                     pkgs.openssl
                     pkgs.zlib
@@ -215,6 +240,13 @@
                     "ah"
                   ];
                   doCheck = false; # Skip tests for faster builds
+                  # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
+                  env = {
+                    AH_SANDBOX_TOOLS_DIR_DEFAULT = "${sandbox-tools}";
+                  };
+                  postInstall = ''
+                    wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
+                  '';
                   meta = with pkgs.lib; {
                     description = "Agent Harbor CLI";
                     license = licenses.mit;
@@ -255,6 +287,7 @@
                   paths = [
                     ah-binary
                     ah-fs-snapshot-daemon-binary
+                    sandbox-tools
                   ];
                 };
                 pjdfstest = pkgs.stdenv.mkDerivation {
@@ -279,6 +312,7 @@
                 ah = ah-binary;
                 ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
                 agent-harbor = agent-harbor;
+                sandbox-tools = sandbox-tools;
                 legacy-cloud-agent-utils = legacy-cloud-agent-utils;
                 pjdfstest = pjdfstest;
                 sosumi-docs-downloader = sosumi-docs-downloader.packages.${system}.sosumi-docs-downloader;

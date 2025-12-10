@@ -23,10 +23,27 @@ DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/release/agentfs-fuse-host}"
 LOG_DIR="$HOME/Library/Logs/agent-harbor"
+RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
 # Ensure runtime dir exists and is private
 mkdir -p "$SOCKET_DIR"
 chmod 700 "$SOCKET_DIR" || true
+mkdir -p "$LOG_DIR"
+
+# Clear previous daemon/interpose logs (they may be root-owned)
+echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
+for log_name in ah-fs-snapshots-daemon.log agentfs-daemon.log agentfs-trampoline.log; do
+  sudo rm -f "$LOG_DIR/$log_name" 2>/dev/null || true
+done
+
+# Ensure sudo available; prompt if needed (interactive)
+if ! sudo -n true >/dev/null 2>&1; then
+  echo "sudo authentication required to start the AgentFS snapshots daemon..."
+  if ! sudo -v; then
+    echo "sudo auth failed; cannot start daemon"
+    exit 1
+  fi
+fi
 
 # If socket exists and responds, refuse to start a second instance
 if [ -e "$SOCKET_PATH" ]; then
@@ -46,7 +63,11 @@ cargo build --release --package agentfs-fuse-host --features fuse
 echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 echo "Logs: $LOG_DIR/ah-fs-snapshots-daemon.log (platform-default if dir missing)"
-sudo -b AGENTFS_FUSE_HOST_BIN="$HOST_BIN" "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR"
+sudo -b \
+  AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+  AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+  AGENTFS_FUSE_SOCKET_PATH="$SOCKET_PATH" \
+  "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR"
 
 echo -n "Waiting for daemon socket $SOCKET_PATH ..."
 for _ in {1..30}; do
@@ -116,6 +137,8 @@ if [ "$AUTOMOUNT" = "1" ]; then
       echo "Daemon interpose mount request failed; inspect the logs and rerun manually."
       exit 1
     fi
+    # Ensure runtime dir and socket are accessible to the invoking user for CLI/tests
+    sudo chown -R "$USER":"$(id -gn)" "$RUNTIME_INTERPOSE_DIR" || true
   fi
 fi
 

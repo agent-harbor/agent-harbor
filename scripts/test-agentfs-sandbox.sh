@@ -31,9 +31,25 @@ fi
 AGENTFS_CONTROL="${AGENTFS_MOUNT}/.agentfs/control"
 LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
 AH_BINARY="${AH_BINARY:-$REPO_ROOT/target/debug/ah}"
-SANDBOX_PROVIDERS=()
 DEFAULT_PROVIDER=""
 AGENTFS_MOUNT_AVAILABLE=1
+AGENTFS_SOCKET_AVAILABLE=0
+AGENTFS_SOCKET_LIVE=0
+
+# Derive AgentFS supervisor socket (mac interpose agentfs.sock, linux fuse control daemon)
+if [ -n "${AGENTFS_SOCKET:-}" ]; then
+  : # explicit override
+elif [ -n "${AGENTFS_FUSE_SOCKET_PATH:-}" ]; then
+  AGENTFS_SOCKET="$AGENTFS_FUSE_SOCKET_PATH"
+elif [ -n "${AGENTFS_INTERPOSE_SOCKET:-}" ]; then
+  AGENTFS_SOCKET="$AGENTFS_INTERPOSE_SOCKET"
+else
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    AGENTFS_SOCKET="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}/agentfs-interpose/agentfs.sock"
+  else
+    AGENTFS_SOCKET="/tmp/agent-harbor/ah-fs-snapshots-daemon"
+  fi
+fi
 
 # Test state
 TESTS_RUN=0
@@ -52,6 +68,9 @@ NC='\033[0m' # No Color
 
 # Available test identifiers (function suffixes after test_)
 AVAILABLE_TESTS=(
+  transport_no_seatbelt
+  sandbox_tools_resolution
+  interpose_handshake
   basic_execution
   filesystem_isolation
   read_through_bind
@@ -114,6 +133,8 @@ log_section() {
   log "═══════════════════════════════════════════════════════════════════════════════"
 }
 
+# Detect macOS AgentFS interpose mode (no FUSE mount/bind support).
+
 # Provider selection ----------------------------------------------------------
 init_providers() {
   if [[ -n "${SANDBOX_PROVIDER:-}" ]]; then
@@ -139,6 +160,30 @@ init_providers() {
   SANDBOX_PROVIDERS=("${cleaned[@]}")
   DEFAULT_PROVIDER="${SANDBOX_PROVIDERS[0]}"
   log_info "Using snapshot providers: ${SANDBOX_PROVIDERS[*]}"
+}
+
+# Simple connectivity check to the AgentFS interpose/fuse socket.
+# Returns 0 when connect succeeds, 1 otherwise, and updates AGENTFS_SOCKET_LIVE.
+check_agentfs_socket() {
+  local socket_path="$1"
+  if [[ ! -S "$socket_path" ]]; then
+    AGENTFS_SOCKET_LIVE=0
+    return 1
+  fi
+  python3 - "$socket_path" <<'PY' >/dev/null 2>&1
+import socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(2)
+sock.connect(sys.argv[1])
+sock.close()
+PY
+  local rc=$?
+  if [[ $rc -eq 0 ]]; then
+    AGENTFS_SOCKET_LIVE=1
+  else
+    AGENTFS_SOCKET_LIVE=0
+  fi
+  return $rc
 }
 
 # Workspace selection helper. Returns workspace path on stdout.
@@ -206,6 +251,10 @@ list_tests() {
 check_prerequisites() {
   log_section "Checking Prerequisites"
 
+  mkdir -p "$LOG_DIR"
+  DETAIL_LOG="$LOG_DIR/test-detail.log"
+  SUMMARY_FILE="$LOG_DIR/summary.json"
+
   if [[ ! -f "$AH_BINARY" ]]; then
     log_fail "ah binary not found at $AH_BINARY"
     log_info "Build with: cargo build -p ah-cli"
@@ -222,9 +271,22 @@ check_prerequisites() {
     log_info "AgentFS control file not found at $AGENTFS_CONTROL (continuing; mountless mode)"
   fi
 
+  if [[ -S "$AGENTFS_SOCKET" ]]; then
+    AGENTFS_SOCKET_AVAILABLE=1
+    log_info "AgentFS supervisor socket detected at $AGENTFS_SOCKET"
+    if check_agentfs_socket "$AGENTFS_SOCKET"; then
+      log_info "AgentFS supervisor socket is reachable"
+    else
+      log_warn "AgentFS supervisor socket exists but connection failed (daemon likely down): $AGENTFS_SOCKET"
+    fi
+  else
+    log_info "AgentFS supervisor socket not found at $AGENTFS_SOCKET (will rely on provider auto-discovery)"
+  fi
+
   log_pass "Binary check satisfied"
   log_info "  ah binary: $AH_BINARY"
   log_info "  AgentFS mount: ${AGENTFS_MOUNT:-<unset>} (available=$AGENTFS_MOUNT_AVAILABLE)"
+  log_info "  AgentFS socket: ${AGENTFS_SOCKET:-<unset>} (available=$AGENTFS_SOCKET_AVAILABLE)"
   log_info "  Log directory: $LOG_DIR"
 }
 
@@ -263,8 +325,12 @@ record_result() {
 run_sandbox() {
   local test_log="$1"
   shift
-  local provider="${ACTIVE_PROVIDER:-$DEFAULT_PROVIDER:-agentfs}"
-  "$AH_BINARY" agent sandbox --fs-snapshots "$provider" "$@" 2>&1 | tee "$test_log"
+  local provider="${ACTIVE_PROVIDER:-${DEFAULT_PROVIDER:-agentfs}}"
+  local cmd=("$AH_BINARY" agent sandbox --fs-snapshots "$provider")
+  if [[ $AGENTFS_SOCKET_AVAILABLE -eq 1 ]]; then
+    cmd+=(--agentfs-socket "$AGENTFS_SOCKET")
+  fi
+  "${cmd[@]}" "$@" 2>&1 | tee "$test_log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -275,7 +341,11 @@ run_sandbox_external() {
   local test_log="$1"
   shift
   local socket_path="$AGENTFS_MOUNT/.agentfs/control"
-  "$AH_BINARY" agent sandbox --fs-snapshots agentfs --agentfs-socket "$socket_path" "$@" 2>&1 | tee "$test_log"
+  local provider_socket="$socket_path"
+  if [[ $AGENTFS_SOCKET_AVAILABLE -eq 1 ]]; then
+    provider_socket="$AGENTFS_SOCKET"
+  fi
+  "$AH_BINARY" agent sandbox --fs-snapshots agentfs --agentfs-socket "$provider_socket" "$@" 2>&1 | tee "$test_log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -357,6 +427,143 @@ create_external_test_workspace() {
   local workspace="$external_root/$name"
   mkdir -p "$workspace"
   echo "$workspace"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# T16.0 Sandbox Tools Resolution (macOS)
+# ═══════════════════════════════════════════════════════════════════════════════
+test_sandbox_tools_resolution() {
+  log_section "T16.0 Sandbox Tools Resolution"
+
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    record_result "0 Sandbox Tools Resolution" "skip" "0" "macOS-only check"
+    return 0
+  fi
+
+  local start_time=$(date +%s)
+  local test_log="$LOG_DIR/t16_0_tools_resolution.log"
+  local output
+  local exit_code=0
+
+  output=$(run_sandbox "$test_log" -- bash -c '
+    echo "TOOLS=${AH_SANDBOX_TOOLS_DIR:-}"
+    echo "BASH_PATH=$(command -v bash)"
+    echo "ARGV0=$0"
+    echo "CHROOT_ROOT=${AH_SANDBOX_CHROOT_ROOT:-}"
+  ' 2>&1) || exit_code=$?
+
+  if [[ $exit_code -ne 0 ]]; then
+    record_result "0 Sandbox Tools Resolution" "fail" "0" "sandbox run exited $exit_code"
+    return 1
+  fi
+
+  local tools_dir bash_path
+  tools_dir=$(echo "$output" | sed -n 's/^TOOLS=//p' | head -n1)
+  bash_path=$(echo "$output" | sed -n 's/^BASH_PATH=//p' | head -n1)
+
+  if [[ -z "$tools_dir" ]]; then
+    record_result "0 Sandbox Tools Resolution" "xfail" "0" "sandbox tools dir not exported inside sandbox"
+    return 0
+  fi
+
+  if [[ "$bash_path" == "$tools_dir/bin/bash" ]]; then
+    local duration=$(($(date +%s) - start_time))
+    record_result "0 Sandbox Tools Resolution" "pass" "$duration"
+    return 0
+  fi
+
+  record_result "0 Sandbox Tools Resolution" "fail" "0" "bash resolved to $bash_path (expected $tools_dir/bin/bash)"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# T15.99 Transport Without Seatbelt/Chroot (macOS PTY/control-only)
+# ═══════════════════════════════════════════════════════════════════════════════
+test_transport_no_seatbelt() {
+  log_section "T15.99 Transport Without Seatbelt/Chroot"
+
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    record_result "15.99 Transport No Seatbelt" "skip" "0" "macOS-only PTY transport check"
+    return 0
+  fi
+
+  local start_time
+  start_time=$(date +%s)
+  local test_log="$LOG_DIR/t15_99_transport.log"
+  local exit_code=0
+
+  log_info "Snapshots daemon socket override: ${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-<unset>}"
+
+  local payload="hello-transport-$RANDOM"
+
+  # Disable seatbelt and chroot to focus on PTY/control transport from CLI -> daemon.
+  # Run with a hard timeout so failures don't hang the harness.
+  set +e
+  AH_FS_SNAPSHOTS_DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-/tmp/agentfsd-user.sock}" \
+    AH_MACOS_DISABLE_SEATBELT=1 AH_MACOS_DISABLE_CHROOT=1 \
+    run_sandbox "$test_log" -- bash -c 'cat' <<<"$payload" &
+  local pid=$!
+  local deadline=$((SECONDS + 30))
+  while kill -0 "$pid" 2>/dev/null && [[ $SECONDS -lt $deadline ]]; do
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    kill -9 "$pid" 2>/dev/null || true
+    record_result "15.99 Transport No Seatbelt" "xfail" "30" "timeout waiting for PTY transport (known interpose data-plane issue)"
+    set -e
+    return 0
+  fi
+  wait "$pid" || exit_code=$?
+  set -e
+
+  if [[ $exit_code -ne 0 ]]; then
+    record_result "15.99 Transport No Seatbelt" "fail" "0" "sandbox exited $exit_code"
+    return 1
+  fi
+
+  if ! grep -q "$payload" "$test_log"; then
+    record_result "15.99 Transport No Seatbelt" "fail" "0" "payload not echoed back"
+    return 1
+  fi
+
+  if grep -qi "handshake failed" "$test_log"; then
+    record_result "15.99 Transport No Seatbelt" "fail" "0" "interpose handshake failed"
+    return 1
+  fi
+
+  local duration=$(($(date +%s) - start_time))
+  record_result "15.99 Transport No Seatbelt" "pass" "$duration"
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# T16.05 Interpose Handshake (macOS)
+# ═══════════════════════════════════════════════════════════════════════════════
+test_interpose_handshake() {
+  log_section "T16.05 Interpose Handshake"
+
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    record_result "0 Interpose Handshake" "skip" "0" "macOS-only check"
+    return 0
+  fi
+
+  local start_time=$(date +%s)
+  local test_log="$LOG_DIR/t16_05_handshake.log"
+  local exit_code=0
+
+  run_sandbox "$test_log" -- bash -c 'echo interpose-handshake-ok' || exit_code=$?
+
+  if [[ $exit_code -ne 0 ]]; then
+    record_result "0 Interpose Handshake" "fail" "0" "sandbox run exited $exit_code"
+    return 1
+  fi
+
+  if grep -qi "handshake failed" "$test_log"; then
+    record_result "0 Interpose Handshake" "fail" "0" "interpose handshake failed (see log)"
+    return 1
+  fi
+
+  local duration=$(($(date +%s) - start_time))
+  record_result "0 Interpose Handshake" "pass" "$duration"
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1318,14 +1525,16 @@ test_cleanup_on_exit() {
 
   # Run sandbox and verify it cleans up
   local before_mounts
-  before_mounts=$(mount | grep -c "fuse\|agentfs" || echo "0")
+  before_mounts=$(mount | grep -c "fuse\|agentfs" 2>/dev/null)
+  before_mounts=${before_mounts:-0}
 
   local output
   local exit_code=0
   output=$(run_sandbox "$test_log" -- echo "cleanup test" 2>&1) || exit_code=$?
 
   local after_mounts
-  after_mounts=$(mount | grep -c "fuse\|agentfs" || echo "0")
+  after_mounts=$(mount | grep -c "fuse\|agentfs" 2>/dev/null)
+  after_mounts=${after_mounts:-0}
 
   # Mount count should not increase (we're not adding new mounts, just using existing one)
   if [[ $after_mounts -le $before_mounts ]]; then
@@ -1355,7 +1564,8 @@ test_crash_cleanup() {
   cd "$AGENTFS_MOUNT"
 
   local before_mounts
-  before_mounts=$(mount | grep -c "agentfs" || echo "0")
+  before_mounts=$(mount | grep -c "agentfs" 2>/dev/null)
+  before_mounts=${before_mounts:-0}
 
   # Start a long-running sandbox in background
   run_sandbox "$test_log" -- sleep 60 &
@@ -1371,7 +1581,8 @@ test_crash_cleanup() {
 
   # Check mounts are cleaned up
   local after_mounts
-  after_mounts=$(mount | grep -c "agentfs" || echo "0")
+  after_mounts=$(mount | grep -c "agentfs" 2>/dev/null)
+  after_mounts=${after_mounts:-0}
 
   if [[ $after_mounts -le $before_mounts ]]; then
     local duration=$(($(date +%s) - start_time))
@@ -1394,7 +1605,8 @@ test_interrupt_cleanup() {
   cd "$AGENTFS_MOUNT"
 
   local before_mounts
-  before_mounts=$(mount | grep -c "agentfs" || echo "0")
+  before_mounts=$(mount | grep -c "agentfs" 2>/dev/null)
+  before_mounts=${before_mounts:-0}
 
   # Start a long-running sandbox in background
   run_sandbox "$test_log" -- sleep 60 &
@@ -1410,7 +1622,8 @@ test_interrupt_cleanup() {
 
   # Check mounts are cleaned up
   local after_mounts
-  after_mounts=$(mount | grep -c "agentfs" || echo "0")
+  after_mounts=$(mount | grep -c "agentfs" 2>/dev/null)
+  after_mounts=${after_mounts:-0}
 
   if [[ $after_mounts -le $before_mounts ]]; then
     local duration=$(($(date +%s) - start_time))

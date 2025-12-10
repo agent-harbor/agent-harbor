@@ -799,7 +799,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::PtyData(_))
                                 | Ok(TaskManagerMessage::PtyResize(_))
                                 | Ok(TaskManagerMessage::CommandChunk(_))
-                                | Ok(TaskManagerMessage::PtyExit(_)) => {
+                                | Ok(TaskManagerMessage::PtyExit(_))
+                                | Ok(TaskManagerMessage::Signal(_))
+                                | Ok(TaskManagerMessage::ExitStatus(_)) => {
                                     // Recorder should not receive these; ignore
                                 }
                                 Err(e) => {

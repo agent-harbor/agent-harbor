@@ -18,8 +18,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(target_os = "macos")]
+use tokio::process::Command;
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
 use tracing::{debug, error, info, warn};
+
+#[cfg(target_os = "macos")]
+use ah_sandbox_macos::{SbplBuilder, apply_builder};
+#[cfg(target_os = "macos")]
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
 // SSZ encoding/decoding functions for daemon communication
 fn encode_ssz(data: &impl ssz::Encode) -> Vec<u8> {
@@ -153,20 +160,77 @@ async fn handle_client(state: Arc<DaemonState>, mut socket: UnixStream) -> Resul
         "Handling new client connection"
     );
 
-    let (reader, mut writer) = socket.split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::io::IoSliceMut;
+    use std::os::unix::io::AsRawFd;
 
-    debug!(operation = "handle_client_read_request", session_id = %session_id, "Reading request from client");
-    // Read one line (the request)
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        // Client disconnected
-        debug!(operation = "handle_client_client_disconnected", session_id = %session_id, "Client disconnected without sending data");
-        return Ok(());
+    let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    let mut line = String::new();
+    // Attempt a single non-blocking recvmsg to capture any SCM_RIGHTS file descriptors
+    // that may have been sent alongside the request. The tokio listener delivers a
+    // non-blocking socket; when no data is ready yet we get EAGAIN/EWOULDBLOCK. In that
+    // case we simply defer to the async reader below, which will block until the first
+    // newline arrives, ensuring we don't reject the client prematurely.
+    {
+        let mut buf = vec![0u8; 8192];
+        let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; 8]);
+        let mut iov = [IoSliceMut::new(&mut buf[..])];
+        match recvmsg::<()>(
+            socket.as_raw_fd(),
+            &mut iov,
+            Some(&mut cmsg_space),
+            MsgFlags::empty(),
+        ) {
+            Ok(msg) => {
+                let n = msg.bytes;
+                if let Ok(cmsg_iter) = msg.cmsgs() {
+                    for cmsg in cmsg_iter {
+                        if let ControlMessageOwned::ScmRights(fds) = cmsg {
+                            raw_fds.extend(fds.into_iter());
+                        }
+                    }
+                }
+                line.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            Err(err) => {
+                // Common non-blocking socket errors that indicate no data ready yet.
+                // Fall through to async read_line for these cases rather than failing.
+                // Note: On macOS, EAGAIN and EWOULDBLOCK are the same value (35).
+                #[allow(unreachable_patterns)]
+                match err {
+                    nix::errno::Errno::EAGAIN
+                    | nix::errno::Errno::EWOULDBLOCK
+                    | nix::errno::Errno::EINTR => {
+                        // No data ready or interrupted; continue with async read_line below.
+                    }
+                    _ => {
+                        // Log unexpected errors but still try async path as fallback
+                        debug!(
+                            operation = "handle_client_recvmsg_error",
+                            error = %err,
+                            "recvmsg failed; falling back to async read"
+                        );
+                    }
+                }
+            }
+        }
     }
 
-    debug!(operation = "handle_client_request_received", session_id = %session_id, bytes_read = %n, line_length = %line.len(), "Received request line from client");
+    let (reader, mut writer) = socket.split();
+    let mut reader = BufReader::new(reader);
+
+    debug!(operation = "handle_client_read_request", session_id = %session_id, "Reading request from client");
+    // Continue reading if newline not yet seen.
+    if !line.contains('\n') {
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            // Client disconnected
+            debug!(operation = "handle_client_client_disconnected", session_id = %session_id, "Client disconnected without sending data");
+            return Ok(());
+        }
+    }
+
+    debug!(operation = "handle_client_request_received", session_id = %session_id, bytes_read = %line.len(), line_length = %line.len(), "Received request line from client");
 
     // Parse SSZ-encoded request from hex string
     let line_trimmed = line.trim();
@@ -178,7 +242,7 @@ async fn handle_client(state: Arc<DaemonState>, mut socket: UnixStream) -> Resul
 
     // Process the request
     debug!(operation = "handle_client_process_request", session_id = %session_id, "Processing request through daemon state");
-    let response = state.process_request(request, session_id.clone()).await;
+    let response = state.process_request(request, session_id.clone(), raw_fds).await;
     debug!(operation = "handle_client_request_processed", session_id = %session_id, "Request processed successfully");
 
     // Encode response as SSZ and send as hex
@@ -242,7 +306,12 @@ impl DaemonState {
         &self.log_dir
     }
 
-    pub async fn process_request(&self, request: Request, session_id: String) -> Response {
+    pub async fn process_request(
+        &self,
+        request: Request,
+        session_id: String,
+        fds: Vec<std::os::unix::io::RawFd>,
+    ) -> Response {
         info!(operation = "process_request", request = ?request, "Processing request");
 
         match request {
@@ -308,6 +377,16 @@ impl DaemonState {
             }
             Request::UnmountAgentfsInterpose(_) => self.handle_unmount_agentfs_interpose().await,
             Request::StatusAgentfsInterpose(_) => self.handle_status_agentfs_interpose().await,
+            Request::LaunchAgentfsSandbox(req) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.handle_launch_agentfs_sandbox(req, fds).await
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Response::error("macOS launcher not available on this platform".to_string())
+                }
+            }
         }
     }
 
@@ -366,6 +445,580 @@ impl DaemonState {
     async fn handle_status_agentfs_interpose(&self) -> Response {
         handle_status_agentfs_interpose(self.interpose_manager()).await
     }
+
+    #[cfg(target_os = "macos")]
+    async fn handle_launch_agentfs_sandbox(
+        &self,
+        request: crate::types::MacosLaunchRequest,
+        recv_fds: Vec<std::os::unix::io::RawFd>,
+    ) -> Response {
+        use std::ffi::CString;
+        use std::fs::{OpenOptions, create_dir_all};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        fn logs_base_dir() -> std::path::PathBuf {
+            if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+                return std::path::PathBuf::from(format!(
+                    "/Users/{}/Library/Logs/agent-harbor",
+                    sudo_user
+                ));
+            }
+            if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+                return home.join("Library/Logs/agent-harbor");
+            }
+            std::path::PathBuf::from("/tmp/agent-harbor-logs")
+        }
+
+        fn append_log(path: &std::path::Path, msg: &str) {
+            if let Some(parent) = path.parent() {
+                let _ = create_dir_all(parent);
+            }
+            match OpenOptions::new().create(true).append(true).mode(0o644).open(path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", msg);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to append trampoline log");
+                }
+            }
+        }
+
+        let log_file = logs_base_dir().join("agentfs-trampoline.log");
+        let argv: Vec<String> = match request
+            .argv
+            .into_iter()
+            .map(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+            .collect()
+        {
+            Ok(v) => v,
+            Err(err) => return Response::error(format!("invalid argv: {err}")),
+        };
+        if argv.is_empty() {
+            return Response::error("argv is empty".to_string());
+        }
+
+        let env: Vec<(String, String)> = match request
+            .env
+            .into_iter()
+            .map(|(k, v)| {
+                let ks = String::from_utf8(k).map_err(|e| e.to_string())?;
+                let vs = String::from_utf8(v).map_err(|e| e.to_string())?;
+                Ok((ks, vs))
+            })
+            .collect::<Result<Vec<_>, String>>()
+        {
+            Ok(env) => env,
+            Err(err) => return Response::error(format!("invalid env: {err}")),
+        };
+
+        let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
+        let chroot_path = String::from_utf8(request.chroot).unwrap_or_default();
+        let uid = request.uid;
+        let gid = request.gid;
+        let allow_read: Vec<String> = request
+            .allow_read
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        let allow_write: Vec<String> = request
+            .allow_write
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        let allow_exec: Vec<String> = request
+            .allow_exec
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        let allow_unix_sockets: Vec<String> = request
+            .allow_unix_sockets
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        let mmap_exec_allowlist: Vec<String> = request
+            .mmap_exec_allowlist
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        let mmap_exec_policy = request.mmap_exec_policy;
+        let allow_network = request.allow_network;
+        let allow_file_map = request.allow_file_map;
+        let harden_process = request.harden_process;
+        let apply_seatbelt = request.apply_seatbelt;
+        let stdio_mode = request.stdio_mode;
+        let fd_count = request.fd_count;
+        let session_socket = request.session_socket.clone();
+        let apply_chroot = request.apply_chroot;
+        let use_pty = stdio_mode == 2 && !session_socket.is_empty();
+
+        let path_env = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        append_log(
+            &log_file,
+            &format!(
+                "launch request: argv={:?} chroot={} workdir={} uid={} gid={} env_keys_count={} path={} stdio_mode={} fd_count={}",
+                argv,
+                chroot_path,
+                workdir,
+                uid,
+                gid,
+                env.len(),
+                path_env,
+                stdio_mode,
+                fd_count
+            ),
+        );
+
+        let mut cmd = Command::new(&argv[0]);
+        if argv.len() > 1 {
+            cmd.args(&argv[1..]);
+        }
+        // Default stdio: inherit (keeps TTY); when session socket is provided, use piped stdio for relay unless FDs were provided.
+        let mut pty_master_fd: Option<libc::c_int> = None;
+        let mut pty_reader: Option<tokio::io::ReadHalf<tokio::fs::File>> = None;
+        let mut pty_writer: Option<tokio::io::WriteHalf<tokio::fs::File>> = None;
+
+        if stdio_mode == 1 && fd_count >= 3 && recv_fds.len() >= 3 {
+            // Use caller-provided stdio fds via SCM_RIGHTS.
+            unsafe {
+                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[0],
+                )));
+                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[1],
+                )));
+                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    recv_fds[2],
+                )));
+            }
+        } else if use_pty {
+            match nix::pty::openpty(None, None) {
+                Ok(pty) => {
+                    let master_file: std::fs::File = pty.master.into();
+                    let master_fd_raw = master_file.as_raw_fd();
+                    pty_master_fd = Some(master_fd_raw);
+                    let master_async = tokio::fs::File::from_std(master_file);
+                    let (r, w) = tokio::io::split(master_async);
+                    pty_reader = Some(r);
+                    pty_writer = Some(w);
+
+                    let slave_file: std::fs::File = pty.slave.into();
+                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
+                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
+                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+
+                    cmd.stdin(std::process::Stdio::from(
+                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
+                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
+                        }),
+                    ))
+                    .stdout(std::process::Stdio::from(unsafe {
+                        std::fs::File::from_raw_fd(slave_stdout_fd)
+                    }))
+                    .stderr(std::process::Stdio::from(unsafe {
+                        std::fs::File::from_raw_fd(slave_stderr_fd)
+                    }));
+                }
+                Err(err) => {
+                    append_log(
+                        &log_file,
+                        &format!(
+                            "failed to allocate PTY: {}; falling back to piped stdio",
+                            err
+                        ),
+                    );
+                    cmd.stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                }
+            }
+        } else if session_socket.is_empty() {
+            cmd.stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+        } else {
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        }
+        cmd.env_clear();
+
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.current_dir(&workdir);
+
+        let allow_read_cloned = allow_read.clone();
+        let allow_write_cloned = allow_write.clone();
+        let allow_exec_cloned = allow_exec.clone();
+        let allow_unix_sockets_cloned = allow_unix_sockets.clone();
+        let mmap_exec_allowlist_cloned = mmap_exec_allowlist.clone();
+        let _workdir_for_log = workdir.clone();
+        if apply_chroot && !chroot_path.is_empty() {
+            let chroot_c = match CString::new(chroot_path.clone()) {
+                Ok(c) => c,
+                Err(_) => return Response::error("invalid chroot path".to_string()),
+            };
+            let workdir_c =
+                CString::new(workdir.clone()).unwrap_or_else(|_| CString::new("/").unwrap());
+            let workdir_for_preexec = workdir.clone();
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::chroot(chroot_c.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // If the provided workdir is relative, interpret it from inside the
+                    // chroot; if it is absolute, leave as-is. Skip chdir when empty to keep
+                    // chroot default.
+                    if !workdir_for_preexec.is_empty() && libc::chdir(workdir_c.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if apply_seatbelt {
+                        // Apply seatbelt to child
+                        let mut builder = SbplBuilder::new();
+                        for p in allow_read_cloned.iter() {
+                            builder = builder.allow_read_subpath(p.clone());
+                        }
+                        for p in allow_write_cloned.iter() {
+                            builder = builder.allow_write_subpath(p.clone());
+                        }
+                        for p in allow_exec_cloned.iter() {
+                            builder = builder.allow_exec_subpath(p.clone());
+                        }
+                        for s in allow_unix_sockets_cloned.iter() {
+                            builder = builder.allow_unix_socket(s.clone());
+                        }
+                        if allow_network || !allow_unix_sockets_cloned.is_empty() {
+                            builder = builder.allow_network();
+                        }
+                        if allow_file_map {
+                            builder = builder.allow_file_map();
+                        }
+                        match mmap_exec_policy {
+                            0 => builder = builder.allow_file_map_executable(),
+                            1 => {
+                                for p in mmap_exec_allowlist_cloned.iter() {
+                                    builder = builder.allow_file_map_executable_subpath(p.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                        if harden_process {
+                            builder = builder.harden_process_info();
+                        }
+                        builder = builder.allow_process_fork();
+                        apply_builder(builder).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            unsafe {
+                let workdir_clone = workdir.clone();
+                cmd.pre_exec(move || {
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Honor workdir even without chroot to keep launch behavior predictable.
+                    if !workdir_clone.is_empty() {
+                        let wd_c = CString::new(workdir_clone.clone())
+                            .unwrap_or_else(|_| CString::new("/").unwrap());
+                        if libc::chdir(wd_c.as_ptr()) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if apply_seatbelt {
+                        // Apply seatbelt to child
+                        let mut builder = SbplBuilder::new();
+                        for p in allow_read.iter() {
+                            builder = builder.allow_read_subpath(p.clone());
+                        }
+                        for p in allow_write.iter() {
+                            builder = builder.allow_write_subpath(p.clone());
+                        }
+                        for p in allow_exec.iter() {
+                            builder = builder.allow_exec_subpath(p.clone());
+                        }
+                        for s in allow_unix_sockets.iter() {
+                            builder = builder.allow_unix_socket(s.clone());
+                        }
+                        if allow_network || !allow_unix_sockets.is_empty() {
+                            builder = builder.allow_network();
+                        }
+                        if allow_file_map {
+                            builder = builder.allow_file_map();
+                        }
+                        match mmap_exec_policy {
+                            0 => builder = builder.allow_file_map_executable(),
+                            1 => {
+                                for p in mmap_exec_allowlist.iter() {
+                                    builder = builder.allow_file_map_executable_subpath(p.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                        if harden_process {
+                            builder = builder.harden_process_info();
+                        }
+                        builder = builder.allow_process_fork();
+                        apply_builder(builder).map_err(|e| std::io::Error::other(e.to_string()))?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        // Spawn so we can capture the PID and kill on timeout
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let child_pid = child.id().unwrap_or_default();
+                append_log(
+                    &log_file,
+                    &format!(
+                        "spawned child pid={} argv0={} workdir={} chroot={}",
+                        child_pid, argv[0], workdir, chroot_path
+                    ),
+                );
+
+                // Relay stdio over a single session socket if requested.
+                if !session_socket.is_empty() {
+                    let session_path =
+                        String::from_utf8(session_socket.clone()).unwrap_or_default();
+                    let stdout = child.stdout.take();
+                    let stderr = child.stderr.take();
+                    let mut stdin = child.stdin.take();
+                    let mut pty_reader = pty_reader;
+                    let pty_writer =
+                        pty_writer.map(|w| std::sync::Arc::new(tokio::sync::Mutex::new(w)));
+                    let pty_master_fd = pty_master_fd;
+                    let log_relay = log_file.clone();
+
+                    tokio::spawn(async move {
+                        use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        use tokio::net::UnixStream;
+                        use tokio::sync::Mutex;
+
+                        // Connect once and multiplex all frames on a single socket.
+                        let mut child = child;
+                        let stream = match UnixStream::connect(&session_path).await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                append_log(
+                                    &log_relay,
+                                    &format!("relay connect to {} failed: {}", session_path, err),
+                                );
+                                let _ = child.start_kill();
+                                let _ = child.wait().await;
+                                return;
+                            }
+                        };
+
+                        let (mut reader, writer) = stream.into_split();
+                        let writer = std::sync::Arc::new(Mutex::new(writer));
+
+                        // stdout/PTY relay
+                        if let Some(mut pr) = pty_reader.take() {
+                            let w_clone = writer.clone();
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    match pr.read(&mut buf).await {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            let msg =
+                                                TaskManagerMessage::PtyData(buf[..n].to_vec());
+                                            let mut guard = w_clone.lock().await;
+                                            let _ = msg.write_to(&mut *guard).await;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                        } else {
+                            if let Some(mut so) = stdout {
+                                let w_clone = writer.clone();
+                                tokio::spawn(async move {
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match so.read(&mut buf).await {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let payload = CommandChunkPayload {
+                                                    execution_id: Vec::new(),
+                                                    stream: 0,
+                                                    data: buf[..n].to_vec(),
+                                                };
+                                                let msg = TaskManagerMessage::CommandChunk(payload);
+                                                let mut guard = w_clone.lock().await;
+                                                let _ = msg.write_to(&mut *guard).await;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                });
+                            }
+
+                            // stderr relay
+                            if let Some(mut se) = stderr {
+                                let w_clone = writer.clone();
+                                tokio::spawn(async move {
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match se.read(&mut buf).await {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let payload = CommandChunkPayload {
+                                                    execution_id: Vec::new(),
+                                                    stream: 1,
+                                                    data: buf[..n].to_vec(),
+                                                };
+                                                let msg = TaskManagerMessage::CommandChunk(payload);
+                                                let mut guard = w_clone.lock().await;
+                                                let _ = msg.write_to(&mut *guard).await;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        // Control plane reader (InjectInput/Signal/PtyResize).
+                        let writer_for_exit = writer.clone();
+                        let log_wait = log_relay.clone();
+
+                        // Waiter for child exit that sends ExitStatus on the same socket.
+                        let exit_waiter = tokio::spawn(async move {
+                            match child.wait().await {
+                                Ok(status) => {
+                                    let code = status.code().unwrap_or(-1);
+                                    append_log(
+                                        &log_wait,
+                                        &format!("child {} exited with status {}", child_pid, code),
+                                    );
+                                    let msg = TaskManagerMessage::ExitStatus(code as u32)
+                                        .to_length_prefixed_bytes();
+                                    let mut guard = writer_for_exit.lock().await;
+                                    let _ = guard.write_all(&msg).await;
+                                }
+                                Err(err) => {
+                                    append_log(
+                                        &log_wait,
+                                        &format!("failed waiting for child {}: {}", child_pid, err),
+                                    );
+                                }
+                            }
+                        });
+                        tokio::pin!(exit_waiter);
+
+                        loop {
+                            tokio::select! {
+                                read_res = TaskManagerMessage::read_from(&mut reader) => {
+                                    match read_res {
+                                        Ok(TaskManagerMessage::InjectInput(bytes)) => {
+                                            if let Some(writer) = pty_writer.as_ref() {
+                                                let mut guard = writer.lock().await;
+                                                let _ = guard.write_all(&bytes).await;
+                                                let _ = guard.flush().await;
+                                            } else if let Some(stdin) = stdin.as_mut() {
+                                                let _ = stdin.write_all(&bytes).await;
+                                                let _ = stdin.flush().await;
+                                            }
+                                        }
+                                        Ok(TaskManagerMessage::Signal(sig)) => unsafe {
+                                            let _ = libc::kill(child_pid as i32, sig as i32);
+                                        },
+                                        Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
+                                            if let Some(fd) = pty_master_fd {
+                                                let winsize = libc::winsize {
+                                                    ws_row: rows,
+                                                    ws_col: cols,
+                                                    ws_xpixel: 0,
+                                                    ws_ypixel: 0,
+                                                };
+                                                unsafe {
+                                                    let _ = libc::ioctl(
+                                                        fd,
+                                                        libc::TIOCSWINSZ,
+                                                        &winsize,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(TaskManagerMessage::ExitStatus(_)) => {
+                                            // ignore; daemon owns exit reporting
+                                        }
+                                        Ok(_) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                                _ = &mut exit_waiter => {
+                                    // Exit status already sent; break reader loop so socket closes.
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    // No session socket; detach a waiter solely to log completion.
+                    let log_file_wait = log_file.clone();
+                    tokio::spawn(async move {
+                        match child.wait().await {
+                            Ok(status) => {
+                                let code = status.code().unwrap_or(-1);
+                                append_log(
+                                    &log_file_wait,
+                                    &format!("child {} exited with status {}", child_pid, code),
+                                );
+                            }
+                            Err(err) => {
+                                append_log(
+                                    &log_file_wait,
+                                    &format!("failed waiting for child {}: {}", child_pid, err),
+                                );
+                            }
+                        }
+                    });
+                }
+
+                // Return immediately so the caller stays interactive; status will be handled later.
+                let result = crate::types::MacosLaunchResult {
+                    status: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    stdio_mode,
+                };
+                Response::AgentfsLaunchResult(result)
+            }
+            Err(err) => {
+                append_log(&log_file, &format!("launch failed at spawn: {err}"));
+                Response::error(format!("failed to spawn: {err}"))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn handle_launch_agentfs_sandbox(
+        &self,
+        _request: crate::types::MacosLaunchRequest,
+    ) -> Response {
+        Response::error("macOS launcher not available on this platform".to_string())
+    }
 }
 
 impl Default for DaemonState {
@@ -376,6 +1029,13 @@ impl Default for DaemonState {
 
 /// Get the standard log directory for the current user (handles sudo case)
 pub fn get_log_directory() -> std::path::PathBuf {
+    // Allow callers/tests to override the log directory (useful in unprivileged runs).
+    if let Ok(dir) = std::env::var("AH_FS_SNAPSHOTS_LOG_DIR") {
+        let path = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&path);
+        return path;
+    }
+
     // Create component-specific log path in user's home directory (even when running as root)
     let user_home = if let Ok(sudo_user) = std::env::var("SUDO_USER") {
         // When run with sudo, try to get the original user's home directory
@@ -397,4 +1057,135 @@ pub fn get_log_directory() -> std::path::PathBuf {
     std::fs::create_dir_all(&log_dir).ok();
 
     log_dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MacosLaunchRequest;
+    use std::os::unix::ffi::OsStrExt;
+    use tokio::net::UnixListener;
+
+    fn base_request() -> MacosLaunchRequest {
+        MacosLaunchRequest {
+            argv: vec![b"/bin/echo".to_vec(), b"hi".to_vec()],
+            env: Vec::new(),
+            workdir: b"/".to_vec(),
+            chroot: Vec::new(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            allow_exec: Vec::new(),
+            allow_unix_sockets: Vec::new(),
+            allow_network: false,
+            allow_file_map: false,
+            mmap_exec_policy: 0,
+            mmap_exec_allowlist: Vec::new(),
+            harden_process: false,
+            session_socket: Vec::new(),
+            stdio_mode: 0,
+            fd_count: 0,
+            apply_seatbelt: true,
+            apply_chroot: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_status_is_published_to_session_socket() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let sock_path = tmp.path().join("sess.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+
+        // Accept in background: single connection carries stdout and exit status.
+        let accept_fut = tokio::spawn(async move {
+            use ah_core::task_manager_wire::TaskManagerMessage;
+            use std::time::Duration;
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let first = TaskManagerMessage::read_from(&mut stream).await.expect("read1");
+            let second = TaskManagerMessage::read_from(&mut stream).await.expect("read2");
+            (first, second)
+        });
+
+        let mut req = base_request();
+        req.session_socket = sock_path.as_os_str().as_bytes().to_vec();
+        req.allow_exec = vec![b"/bin".to_vec(), b"/usr/bin".to_vec()];
+        req.allow_read = vec![b"/".to_vec()];
+        req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
+
+        let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
+        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new()).await;
+        // Response should be success even though child may still be running briefly.
+        match resp {
+            Response::AgentfsLaunchResult(_) => {}
+            other => panic!("unexpected response {:?}", other),
+        }
+
+        let (first, second) = accept_fut.await.expect("join");
+        match first {
+            ah_core::task_manager_wire::TaskManagerMessage::CommandChunk(chunk) => {
+                assert_eq!(chunk.stream, 0);
+                assert_eq!(chunk.data, b"hi\n".to_vec());
+            }
+            other => panic!("unexpected first msg {:?}", other),
+        }
+        match second {
+            ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code) => assert_eq!(code, 0),
+            other => panic!("unexpected second msg {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_terminates_child_via_session_socket() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let sock_path = tmp.path().join("sess.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+
+        // Accept in background: single connection carries stdout and exit status; we inject a signal over it.
+        let accept_fut = tokio::spawn(async move {
+            use ah_core::task_manager_wire::TaskManagerMessage;
+            use std::time::Duration;
+            use tokio::io::AsyncWriteExt;
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let (mut reader, mut writer) = stream.into_split();
+
+            // Send SIGTERM shortly after connection to terminate the child.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let msg = TaskManagerMessage::Signal(15).to_length_prefixed_bytes();
+                let _ = writer.write_all(&msg).await;
+            });
+
+            // Read the exit status (sleep produces no stdout).
+            TaskManagerMessage::read_from(&mut reader).await.expect("read status")
+        });
+
+        let mut req = base_request();
+        req.argv = vec![b"/bin/sleep".to_vec(), b"5".to_vec()];
+        req.session_socket = sock_path.as_os_str().as_bytes().to_vec();
+        req.allow_exec = vec![b"/bin".to_vec(), b"/usr/bin".to_vec()];
+        req.allow_read = vec![b"/".to_vec()];
+        req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
+
+        let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
+        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new()).await;
+        match resp {
+            Response::AgentfsLaunchResult(_) => {}
+            other => panic!("unexpected response {:?}", other),
+        }
+
+        let msg = accept_fut.await.expect("join");
+        match msg {
+            ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code) => {
+                assert_ne!(code, 0);
+            }
+            other => panic!("unexpected second msg {:?}", other),
+        }
+    }
 }

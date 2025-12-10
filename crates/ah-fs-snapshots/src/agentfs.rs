@@ -905,6 +905,14 @@ impl AgentFsProvider {
             .insert(cleanup_token.clone(), session);
 
         tracing::info!(
+            target: "ah::sandbox::agentfs",
+            socket_env = ?std::env::var("AGENTFS_INTERPOSE_SOCKET"),
+            runtime_env = ?std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR"),
+            branch_env = ?std::env::var("AGENTFS_BRANCH_ID"),
+            "AgentFS workspace env after preparation"
+        );
+
+        tracing::info!(
             provider = "AgentFS",
             mode = ?requested_mode,
             branch_id = %branch.id,
@@ -967,7 +975,7 @@ impl AgentFsProvider {
                 other => return Self::unsupported_mode(other),
             };
 
-            let harness = runtime::AgentFsHarness::connect_to_socket(socket_path, repo)
+            let harness = runtime::AgentFsHarness::connect_to_socket(socket_path, repo, None)
                 .map_err(|e| Error::provider(e.to_string()))?;
 
             let workspace = self.prepare_agentfs_workspace(harness, repo, requested_mode)?;
@@ -1460,6 +1468,8 @@ mod runtime {
         previous_socket: Option<OsString>,
         previous_exe: Option<OsString>,
         previous_branch_id: Option<OsString>,
+        previous_runtime_dir: Option<OsString>,
+        runtime_dir_set: Option<OsString>,
         exe_path: PathBuf,
     }
 
@@ -1510,6 +1520,20 @@ mod runtime {
                     }
                 }
 
+                if let Some(set_dir) = &self.runtime_dir_set {
+                    let current_runtime = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR");
+                    let should_restore_runtime = current_runtime
+                        .as_ref()
+                        .map(|val| val.as_os_str() == set_dir.as_os_str())
+                        .unwrap_or(false);
+                    if should_restore_runtime {
+                        match &self.previous_runtime_dir {
+                            Some(prev) => std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", prev),
+                            None => std::env::remove_var("AGENTFS_INTERPOSE_RUNTIME_DIR"),
+                        }
+                    }
+                }
+
                 let current_branch_env = std::env::var_os("AGENTFS_BRANCH_ID");
                 let should_restore_branch = current_branch_env.as_ref().is_some(); // Restore if we set any branch ID
                 if should_restore_branch {
@@ -1528,11 +1552,18 @@ mod runtime {
             let harness_lock = acquire_global_lock()?;
             let mut lock_slot = Some(harness_lock);
             let mut owned_runtime_dir: Option<tempfile::TempDir> = None;
-            let mut socket_hint = std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
+            // Read hints for socket/runtime dir locations.
+            // IMPORTANT: Only read the _HINT suffixed env vars, NOT the regular ones.
+            // The regular env vars (AGENTFS_INTERPOSE_SOCKET, AGENTFS_INTERPOSE_RUNTIME_DIR)
+            // are set by activate_interpose_env() after a successful mount. If we fall back
+            // to reading them as hints, concurrent workers would pick them up and send
+            // different hint signatures than the first worker, causing the daemon to
+            // unnecessarily replace sessions and kill the running agentfs-daemon.
+            let mut socket_hint = std::env::var_os("AGENTFS_INTERPOSE_SOCKET_HINT")
                 .filter(|val| !val.is_empty())
                 .map(|val| val.to_string_lossy().into_owned().into_bytes())
                 .unwrap_or_default();
-            let mut runtime_hint = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR")
+            let mut runtime_hint = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR_HINT")
                 .filter(|val| !val.is_empty())
                 .map(|val| val.to_string_lossy().into_owned().into_bytes())
                 .unwrap_or_default();
@@ -1576,6 +1607,8 @@ mod runtime {
             };
             let socket_path =
                 PathBuf::from(String::from_utf8_lossy(&status.socket_path).into_owned());
+            let runtime_dir_path =
+                PathBuf::from(String::from_utf8_lossy(&status.runtime_dir).into_owned());
 
             wait_for_socket(&socket_path, Duration::from_secs(3)).with_context(|| {
                 format!(
@@ -1585,10 +1618,19 @@ mod runtime {
             })?;
 
             // Allow up to ~12s for heavily loaded CI environments (120 * 100ms sleeps).
+            // Use activate_env=false during retries to avoid activating the interpose
+            // shim before the daemon is fully ready. This prevents the shim from
+            // intercepting syscalls and sending requests to a daemon that isn't ready,
+            // which would cause "broken pipe" errors.
             const MAX_ATTEMPTS: usize = 120;
             let mut attempts = 0;
             let harness = loop {
-                match Self::connect_to_socket(&socket_path, repo) {
+                match Self::connect_to_socket_impl(
+                    &socket_path,
+                    repo,
+                    Some(&runtime_dir_path),
+                    false,
+                ) {
                     Ok(handle) => break handle,
                     Err(err) => {
                         attempts += 1;
@@ -1603,11 +1645,9 @@ mod runtime {
                 }
             };
 
-            std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &socket_path);
-            let current_exe =
-                std::env::current_exe().context("failed to resolve current executable")?;
-            std::env::set_var("AGENTFS_INTERPOSE_EXE", &current_exe);
-            trigger_interpose_reconnect();
+            // Now that we've confirmed the daemon is ready and accepting connections,
+            // activate the interpose environment variables and trigger reconnect.
+            harness.activate_interpose_env();
 
             if let Some(temp_dir) = owned_runtime_dir {
                 if let Ok(mut guard) = harness.inner._temp_dir.lock() {
@@ -1624,11 +1664,30 @@ mod runtime {
             Ok(harness)
         }
 
-        /// Connect to an existing AgentFS daemon at the specified socket path
-        pub fn connect_to_socket(socket_path: &Path, repo: &Path) -> Result<Self> {
+        /// Connect to an existing AgentFS daemon at the specified socket path.
+        ///
+        /// When `activate_env` is false, the connection is tested but environment variables
+        /// are not set. This is used during the retry loop in `start()` to avoid activating
+        /// the interpose shim before the daemon is fully ready.
+        pub fn connect_to_socket(
+            socket_path: &Path,
+            repo: &Path,
+            runtime_dir: Option<&Path>,
+        ) -> Result<Self> {
+            Self::connect_to_socket_impl(socket_path, repo, runtime_dir, true)
+        }
+
+        /// Internal implementation that controls whether to activate env vars.
+        fn connect_to_socket_impl(
+            socket_path: &Path,
+            repo: &Path,
+            runtime_dir: Option<&Path>,
+            activate_env: bool,
+        ) -> Result<Self> {
             let previous_socket = std::env::var_os("AGENTFS_INTERPOSE_SOCKET");
             let previous_exe = std::env::var_os("AGENTFS_INTERPOSE_EXE");
             let previous_branch_id = std::env::var_os("AGENTFS_BRANCH_ID");
+            let previous_runtime_dir = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR");
 
             let client_config =
                 ClientConfig::builder("ah-fs-snapshots-provider", env!("CARGO_PKG_VERSION"))
@@ -1651,6 +1710,28 @@ mod runtime {
             let current_exe =
                 std::env::current_exe().context("failed to resolve current executable")?;
 
+            let runtime_dir_set = runtime_dir
+                .map(PathBuf::from)
+                .or_else(|| socket_path.parent().map(PathBuf::from));
+
+            // Only set environment variables and trigger reconnect when requested.
+            // During the retry loop in start(), we skip this to avoid activating
+            // the interpose shim before the daemon is fully ready.
+            if activate_env {
+                if let Some(dir) = runtime_dir_set.as_ref() {
+                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", dir);
+                }
+                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", socket_path);
+                std::env::set_var("AGENTFS_INTERPOSE_EXE", &current_exe);
+                trigger_interpose_reconnect();
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    socket = %socket_path.display(),
+                    runtime_dir = ?runtime_dir_set,
+                    "Configured AgentFS interpose env for existing daemon"
+                );
+            }
+
             Ok(Self {
                 inner: Arc::new(AgentFsHarnessInner {
                     _temp_dir: Mutex::new(None), // No temp dir for existing daemon
@@ -1662,6 +1743,8 @@ mod runtime {
                     previous_socket,
                     previous_exe,
                     previous_branch_id,
+                    previous_runtime_dir,
+                    runtime_dir_set: runtime_dir_set.map(|p| p.into_os_string()),
                     exe_path: current_exe,
                     _lock: Mutex::new(None),
                 }),
@@ -1670,6 +1753,26 @@ mod runtime {
 
         pub fn socket_path(&self) -> &Path {
             &self.inner.socket_path
+        }
+
+        /// Activate the interpose environment variables and trigger reconnect.
+        ///
+        /// This should be called after confirming the daemon is ready and accepting
+        /// connections. It sets AGENTFS_INTERPOSE_SOCKET, AGENTFS_INTERPOSE_EXE, and
+        /// optionally AGENTFS_INTERPOSE_RUNTIME_DIR, then triggers the shim to reconnect.
+        pub fn activate_interpose_env(&self) {
+            if let Some(dir) = self.inner.runtime_dir_set.as_ref() {
+                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", dir);
+            }
+            std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &self.inner.socket_path);
+            std::env::set_var("AGENTFS_INTERPOSE_EXE", &self.inner.exe_path);
+            trigger_interpose_reconnect();
+            tracing::info!(
+                target: "ah::sandbox::agentfs",
+                socket = %self.inner.socket_path.display(),
+                runtime_dir = ?self.inner.runtime_dir_set,
+                "Activated AgentFS interpose env after confirming daemon ready"
+            );
         }
 
         pub fn connect(&self) -> Result<AgentFsClient> {

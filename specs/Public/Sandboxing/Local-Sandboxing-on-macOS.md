@@ -164,6 +164,24 @@ Notes:
 
 - ES extension enforces dynamic policy and is resilient to supervisor faults (failsafe default‑deny with audit).
 
+### 10.1 Executable mmap policy
+
+- Default: `file-map-executable` is allowed for all processes to maximize compatibility with common developer tools that rely on `mmap` for I/O (e.g., `cat`, language runtimes, debuggers). This keeps the current mac sandbox behavior unchanged.
+
+- Configurable policy flag (CLI and config file): `--mmap-exec-policy <mode>` with modes:
+  - `allow` (default) — allow executable mmaps globally.
+  - `deny-with-allowlist` — deny by default and permit only executables on the allowlist to request executable mmaps.
+  - `deny` — deny executable mmaps entirely (fails fast with `EPERM/EACCES`).
+
+- Allowlist model (used when policy is `deny-with-allowlist`):
+  - List entries are paths to executables or code-signed identifiers. The launcher resolves the running binary and matches it against the list before inserting `file-map-executable` rules.
+  - Separate lists may be provided per organization/project/user scope, following the existing policy precedence; effective list is the union of active scopes.
+  - Seatbelt rules remain narrow even in allowlist mode: only the matched executable’s location (and its adjacent `.dylib` directory) is granted `file-map-executable`; no blanket write+exec is implied.
+
+- Non-executable mmaps (`file-map` / data pages) continue to follow the filesystem read/write policy; this section governs only executable mappings.
+
+- Rationale: keeping `allow` as the default avoids breaking standard UNIX tools on macOS, while `deny-with-allowlist` and `deny` give teams a hardened posture when running untrusted agent workloads or CI jobs.
+
 ---
 
 ## 11) Resource governance & quotas (macOS)

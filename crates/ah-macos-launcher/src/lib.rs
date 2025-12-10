@@ -14,6 +14,14 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+/// Executable mmap policy
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapExecPolicy {
+    Allow,
+    DenyWithAllowlist,
+    Deny,
+}
+
 /// Configuration for launching a process in a macOS sandbox
 #[derive(Debug, Clone)]
 pub struct LauncherConfig {
@@ -27,10 +35,18 @@ pub struct LauncherConfig {
     pub allow_write: Vec<String>,
     /// Paths to allow executing under
     pub allow_exec: Vec<String>,
+    /// AF_UNIX socket paths the sandboxed process may connect to
+    pub allow_unix_sockets: Vec<String>,
     /// Allow network egress (default: off per strategy)
     pub allow_network: bool,
     /// Harden process-info and limit signals to same-group
     pub harden_process: bool,
+    /// Allow non-exec file mappings (data mmaps)
+    pub allow_file_map: bool,
+    /// Policy for executable mmaps
+    pub mmap_exec_policy: MmapExecPolicy,
+    /// Allowlist for exec mmaps (used when policy is deny-with-allowlist)
+    pub mmap_exec_allowlist: Vec<String>,
     /// Command to exec (first is program)
     pub command: Vec<String>,
 }
@@ -44,8 +60,12 @@ impl LauncherConfig {
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             allow_exec: Vec::new(),
+            allow_unix_sockets: Vec::new(),
             allow_network: false,
             harden_process: false,
+            allow_file_map: false,
+            mmap_exec_policy: MmapExecPolicy::Allow,
+            mmap_exec_allowlist: Vec::new(),
             command,
         }
     }
@@ -80,15 +100,43 @@ impl LauncherConfig {
         self
     }
 
+    /// Allow AF_UNIX connect to a specific socket path.
+    pub fn allow_unix_socket(mut self, path: impl Into<String>) -> Self {
+        self.allow_unix_sockets.push(path.into());
+        self
+    }
+
     /// Allow network access
     pub fn allow_network(mut self, allow: bool) -> Self {
         self.allow_network = allow;
         self
     }
 
+    /// Allow non-executable file mappings (data mmaps).
+    pub fn allow_file_map(mut self) -> Self {
+        self.allow_file_map = true;
+        self
+    }
+
     /// Enable process hardening
     pub fn harden_process(mut self, harden: bool) -> Self {
         self.harden_process = harden;
+        self
+    }
+
+    /// Set executable mmap policy
+    pub fn mmap_exec_policy(mut self, policy: MmapExecPolicy) -> Self {
+        self.mmap_exec_policy = policy;
+        self
+    }
+
+    /// Provide exec mmap allowlist entries
+    pub fn mmap_exec_allowlist<I, S>(mut self, entries: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.mmap_exec_allowlist = entries.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -125,7 +173,26 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     for p in &config.allow_exec {
         builder = builder.allow_exec_subpath(p.clone());
     }
-    if config.allow_network {
+    for sock in &config.allow_unix_sockets {
+        builder = builder.allow_unix_socket(sock.clone());
+    }
+    if config.allow_file_map {
+        builder = builder.allow_file_map();
+    }
+    match config.mmap_exec_policy {
+        MmapExecPolicy::Allow => {
+            builder = builder.allow_file_map_executable();
+        }
+        MmapExecPolicy::DenyWithAllowlist => {
+            for p in &config.mmap_exec_allowlist {
+                builder = builder.allow_file_map_executable_subpath(p.clone());
+            }
+        }
+        MmapExecPolicy::Deny => {
+            // default deny covers this case
+        }
+    }
+    if config.allow_network || !config.allow_unix_sockets.is_empty() {
         builder = builder.allow_network();
     }
     if config.harden_process {
