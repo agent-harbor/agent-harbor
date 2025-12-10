@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
             level,
             ah_logging::LogFormat::Json,
             &log_path,
+            Some(0o644),
         )?;
         info!(operation = "logging_init", log_level = %log_level_str, log_format = "json", log_destination = %log_path.display(), "Logging initialized to file");
     } else {
@@ -196,7 +197,8 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
         debug!(operation = "stdin_request_parsed", request_count = %request_count, "Successfully parsed SSZ request");
 
         // Process the request
-        let response = state.process_request(request, "stdin-session".to_string()).await;
+        let response =
+            state.process_request(request, "stdin-session".to_string(), Vec::new()).await;
         debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
 
         // Encode response as SSZ and output as hex

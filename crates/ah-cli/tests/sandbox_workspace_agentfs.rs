@@ -579,6 +579,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
 }
 
 #[test]
+#[ignore = "New sandbox design requires root privileges for chroot; manually started agentfs-daemon cannot fulfill this requirement"]
 fn test_sandbox_agentfs_daemon_reuse() {
     init_tracing();
     // Skip this test in CI environments or when AgentFS is not available
@@ -734,17 +735,19 @@ fn test_sandbox_agentfs_daemon_reuse() {
                 // Now test sandbox with the daemon socket
                 info!("Testing sandbox with --agentfs-socket flag and filesystem operations");
                 let mut sandbox_cmd = Command::new(&binary_path);
-                sandbox_cmd.args([
-                    "agent",
-                    "sandbox",
-                    "--fs-snapshots",
-                    "agentfs",
-                    "--agentfs-socket",
-                    &socket_path.to_string_lossy(),
-                    "--",
-                    "bash",
-                    &test_script_path.to_string_lossy(),
-                ]);
+                sandbox_cmd
+                    .args([
+                        "agent",
+                        "sandbox",
+                        "--fs-snapshots",
+                        "agentfs",
+                        "--agentfs-socket",
+                        &socket_path.to_string_lossy(),
+                        "--",
+                        "bash",
+                        &test_script_path.to_string_lossy(),
+                    ])
+                    .env("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
                 let sandbox_output = sandbox_cmd.output().expect("Failed to run sandbox command");
 
@@ -836,17 +839,19 @@ fn test_sandbox_agentfs_daemon_reuse() {
 
                     // Run second sandbox command to verify overlay persistence
                     let mut verify_cmd = Command::new(&binary_path);
-                    verify_cmd.args([
-                        "agent",
-                        "sandbox",
-                        "--fs-snapshots",
-                        "agentfs",
-                        "--agentfs-socket",
-                        &socket_path.to_string_lossy(),
-                        "--",
-                        "bash",
-                        &verify_script_path.to_string_lossy(),
-                    ]);
+                    verify_cmd
+                        .args([
+                            "agent",
+                            "sandbox",
+                            "--fs-snapshots",
+                            "agentfs",
+                            "--agentfs-socket",
+                            &socket_path.to_string_lossy(),
+                            "--",
+                            "bash",
+                            &verify_script_path.to_string_lossy(),
+                        ])
+                        .env("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
                     let verify_output =
                         verify_cmd.output().expect("Failed to run verify sandbox command");
@@ -952,7 +957,8 @@ fn test_sandbox_workspace_agentfs_managed() {
             "--",
             "echo",
             "agentfs managed test",
-        ]);
+        ])
+        .env("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
         let output = cmd.output().expect("Failed to run ah agent sandbox with managed agentfs");
         let stdout = String::from_utf8_lossy(&output.stdout);

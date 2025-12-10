@@ -183,3 +183,6 @@ webui/shared/dist/
 .next
 _pagefind
 out/
+
+# AgentFS runtime state (created during sandbox execution)
+**/.agentfs-runtime/

@@ -447,6 +447,7 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-fs-snapshots-btrfs",
+ "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-git",
  "ah-fs-snapshots-traits",
  "ah-fs-snapshots-zfs",
@@ -491,6 +492,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "shell-words",
+ "signal-hook",
  "tempdir",
  "tempfile",
  "thiserror 1.0.69",
@@ -835,7 +837,9 @@ name = "ah-fs-snapshots-daemon"
 version = "0.1.0"
 dependencies = [
  "agentfs-core",
+ "ah-core",
  "ah-logging",
+ "ah-sandbox-macos",
  "anyhow",
  "clap",
  "ethereum_ssz",
@@ -843,6 +847,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
+ "nix 0.29.0",
  "once_cell",
  "serde",
  "serde_json",
@@ -6214,6 +6219,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset 0.9.1",
 ]
 
 [[package]]

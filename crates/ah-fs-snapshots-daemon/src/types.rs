@@ -24,6 +24,8 @@ pub enum Request {
     UnmountAgentfsInterpose(Vec<u8>),
     StatusAgentfsInterpose(Vec<u8>),
     MountAgentfsInterposeWithHints((AgentfsInterposeMountRequest, AgentfsInterposeMountHints)),
+    /// macOS-only: launch a sandboxed process via the privileged daemon trampoline.
+    LaunchAgentfsSandbox(MacosLaunchRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -36,6 +38,62 @@ pub enum Response {
     Error(Vec<u8>),                 // message
     AgentfsFuseStatus(AgentfsFuseStatusData),
     AgentfsInterposeStatus(AgentfsInterposeStatusData),
+    AgentfsLaunchResult(MacosLaunchResult),
+}
+
+/// macOS privileged launch request (trampoline).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct MacosLaunchRequest {
+    /// argv (program + args), each entry is UTF-8 bytes.
+    pub argv: Vec<Vec<u8>>,
+    /// Environment variables as (key, value) UTF-8 byte pairs.
+    pub env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Working directory inside the (optional) chroot.
+    pub workdir: Vec<u8>,
+    /// Chroot root path; empty means no chroot.
+    pub chroot: Vec<u8>,
+    /// UID/GID to drop to before exec.
+    pub uid: u32,
+    pub gid: u32,
+    /// Seatbelt: paths allowed for read/write/exec.
+    pub allow_read: Vec<Vec<u8>>,
+    pub allow_write: Vec<Vec<u8>>,
+    pub allow_exec: Vec<Vec<u8>>,
+    /// Seatbelt: AF_UNIX sockets allowed.
+    pub allow_unix_sockets: Vec<Vec<u8>>,
+    /// Seatbelt: network egress allowed.
+    pub allow_network: bool,
+    /// Seatbelt: allow data mmaps.
+    pub allow_file_map: bool,
+    /// Seatbelt: mmap exec policy (0=Allow,1=DenyWithAllowlist,2=Deny).
+    pub mmap_exec_policy: u8,
+    /// Seatbelt: exec mmap allowlist (when policy==1).
+    pub mmap_exec_allowlist: Vec<Vec<u8>>,
+    /// Seatbelt: harden process info (deny process-info globally, allow self).
+    pub harden_process: bool,
+    /// Whether to apply seatbelt at all (testing-only escape hatch).
+    pub apply_seatbelt: bool,
+    /// Optional session socket path for PTY/control plane.
+    pub session_socket: Vec<u8>,
+    /// Stdio mode: 0=inherit daemon stdio, 1=pass 3 fds, 2=single PTY slave.
+    pub stdio_mode: u8,
+    /// Number of fds attached (for mode 1) or 1 for PTY.
+    pub fd_count: u8,
+    /// Whether to enter the provided chroot (testing-only escape hatch).
+    pub apply_chroot: bool,
+}
+
+/// Result of a daemon-launched macOS sandbox process.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct MacosLaunchResult {
+    /// Exit status of the child process.
+    pub status: u32,
+    /// Captured stdout bytes.
+    pub stdout: Vec<u8>,
+    /// Captured stderr bytes.
+    pub stderr: Vec<u8>,
+    /// Stdio mode used by the daemon.
+    pub stdio_mode: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]

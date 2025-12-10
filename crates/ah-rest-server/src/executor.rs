@@ -769,6 +769,12 @@ async fn handle_recorder_connection(
                 // Fanout exit notification to terminal followers
                 hub.record(&session_id, TaskManagerMessage::PtyExit(code)).await;
             }
+            Ok(TaskManagerMessage::Signal(sig)) => {
+                debug!(session = %session_id, sig, "Recorder sent signal frame (ignored by executor)");
+            }
+            Ok(TaskManagerMessage::ExitStatus(code)) => {
+                debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;

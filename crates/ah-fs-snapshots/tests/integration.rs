@@ -28,8 +28,13 @@ fn configure_agentfs_env(
         .expect("failed to create temporary directory for AgentFS socket");
     let socket_path = socket_dir.path().join("agentfs.sock");
     let _ = fs::remove_file(&socket_path);
-    command.env("AGENTFS_INTERPOSE_SOCKET", &socket_path);
-    command.env("AGENTFS_INTERPOSE_EXE", driver_path);
+
+    // Use HINT env vars instead of activating the shim immediately.
+    // The harness will read these hints and set the real AGENTFS_INTERPOSE_SOCKET
+    // and AGENTFS_INTERPOSE_EXE only after the daemon is confirmed ready.
+    // This prevents the shim from trying to connect before the daemon is up.
+    command.env("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
+    // Note: Don't set AGENTFS_INTERPOSE_EXE here - the harness will set it after daemon ready
 
     // Ensure we use the agentfs-daemon from the same directory as the driver
     if let Some(parent) = driver_path.parent() {

@@ -300,7 +300,10 @@ impl AgentFsCommands {
                     #[cfg(feature = "agentfs")]
                     agentfs: agentfs_status.clone(),
                 };
-                tracing::info!(target: "ah-cli", "{}", serde_json::to_string_pretty(&json)?);
+                #[allow(clippy::disallowed_methods)]
+                {
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
             } else {
                 tracing::info!(target: "ah-cli", "Filesystem detection for: {}", path.display());
                 tracing::info!(target: "ah-cli", "Filesystem type: {}", Self::detect_filesystem_type(&path));
@@ -326,7 +329,10 @@ impl AgentFsCommands {
                 #[cfg(feature = "agentfs")]
                 agentfs: agentfs_status.clone(),
             };
-            tracing::info!(target: "ah-cli", "{}", serde_json::to_string_pretty(&json)?);
+            #[allow(clippy::disallowed_methods)]
+            {
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            }
             return Ok(());
         }
 
@@ -456,7 +462,10 @@ impl AgentFsCommands {
                                 })
                             })
                             .collect();
-                        tracing::info!(target: "ah-cli", "{}", serde_json::to_string_pretty(&snapshots)?);
+                        #[allow(clippy::disallowed_methods)]
+                        {
+                            println!("{}", serde_json::to_string_pretty(&snapshots)?);
+                        }
                     } else {
                         // Human-readable output
                         if list.snapshots.is_empty() {

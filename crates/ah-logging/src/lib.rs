@@ -200,6 +200,7 @@ impl CliLoggingArgs {
                 level,
                 self.log_format.unwrap_or(LogFormat::Plaintext),
                 &log_path,
+                None,
             )
         } else {
             // Console logging
@@ -399,6 +400,7 @@ pub fn init_to_file(
     default_level: Level,
     format: LogFormat,
     log_path: &std::path::Path,
+    mode: Option<u32>,
 ) -> anyhow::Result<()> {
     use std::fs;
 
@@ -408,7 +410,16 @@ pub fn init_to_file(
     }
 
     // Create or open the log file
-    let log_file = fs::OpenOptions::new().create(true).append(true).open(log_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+    }
+    let log_file = opts.open(log_path)?;
 
     init_with_writer(component, default_level, format, log_file)
 }
@@ -436,7 +447,7 @@ pub fn init_to_standard_file(
     format: LogFormat,
 ) -> anyhow::Result<()> {
     let log_path = get_standard_log_path();
-    init_to_file(component, default_level, format, &log_path)
+    init_to_file(component, default_level, format, &log_path, None)
 }
 
 /// Initialize logging with a custom writer

@@ -59,7 +59,7 @@ tokio = { workspace = true, features = ["rt", "macros", "process"] }
 ah-logging = { workspace = true, features = ["test-utils"] }
 
 [features]
-default = ["git"]
+default = ["git", "agentfs"]
 zfs = ["ah-fs-snapshots-zfs"]
 btrfs = ["ah-fs-snapshots-btrfs"]
 git = ["ah-fs-snapshots-git"]

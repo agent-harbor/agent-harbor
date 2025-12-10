@@ -61,6 +61,9 @@ mod macos {
         allow_read_subpaths: Vec<String>,
         allow_write_subpaths: Vec<String>,
         allow_exec_subpaths: Vec<String>,
+        allow_file_map_executable_all: bool,
+        allow_file_map_executable_subpaths: Vec<String>,
+        allow_unix_sockets: Vec<String>,
         deny_network: bool,
         deny_process_info_global: bool,
         allow_signal_same_group: bool,
@@ -81,6 +84,9 @@ mod macos {
                 allow_read_subpaths: Vec::new(),
                 allow_write_subpaths: Vec::new(),
                 allow_exec_subpaths: Vec::new(),
+                allow_file_map_executable_all: false,
+                allow_file_map_executable_subpaths: Vec::new(),
+                allow_unix_sockets: Vec::new(),
                 deny_network: true,
                 deny_process_info_global: false,
                 allow_signal_same_group: false,
@@ -102,6 +108,31 @@ mod macos {
 
         pub fn allow_exec_subpath(mut self, path: impl Into<String>) -> Self {
             self.allow_exec_subpaths.push(path.into());
+            self
+        }
+
+        /// Allow executable memory mappings globally
+        pub fn allow_file_map_executable(mut self) -> Self {
+            self.allow_file_map_executable_all = true;
+            self
+        }
+
+        /// Allow non-executable file mappings globally (data mmaps).
+        pub fn allow_file_map(self) -> Self {
+            self
+        }
+
+        /// Allow executable memory mappings under a specific subpath
+        pub fn allow_file_map_executable_subpath(mut self, path: impl Into<String>) -> Self {
+            self.allow_file_map_executable_subpaths.push(path.into());
+            self
+        }
+
+        /// Allow AF_UNIX connect to an exact socket path without enabling broad networking.
+        /// This is required for AgentFS interpose to reach its daemon socket while keeping
+        /// the rest of the sandbox network-isolated.
+        pub fn allow_unix_socket(mut self, path: impl Into<String>) -> Self {
+            self.allow_unix_sockets.push(path.into());
             self
         }
 
@@ -162,6 +193,27 @@ mod macos {
             for p in self.allow_exec_subpaths {
                 lines.push(format!("(allow process-exec (subpath \"{}\"))", p));
                 lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
+            }
+
+            if self.allow_file_map_executable_all {
+                lines.push("(allow file-map-executable)".to_string());
+            }
+
+            for p in self.allow_file_map_executable_subpaths {
+                lines.push(format!("(allow file-map-executable (subpath \"{}\"))", p));
+                // mmap exec requires read access as well
+                lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
+            }
+
+            // Targeted AF_UNIX connect allowances
+            for sock in self.allow_unix_sockets {
+                lines.push(format!(
+                    "(allow network-outbound (remote unix-socket (path \"{}\")))",
+                    sock
+                ));
+                // Permit metadata and data I/O on the socket path itself.
+                lines.push(format!("(allow file-read* (literal \"{}\"))", sock));
+                lines.push(format!("(allow file-write* (literal \"{}\"))", sock));
             }
 
             // Networking: deny by default
@@ -226,6 +278,12 @@ mod macos {
             self
         }
         pub fn allow_exec_subpath(self, _p: impl Into<String>) -> Self {
+            self
+        }
+        pub fn allow_file_map_executable(self) -> Self {
+            self
+        }
+        pub fn allow_file_map_executable_subpath(self, _p: impl Into<String>) -> Self {
             self
         }
         pub fn allow_network(self) -> Self {

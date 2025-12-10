@@ -157,7 +157,7 @@ fn init_logging(args: &Args) -> anyhow::Result<()> {
     let level: Level = args.log_level.unwrap_or(CliLogLevel::Info).into();
     let format = args.log_format.unwrap_or(LogFormat::Plaintext);
     if let Some(path) = &args.log_file {
-        ah_logging::init_to_file("mock-agent", level, format, path)?;
+        ah_logging::init_to_file("mock-agent", level, format, path, None)?;
     } else {
         ah_logging::init_to_standard_file("mock-agent", level, format)?;
     }

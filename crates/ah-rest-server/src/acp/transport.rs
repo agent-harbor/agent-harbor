@@ -1431,6 +1431,8 @@ async fn handle_terminal_follow(
                         TaskManagerMessage::PtyData(_)
                             | TaskManagerMessage::PtyResize(_)
                             | TaskManagerMessage::CommandChunk(_)
+                            | TaskManagerMessage::Signal(_)
+                            | TaskManagerMessage::ExitStatus(_)
                     ) {
                         let params = terminal_to_params(session_id, &msg);
                         fanout_terminal_update_ws(sender, &notifier, params).await;
@@ -1446,6 +1448,8 @@ async fn handle_terminal_follow(
                             TaskManagerMessage::PtyData(_)
                                 | TaskManagerMessage::PtyResize(_)
                                 | TaskManagerMessage::CommandChunk(_)
+                                | TaskManagerMessage::Signal(_)
+                                | TaskManagerMessage::ExitStatus(_)
                         ) {
                             let params = terminal_to_params(&session, &msg);
                             fanout_terminal_update_ws(&sender_clone, &notifier_clone, params).await;
@@ -1510,6 +1514,8 @@ async fn handle_terminal_follow_stdio(
                         TaskManagerMessage::PtyData(_)
                             | TaskManagerMessage::PtyResize(_)
                             | TaskManagerMessage::CommandChunk(_)
+                            | TaskManagerMessage::Signal(_)
+                            | TaskManagerMessage::ExitStatus(_)
                     ) {
                         let params = terminal_to_params(session_id, &msg);
                         fanout_terminal_update_stdio(writer, &notifier, params).await;
@@ -1525,6 +1531,8 @@ async fn handle_terminal_follow_stdio(
                             TaskManagerMessage::PtyData(_)
                                 | TaskManagerMessage::PtyResize(_)
                                 | TaskManagerMessage::CommandChunk(_)
+                                | TaskManagerMessage::Signal(_)
+                                | TaskManagerMessage::ExitStatus(_)
                         ) {
                             let params = terminal_to_params(&session, &msg);
                             fanout_terminal_update_stdio(&writer_clone, &notifier_clone, params)

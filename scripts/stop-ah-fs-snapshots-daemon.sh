@@ -23,6 +23,14 @@ if [ ! -e "$SOCKET_PATH" ]; then
   exit 0
 fi
 
+if ! sudo -n true >/dev/null 2>&1; then
+  echo "sudo authentication required to stop the AgentFS snapshots daemon..."
+  sudo -v || {
+    echo "sudo auth failed; cannot stop daemon"
+    exit 1
+  }
+fi
+
 echo "Stopping AH filesystem snapshots daemon..."
 
 # Graceful stop

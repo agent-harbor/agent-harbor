@@ -13,6 +13,7 @@ pub use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
     AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
+    MacosLaunchRequest, MacosLaunchResult,
 };
 use tracing::warn;
 
@@ -82,21 +83,44 @@ impl DaemonClient {
 
     /// Send a request to the daemon and wait for a response.
     pub fn send_request(&self, request: Request) -> Result<Response, DaemonError> {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+        self.send_request_with_fds(request, &[])
+    }
+
+    /// Send a request to the daemon, optionally attaching file descriptors via SCM_RIGHTS.
+    pub fn send_request_with_fds(
+        &self,
+        request: Request,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<Response, DaemonError> {
+        use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+        use std::io::IoSlice;
+        use std::os::unix::io::AsRawFd;
+
+        let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             DaemonError::ConnectionError(format!(
                 "Failed to connect to daemon socket {}: {}",
                 self.socket_path, e
             ))
         })?;
+        let mut stream = stream;
 
         // Encode request as SSZ bytes and hex
         let request_bytes = request.as_ssz_bytes();
         let request_hex = hex::encode(&request_bytes);
 
         // Send request
-        stream.write_all(format!("{}\n", request_hex).as_bytes()).map_err(|e| {
-            DaemonError::CommunicationError(format!("Failed to send request: {}", e))
-        })?;
+        if fds.is_empty() {
+            stream.write_all(format!("{}\n", request_hex).as_bytes()).map_err(|e| {
+                DaemonError::CommunicationError(format!("Failed to send request: {}", e))
+            })?;
+        } else {
+            let wire = format!("{}\n", request_hex);
+            let iov = [IoSlice::new(wire.as_bytes())];
+            let cmsg = ControlMessage::ScmRights(fds);
+            sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None).map_err(
+                |e| DaemonError::CommunicationError(format!("Failed to send request: {}", e)),
+            )?;
+        }
 
         // Read response
         let mut reader = BufReader::new(stream);
@@ -385,6 +409,39 @@ impl DaemonClient {
             )),
             _ => Err(DaemonError::ProtocolError(
                 "Unexpected response to AgentFS interpose status".to_string(),
+            )),
+        }
+    }
+
+    /// macOS-only: request the daemon to launch a sandboxed process on our behalf.
+    pub fn launch_agentfs_sandbox(
+        &self,
+        request: MacosLaunchRequest,
+    ) -> Result<MacosLaunchResult, DaemonError> {
+        match self.send_request(Request::LaunchAgentfsSandbox(request))? {
+            Response::AgentfsLaunchResult(result) => Ok(result),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentFS macOS launch".to_string(),
+            )),
+        }
+    }
+
+    /// macOS-only: request the daemon to launch a sandboxed process on our behalf, passing FDs.
+    pub fn launch_agentfs_sandbox_with_fds(
+        &self,
+        request: MacosLaunchRequest,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<MacosLaunchResult, DaemonError> {
+        match self.send_request_with_fds(Request::LaunchAgentfsSandbox(request), fds)? {
+            Response::AgentfsLaunchResult(result) => Ok(result),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentFS macOS launch".to_string(),
             )),
         }
     }

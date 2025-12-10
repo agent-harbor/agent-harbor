@@ -26,7 +26,7 @@ use {
 use {std::env, std::process::Command as StdCommand};
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
-fn configure_agentfs_env(command: &mut StdCommand, driver_path: &Path) -> tempfile::TempDir {
+fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempfile::TempDir {
     use std::fs;
 
     let socket_dir = tempfile::Builder::new()
@@ -35,8 +35,13 @@ fn configure_agentfs_env(command: &mut StdCommand, driver_path: &Path) -> tempfi
         .expect("failed to create temporary directory for AgentFS socket");
     let socket_path = socket_dir.path().join("agentfs.sock");
     let _ = fs::remove_file(&socket_path);
-    command.env("AGENTFS_INTERPOSE_SOCKET", &socket_path);
-    command.env("AGENTFS_INTERPOSE_EXE", driver_path);
+
+    // Use HINT env var instead of activating the shim immediately.
+    // The harness will read this hint and set the real AGENTFS_INTERPOSE_SOCKET
+    // and AGENTFS_INTERPOSE_EXE only after the daemon is confirmed ready.
+    // This prevents the shim from trying to connect before the daemon is up.
+    command.env("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
+    // Note: Don't set AGENTFS_INTERPOSE_EXE here - the harness will set it after daemon ready
     socket_dir
 }
 
