@@ -14,7 +14,7 @@ acp:
 timeline:
   - userInputs:
       - relativeTime: 0
-        input: 'ping the system'
+        input: 'Inspect the codebase, run tests, and refactor'
 
   - sessionStart:
       sessionId: 'acp-round-trip'
@@ -24,6 +24,12 @@ timeline:
         - content: 'Inspect workspace and run a quick check'
           priority: high
           status: in_progress
+        - content: 'Run unit tests'
+          priority: high
+          status: pending
+        - content: 'Run integration tests'
+          priority: medium
+          status: pending
         - content: 'Edit a file with the findings'
           priority: medium
           status: pending
@@ -31,41 +37,124 @@ timeline:
           priority: low
           status: pending
 
+  # Tool 1: Quick directory listing (50ms)
   - agentToolUse:
       toolName: runCmd
-      toolCallId: run-check
+      toolCallId: list-dir
       rawInput:
-        cmd: "printf 'round trip start\\n'; sleep 0.05; printf 'round trip done\\n'"
+        cmd: 'ls -la src/'
       args:
-        cmd: "printf 'round trip start\\n'; sleep 0.05; printf 'round trip done\\n'"
+        cmd: 'ls -la src/'
       progress:
         - relativeTime: 0
-          message: 'spawning check'
-        - relativeTime: 50
-          message: 'collecting output'
+          message: 'listing directory'
       toolExecution:
         startTimeMs: 0
         events:
           - type: stdout
             timeMs: 10
-            content: 'round trip start\n'
+            content: 'total 12\n'
           - type: stdout
-            timeMs: 80
-            content: 'round trip done\n'
+            timeMs: 20
+            content: '-rw-r--r-- 1 user user 1234 Jan  1 00:00 lib.rs\n'
           - type: completion
-            timeMs: 100
+            timeMs: 50
             exitCode: 0
       status: in_progress
 
+  # Tool 2: Medium unit test run (200ms)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: run-unit-tests
+      rawInput:
+        cmd: 'cargo test --lib'
+      args:
+        cmd: 'cargo test --lib'
+      progress:
+        - relativeTime: 0
+          message: 'running unit tests'
+        - relativeTime: 100
+          message: 'tests in progress'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: 'running 5 tests\n'
+          - type: stdout
+            timeMs: 150
+            content: 'test result: ok. 5 passed; 0 failed\n'
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      status: in_progress
+
+  # Tool 3: Longer integration test run (500ms)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: run-integration-tests
+      rawInput:
+        cmd: 'cargo test --test integration'
+      args:
+        cmd: 'cargo test --test integration'
+      progress:
+        - relativeTime: 0
+          message: 'running integration tests'
+        - relativeTime: 200
+          message: 'integration tests in progress'
+        - relativeTime: 400
+          message: 'collecting results'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: 'running 10 tests\n'
+          - type: stdout
+            timeMs: 300
+            content: 'test api_endpoint ... ok\n'
+          - type: stdout
+            timeMs: 450
+            content: 'test result: ok. 10 passed; 0 failed\n'
+          - type: completion
+            timeMs: 500
+            exitCode: 0
+      status: in_progress
+
+  # File edit 1: Main code file (acp_round_trip.txt)
   - agentEdits:
-      path: '/tmp/acp_round_trip.txt'
-      oldText: |
-        fn foo() {}
-      newText: |
-        fn foo() {}
-        fn bar() { println!("hi"); }
-      description: 'Add helper'
-      linesAdded: 2
+      path: 'acp_round_trip.txt'
+      oldText: ''
+      newText: '// mock-agent wrote this code file'
+      description: 'Create main code file'
+      linesAdded: 13
+      linesRemoved: 0
+
+  # File edit 2: Helper file (acp_round_trip_helper.txt)
+  - agentEdits:
+      path: 'acp_round_trip_helper.txt'
+      oldText: ''
+      newText: '// mock-agent wrote helper utilities'
+      description: 'Create helper file'
+      linesAdded: 7
+      linesRemoved: 0
+
+  # File edit 3: Documentation file (acp_round_trip_docs.md)
+  - agentEdits:
+      path: 'acp_round_trip_docs.md'
+      oldText: ''
+      newText: '// mock-agent wrote documentation'
+      description: 'Create docs file'
+      linesAdded: 7
+      linesRemoved: 0
+
+  # File edit 4: Tests file (acp_round_trip_tests.rs)
+  - agentEdits:
+      path: 'acp_round_trip_tests.rs'
+      oldText: ''
+      newText: '// mock-agent wrote test suite'
+      description: 'Create tests file'
+      linesAdded: 13
       linesRemoved: 0
 
   - agentPermissionRequest:
@@ -78,5 +167,9 @@ timeline:
 
   - llmResponse:
       - assistant:
-          - relativeTime: 150
+          - relativeTime: 0
+            content: 'round trip start'
+          - relativeTime: 100
             content: 'Check completed, edited src/lib.rs, ready to proceed.'
+          - relativeTime: 150
+            content: 'round trip done'

@@ -110,7 +110,7 @@ struct ActionsResult {
     file_writes: Vec<FileEditData>,
 }
 /// ACP-ready transcript produced from a playbook.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AcpTranscript {
     pub session_id: SessionId,
     pub historical: Vec<SessionNotification>,
@@ -141,35 +141,122 @@ pub struct ToolReplay {
     pub tool: ToolUseData,
 }
 
-/// Scenario-backed ACP Agent implementation (lightweight, in-process).
-pub struct ScenarioAgent {
+/// State for a single active session
+struct SessionState {
     transcript: AcpTranscript,
+    cancel_flag: bool,
+    load_replayed: bool,
+}
+
+/// Scenario-backed ACP Agent implementation (lightweight, in-process).
+/// Supports multiple concurrent sessions, each with its own state and sessionId.
+pub struct ScenarioAgent {
+    /// The scenario to execute (shared across all sessions).
+    /// None for backwards-compatible single-session mode with pre-built transcript.
+    scenario: Option<Arc<Scenario>>,
+    /// Configuration options
+    cap_override: Option<ah_scenario_format::AcpCapabilities>,
+    cwd_override: Option<std::path::PathBuf>,
+    mcp_servers_override: Option<serde_json::Value>,
+    /// Active sessions keyed by sessionId
+    sessions: Mutex<HashMap<String, SessionState>>,
+    /// Global notification sink (for compatibility)
     notifier: Mutex<Option<mpsc::UnboundedSender<SessionNotification>>>,
-    cancel_flag: Mutex<bool>,
     client_conn: Mutex<Option<Arc<AgentSideConnection>>>,
-    load_replayed: Mutex<bool>,
     use_show_sandbox_follower: bool,
 }
 
 impl ScenarioAgent {
     /// Construct with default follower behavior (enabled, matching prior semantics).
+    /// This is a compatibility constructor that creates a single-session agent from
+    /// a pre-built transcript. Use `new_multi_session` for proper multi-session support.
     pub fn new(transcript: AcpTranscript) -> Arc<Self> {
         Self::new_with_follower(transcript, true)
     }
 
-    /// Construct with explicit follower toggle.
+    /// Construct with explicit follower toggle (compatibility constructor).
+    /// NOTE: This mode does not support multiple concurrent sessions.
     pub fn new_with_follower(
         transcript: AcpTranscript,
         use_show_sandbox_follower: bool,
     ) -> Arc<Self> {
+        // For backwards compatibility, create a single-session agent with a pre-built transcript.
+        let mut sessions = HashMap::new();
+        let session_id = transcript.session_id.0.to_string();
+        sessions.insert(
+            session_id,
+            SessionState {
+                transcript,
+                cancel_flag: false,
+                load_replayed: false,
+            },
+        );
+
         Arc::new(Self {
-            transcript,
+            scenario: None, // No scenario means no new sessions can be created
+            cap_override: None,
+            cwd_override: None,
+            mcp_servers_override: None,
+            sessions: Mutex::new(sessions),
             notifier: Mutex::new(None),
-            cancel_flag: Mutex::new(false),
             client_conn: Mutex::new(None),
-            load_replayed: Mutex::new(false),
             use_show_sandbox_follower,
         })
+    }
+
+    /// Construct a multi-session capable agent from a scenario.
+    /// Each session/new call will create a new transcript with a unique sessionId.
+    pub fn new_multi_session(
+        scenario: Arc<Scenario>,
+        cap_override: Option<ah_scenario_format::AcpCapabilities>,
+        cwd_override: Option<std::path::PathBuf>,
+        mcp_servers_override: Option<serde_json::Value>,
+        use_show_sandbox_follower: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            scenario: Some(scenario),
+            cap_override,
+            cwd_override,
+            mcp_servers_override,
+            sessions: Mutex::new(HashMap::new()),
+            notifier: Mutex::new(None),
+            client_conn: Mutex::new(None),
+            use_show_sandbox_follower,
+        })
+    }
+
+    /// Create a new transcript for a session with the given sessionId.
+    /// Returns None if no scenario is available (single-session compatibility mode).
+    fn create_transcript_for_session(&self, session_id: &str) -> Option<AcpTranscript> {
+        let scenario = self.scenario.as_ref()?;
+        let mut executor = ScenarioExecutor::new(scenario.clone());
+        executor.set_use_follower(self.use_show_sandbox_follower);
+        Some(executor.to_acp_transcript(
+            Some(session_id),
+            self.cap_override.clone(),
+            self.cwd_override.clone(),
+            self.mcp_servers_override.clone(),
+        ))
+    }
+
+    /// Get or create a session by sessionId
+    async fn get_or_create_session(&self, session_id: &str) -> Option<AcpTranscript> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(state) = sessions.get(session_id) {
+            return Some(state.transcript.clone());
+        }
+
+        // Create new session with this sessionId (requires scenario)
+        let transcript = self.create_transcript_for_session(session_id)?;
+        sessions.insert(
+            session_id.to_string(),
+            SessionState {
+                transcript: transcript.clone(),
+                cancel_flag: false,
+                load_replayed: false,
+            },
+        );
+        Some(transcript)
     }
 
     /// Attach a notification sink to receive session/update messages.
@@ -208,15 +295,43 @@ impl ScenarioAgent {
         }
     }
 
-    /// Convenience: send a single update.
-    #[allow(dead_code)]
-    async fn send_update(&self, update: SessionUpdate, meta: Option<serde_json::Value>) {
-        self.stream_notifications(vec![SessionNotification {
-            session_id: self.transcript.session_id.clone(),
-            update,
-            meta,
-        }])
-        .await;
+    /// Get the cancel flag for a session
+    async fn get_cancel_flag(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions.get(session_id).map(|s| s.cancel_flag).unwrap_or(false)
+    }
+
+    /// Set the cancel flag for a session
+    async fn set_cancel_flag(&self, session_id: &str, value: bool) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(state) = sessions.get_mut(session_id) {
+            state.cancel_flag = value;
+        }
+    }
+
+    /// Check if load has been replayed for a session
+    async fn is_load_replayed(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions.get(session_id).map(|s| s.load_replayed).unwrap_or(false)
+    }
+
+    /// Mark load as replayed for a session
+    async fn set_load_replayed(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(state) = sessions.get_mut(session_id) {
+            state.load_replayed = true;
+        }
+    }
+
+    /// Get transcript for a session (or first session for backwards compat)
+    async fn get_transcript(&self, session_id: Option<&str>) -> Option<AcpTranscript> {
+        let sessions = self.sessions.lock().await;
+        if let Some(sid) = session_id {
+            sessions.get(sid).map(|s| s.transcript.clone())
+        } else {
+            // Backwards compatibility: return first session's transcript
+            sessions.values().next().map(|s| s.transcript.clone())
+        }
     }
 }
 
@@ -226,7 +341,21 @@ impl Agent for ScenarioAgent {
         &self,
         _args: InitializeRequest,
     ) -> Result<InitializeResponse, agent_client_protocol_schema::Error> {
-        Ok(self.transcript.initialize_response.clone())
+        // For initialize, use the first session's transcript or create a template one
+        // This is called before session/new, so we need an initialize response ready
+        if let Some(transcript) = self.get_transcript(None).await {
+            Ok(transcript.initialize_response.clone())
+        } else if let Some(temp_transcript) = self.create_transcript_for_session("temp-init") {
+            // No sessions yet - create a template transcript to get initialize_response
+            Ok(temp_transcript.initialize_response)
+        } else {
+            // No scenario available - return a basic response
+            Err(agent_client_protocol_schema::Error {
+                code: -1,
+                message: "No scenario available for initialization".to_string(),
+                data: None,
+            })
+        }
     }
 
     async fn authenticate(
@@ -241,26 +370,78 @@ impl Agent for ScenarioAgent {
 
     async fn new_session(
         &self,
-        _args: NewSessionRequest,
+        args: NewSessionRequest,
     ) -> Result<NewSessionResponse, agent_client_protocol_schema::Error> {
-        let load_cap = self.transcript.initialize_response.agent_capabilities.load_session;
+        // Extract sessionId from request meta if provided by the access point
+        let explicit_session_id = args
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        // Determine which sessionId to use:
+        // 1. If explicitly provided in meta, use that
+        // 2. If not provided and we have an existing session (backwards compat), use the first one
+        // 3. If not provided and we have a scenario, generate a new UUID
+        // 4. If none of the above, fail
+        let session_id = if let Some(id) = explicit_session_id {
+            id
+        } else {
+            // Check for existing session (backwards compatibility mode)
+            let sessions = self.sessions.lock().await;
+            if let Some(existing_id) = sessions.keys().next() {
+                existing_id.clone()
+            } else if self.scenario.is_some() {
+                // Multi-session mode: generate new UUID
+                drop(sessions);
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                return Err(agent_client_protocol_schema::Error {
+                    code: -1,
+                    message: "Cannot create new session: no scenario or existing session"
+                        .to_string(),
+                    data: None,
+                });
+            }
+        };
+
+        // Get or create the session with this sessionId
+        let transcript = self.get_or_create_session(&session_id).await.ok_or_else(|| {
+            agent_client_protocol_schema::Error {
+                code: -1,
+                message: "Cannot create new session: no scenario available".to_string(),
+                data: None,
+            }
+        })?;
+
+        let load_cap = transcript.initialize_response.agent_capabilities.load_session;
         // Only replay historical on session/new when loadSession is not advertised.
         if !load_cap {
-            self.replay_side_effects().await;
-            self.stream_notifications(self.transcript.historical.clone()).await;
+            self.replay_side_effects_for_session(&session_id).await;
+            self.stream_notifications(transcript.historical.clone()).await;
         }
-        Ok(self.transcript.new_session_response.clone())
+
+        // Return response with the sessionId we're using
+        let mut response = transcript.new_session_response.clone();
+        response.session_id = SessionId(Arc::from(session_id.as_str()));
+        Ok(response)
     }
 
     async fn prompt(
         &self,
-        _args: PromptRequest,
+        args: PromptRequest,
     ) -> Result<PromptResponse, agent_client_protocol_schema::Error> {
-        let cancel = { *self.cancel_flag.lock().await };
+        let session_id = args.session_id.0.to_string();
+        let cancel = self.get_cancel_flag(&session_id).await;
+
         if !cancel {
-            self.replay_side_effects().await;
-            self.stream_notifications(self.transcript.live.clone()).await;
+            if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
+                self.replay_side_effects_for_session(&session_id).await;
+                self.stream_notifications(transcript.live.clone()).await;
+            }
         }
+
         Ok(PromptResponse {
             stop_reason: if cancel {
                 StopReason::Cancelled
@@ -273,22 +454,25 @@ impl Agent for ScenarioAgent {
 
     async fn cancel(
         &self,
-        _args: CancelNotification,
+        args: CancelNotification,
     ) -> Result<(), agent_client_protocol_schema::Error> {
-        let mut flag = self.cancel_flag.lock().await;
-        *flag = true;
+        let session_id = args.session_id.0.to_string();
+        self.set_cancel_flag(&session_id, true).await;
         Ok(())
     }
 
     async fn load_session(
         &self,
-        _args: LoadSessionRequest,
+        args: LoadSessionRequest,
     ) -> Result<LoadSessionResponse, agent_client_protocol_schema::Error> {
-        let mut replayed = self.load_replayed.lock().await;
-        if !*replayed {
-            self.replay_side_effects().await;
-            self.stream_notifications(self.transcript.historical.clone()).await;
-            *replayed = true;
+        let session_id = args.session_id.0.to_string();
+
+        if !self.is_load_replayed(&session_id).await {
+            if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
+                self.replay_side_effects_for_session(&session_id).await;
+                self.stream_notifications(transcript.historical.clone()).await;
+            }
+            self.set_load_replayed(&session_id).await;
         }
         Ok(LoadSessionResponse::default())
     }
@@ -1846,15 +2030,22 @@ fn validate_file_content(
 }
 
 impl ScenarioAgent {
-    /// Replay side-effectful requests like permissions and file reads against the client connection.
-    async fn replay_side_effects(&self) {
+    /// Replay side-effectful requests for a specific session.
+    async fn replay_side_effects_for_session(&self, session_id: &str) {
+        let transcript = match self.get_transcript(Some(session_id)).await {
+            Some(t) => t,
+            None => return,
+        };
+
         let conn = { self.client_conn.lock().await.clone() };
         let Some(conn) = conn else {
             return;
         };
 
+        let session_id_arc = SessionId(Arc::from(session_id));
+
         // Permissions
-        for (idx, req) in self.transcript.permission_requests.iter().enumerate() {
+        for (idx, req) in transcript.permission_requests.iter().enumerate() {
             let options = req
                 .options
                 .clone()
@@ -1873,7 +2064,7 @@ impl ScenarioAgent {
 
             match conn
                 .request_permission(RequestPermissionRequest {
-                    session_id: self.transcript.session_id.clone(),
+                    session_id: session_id_arc.clone(),
                     tool_call: ToolCallUpdate {
                         id: tool_call_id,
                         fields: tool_call_fields,
@@ -1894,11 +2085,11 @@ impl ScenarioAgent {
         }
 
         // File reads
-        for reads in &self.transcript.file_reads {
+        for reads in &transcript.file_reads {
             for file in &reads.files {
                 match conn
                     .read_text_file(ReadTextFileRequest {
-                        session_id: self.transcript.session_id.clone(),
+                        session_id: session_id_arc.clone(),
                         path: std::path::PathBuf::from(file.path.clone()),
                         line: None,
                         limit: None,
@@ -1919,14 +2110,14 @@ impl ScenarioAgent {
         }
 
         // File writes (simulate write_text_file for agent edits)
-        for edit in &self.transcript.file_writes {
+        for edit in &transcript.file_writes {
             let content = format!(
                 "// mock-agent wrote {} lines (+{}) (-{})\n",
                 edit.path, edit.lines_added, edit.lines_removed
             );
             if let Err(err) = conn
                 .write_text_file(WriteTextFileRequest {
-                    session_id: self.transcript.session_id.clone(),
+                    session_id: session_id_arc.clone(),
                     path: std::path::PathBuf::from(edit.path.clone()),
                     content: content.clone(),
                     meta: None,
@@ -1938,7 +2129,7 @@ impl ScenarioAgent {
         }
 
         // Tool runs (terminal follower command creation + streaming output)
-        for (idx, run) in self.transcript.tool_runs.iter().enumerate() {
+        for (idx, run) in transcript.tool_runs.iter().enumerate() {
             if run.tool.tool_name != "runCmd" {
                 continue;
             }
@@ -1971,10 +2162,10 @@ impl ScenarioAgent {
                         .get("cwd")
                         .and_then(|v| v.as_str())
                         .map(std::path::PathBuf::from)
-                        .or_else(|| self.transcript.cwd_override.clone()),
+                        .or_else(|| transcript.cwd_override.clone()),
                     env: map_env_vars(run.tool.args.get("env")),
                     output_byte_limit: None,
-                    session_id: self.transcript.session_id.clone(),
+                    session_id: session_id_arc.clone(),
                     meta: None,
                 })
                 .await
@@ -1992,7 +2183,7 @@ impl ScenarioAgent {
                         CLIENT_METHOD_NAMES.session_update,
                         Some(agent_client_protocol_schema::AgentNotification::SessionNotification(
                             SessionNotification {
-                                session_id: self.transcript.session_id.clone(),
+                                session_id: session_id_arc.clone(),
                                 update: SessionUpdate::ToolCallUpdate(
                                     agent_client_protocol_schema::ToolCallUpdate {
                                         id: agent_client_protocol_schema::ToolCallId(Arc::from(run.id.clone())),
@@ -2011,13 +2202,26 @@ impl ScenarioAgent {
                 }
 
                 let conn = conn.clone();
-                let session_id = self.transcript.session_id.clone();
+                let session_id_for_task = session_id_arc.clone();
                 let tool_id = run.id.clone();
                 tokio::task::spawn_local(async move {
-                    stream_terminal_output(conn, session_id, tool_id, term_id).await;
+                    stream_terminal_output(conn, session_id_for_task, tool_id, term_id).await;
                 });
             }
         }
+    }
+
+    /// Replay side-effectful requests like permissions and file reads against the client connection.
+    /// This is a legacy method for backwards compatibility - uses the first session's transcript.
+    #[allow(dead_code)]
+    async fn replay_side_effects(&self) {
+        // Get first session's transcript for backwards compatibility
+        let transcript = match self.get_transcript(None).await {
+            Some(t) => t,
+            None => return,
+        };
+        let session_id = transcript.session_id.0.to_string();
+        self.replay_side_effects_for_session(&session_id).await;
     }
 }
 

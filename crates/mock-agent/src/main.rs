@@ -14,7 +14,7 @@ use ah_scenario_format::{
 };
 use anyhow::Context;
 use clap::Parser;
-use mock_agent::executor::{ScenarioAgent, ScenarioExecutor};
+use mock_agent::executor::ScenarioAgent;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 #[derive(Debug, Parser)]
@@ -119,15 +119,16 @@ async fn main() -> anyhow::Result<()> {
     let scenario = select_scenario(&loader, &args)?;
     enforce_loadsession_capability(&scenario)?;
     let cap_override = build_capability_override(&args);
-    let mut executor = ScenarioExecutor::new(scenario.clone());
-    executor.set_use_follower(!args.disable_follower);
-    let transcript = executor.to_acp_transcript(
-        args.session_id.as_deref(),
+
+    // Use multi-session capable agent for proper concurrent session support
+    // This allows the access point to share a single agent process across multiple sessions
+    let agent = ScenarioAgent::new_multi_session(
+        scenario.clone(),
         cap_override,
         args.cwd.clone(),
         parsed_mcp_servers,
+        !args.disable_follower,
     );
-    let agent = ScenarioAgent::new_with_follower(transcript, !args.disable_follower);
 
     let local = tokio::task::LocalSet::new();
     local

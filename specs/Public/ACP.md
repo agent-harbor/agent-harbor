@@ -38,11 +38,14 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 1. **terminal/create from the downstream agent** is intercepted by the access point and executed **inside the session sandbox**:
    - The command is launched via the **Passthrough recorder**, so recorder captures PTY output and metadata.
+   - The passthrough recorder exposes a session socket that preserves output backlog (default 5 seconds after command completion), allowing late-joining followers to retrieve complete output and exit codes.
    - Immediately after launch, the access point sends the ACP client a `terminal/create` response whose command is:
-     - `ah show-sandbox-execution "<original command>" --id <execution_id>`
-     - This is the follower command the ACP client runs locally; it replays the live sandbox PTY stream.
-2. **terminal/output / wait_for_exit / kill / release** are served from the recorder’s live PTY; exit codes come from the sandboxed process.
+     - `ah show-sandbox-execution "<original command>" --id <execution_id> --session-socket <path>`
+     - This is the follower command the ACP client runs locally; it connects to the session socket and replays the live sandbox PTY stream (including backlog if joining late).
+   - Multiple followers can attach to the same session socket simultaneously, each receiving backlog + live output; keystrokes from any follower are forwarded to the running process.
+2. **terminal/output / wait_for_exit / kill / release** are served from the recorder's live PTY; exit codes come from the sandboxed process.
 3. **session/update** events include recorder-driven tool/terminal updates so ACP clients see real-time progress without trusting downstream agent stdout.
+4. **Implementation details** are documented in `specs/Public/Command-Execution-Tracing.md`, including the passthrough recorder's session socket protocol, backlog preservation semantics, and follower attachment lifecycle.
 
 ---
 

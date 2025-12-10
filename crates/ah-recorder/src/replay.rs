@@ -138,10 +138,8 @@ pub fn interleave_with_terminal_state(
     let mut items = Vec::new();
 
     // Get the total number of lines including scrollback
-    let screen = terminal_state.parser().screen();
-    let contents = screen.contents();
-    let all_lines: Vec<&str> = contents.lines().collect();
-    let total_lines = all_lines.len();
+    // Use total_output_lines_in_memory() which properly includes scrollback buffer
+    let total_lines = terminal_state.total_output_lines_in_memory();
 
     // Iterate through all lines in the terminal (including scrollback)
     for line_idx in 0..total_lines {

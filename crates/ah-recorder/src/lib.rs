@@ -11,6 +11,7 @@
 
 pub mod format;
 pub mod ipc;
+pub mod passthrough_recorder;
 pub mod pty;
 pub mod snapshots;
 pub mod terminal_state;

@@ -489,6 +489,77 @@ async fn setup_session_socket(
     Ok((SessionSocket { backlog, tx }, handle))
 }
 
+/// Execute the record command using the PassthroughRecorder API
+///
+/// This is a thin wrapper that converts CLI arguments to the PassthroughRecorder
+/// configuration and runs the recorder. This demonstrates the intended use pattern
+/// where the CLI is minimal and most logic lives in the reusable API.
+async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
+    info!("Using PassthroughRecorder API for headless passthrough recording");
+
+    // Parse environment variables
+    let env_vars = args
+        .env_vars
+        .iter()
+        .map(|env_var| {
+            let parts: Vec<&str> = env_var.splitn(2, '=').collect();
+            if parts.len() != 2 {
+                anyhow::bail!(
+                    "Invalid environment variable format: {}. Expected KEY=VALUE",
+                    env_var
+                );
+            }
+            Ok((parts[0].to_string(), parts[1].to_string()))
+        })
+        .collect::<Result<Vec<(String, String)>>>()?;
+
+    // Determine PTY size
+    let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
+        (c, r)
+    } else {
+        match crossterm::terminal::size() {
+            Ok((c, r)) => (c, r),
+            Err(_) => (120, 40), // Fallback
+        }
+    };
+
+    // Configure the passthrough recorder
+    let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        command: args.command,
+        args: args.args,
+        env_vars,
+        session_socket_path: args.session_socket.map(PathBuf::from),
+        pty_cols,
+        pty_rows,
+        out_file: args.out_file,
+        brotli_q: args.brotli_q,
+        ..Default::default()
+    };
+
+    // Start the recorder
+    let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
+        .await
+        .context("Failed to start passthrough recorder")?;
+
+    // Run until completion
+    let exit_status = recorder.run().await?;
+
+    info!(
+        exit_code = ?exit_status.code,
+        success = exit_status.success(),
+        "Passthrough recording completed"
+    );
+
+    if !exit_status.success() {
+        anyhow::bail!(
+            "Process exited with non-zero status: {:?}",
+            exit_status.code
+        );
+    }
+
+    Ok(())
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     debug!("Starting agent record command, headless={}", args.headless);
@@ -508,6 +579,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
     if let Some(ref original_cmd) = args.cmd {
         debug!("Shim-rendered cmd: {}", original_cmd);
+    }
+
+    // Use the new PassthroughRecorder API for headless passthrough mode
+    // This provides a clean, reusable API that can be instantiated multiple times
+    if args.passthrough && args.headless {
+        info!("Using NEW PassthroughRecorder API implementation");
+        return execute_with_passthrough_api(args).await;
     }
 
     // Create autocomplete dependencies from TuiDependencies
