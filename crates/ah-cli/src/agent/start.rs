@@ -3,6 +3,7 @@
 
 //! Agent start command implementation
 
+use ah_agents::mcp_config::load_mcp_config_file;
 use ah_agents::{AgentExecutor, AgentLaunchConfig};
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AgentSoftware as AgentType;
@@ -161,6 +162,11 @@ pub struct AgentStartArgs {
     /// Additional flags to pass to the agent (space-separated)
     #[arg(long, value_name = "FLAGS")]
     pub agent_flags: Option<String>,
+
+    /// Path to MCP configuration file (JSON format compatible with Claude Code)
+    /// Servers from this file are merged with --mcp-server flags
+    #[arg(long = "mcp-config", value_name = "PATH")]
+    pub mcp_config: Option<PathBuf>,
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
@@ -643,6 +649,28 @@ impl AgentStartArgs {
         // Set snapshot command to use full path to ah agent fs snapshot
         if let Ok(ah_path) = ah_full_path() {
             config = config.snapshot_cmd(format!("{} agent fs snapshot", ah_path));
+        }
+
+        // Configure MCP servers
+        let mut mcp_servers = Vec::new();
+
+        if let Some(config_path) = &self.mcp_config {
+            match load_mcp_config_file(config_path) {
+                Ok(servers) => mcp_servers = servers,
+                Err(e) => {
+                    return Err(anyhow::anyhow!("Failed to load MCP config file: {}", e));
+                }
+            }
+        }
+
+        for server in &mcp_servers {
+            if let Err(e) = server.validate() {
+                return Err(anyhow::anyhow!("Invalid MCP server configuration: {}", e));
+            }
+        }
+
+        if !mcp_servers.is_empty() {
+            config = config.mcp_servers(mcp_servers);
         }
 
         Ok(config)
