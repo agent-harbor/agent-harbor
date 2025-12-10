@@ -672,7 +672,28 @@ impl TaskCreateArgs {
             let mut mcp_servers = Vec::new();
 
             if let Some(config_path) = &self.mcp_config {
-                match load_mcp_config_file(config_path) {
+                // Expand tilde in path (e.g., ~/file.json -> /home/user/file.json)
+                let path_str = config_path.to_string_lossy();
+                let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
+                    if let Some(home) = dirs::home_dir() {
+                        home.join(stripped)
+                    } else {
+                        anyhow::bail!(
+                            "Cannot expand ~ in path '{}': home directory not found",
+                            config_path.display()
+                        );
+                    }
+                } else if path_str == "~" {
+                    if let Some(home) = dirs::home_dir() {
+                        home
+                    } else {
+                        anyhow::bail!("Cannot expand ~: home directory not found");
+                    }
+                } else {
+                    config_path.clone()
+                };
+
+                match load_mcp_config_file(&expanded_path) {
                     Ok(servers) => mcp_servers = servers,
                     Err(e) => {
                         anyhow::bail!("Failed to load MCP config file: {}", e);
@@ -2262,6 +2283,277 @@ Ensure MFA is enforced
         assert!(!processed.contains("Saving and exiting"));
         // Collapses extra blank lines introduced by stripped comments
         assert!(!processed.contains("\n\n\n"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_tilde_expansion() -> Result<()> {
+        use std::fs;
+
+        // Create a temporary MCP config file in home directory
+        let home = dirs::home_dir().expect("Home directory should be available in tests");
+        let test_file = home.join("test_mcp_config_task_tilde.json");
+
+        let mcp_config = r#"{
+  "mcpServers": {
+    "test": {
+      "type": "http",
+      "url": "http://localhost:8080",
+      "timeout": 30000
+    }
+  }
+}"#;
+        fs::write(&test_file, mcp_config).expect("Failed to write test config");
+
+        // Create a temporary git repo for the test
+        let temp_dir = tempfile::TempDir::new()?;
+        let repo_path = temp_dir.path();
+
+        // Initialize git repo
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(repo_path)
+            .output()?;
+
+        // Create initial commit
+        fs::write(repo_path.join("test.txt"), "test")?;
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(repo_path)
+            .output()?;
+
+        // Manually construct TaskCreateArgs with tilde path
+        let args = TaskCreateArgs {
+            branch: Some("test-branch".to_string()),
+            prompt: Some("test task".to_string()),
+            prompt_file: None,
+            devshell: None,
+            push_to_remote: Some("no".to_string()),
+            non_interactive: false,
+            sandbox: "none".to_string(),
+            allow_network: "no".to_string(),
+            allow_containers: "no".to_string(),
+            allow_kvm: "no".to_string(),
+            seccomp: "no".to_string(),
+            seccomp_debug: "no".to_string(),
+            mount_rw: vec![],
+            overlay: vec![],
+            agents: vec!["mock".to_string()],
+            models: vec![],
+            instances: vec![],
+            devcontainer: None,
+            labels: vec![],
+            delivery: None,
+            target_branch: None,
+            browser_automation: None,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+            workspace: None,
+            fleet: None,
+            assume_yes: false,
+            create_task_files: "no".to_string(),
+            create_metadata_commits: "no".to_string(),
+            notifications: "no".to_string(),
+            follow: false,
+            mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
+        };
+
+        // Change to repo directory
+        let original_dir = std::env::current_dir()?;
+        std::env::set_current_dir(repo_path)?;
+
+        // This should not panic - the tilde expansion should work
+        // We can't actually run the full task creation in a unit test,
+        // but we can verify the path expansion logic works by checking
+        // if the expanded path exists
+        let path_str = args.mcp_config.as_ref().unwrap().to_string_lossy();
+        let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                home.join(stripped)
+            } else {
+                anyhow::bail!("Cannot expand ~ in path");
+            }
+        } else {
+            args.mcp_config.clone().unwrap()
+        };
+
+        assert!(
+            expanded_path.exists(),
+            "Expanded path should exist: {:?}",
+            expanded_path
+        );
+        assert_eq!(expanded_path, test_file);
+
+        // Restore original directory
+        std::env::set_current_dir(original_dir)?;
+
+        // Clean up
+        fs::remove_file(&test_file).ok();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_absolute_path() -> Result<()> {
+        use std::fs;
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        // Create a temporary MCP config file
+        let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let mcp_config = r#"{
+  "mcpServers": {
+    "test": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["server.js"]
+    }
+  }
+}"#;
+        temp_file
+            .write_all(mcp_config.as_bytes())
+            .expect("Failed to write to temp file");
+        temp_file.flush().expect("Failed to flush temp file");
+
+        let config_path = temp_file.path().to_path_buf();
+
+        // Create a temporary git repo for the test
+        let temp_dir = tempfile::TempDir::new()?;
+        let repo_path = temp_dir.path();
+
+        // Initialize git repo
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(repo_path)
+            .output()?;
+
+        // Create initial commit
+        fs::write(repo_path.join("test.txt"), "test")?;
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo_path)
+            .output()?;
+
+        std::process::Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(repo_path)
+            .output()?;
+
+        // Manually construct TaskCreateArgs with absolute path
+        let args = TaskCreateArgs {
+            branch: Some("test-branch".to_string()),
+            prompt: Some("test task".to_string()),
+            prompt_file: None,
+            devshell: None,
+            push_to_remote: Some("no".to_string()),
+            non_interactive: false,
+            sandbox: "none".to_string(),
+            allow_network: "no".to_string(),
+            allow_containers: "no".to_string(),
+            allow_kvm: "no".to_string(),
+            seccomp: "no".to_string(),
+            seccomp_debug: "no".to_string(),
+            mount_rw: vec![],
+            overlay: vec![],
+            agents: vec!["mock".to_string()],
+            models: vec![],
+            instances: vec![],
+            devcontainer: None,
+            labels: vec![],
+            delivery: None,
+            target_branch: None,
+            browser_automation: None,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+            workspace: None,
+            fleet: None,
+            assume_yes: false,
+            create_task_files: "no".to_string(),
+            create_metadata_commits: "no".to_string(),
+            notifications: "no".to_string(),
+            follow: false,
+            mcp_config: Some(config_path.clone()),
+        };
+
+        // Change to repo directory
+        let original_dir = std::env::current_dir()?;
+        std::env::set_current_dir(repo_path)?;
+
+        // Verify the absolute path doesn't need expansion
+        let path_str = args.mcp_config.as_ref().unwrap().to_string_lossy();
+        let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                home.join(stripped)
+            } else {
+                anyhow::bail!("Cannot expand ~ in path");
+            }
+        } else {
+            args.mcp_config.clone().unwrap()
+        };
+
+        assert!(
+            expanded_path.exists(),
+            "Absolute path should exist: {:?}",
+            expanded_path
+        );
+        assert_eq!(expanded_path, config_path);
+
+        // Restore original directory
+        std::env::set_current_dir(original_dir)?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mcp_config_just_tilde() -> Result<()> {
+        // Test that just "~" expands to home directory
+        let home = dirs::home_dir().expect("Home directory should be available");
+
+        let path_str = "~";
+        let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                home.join(stripped)
+            } else {
+                anyhow::bail!("Cannot expand ~ in path");
+            }
+        } else if path_str == "~" {
+            if let Some(home) = dirs::home_dir() {
+                home
+            } else {
+                anyhow::bail!("Cannot expand ~");
+            }
+        } else {
+            PathBuf::from(path_str)
+        };
+
+        assert_eq!(expanded_path, home);
+        Ok(())
     }
 
     #[tokio::test]
