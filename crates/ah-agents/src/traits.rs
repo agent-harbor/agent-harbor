@@ -12,6 +12,8 @@ use std::{
 use tokio::process::Child;
 use tracing::info;
 
+use crate::mcp_config::McpServerConfig;
+
 /// Agent launch configuration
 #[derive(Debug, Clone)]
 pub struct AgentLaunchConfig {
@@ -31,7 +33,7 @@ pub struct AgentLaunchConfig {
     pub api_key: Option<String>,
 
     /// List of MCP (Model Context Protocol) servers to configure
-    pub mcp_servers: Vec<String>,
+    pub mcp_servers: Vec<McpServerConfig>,
 
     /// Additional environment variables to set
     pub env_vars: Vec<(String, String)>,
@@ -324,8 +326,13 @@ impl AgentLaunchConfig {
         self
     }
 
-    pub fn mcp_server(mut self, server: impl Into<String>) -> Self {
-        self.mcp_servers.push(server.into());
+    pub fn mcp_server(mut self, server: McpServerConfig) -> Self {
+        self.mcp_servers.push(server);
+        self
+    }
+
+    pub fn mcp_servers(mut self, servers: Vec<McpServerConfig>) -> Self {
+        self.mcp_servers = servers;
         self
     }
 

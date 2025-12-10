@@ -112,6 +112,7 @@ async fn test_credential_copying() {
 
 #[tokio::test]
 async fn test_launch_config_builder() {
+    use ah_agents::mcp_config::{McpServerConfig, McpTransportType};
     use ah_domain_types::{AgentOutputConfig, OutputFormat};
 
     let output_config = AgentOutputConfig {
@@ -120,12 +121,23 @@ async fn test_launch_config_builder() {
         ..Default::default()
     };
 
+    let mcp_server = McpServerConfig {
+        name: "server1".to_string(),
+        transport_type: McpTransportType::Http,
+        command: None,
+        args: None,
+        url: Some("http://localhost:8080".to_string()),
+        env: None,
+        headers: None,
+        timeout: Some(30000),
+    };
+
     let config = AgentLaunchConfig::new("/tmp/home")
         .prompt("test prompt")
         .interactive(true)
         .output_config(output_config)
         .api_server("http://localhost:18080")
-        .mcp_server("server1")
+        .mcp_server(mcp_server.clone())
         .env("KEY1", "VALUE1")
         .working_dir("/tmp/work");
 
@@ -138,7 +150,8 @@ async fn test_launch_config_builder() {
         config.api_server,
         Some("http://localhost:18080".to_string())
     );
-    assert_eq!(config.mcp_servers, vec!["server1"]);
+    assert_eq!(config.mcp_servers.len(), 1);
+    assert_eq!(config.mcp_servers[0].name, "server1");
     assert_eq!(
         config.env_vars,
         vec![("KEY1".to_string(), "VALUE1".to_string())]
