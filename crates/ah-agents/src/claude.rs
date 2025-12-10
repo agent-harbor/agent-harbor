@@ -687,6 +687,30 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
+        // Configure MCP servers if specified
+        if !config.mcp_servers.is_empty() {
+            let mcp_config_path = config.home_dir.join("mcp-config.json");
+
+            crate::mcp_config::write_mcp_config_file(&config.mcp_servers, &mcp_config_path)
+                .map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e))
+                })?;
+
+            cmd.arg("--mcp-config");
+            cmd.arg(&mcp_config_path);
+
+            info!(
+                "Claude Code: Using MCP config with {} server{} at {:?}",
+                config.mcp_servers.len(),
+                if config.mcp_servers.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                mcp_config_path
+            );
+        }
+
         debug!("Claude Code command prepared successfully");
         Ok(cmd)
     }
@@ -1618,5 +1642,380 @@ mod tests {
         assert!(status.auth_source.is_none());
         assert!(status.error.is_some());
         assert!(status.error.unwrap().contains("Authentication check failed"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_http_server() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::mcp_config::McpTransportType;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(), // Use harmless binary for testing
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mcp_servers = vec![McpServerConfig {
+            name: "weather".to_string(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://localhost:8080".to_string()),
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+        }];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists(), "MCP config file should exist");
+
+        // Verify file contents
+        let config_content = std::fs::read_to_string(&mcp_config_path).unwrap();
+        assert!(config_content.contains("\"weather\""));
+        assert!(config_content.contains("\"type\"") && config_content.contains("\"http\""));
+        assert!(config_content.contains("http://localhost:8080"));
+
+        // Verify command flags
+        let cmd_str = format!("{:?}", cmd);
+        assert!(
+            cmd_str.contains("--mcp-config"),
+            "Command should include --mcp-config flag"
+        );
+        assert!(
+            cmd_str.contains("mcp-config.json"),
+            "Command should reference mcp-config.json file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_sse_server() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::mcp_config::McpTransportType;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mcp_servers = vec![McpServerConfig {
+            name: "events".to_string(),
+            transport_type: McpTransportType::Sse,
+            command: None,
+            args: None,
+            url: Some("sse://localhost:9090/stream".to_string()),
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+        }];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists(), "MCP config file should exist");
+
+        // Verify file contents
+        let config_content = std::fs::read_to_string(&mcp_config_path).unwrap();
+        assert!(config_content.contains("\"events\""));
+        assert!(config_content.contains("\"type\"") && config_content.contains("\"sse\""));
+        assert!(config_content.contains("sse://localhost:9090/stream"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_stdio_server() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::mcp_config::McpTransportType;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mcp_servers = vec![McpServerConfig {
+            name: "filesystem".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("node".to_string()),
+            args: Some(vec!["server.js".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+        }];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists(), "MCP config file should exist");
+
+        // Verify file contents
+        let config_content = std::fs::read_to_string(&mcp_config_path).unwrap();
+        assert!(config_content.contains("\"filesystem\""));
+        assert!(config_content.contains("\"type\"") && config_content.contains("\"stdio\""));
+        assert!(config_content.contains("\"command\"") && config_content.contains("\"node\""));
+        assert!(config_content.contains("server.js"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_env_vars() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::mcp_config::McpTransportType;
+        use std::collections::HashMap;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("GITHUB_TOKEN".to_string(), "${GITHUB_TOKEN}".to_string());
+        env.insert("API_KEY".to_string(), "test-key-123".to_string());
+
+        let mcp_servers = vec![McpServerConfig {
+            name: "github".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-github".to_string(),
+            ]),
+            url: None,
+            env: Some(env),
+            headers: None,
+            timeout: Some(30000),
+        }];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists(), "MCP config file should exist");
+
+        // Verify file contents include environment variables
+        let config_content = std::fs::read_to_string(&mcp_config_path).unwrap();
+        assert!(config_content.contains("\"github\""));
+        assert!(config_content.contains("GITHUB_TOKEN"));
+        assert!(config_content.contains("${GITHUB_TOKEN}"));
+        assert!(config_content.contains("API_KEY"));
+        assert!(config_content.contains("test-key-123"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_multiple_mcp_servers() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::mcp_config::McpTransportType;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mcp_servers = vec![
+            McpServerConfig {
+                name: "weather".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+            },
+            McpServerConfig {
+                name: "filesystem".to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some("node".to_string()),
+                args: Some(vec!["server.js".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+            },
+            McpServerConfig {
+                name: "events".to_string(),
+                transport_type: McpTransportType::Sse,
+                command: None,
+                args: None,
+                url: Some("sse://localhost:9090/stream".to_string()),
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+            },
+        ];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists(), "MCP config file should exist");
+
+        // Verify file contains all servers
+        let config_content = std::fs::read_to_string(&mcp_config_path).unwrap();
+        assert!(config_content.contains("\"weather\""));
+        assert!(config_content.contains("\"filesystem\""));
+        assert!(config_content.contains("\"events\""));
+        // All three transport types should be present
+        assert!(config_content.contains("\"http\""));
+        assert!(config_content.contains("\"stdio\""));
+        assert!(config_content.contains("\"sse\""));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_without_mcp_servers() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            json_output: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![], // No MCP servers
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let cmd = agent.prepare_launch(config.clone()).await.unwrap();
+
+        // Verify MCP config file was NOT created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(
+            !mcp_config_path.exists(),
+            "MCP config file should not exist when no servers configured"
+        );
+
+        // Verify command does NOT include MCP flags
+        let cmd_str = format!("{:?}", cmd);
+        assert!(
+            !cmd_str.contains("--mcp-config"),
+            "Command should not include --mcp-config flag when no servers configured"
+        );
     }
 }

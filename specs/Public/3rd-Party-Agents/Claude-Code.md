@@ -193,6 +193,48 @@ Claude Code provides comprehensive MCP server configuration through multiple met
 
 - No specific MCP-related environment variables documented in help screens
 
+**Agent Harbor Implementation:**
+
+Agent Harbor configures MCP servers programmatically through the `AgentLaunchConfig.mcp_servers` field. The implementation in `crates/ah-agents/src/claude.rs` follows this approach:
+
+1. **MCP Server Configuration Structure**: Each MCP server is defined with:
+   - `name`: Server identifier
+   - `transport_type`: One of `stdio`, `http`, or `sse`
+   - `command`: Executable command (for stdio transport)
+   - `args`: Command arguments (for stdio transport)
+   - `url`: Server URL (for http/sse transports)
+   - `env`: Environment variables for the server process
+   - `headers`: HTTP headers (for http/sse transports)
+   - `timeout`: Request timeout in milliseconds
+
+2. **Configuration File Generation**: When MCP servers are configured:
+   - A JSON configuration file is written to `<home_dir>/mcp-config.json`
+   - The file contains all server definitions in Claude Code's expected format
+   - Transport-specific fields are included based on the `transport_type`
+
+3. **Command-Line Integration**: The configuration is passed to Claude Code via:
+
+   ```bash
+   claude --mcp-config <home_dir>/mcp-config.json [other args...]
+   ```
+
+4. **Supported Transport Types**:
+   - **stdio**: Local process communication via stdin/stdout
+     - Requires: `command`, `args` (optional), `env` (optional)
+     - Example: Node.js MCP servers, local file system servers
+
+   - **http**: HTTP-based communication
+     - Requires: `url`, `headers` (optional), `timeout` (optional)
+     - Example: Remote REST API servers
+
+   - **sse**: Server-Sent Events streaming
+     - Requires: `url`, `headers` (optional), `timeout` (optional)
+     - Example: Real-time event streaming servers
+
+5. **Multiple Server Support**: The configuration supports multiple MCP servers simultaneously, each with different transport types and settings.
+
+This generates an `mcp-config.json` file that Claude Code consumes via the `--mcp-config` flag, enabling seamless integration of MCP servers without requiring manual configuration.
+
 ### Support for custom hooks
 
 **YES, Claude Code supports custom hooks for the Agent Time Travel feature!** Claude Code has a comprehensive hook system that allows executing custom commands after every agent step (tool use).
