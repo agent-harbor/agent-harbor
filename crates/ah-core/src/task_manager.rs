@@ -56,6 +56,7 @@
 //! into domain messages for the Model.
 
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::McpServerConfig;
 use ah_domain_types::{
     AgentChoice, AgentOutputConfig, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus,
 };
@@ -124,6 +125,7 @@ pub struct TaskLaunchParams {
     notifications: Option<bool>,
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
+    mcp_servers: Option<Vec<McpServerConfig>>,
 }
 
 /// Builder for TaskLaunchParams
@@ -162,6 +164,7 @@ pub struct TaskLaunchParamsBuilder {
     notifications: Option<bool>,
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
+    mcp_servers: Option<Vec<McpServerConfig>>,
 }
 
 impl TaskLaunchParams {
@@ -315,6 +318,11 @@ impl TaskLaunchParams {
         self.fleet.as_deref()
     }
 
+    /// Get MCP server configurations
+    pub fn mcp_servers(&self) -> Option<&Vec<McpServerConfig>> {
+        self.mcp_servers.as_ref()
+    }
+
     /// Create TaskLaunchParams from a DraftRecord
     ///
     /// This is useful for resuming draft tasks.
@@ -377,6 +385,7 @@ impl TaskLaunchParamsBuilder {
             notifications: None,
             labels: None,
             fleet: None,
+            mcp_servers: None,
         }
     }
 
@@ -593,6 +602,12 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set MCP server configurations
+    pub fn mcp_servers(mut self, servers: Vec<McpServerConfig>) -> Self {
+        self.mcp_servers = Some(servers);
+        self
+    }
+
     /// Build the TaskLaunchParams with validation
     ///
     /// # Errors
@@ -724,6 +739,7 @@ impl TaskLaunchParamsBuilder {
             notifications: self.notifications,
             labels: self.labels,
             fleet: self.fleet,
+            mcp_servers: self.mcp_servers,
         })
     }
 }

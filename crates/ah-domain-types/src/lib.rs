@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod cli;
 pub mod experimental_features;
+pub mod mcp;
 pub mod multi_os;
 pub mod repository;
 pub mod session;
@@ -24,6 +25,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild,
 };
 pub use experimental_features::ExperimentalFeature;
+pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
