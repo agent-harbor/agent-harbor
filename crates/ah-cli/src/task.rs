@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
+use ah_agents::mcp_config::load_mcp_config_file;
 use ah_core::agent_executor::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::task_manager::StartingPoint;
@@ -389,6 +390,11 @@ pub struct TaskCreateArgs {
     /// Launch TUI/WebUI to monitor the newly created task
     #[arg(long = "follow")]
     pub follow: bool,
+
+    /// Path to MCP configuration file (JSON format compatible with Claude Code)
+    /// Servers from this file are merged with --mcp-server flags
+    #[arg(long = "mcp-config", value_name = "PATH")]
+    pub mcp_config: Option<PathBuf>,
 }
 
 /// Delivery method for task results
@@ -662,6 +668,25 @@ impl TaskCreateArgs {
                 launch_params = launch_params.sandbox_profile(self.sandbox.clone());
             }
             launch_params = launch_params.fs_snapshots(provider_name.clone());
+
+            let mut mcp_servers = Vec::new();
+
+            if let Some(config_path) = &self.mcp_config {
+                match load_mcp_config_file(config_path) {
+                    Ok(servers) => mcp_servers = servers,
+                    Err(e) => {
+                        anyhow::bail!("Failed to load MCP config file: {}", e);
+                    }
+                }
+            }
+
+            for server in &mcp_servers {
+                if let Err(e) = server.validate() {
+                    anyhow::bail!("Invalid MCP server configuration: {}", e);
+                }
+            }
+
+            launch_params = launch_params.mcp_servers(mcp_servers);
 
             let launch_params = launch_params
                 .build()
@@ -1587,6 +1612,7 @@ mod tests {
             create_metadata_commits: "yes".to_string(),
             notifications: "yes".to_string(),
             follow: false,
+            mcp_config: None,
         }
     }
 
