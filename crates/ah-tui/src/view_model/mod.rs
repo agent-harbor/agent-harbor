@@ -61,6 +61,7 @@ pub mod autocomplete;
 pub mod dashboard_model;
 pub mod input;
 pub mod session_viewer_model;
+pub mod settings_dialog;
 pub mod task_entry;
 pub mod task_execution;
 
@@ -76,6 +77,10 @@ pub use session_viewer_model::{
     DisplayItem, GutterConfig, GutterPosition, SessionViewerFocusState as RecorderFocusState,
     SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
+};
+pub use settings_dialog::{
+    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
+    KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
 };
 pub use task_entry::{TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{

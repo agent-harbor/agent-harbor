@@ -2247,6 +2247,9 @@ pub struct ViewModel {
     // Modals
     pub active_modal: Option<ModalViewModel>,
 
+    // Settings Dialog State
+    pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
+
     // Footer
     pub footer: FooterViewModel,
 
@@ -2352,6 +2355,9 @@ pub struct ViewModel {
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
+
+    // Settings dialog state
+    pub settings_dialog_state: Option<crate::view_model::settings_dialog::SettingsDialogState>,
 
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
@@ -2589,6 +2595,7 @@ impl ViewModel {
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
+            settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
             scroll_offset: 0, // Calculated by View layer based on selection
@@ -2651,6 +2658,7 @@ impl ViewModel {
 
             needs_redraw: true,
             temp_launch_options: None,
+            settings_dialog_state: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
         };
@@ -3564,6 +3572,40 @@ impl ViewModel {
 
         // Try modal operations first (highest priority)
         if self.modal_state != ModalState::None {
+            // Settings dialog has its own input handling
+            if self.modal_state == ModalState::Settings {
+                if let Some(settings_state) = self.settings_dialog_state.as_mut() {
+                    // Handle Ctrl+S to save settings
+                    if key.code == KeyCode::Char('s')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        // TODO: Apply and save settings
+                        let updated_settings = settings_state.apply_changes(&self.settings);
+                        self.settings = updated_settings;
+                        settings_state.has_unsaved_changes = false;
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Escape to close (with confirmation if unsaved changes)
+                    if key.code == KeyCode::Esc {
+                        if settings_state.has_unsaved_changes {
+                            // TODO: Show confirmation dialog
+                            // For now, just close
+                        }
+                        self.close_modal(false);
+                        return true;
+                    }
+
+                    // Delegate to settings dialog input handler
+                    let handled = settings_state.handle_key_event(&key, &self.settings);
+                    if handled {
+                        self.needs_redraw = true;
+                        return true;
+                    }
+                }
+            }
+
             // Choose the appropriate input mode based on modal type
             let mode = if let Some(modal) = self.active_modal.as_ref() {
                 match modal.modal_type {
@@ -6103,6 +6145,17 @@ impl ViewModel {
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
         self.modal_state = modal_state;
+
+        // Initialize settings dialog if opening Settings modal
+        if matches!(modal_state, ModalState::Settings) {
+            self.settings_dialog = Some(
+                crate::view_model::settings_dialog::SettingsDialogState::new(
+                    &self.settings,
+                    None, // TODO: Pass actual project root path
+                ),
+            );
+        }
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
@@ -6193,6 +6246,7 @@ impl ViewModel {
 
         self.modal_state = ModalState::None;
         self.active_modal = None;
+        self.settings_dialog = None;
         self.exit_confirmation_armed = false;
     }
 
