@@ -63,6 +63,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM + " " + \
   CARGO_BUILD_E2E_STACKABLE_HOOKS + " " + \
+  CARGO_BUILD_E2E_STACKABLE_HOOKS_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_FLEETCTL + " " + \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
@@ -167,8 +168,12 @@ check:
     cargo check --workspace
 
 # Build all test binaries needed for Rust workspace tests
+# Note: cdylib crates need explicit --lib flag to ensure they're built - cargo skips
+# them when using -p flags if nothing depends on them. We run builds in parallel.
 build-rust-test-binaries: build-fuse-test-binaries
-    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES}}
+    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES}} & \
+    cargo build --lib {{CARGO_BUILD_E2E_CALL_REAL_SHIM}} {{CARGO_BUILD_E2E_SHIM_A}} {{CARGO_BUILD_E2E_SHIM_B}} {{CARGO_BUILD_E2E_STACKABLE_HOOKS_B}} {{CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM}} & \
+    wait
 
 # Run Rust tests
 test-rust *args: build-rust-test-binaries
