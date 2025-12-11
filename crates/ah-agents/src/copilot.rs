@@ -406,6 +406,15 @@ impl AgentExecutor for CopilotAgent {
             cmd.stderr(Stdio::piped());
         }
 
+        if let Some(prompt) = &config.prompt {
+            if config.interactive {
+                cmd.arg("--interactive");
+            } else {
+                cmd.arg("--prompt");
+            }
+            cmd.arg(prompt);
+        }
+
         if let Some(api_server) = &config.api_server {
             cmd.env("COPILOT_API_BASE", api_server);
         }
@@ -456,10 +465,6 @@ impl AgentExecutor for CopilotAgent {
                 // The -p flag handles non-interactive mode when a prompt is provided
                 debug!("BasicText output requested; Copilot CLI will use -p with prompt");
             }
-        }
-
-        if let Some(prompt) = &config.prompt {
-            cmd.arg("-p").arg(prompt);
         }
 
         debug!("Copilot CLI command prepared successfully");
