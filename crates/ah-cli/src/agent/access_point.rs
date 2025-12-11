@@ -477,11 +477,13 @@ fn spawn_agent_message_router(
                     // Generate execution ID
                     let execution_id = uuid::Uuid::new_v4().to_string();
 
-                    // Create session socket path
+                    // Create session socket path with shortened execution_id to stay under
+                    // Unix socket path limit (104 chars on macOS)
+                    let short_exec_id = &execution_id[..8.min(execution_id.len())];
                     let session_socket_path = session_entry
                         .session_socket_dir
                         .as_ref()
-                        .map(|dir| dir.join(format!("{}.sock", execution_id)));
+                        .map(|dir| dir.join(format!("{}.sock", short_exec_id)));
 
                     // Extract working directory from request or use session workspace
                     let cwd = params
@@ -933,11 +935,21 @@ impl SessionEntry {
     ) -> Self {
         let (broadcast_tx, _) = broadcast::channel(1024);
 
-        // Create session socket directory for terminal executions
-        let session_socket_dir = workspace_dir.as_ref().map(|ws| ws.join(".ah-sockets"));
-        if let Some(ref dir) = session_socket_dir {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        // Create session socket directory for terminal executions.
+        // Use a short base path to keep Unix socket paths under 104 char limit
+        // (macOS and some Linux kernels limit Unix socket paths to 104 characters).
+        // Platform-specific runtime directories:
+        // - Linux: $XDG_RUNTIME_DIR (typically /run/user/<uid>/)
+        // - macOS: /tmp (short, cleared on reboot)
+        let short_session_id = &session_id[..8.min(session_id.len())];
+        let session_socket_dir = if workspace_dir.is_some() {
+            let runtime_base = get_runtime_dir();
+            let dir = runtime_base.join("ah-sess").join(short_session_id);
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir)
+        } else {
+            None
+        };
 
         Self {
             session_id,
@@ -1845,6 +1857,22 @@ async fn join_existing_session(
 // 3. Rewrites the terminal/create params to use "ah show-sandbox-execution" follower command
 // 4. The client executes the follower command to attach to the session socket and view output
 // Multiple followers can connect to the same session socket simultaneously.
+
+/// Get the platform-specific runtime directory for Unix domain sockets.
+///
+/// Returns a short path suitable for UDS (under 104 char limit when combined with
+/// session/execution IDs):
+/// - Linux: `$XDG_RUNTIME_DIR` if set (typically `/run/user/<uid>/`)
+/// - macOS/fallback: `/tmp`
+fn get_runtime_dir() -> PathBuf {
+    // Prefer XDG_RUNTIME_DIR on Linux (the modern standard for runtime files)
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+
+    // Fallback to /tmp (works on macOS and Linux, short path)
+    PathBuf::from("/tmp")
+}
 
 /// Periodically clean up stale sessions that have been idle for too long
 ///
