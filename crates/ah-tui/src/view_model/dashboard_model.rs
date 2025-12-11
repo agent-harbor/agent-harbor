@@ -2829,6 +2829,25 @@ impl ViewModel {
         // Try handlers in priority order (like the original input stack)
         // Modal > Draft buttons > Textarea > Dashboard
 
+        // Handle Settings dialog input specially (it has its own complex state and navigation)
+        if self.modal_state == ModalState::Settings {
+            if let Some(settings_dialog) = self.settings_dialog.as_mut() {
+                // Handle Escape key to close settings dialog
+                if key.code == KeyCode::Esc {
+                    return self.handle_dismiss_overlay();
+                }
+                // Delegate to settings dialog's input handler
+                if settings_dialog.handle_key_event(&key, &self.settings) {
+                    return true;
+                }
+            }
+            // If settings dialog didn't handle it, try dismissing
+            if key.code == KeyCode::Esc {
+                return self.handle_dismiss_overlay();
+            }
+            return false;
+        }
+
         // Try modal operations first (highest priority)
         if self.modal_state != ModalState::None {
             // Choose the appropriate input mode based on modal type

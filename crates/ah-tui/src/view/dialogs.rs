@@ -99,6 +99,7 @@ pub fn render_settings_dialog(
     modal_area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     // Calculate modal dimensions (large dialog, nearly full-screen)
     let modal_width = (modal_area.width * 9 / 10).min(120);
@@ -156,24 +157,26 @@ pub fn render_settings_dialog(
         .split(inner_area);
 
     // Render tab bar
-    render_settings_tabs(frame, layout[0], settings_state, theme);
+    render_settings_tabs(frame, layout[0], settings_state, theme, hit_registry);
 
     // Render active tab content
     match settings_state.active_tab {
-        SettingsTab::General => render_general_tab(frame, layout[1], settings_state, theme),
+        SettingsTab::General => {
+            render_general_tab(frame, layout[1], settings_state, theme, hit_registry)
+        }
         SettingsTab::KeyboardShortcuts => {
-            render_keyboard_shortcuts_tab(frame, layout[1], settings_state, theme)
+            render_keyboard_shortcuts_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
         SettingsTab::AgentSettings => {
-            render_agent_settings_tab(frame, layout[1], settings_state, theme)
+            render_agent_settings_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
         SettingsTab::ActiveAgents => {
-            render_active_agents_tab(frame, layout[1], settings_state, theme)
+            render_active_agents_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
     }
 
     // Render footer with scope selector
-    render_settings_footer(frame, layout[2], settings_state, theme);
+    render_settings_footer(frame, layout[2], settings_state, theme, hit_registry);
 }
 
 /// Render tab bar for settings dialog
@@ -182,6 +185,7 @@ fn render_settings_tabs(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     let tabs = SettingsTab::all();
     let tab_count = tabs.len();
@@ -216,6 +220,12 @@ fn render_settings_tabs(
             .block(tab_block);
 
         frame.render_widget(tab_paragraph, tab_area);
+
+        // Register mouse hit region for tab click
+        hit_registry.register(
+            tab_area,
+            crate::view_model::MouseAction::SettingsSelectTab(i),
+        );
     }
 }
 
@@ -225,6 +235,7 @@ fn render_general_tab(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     // Create owned strings for numeric values to avoid borrow checker issues
     let activity_lines_str = settings_state.general.activity_lines.to_string();
@@ -321,6 +332,20 @@ fn render_general_tab(
 
     let content = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+
+    // Register hit regions for each field (starting at line 2, after title and blank line)
+    for i in 0..fields.len() {
+        let field_rect = Rect {
+            x: area.x,
+            y: area.y + 2 + i as u16, // 2 for title + blank, then one line per field
+            width: area.width,
+            height: 1,
+        };
+        hit_registry.register(
+            field_rect,
+            crate::view_model::MouseAction::SettingsSelectField(i),
+        );
+    }
 }
 
 /// Render keyboard shortcuts tab content
@@ -329,6 +354,7 @@ fn render_keyboard_shortcuts_tab(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     let mut lines = Vec::new();
     lines.push(Line::from(
@@ -407,6 +433,7 @@ fn render_agent_settings_tab(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     let fields = [
         (
@@ -486,6 +513,7 @@ fn render_active_agents_tab(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     let mut lines = vec![
         Line::from(
@@ -548,6 +576,7 @@ fn render_settings_footer(
     area: Rect,
     settings_state: &SettingsDialogState,
     theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
     let scopes = [
         ConfigurationScope::User,

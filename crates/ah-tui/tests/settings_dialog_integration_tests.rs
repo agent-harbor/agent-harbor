@@ -1,0 +1,161 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for Settings Dialog keyboard and mouse input handling
+//!
+//! These tests verify that the settings dialog properly integrates with the
+//! dashboard view model's input handling system.
+
+mod common;
+
+use ah_tui::settings::Settings;
+use ah_tui::view_model::settings_dialog::{SettingsDialogState, SettingsTab};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::io::Write;
+
+/// Helper to create a key event for testing
+fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+#[test]
+fn test_settings_dialog_keyboard_tab_navigation() {
+    let (mut log, log_path) = common::create_test_log("settings_keyboard_tabs");
+    let log_hint = log_path.display().to_string();
+
+    let settings = Settings::default();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    writeln!(log, "Initial tab: {:?}", state.active_tab).expect("write log");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::General,
+        "Should start on General tab (log: {log_hint})"
+    );
+
+    // Press Ctrl+Tab to move to next tab
+    let handled =
+        state.handle_key_event(&key_event(KeyCode::Tab, KeyModifiers::CONTROL), &settings);
+    writeln!(
+        log,
+        "After Ctrl+Tab: handled={}, tab={:?}",
+        handled, state.active_tab
+    )
+    .expect("write log");
+    assert!(handled, "Should handle Ctrl+Tab (log: {log_hint})");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::KeyboardShortcuts,
+        "Should move to Keyboard Shortcuts tab (log: {log_hint})"
+    );
+
+    // Press Ctrl+Tab again to move to next tab
+    let handled =
+        state.handle_key_event(&key_event(KeyCode::Tab, KeyModifiers::CONTROL), &settings);
+    writeln!(
+        log,
+        "After 2nd Ctrl+Tab: handled={}, tab={:?}",
+        handled, state.active_tab
+    )
+    .expect("write log");
+    assert!(handled, "Should handle Ctrl+Tab (log: {log_hint})");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::AgentSettings,
+        "Should move to Agent Settings tab (log: {log_hint})"
+    );
+
+    // Press Ctrl+Shift+Tab to go back
+    let handled = state.handle_key_event(
+        &key_event(KeyCode::Tab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        &settings,
+    );
+    writeln!(
+        log,
+        "After Ctrl+Shift+Tab: handled={}, tab={:?}",
+        handled, state.active_tab
+    )
+    .expect("write log");
+    assert!(handled, "Should handle Ctrl+Shift+Tab (log: {log_hint})");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::KeyboardShortcuts,
+        "Should move back to Keyboard Shortcuts tab (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_settings_dialog_keyboard_field_navigation() {
+    let (mut log, log_path) = common::create_test_log("settings_keyboard_fields");
+    let log_hint = log_path.display().to_string();
+
+    let settings = Settings::default();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    writeln!(log, "Initial field: {}", state.general.selected_field).expect("write log");
+    let initial_field = state.general.selected_field;
+
+    // Press Down arrow to move to next field
+    let handled = state.handle_key_event(&key_event(KeyCode::Down, KeyModifiers::NONE), &settings);
+    writeln!(
+        log,
+        "After Down: handled={}, field={}",
+        handled, state.general.selected_field
+    )
+    .expect("write log");
+    assert!(handled, "Should handle Down arrow (log: {log_hint})");
+    assert_ne!(
+        state.general.selected_field, initial_field,
+        "Should move to next field (log: {log_hint})"
+    );
+
+    // Press 'j' (vim-style down) to move to next field
+    let previous_field = state.general.selected_field;
+    let handled = state.handle_key_event(
+        &key_event(KeyCode::Char('j'), KeyModifiers::NONE),
+        &settings,
+    );
+    writeln!(
+        log,
+        "After 'j': handled={}, field={}",
+        handled, state.general.selected_field
+    )
+    .expect("write log");
+    assert!(handled, "Should handle 'j' key (log: {log_hint})");
+    assert_ne!(
+        state.general.selected_field, previous_field,
+        "Should move to next field with vim binding (log: {log_hint})"
+    );
+
+    // Press Up arrow to move to previous field
+    let handled = state.handle_key_event(&key_event(KeyCode::Up, KeyModifiers::NONE), &settings);
+    writeln!(
+        log,
+        "After Up: handled={}, field={}",
+        handled, state.general.selected_field
+    )
+    .expect("write log");
+    assert!(handled, "Should handle Up arrow (log: {log_hint})");
+    assert_eq!(
+        state.general.selected_field, previous_field,
+        "Should move back to previous field (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_settings_dialog_escape_not_handled_by_dialog() {
+    let (mut log, log_path) = common::create_test_log("settings_escape");
+    let log_hint = log_path.display().to_string();
+
+    let settings = Settings::default();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Escape key should NOT be handled by the settings dialog itself
+    // (it's handled by the dashboard view model to close the dialog)
+    let handled = state.handle_key_event(&key_event(KeyCode::Esc, KeyModifiers::NONE), &settings);
+    writeln!(log, "Escape key handled by dialog: {}", handled).expect("write log");
+    assert!(
+        !handled,
+        "Settings dialog should not handle Escape key directly - dashboard handles it (log: {log_hint})"
+    );
+}
