@@ -467,6 +467,39 @@ impl AgentExecutor for CopilotAgent {
             }
         }
 
+        // Add MCP server configuration if present
+        if !config.mcp_servers.is_empty() {
+            let mcp_config_path: PathBuf = config.home_dir.join("mcp-config.json");
+
+            // Transform MCP servers for Copilot: default tools to ["*"] if not set
+            let copilot_servers: Vec<_> = config
+                .mcp_servers
+                .iter()
+                .map(|server| {
+                    let mut copilot_server = server.clone();
+                    if copilot_server.tools.is_none() {
+                        copilot_server.tools = Some(vec!["*".to_string()]);
+                    }
+                    copilot_server
+                })
+                .collect();
+
+            crate::mcp_config::write_mcp_config_file(&copilot_servers, &mcp_config_path).map_err(
+                |e| AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e)),
+            )?;
+
+            // GitHub Copilot uses @ prefix for file paths
+            let config_arg = format!("@{}", mcp_config_path.display());
+            cmd.arg("--additional-mcp-config");
+            cmd.arg(&config_arg);
+
+            info!(
+                "GitHub Copilot CLI: Using MCP config with {} servers at {:?}",
+                config.mcp_servers.len(),
+                mcp_config_path
+            );
+        }
+
         debug!("Copilot CLI command prepared successfully");
 
         Ok(cmd)
@@ -1362,5 +1395,244 @@ mod tests {
 
         let auth_source = agent.detect_auth_source().await;
         assert_eq!(auth_source, "Unknown");
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_servers() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::traits::AgentLaunchConfig;
+        use ah_domain_types::McpTransportType;
+
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        // Create MCP server configurations
+        let mcp_servers = vec![
+            McpServerConfig {
+                name: "test-http".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+                tools: None,
+            },
+            McpServerConfig {
+                name: "test-stdio".to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some("node".to_string()),
+                args: Some(vec!["server.js".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+                tools: None,
+            },
+        ];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_working.path().to_path_buf(),
+            interactive: false,
+            prompt: Some("Test prompt".to_string()),
+            model: None,
+            api_server: None,
+            api_key: Some("test-key".to_string()),
+            copy_credentials: false,
+            env_vars: vec![],
+            unrestricted: false,
+            web_search: false,
+            snapshot_cmd: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            json_output: false,
+            mcp_servers,
+        };
+
+        let result = agent.prepare_launch(config).await;
+        assert!(result.is_ok());
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(
+            mcp_config_path.exists(),
+            "MCP config file should exist at {:?}",
+            mcp_config_path
+        );
+
+        // Verify the config file content
+        let config_content = fs::read_to_string(&mcp_config_path).unwrap();
+        let config_json: serde_json::Value = serde_json::from_str(&config_content).unwrap();
+
+        // Check that both servers are in the config
+        assert!(config_json["mcpServers"]["test-http"].is_object());
+        assert!(config_json["mcpServers"]["test-stdio"].is_object());
+
+        // Verify HTTP server configuration
+        assert_eq!(config_json["mcpServers"]["test-http"]["type"], "http");
+        assert_eq!(
+            config_json["mcpServers"]["test-http"]["url"],
+            "http://localhost:8080"
+        );
+        // Verify tools field is automatically set to ["*"] for Copilot
+        assert_eq!(
+            config_json["mcpServers"]["test-http"]["tools"],
+            serde_json::json!(["*"]),
+            "Copilot CLI should default tools to ['*']"
+        );
+
+        // Verify stdio server configuration
+        assert_eq!(config_json["mcpServers"]["test-stdio"]["type"], "stdio");
+        assert_eq!(config_json["mcpServers"]["test-stdio"]["command"], "node");
+        assert_eq!(
+            config_json["mcpServers"]["test-stdio"]["args"][0],
+            "server.js"
+        );
+        // Verify tools field is automatically set to ["*"] for Copilot
+        assert_eq!(
+            config_json["mcpServers"]["test-stdio"]["tools"],
+            serde_json::json!(["*"]),
+            "Copilot CLI should default tools to ['*']"
+        );
+
+        // Verify the command includes --additional-mcp-config with @ prefix
+        let cmd = result.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.contains(&"--additional-mcp-config".to_string()),
+            "Command should contain --additional-mcp-config flag"
+        );
+
+        // Find the config argument (should be right after --additional-mcp-config)
+        let config_arg_idx = args.iter().position(|s| s == "--additional-mcp-config").unwrap();
+        let config_arg = &args[config_arg_idx + 1];
+        assert!(
+            config_arg.starts_with('@'),
+            "Config argument should start with @, got: {}",
+            config_arg
+        );
+        assert!(
+            config_arg.contains("mcp-config.json"),
+            "Config argument should reference mcp-config.json, got: {}",
+            config_arg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_custom_tools_field() {
+        use crate::mcp_config::McpServerConfig;
+        use crate::traits::AgentLaunchConfig;
+        use ah_domain_types::McpTransportType;
+
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        // Create MCP server with custom tools field
+        let mcp_servers = vec![McpServerConfig {
+            name: "custom-tools".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("docker".to_string()),
+            args: Some(vec![
+                "run".to_string(),
+                "--rm".to_string(),
+                "-i".to_string(),
+            ]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+            tools: Some(vec!["search".to_string(), "read_file".to_string()]), // Custom tools
+        }];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_working.path().to_path_buf(),
+            interactive: false,
+            prompt: Some("Test prompt".to_string()),
+            model: None,
+            api_server: None,
+            api_key: Some("test-key".to_string()),
+            copy_credentials: false,
+            env_vars: vec![],
+            unrestricted: false,
+            web_search: false,
+            snapshot_cmd: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            json_output: false,
+            mcp_servers,
+        };
+
+        let result = agent.prepare_launch(config).await;
+        assert!(result.is_ok());
+
+        // Verify MCP config file was created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(mcp_config_path.exists());
+
+        // Verify the config file content
+        let config_content = fs::read_to_string(&mcp_config_path).unwrap();
+        let config_json: serde_json::Value = serde_json::from_str(&config_content).unwrap();
+
+        // Verify custom tools field is preserved (not overridden to ["*"])
+        assert_eq!(
+            config_json["mcpServers"]["custom-tools"]["tools"],
+            serde_json::json!(["search", "read_file"]),
+            "Custom tools field should be preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_without_mcp_servers() {
+        use crate::traits::AgentLaunchConfig;
+
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_working.path().to_path_buf(),
+            interactive: false,
+            prompt: Some("Test prompt".to_string()),
+            model: None,
+            api_server: None,
+            api_key: Some("test-key".to_string()),
+            copy_credentials: false,
+            env_vars: vec![],
+            unrestricted: false,
+            web_search: false,
+            snapshot_cmd: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            json_output: false,
+            mcp_servers: vec![], // No MCP servers
+        };
+
+        let result = agent.prepare_launch(config).await;
+        assert!(result.is_ok());
+
+        // Verify MCP config file was NOT created
+        let mcp_config_path = temp_home.path().join("mcp-config.json");
+        assert!(
+            !mcp_config_path.exists(),
+            "MCP config file should not exist when no servers configured"
+        );
+
+        // Verify the command does NOT include --additional-mcp-config
+        let cmd = result.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.contains(&"--additional-mcp-config".to_string()),
+            "Command should not contain --additional-mcp-config flag when no MCP servers configured"
+        );
     }
 }
