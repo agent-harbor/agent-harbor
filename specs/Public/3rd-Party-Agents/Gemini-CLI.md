@@ -91,6 +91,59 @@ Gemini CLI provides MCP server configuration through command-line options and ma
 
 - No specific MCP-related environment variables documented in help screens
 
+**Agent Harbor Implementation:**
+
+Agent Harbor configures MCP servers programmatically through the `AgentLaunchConfig.mcp_servers` field. The implementation in `crates/ah-agents/src/gemini.rs` follows this approach:
+
+1. **MCP Server Configuration Structure**: Each MCP server is defined with:
+   - `name`: Server identifier
+   - `transport_type`: One of `stdio`, `http`, or `sse`
+   - `command`: Executable command (for stdio transport)
+   - `args`: Command arguments (for stdio transport)
+   - `url`: Server URL (for http/sse transports)
+   - `env`: Environment variables for the server process
+   - `headers`: HTTP headers (for http/sse transports)
+   - `timeout`: Request timeout in milliseconds (default: 600,000ms = 10 minutes)
+
+2. **Configuration File Integration**: When MCP servers are configured:
+   - Server definitions are appended to `~/.gemini/settings.json` under the `mcpServers` key
+   - Existing MCP servers in settings.json are preserved
+   - New servers are added or update existing servers with the same name
+   - A `trust` field is automatically set: `true` for non-interactive mode (bypasses tool confirmations), `false` for interactive mode
+
+3. **Gemini-Specific Field Mappings**:
+   - **HTTP servers**: Use `httpUrl` field (Gemini-specific, not standard `url`)
+   - **SSE servers**: Use `url` field
+   - **Stdio servers**: Use `command`, `args`, `cwd` (working directory), and `env` fields
+
+4. **Command-Line Integration**: Server activation is controlled via:
+
+   ```bash
+   gemini --allowed-mcp-server-names server1,server2,server3 [other args...]
+   ```
+
+   Only newly added/updated servers are included in the `--allowed-mcp-server-names` list, ensuring that pre-existing servers in settings.json are not automatically activated.
+
+5. **Supported Transport Types**:
+   - **stdio**: Local process communication via stdin/stdout
+     - Requires: `command`, `args` (optional), `env` (optional)
+     - Automatically includes: `cwd` (set to working directory), `trust`
+     - Example: Node.js MCP servers, Python servers
+
+   - **http**: HTTP-based communication
+     - Requires: `url` (stored as `httpUrl` in settings.json)
+     - Optional: `headers`, `timeout`, `trust`
+     - Example: Remote REST API servers
+
+   - **sse**: Server-Sent Events streaming
+     - Requires: `url`
+     - Optional: `headers`, `timeout`, `trust`
+     - Example: Real-time event streaming servers
+
+6. **Multiple Server Support**: The configuration supports multiple MCP servers simultaneously, each with different transport types and settings. All servers are merged into the same settings.json file.
+
+This generates updated `~/.gemini/settings.json` with the new servers and launches Gemini with `--allowed-mcp-server-names filesystem,weather` to activate only these servers.
+
 ### Additional Command-Line Options
 
 The following additional options are available (as of version 0.8.1):
