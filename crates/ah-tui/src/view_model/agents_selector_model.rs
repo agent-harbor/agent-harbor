@@ -1983,6 +1983,11 @@ pub enum MouseAction {
     ModalSelectOption(usize),
     ModalApplyChanges,
     ModalCancelChanges,
+    // Settings Dialog actions
+    SettingsSelectTab(usize),
+    SettingsSelectField(usize),
+    SettingsSave,
+    SettingsCancel,
 }
 
 /// Footer action types for keyboard shortcuts
@@ -6064,6 +6069,58 @@ impl ViewModel {
             MouseAction::ModalCancelChanges => {
                 // Discard changes and close modal (same logic as 'Esc' key)
                 self.handle_dismiss_overlay();
+            }
+            MouseAction::SettingsSelectTab(tab_index) => {
+                if let Some(settings_dialog) = &mut self.settings_dialog {
+                    // Convert tab_index to SettingsTab and set it
+                    use crate::view_model::settings_dialog::SettingsTab;
+                    let tabs = SettingsTab::all();
+                    if tab_index < tabs.len() {
+                        settings_dialog.active_tab = tabs[tab_index];
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+            MouseAction::SettingsSelectField(field_index) => {
+                if let Some(settings_dialog) = &mut self.settings_dialog {
+                    use crate::view_model::settings_dialog::SettingsTab;
+                    match settings_dialog.active_tab {
+                        SettingsTab::General => {
+                            if field_index < settings_dialog.general.field_count {
+                                settings_dialog.general.selected_field = field_index;
+                                self.needs_redraw = true;
+                            }
+                        }
+                        SettingsTab::KeyboardShortcuts => {
+                            settings_dialog.keyboard.selected_operation = field_index;
+                            self.needs_redraw = true;
+                        }
+                        SettingsTab::AgentSettings => {
+                            if field_index < settings_dialog.agent.field_count {
+                                settings_dialog.agent.selected_field = field_index;
+                                self.needs_redraw = true;
+                            }
+                        }
+                        SettingsTab::ActiveAgents => {
+                            if field_index < settings_dialog.active_agents.available_agents.len() {
+                                settings_dialog.active_agents.selected_agent = field_index;
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            MouseAction::SettingsSave => {
+                if let Some(settings_dialog) = &self.settings_dialog {
+                    // TODO: Actually save the settings
+                    let _result = settings_dialog.save_to_scope(&self.settings);
+                    // Close the settings dialog
+                    let _ = self.handle_dismiss_overlay();
+                }
+            }
+            MouseAction::SettingsCancel => {
+                // Just close the settings dialog without saving
+                let _ = self.handle_dismiss_overlay();
             }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, EditFilter, Footer

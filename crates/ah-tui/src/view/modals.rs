@@ -79,14 +79,14 @@ pub fn render_modals(
         ModalState::Settings => {
             // Render settings dialog using the settings_dialog view model if available
             if let Some(settings_dialog_state) = &view_model.settings_dialog {
-                render_settings_dialog(frame, area, settings_dialog_state, theme);
+                render_settings_dialog(frame, area, settings_dialog_state, theme, hit_registry);
             } else {
                 // Fallback to default state if settings_dialog is not initialized
                 let default_state = crate::view_model::settings_dialog::SettingsDialogState::new(
                     &view_model.settings,
                     None,
                 );
-                render_settings_dialog(frame, area, &default_state, theme);
+                render_settings_dialog(frame, area, &default_state, theme, hit_registry);
             }
         }
         ModalState::LaunchOptions => {
