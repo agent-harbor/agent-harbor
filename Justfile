@@ -26,9 +26,15 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 #
 # Individual component variables allow for selective builds, while the combined
 # CARGO_BUILD_RUST_TEST_BINARIES enables building all test binaries in parallel.
-CARGO_BUILD_SBX_HELPER := "--bin sbx-helper -p sbx-helper"
-CARGO_BUILD_AGENTFS_DAEMON := "--bin agentfs-daemon -p agentfs-daemon"
-CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "--bin agentfs-interpose-test-helper -p agentfs-interpose-e2e-tests"
+#
+# WARNING: Do NOT use --bin or --bins flags in these variables!
+# These flags are GLOBAL target filters in cargo. When variables are concatenated
+# into CARGO_BUILD_RUST_TEST_BINARIES, any --bin flags will cause cargo to ONLY
+# build binary targets, skipping all library targets (including cdylib shims).
+# Always use just `-p <package>` and let cargo build all targets from each package.
+CARGO_BUILD_SBX_HELPER := "-p sbx-helper"
+CARGO_BUILD_AGENTFS_DAEMON := "-p agentfs-daemon"
+CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "-p agentfs-interpose-e2e-tests"
 CARGO_BUILD_DEBUGGING_ENFORCEMENT := "-p debugging-enforcement"
 CARGO_BUILD_TUI_TESTING := "-p tui-testing"
 CARGO_BUILD_AGENTFS_INTERPOSE_SHIM := "-p agentfs-interpose-shim"
@@ -36,15 +42,15 @@ CARGO_BUILD_E2E_CALL_REAL_SHIM := "-p e2e-call-real-shim"
 CARGO_BUILD_E2E_SHIM_A := "-p e2e-shim-a"
 CARGO_BUILD_E2E_SHIM_B := "-p e2e-shim-b"
 CARGO_BUILD_E2E_STACKABLE_HOOKS_B := "-p e2e-stackable-hooks-b"
-CARGO_BUILD_E2E_STACKABLE_HOOKS := "-p e2e-stackable-hooks --bins"
+CARGO_BUILD_E2E_STACKABLE_HOOKS := "-p e2e-stackable-hooks"
 CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
-CARGO_BUILD_AH_FLEETCTL := "--bin ah-fleetctl -p ah-fleetctl"
-CARGO_BUILD_AH_FOLLOWERD := "--bin ah-followerd -p ah-followerd"
-CARGO_BUILD_AH_ACCESS_POINTD := "--bin ah-access-pointd -p ah-access-pointd"
-CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness --bin fs-snapshots-harness-driver"
+CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
+CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
+CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
+CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
 
@@ -63,6 +69,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM + " " + \
   CARGO_BUILD_E2E_STACKABLE_HOOKS + " " + \
+  CARGO_BUILD_E2E_STACKABLE_HOOKS_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_FLEETCTL + " " + \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
