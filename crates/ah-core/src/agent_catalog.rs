@@ -83,11 +83,16 @@
 //! - `CursorCli`: Cursor CLI agent
 //! - `Goose`: Block's Goose agent
 
+use crate::acp_probing::{ModelInfo, probe_agent_models};
 use ah_domain_types::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentMetadata,
     AgentSoftware, AgentSoftwareBuild, ExperimentalFeature,
 };
 use async_trait::async_trait;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -417,7 +422,7 @@ impl RemoteAgentCatalog {
                 display_name: "OpenCode (ACP)".to_string(),
                 description: "OpenCode agent acting as an ACP server (launches as `opencode acp`)."
                     .to_string(),
-                experimental: true,
+                experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec!["default".to_string()],
                     supports_multi_instance: false,
@@ -779,23 +784,38 @@ fn _default_catalog() -> AgentCatalog {
 /// - Binary paths are only resolved once per agent
 /// - The presence of an AgentBinary guarantees the executable was found in PATH
 /// - Version information is cached along with the path
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LocalAgentCatalog {
     config: LocalAgentCatalogConfig,
-    cache: RwLock<Option<CachedCatalog>>,
+    cache: Arc<RwLock<Option<CachedCatalog>>>,
     /// Discovered agent binaries (only constructed for agents that are actually available)
     /// Key: AgentSoftware, Value: AgentBinary (guarantees path has been verified)
     discovered_binaries:
-        RwLock<std::collections::HashMap<AgentSoftware, crate::agent_binary::AgentBinary>>,
+        Arc<RwLock<std::collections::HashMap<AgentSoftware, crate::agent_binary::AgentBinary>>>,
+    is_refreshing: Arc<AtomicBool>,
 }
 
 impl LocalAgentCatalog {
     /// Create a new local agent catalog
     pub fn new(config: LocalAgentCatalogConfig) -> Self {
+        // Initialize with default catalog to ensure immediate availability
+        // Initialize with default catalog, but mark it as stale to ensure we trigger
+        // a background refresh immediately upon first access.
+        let default_cat = RemoteAgentCatalog::default_catalog();
+        let stale_time = Instant::now()
+            .checked_sub(config.cache_ttl + Duration::from_secs(1))
+            .unwrap_or_else(Instant::now); // Fallback for very fresh boot
+
+        let cached = CachedCatalog {
+            catalog: default_cat,
+            fetched_at: stale_time,
+        };
+
         Self {
             config,
-            cache: RwLock::new(None),
-            discovered_binaries: RwLock::new(std::collections::HashMap::new()),
+            cache: Arc::new(RwLock::new(Some(cached))),
+            discovered_binaries: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            is_refreshing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -866,28 +886,130 @@ impl LocalAgentCatalog {
     }
 
     /// Discover models for an agent (local discovery or third-party API)
-    async fn discover_models(&self, software: &AgentSoftware) -> Vec<String> {
-        // This would implement the model discovery logic:
-        // - Query local agent software for supported models
-        // - Call third-party APIs if configured
-        // - Fall back to built-in defaults
-
+    /// Returns a list of ModelInfo and an optional AcpLaunchCommand (if updated/discovered)
+    async fn discover_models(
+        &self,
+        software: &AgentSoftware,
+    ) -> (Vec<ModelInfo>, Option<AcpLaunchCommand>) {
         match software {
-            AgentSoftware::Claude => vec![
-                "sonnet".to_string(), // Latest Sonnet model
-                "haiku".to_string(),  // Latest Haiku model
-                "opus".to_string(),   // Latest Opus model
-            ],
-            AgentSoftware::Codex => vec![
-                "gpt-5.1".to_string(),
-                "gpt-5.1-codex".to_string(),
-                "gpt-5.1-codex-mini".to_string(),
-                "gpt-5.1-codex-low".to_string(),
-                "gpt-5.1-codex-medium".to_string(),
-                "gpt-5.1-codex-high".to_string(),
-            ],
-            AgentSoftware::Gemini => vec!["gemini-pro".to_string(), "gemini-flash".to_string()],
-            _ => vec!["default".to_string()],
+            AgentSoftware::Opencode => {
+                let cmd = AcpLaunchCommand {
+                    binary: "opencode".into(),
+                    args: vec!["acp".to_string()],
+                };
+                if let Ok((models, _agent_name)) = probe_agent_models(&cmd, "opencode").await {
+                    if !models.is_empty() {
+                        return (models, Some(cmd));
+                    }
+                }
+                // Fallback if probe fails or returns empty
+                (
+                    vec![ModelInfo {
+                        model_id: "default".to_string(),
+                        name: "default".to_string(),
+                        description: None,
+                    }],
+                    Some(cmd),
+                )
+            }
+            AgentSoftware::Goose => {
+                let cmd = AcpLaunchCommand {
+                    binary: "goose".into(),
+                    args: vec!["acp".to_string()],
+                };
+                if let Ok((models, _agent_name)) = probe_agent_models(&cmd, "goose").await {
+                    if !models.is_empty() {
+                        return (models, Some(cmd));
+                    }
+                }
+                // Fallback
+                (
+                    vec![ModelInfo {
+                        model_id: "default".to_string(),
+                        name: "default".to_string(),
+                        description: None,
+                    }],
+                    Some(cmd),
+                )
+            }
+            AgentSoftware::Claude => (
+                vec![
+                    ModelInfo {
+                        model_id: "sonnet".to_string(),
+                        name: "sonnet".to_string(),
+                        description: None,
+                    }, // Latest Sonnet model
+                    ModelInfo {
+                        model_id: "haiku".to_string(),
+                        name: "haiku".to_string(),
+                        description: None,
+                    }, // Latest Haiku model
+                    ModelInfo {
+                        model_id: "opus".to_string(),
+                        name: "opus".to_string(),
+                        description: None,
+                    }, // Latest Opus model
+                ],
+                None,
+            ),
+            AgentSoftware::Codex => (
+                vec![
+                    ModelInfo {
+                        model_id: "gpt-5.1".to_string(),
+                        name: "gpt-5.1".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex".to_string(),
+                        name: "gpt-5.1-codex".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-mini".to_string(),
+                        name: "gpt-5.1-codex-mini".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-low".to_string(),
+                        name: "gpt-5.1-codex-low".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-medium".to_string(),
+                        name: "gpt-5.1-codex-medium".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-high".to_string(),
+                        name: "gpt-5.1-codex-high".to_string(),
+                        description: None,
+                    },
+                ],
+                None,
+            ),
+            AgentSoftware::Gemini => (
+                vec![
+                    ModelInfo {
+                        model_id: "gemini-pro".to_string(),
+                        name: "gemini-pro".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gemini-flash".to_string(),
+                        name: "gemini-flash".to_string(),
+                        description: None,
+                    },
+                ],
+                None,
+            ),
+            _ => (
+                vec![ModelInfo {
+                    model_id: "default".to_string(),
+                    name: "default".to_string(),
+                    description: None,
+                }],
+                None,
+            ),
         }
     }
 
@@ -902,17 +1024,22 @@ impl LocalAgentCatalog {
             AgentSoftware::Copilot,
             AgentSoftware::Gemini,
             AgentSoftware::CursorCli,
+            AgentSoftware::Opencode,
             AgentSoftware::Goose,
         ]
         .iter()
         {
             if let Some(_agent_binary) = self.check_agent_availability(software).await {
                 // AgentBinary is now cached and available - we can use it if needed in the future
-                let models = self.discover_models(software).await;
+                let (models, launch_cmd) = self.discover_models(software).await;
 
                 // Create separate AgentMetadata for each model
-                for model in models {
-                    let metadata = self.create_agent_metadata_for_model(software.clone(), model);
+                for model_info in models {
+                    let metadata = self.create_agent_metadata_for_model(
+                        software.clone(),
+                        model_info,
+                        launch_cmd.clone(),
+                    );
                     agents.push(metadata);
                 }
             }
@@ -934,78 +1061,105 @@ impl LocalAgentCatalog {
     fn create_agent_metadata_for_model(
         &self,
         software: AgentSoftware,
-        model: String,
+        model_info: ModelInfo,
+        launch_cmd: Option<AcpLaunchCommand>,
     ) -> AgentMetadata {
+        let model = model_info.model_id;
         // This would build proper metadata based on discovered capabilities
         // For now, return basic metadata
-        let (base_display_name, description, experimental, capabilities) = match software {
-            AgentSoftware::Claude => (
-                "Claude".to_string(),
-                "Anthropic's Claude Code agent".to_string(),
-                false,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                ],
-            ),
-            AgentSoftware::Codex => (
-                "Codex".to_string(),
-                "OpenAI's Codex CLI agent".to_string(),
-                false,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                ],
-            ),
-            AgentSoftware::Copilot => (
-                "Copilot".to_string(),
-                "GitHub Copilot CLI agent".to_string(),
-                true,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                ],
-            ),
-            AgentSoftware::Gemini => (
-                "Google Gemini".to_string(),
-                "Google's Gemini CLI agent".to_string(),
-                true,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                    AgentCapability::TerminalAccess,
-                ],
-            ),
-            AgentSoftware::CursorCli => (
-                "Cursor CLI".to_string(),
-                "Cursor's command-line agent".to_string(),
-                true,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                ],
-            ),
-            AgentSoftware::Goose => (
-                "Goose".to_string(),
-                "Block's Goose agent".to_string(),
-                true,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                    AgentCapability::TerminalAccess,
-                    AgentCapability::AutonomousExecution,
-                ],
-            ),
-            _ => (
-                format!("{:?}", software),
-                format!("{} agent", software),
-                false,
-                vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                ],
-            ),
-        };
+        let (base_display_name, description, experimental, capabilities, acp_stdio_launch_command) =
+            match software {
+                AgentSoftware::Claude => (
+                    "Claude".to_string(),
+                    "Anthropic's Claude Code agent".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                    ],
+                    None,
+                ),
+                AgentSoftware::Codex => (
+                    "Codex".to_string(),
+                    "OpenAI's Codex CLI agent".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                    ],
+                    None,
+                ),
+                AgentSoftware::Copilot => (
+                    "Copilot".to_string(),
+                    "GitHub Copilot CLI agent".to_string(),
+                    true,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                    ],
+                    None,
+                ),
+                AgentSoftware::Gemini => (
+                    "Google Gemini".to_string(),
+                    "Google's Gemini CLI agent".to_string(),
+                    true,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                    ],
+                    None,
+                ),
+                AgentSoftware::CursorCli => (
+                    "Cursor CLI".to_string(),
+                    "Cursor's command-line agent".to_string(),
+                    true,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                    ],
+                    None,
+                ),
+                AgentSoftware::Goose => (
+                    "Goose".to_string(),
+                    "Block's Goose agent".to_string(),
+                    true,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    Some(AcpLaunchCommand {
+                        binary: "goose".into(),
+                        args: vec!["acp".to_string()],
+                    }),
+                ),
+                AgentSoftware::Opencode => (
+                    "OpenCode (ACP)".to_string(),
+                    "OpenCode agent acting as an ACP server".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                    ],
+                    Some(AcpLaunchCommand {
+                        binary: "opencode".into(),
+                        args: vec!["acp".to_string()],
+                    }),
+                ),
+                _ => (
+                    format!("{:?}", software),
+                    format!("{} agent", software),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                    ],
+                    None,
+                ),
+            };
 
         // Create display name based on model
         let display_name = match software {
@@ -1024,8 +1178,15 @@ impl LocalAgentCatalog {
                 "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
+            AgentSoftware::Opencode => {
+                let model_name = model.strip_prefix("opencode/").unwrap_or(&model);
+                format!("{} {}", base_display_name, model_name).trim().to_string()
+            }
             _ => format!("{} {}", base_display_name, model),
         };
+
+        // Use discovered launch command if provided, otherwise fallback to existing logic
+        let final_launch_command = launch_cmd.or(acp_stdio_launch_command);
 
         AgentMetadata {
             agent: AgentSoftwareBuild {
@@ -1045,7 +1206,26 @@ impl LocalAgentCatalog {
             default_count: 1,
             default_settings: std::collections::HashMap::new(),
             settings_schema_ref: None,
-            acp_stdio_launch_command: None,
+            acp_stdio_launch_command: final_launch_command,
+        }
+    }
+    fn trigger_background_refresh(&self) {
+        if self
+            .is_refreshing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Ok(catalog) = this.build_local_catalog().await {
+                    let cached = CachedCatalog {
+                        catalog,
+                        fetched_at: Instant::now(),
+                    };
+                    *this.cache.write().await = Some(cached);
+                }
+                this.is_refreshing.store(false, Ordering::SeqCst);
+            });
         }
     }
 }
@@ -1054,23 +1234,23 @@ impl LocalAgentCatalog {
 impl AgentCatalogProvider for LocalAgentCatalog {
     async fn get_catalog(&self) -> AgentCatalogResult<ah_domain_types::AgentCatalog> {
         // Check cache first
-        if let Some(cached) = self.cache.read().await.as_ref() {
-            if cached.fetched_at.elapsed() < self.config.cache_ttl {
-                return Ok(cached.catalog.clone());
-            }
+        let needs_refresh = if let Some(cached) = self.cache.read().await.as_ref() {
+            cached.fetched_at.elapsed() > self.config.cache_ttl
+        } else {
+            true
+        };
+
+        if needs_refresh {
+            self.trigger_background_refresh();
         }
 
-        // Build fresh catalog
-        let catalog = self.build_local_catalog().await?;
-
-        // Update cache
-        let cached = CachedCatalog {
-            catalog: catalog.clone(),
-            fetched_at: Instant::now(),
-        };
-        *self.cache.write().await = Some(cached);
-
-        Ok(catalog)
+        // Return current cache (even if stale) or empty/default if nothing
+        if let Some(cached) = self.cache.read().await.as_ref() {
+            Ok(cached.catalog.clone())
+        } else {
+            // Should not happen due to new() initializing with default, but safe fallback
+            Ok(RemoteAgentCatalog::default_catalog())
+        }
     }
 
     async fn refresh(&self) -> AgentCatalogResult<ah_domain_types::AgentCatalog> {
@@ -1078,7 +1258,14 @@ impl AgentCatalogProvider for LocalAgentCatalog {
         *self.cache.write().await = None;
 
         // Build fresh catalog
-        self.get_catalog().await
+        // For refresh, we want to force wait for the update
+        let catalog = self.build_local_catalog().await?;
+        let cached = CachedCatalog {
+            catalog: catalog.clone(),
+            fetched_at: Instant::now(),
+        };
+        *self.cache.write().await = Some(cached);
+        Ok(catalog)
     }
 
     async fn is_available(&self) -> bool {

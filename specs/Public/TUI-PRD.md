@@ -753,6 +753,26 @@ User configuration files store preferences that are set less frequently:
 
 For detailed information about configuration file locations, precedence rules, and available configuration options, see [Configuration.md](./Configuration.md).
 
+### Data Loading Strategy
+
+To ensure an instantaneous startup experience, the TUI employs a "stale-while-revalidate" pattern for critical data sources, avoiding blocking operations during the initial render loop.
+
+#### Agent Catalog Loading
+
+The list of available agents and their models is loaded using a two-tiered approach:
+
+1. **Instant Cache / Defaults**: On startup, the TUI immediately loads the agent catalog from an in-memory or persisted cache. If no cache exists, it falls back to a hardcoded set of "known good" default agents (e.g., built-in definitions for Claude, Codex). This ensures the agent selection menus are populated immediately.
+2. **Asynchronous Background Refresh**: Concurrently, a background task is triggered to perform dynamic discovery. This is particularly important for ACP (Agent Client Protocol) agents, where the system must spawn the agent binary and perform a handshake (`initialize` -> `session/new`) to request the authoritative list of supported models.
+3. **Reactive Update**: Once the background discovery completes, the internal catalog state is updated, and the UI (if looking at an agent list) invalidates its derived state to show the newly discovered models or agents.
+
+#### Repository and Branch Loading
+
+A similar pattern applies to repository and branch lists:
+
+1. **Cached/Local State**: Immediate access to the previously known state.
+2. **Background Enumeration**: Asynchronous tasks fetch the latest branch lists from the VCS or remote API.
+3. **UI Convergence**: The UI updates to reflect the current reality once data is available, without freezing the interface.
+
 ### Visual Design & Theming
 
 #### Charm-Inspired Aesthetics

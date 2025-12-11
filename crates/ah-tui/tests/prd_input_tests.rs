@@ -1966,6 +1966,15 @@ mod mouse {
         // Check for loaded agents
         vm.check_background_loading();
 
+        // Ensure default draft task matches the catalog model for "Claude Code"
+        if let Some(card) = vm.draft_cards.first_mut() {
+            if let Some(agent) = card.selected_agents.first_mut() {
+                if agent.agent.software == AgentSoftware::Claude {
+                    agent.model = "claude-3-5-sonnet".to_string();
+                }
+            }
+        }
+
         // Open model selection modal
         vm.open_modal(ModalState::ModelSearch);
 
@@ -4078,6 +4087,15 @@ mod mouse {
 
         // Check for loaded agents
         vm.check_background_loading();
+
+        // Ensure default draft task matches the catalog model for "Claude Code"
+        if let Some(card) = vm.draft_cards.first_mut() {
+            if let Some(agent) = card.selected_agents.first_mut() {
+                if agent.agent.software == AgentSoftware::Claude {
+                    agent.model = "claude-3-5-sonnet".to_string();
+                }
+            }
+        }
 
         // Open model selection modal
         vm.open_modal(ModalState::ModelSearch);

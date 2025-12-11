@@ -248,7 +248,11 @@ struct AutoSaveRequestPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilteredOption {
     /// A selectable option with text and selection state
-    Option { text: String, selected: bool },
+    Option {
+        text: String,
+        selected: bool,
+        original_index: Option<usize>,
+    },
     /// A separator with an optional label
     Separator { label: Option<String> },
 }
@@ -474,6 +478,7 @@ impl ViewModel {
             .map(|opt| FilteredOption::Option {
                 text: opt,
                 selected: false,
+                original_index: None,
             })
             .collect();
 
@@ -511,6 +516,7 @@ impl ViewModel {
                 .map(|opt| FilteredOption::Option {
                     text: format!("{} (x{})", opt.name, opt.count),
                     selected: false,
+                    original_index: None,
                 })
                 .collect();
 
@@ -679,6 +685,7 @@ impl ViewModel {
                     .map(|opt| FilteredOption::Option {
                         text: opt,
                         selected: false,
+                        original_index: None,
                     })
                     .collect();
 
@@ -713,6 +720,7 @@ impl ViewModel {
                     .map(|opt| FilteredOption::Option {
                         text: format!("{} (x{})", opt.name, opt.count),
                         selected: false,
+                        original_index: None,
                     })
                     .collect();
 
@@ -827,6 +835,7 @@ impl ViewModel {
                         .map(|opt| FilteredOption::Option {
                             text: opt,
                             selected: false,
+                            original_index: None,
                         })
                         .collect();
 
@@ -871,6 +880,7 @@ impl ViewModel {
                                 .map(|opt| FilteredOption::Option {
                                     text: format!("{} (x{})", opt.name, opt.count),
                                     selected: false,
+                                    original_index: None,
                                 })
                                 .collect();
 
@@ -887,6 +897,7 @@ impl ViewModel {
                                     .map(|opt| FilteredOption::Option {
                                         text: format!("{} (x{})", opt.name, opt.count),
                                         selected: false,
+                                        original_index: None,
                                     })
                                     .collect();
 
@@ -998,6 +1009,7 @@ impl ViewModel {
                             .map(|opt| FilteredOption::Option {
                                 text: opt,
                                 selected: false,
+                                original_index: None,
                             })
                             .collect();
 
@@ -1093,6 +1105,7 @@ impl ViewModel {
                             .map(|opt| FilteredOption::Option {
                                 text: opt,
                                 selected: false,
+                                original_index: None,
                             })
                             .collect();
 
@@ -1926,6 +1939,8 @@ pub struct ViewModel {
     pub workflows_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub repositories_receiver: Option<oneshot::Receiver<Vec<String>>>,
     pub branches_receiver: Option<oneshot::Receiver<Vec<String>>>,
+    pub agents_sender: Option<oneshot::Sender<Vec<AgentChoice>>>, // For loading agents
+    pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
     save_request_counter: u64,
     ui_tx: UiSender<Msg>,
 
@@ -2113,11 +2128,14 @@ impl ViewModel {
             repositories_receiver,
             branches_sender,
             branches_receiver,
+            agents_sender,
+            agents_receiver,
         ) = if with_background_loading {
             let (files_sender, files_receiver) = oneshot::channel();
             let (workflows_sender, workflows_receiver) = oneshot::channel();
             let (repositories_sender, repositories_receiver) = oneshot::channel();
             let (branches_sender, branches_receiver) = oneshot::channel();
+            let (agents_sender, agents_receiver) = oneshot::channel();
             (
                 Some(files_sender),
                 Some(files_receiver),
@@ -2127,9 +2145,11 @@ impl ViewModel {
                 Some(repositories_receiver),
                 Some(branches_sender),
                 Some(branches_receiver),
+                Some(agents_sender),
+                Some(agents_receiver),
             )
         } else {
-            (None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None, None)
         };
 
         // Determine initial focus element per PRD: "The initially focused element is the top draft task card."
@@ -2229,6 +2249,8 @@ impl ViewModel {
             workflows_receiver,
             repositories_receiver,
             branches_receiver,
+            agents_sender,
+            agents_receiver,
             save_request_counter: 0,
             ui_tx: ui_tx.clone(),
 
@@ -2698,9 +2720,11 @@ impl ViewModel {
                     if let ModalType::AgentSelection { options } = &modal.modal_type {
                         let mut filtered: Vec<FilteredOption> = options
                             .iter()
-                            .map(|opt| FilteredOption::Option {
+                            .enumerate()
+                            .map(|(i, opt)| FilteredOption::Option {
                                 text: format!("{} (x{})", opt.name, opt.count),
                                 selected: false,
+                                original_index: Some(i),
                             })
                             .collect();
 
@@ -2860,6 +2884,7 @@ impl ViewModel {
                                 .map(|opt| FilteredOption::Option {
                                     text: opt,
                                     selected: false,
+                                    original_index: None,
                                 })
                                 .collect();
 
@@ -4506,6 +4531,41 @@ impl ViewModel {
                 });
             }
         }
+
+        // Start loading agents if not already loaded
+        if !self.loading_models {
+            self.loading_models = true;
+            let agents_enumerator = Arc::clone(&self.agents_enumerator);
+
+            // Take the sender to move into the async task
+            if let Some(sender) = self.agents_sender.take() {
+                tokio::spawn(async move {
+                    // Force refresh to get latest data from probing
+                    let catalog_result = agents_enumerator.refresh().await;
+
+                    let models = match catalog_result {
+                        Ok(catalog) => {
+                            // Convert AgentMetadata to AgentChoice
+                            catalog
+                                .agents
+                                .into_iter()
+                                .map(|meta| ah_domain_types::AgentChoice {
+                                    agent: meta.agent,
+                                    model: meta.default_model,
+                                    count: meta.default_count,
+                                    settings: meta.default_settings,
+                                    display_name: Some(meta.display_name),
+                                    acp_stdio_launch_command: meta.acp_stdio_launch_command,
+                                })
+                                .collect()
+                        }
+                        Err(_) => Vec::new(),
+                    };
+
+                    let _ = sender.send(models);
+                });
+            }
+        }
     }
 
     /// Check for completed background loading tasks and update state
@@ -4549,6 +4609,28 @@ impl ViewModel {
                 self.loading_branches = false;
                 self.branches_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
+            }
+        }
+
+        // Check if agents have been loaded
+        if let Some(receiver) = self.agents_receiver.as_mut() {
+            if let Ok(models) = receiver.try_recv() {
+                // If we got new models (e.g. from probe), update the list
+                // preserving the user's selection validity if possible is handled by UI
+                self.available_models = models;
+                tracing::info!(
+                    "Populated agent picker with {} models",
+                    self.available_models.len()
+                );
+
+                // Refresh modal if we are currently selecting models, to show the newly discovered ones
+                if self.modal_state == ModalState::ModelSearch {
+                    self.open_modal(ModalState::ModelSearch);
+                }
+
+                self.loading_models = false;
+                self.agents_receiver = None;
+                self.needs_redraw = true;
             }
         }
     }
@@ -6013,7 +6095,7 @@ fn create_draft_card_view_models(
                     text: draft
                         .selected_agents
                         .first()
-                        .map(|m| format!("{:?} {}", m.agent.software, m.agent.version))
+                        .map(|m| m.display_name.clone().unwrap_or(m.model.clone()))
                         .unwrap_or_else(|| "Select model".to_string()),
                     is_focused: false,
                     style: ButtonStyle::Normal,
@@ -6217,6 +6299,7 @@ fn create_modal_view_model(
                             draft.selected_agents.iter().find(|m| {
                                 m.agent.software == model_info.agent.software
                                     && m.agent.version == model_info.agent.version
+                                    && m.model == model_info.model
                             })
                         })
                         .map(|m| m.count)
@@ -6239,11 +6322,12 @@ fn create_modal_view_model(
                 .map(|(i, opt)| FilteredOption::Option {
                     text: format!("{} (x{})", opt.name, opt.count),
                     selected: i == selected_index,
+                    original_index: Some(i),
                 })
                 .collect();
 
             Some(ModalViewModel {
-                title: "Select models".to_string(),
+                title: "Agent Selection".to_string(),
                 input_value: String::new(),
                 filtered_options,
                 selected_index,
@@ -6324,6 +6408,7 @@ fn build_modal_options(
             FilteredOption::Option {
                 text: value.clone(),
                 selected: false,
+                original_index: None,
             }
         })
         .collect::<Vec<_>>();
