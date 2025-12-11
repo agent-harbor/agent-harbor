@@ -9,6 +9,9 @@
 use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
+use crate::view_model::settings_dialog::{
+    ConfigurationScope, SettingsDialogState, SettingsTab, ShortcutEditingState,
+};
 
 /// Modal state enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +93,16 @@ pub struct ShortcutDisplay {
     pub category: String,
 }
 
-/// Render settings dialog
-pub fn render_settings_dialog(frame: &mut Frame, modal_area: Rect, theme: &Theme) {
-    // Calculate modal dimensions
-    let modal_width = 70.min(modal_area.width - 4);
-    let modal_height = 20.min(modal_area.height - 4);
+/// Render settings dialog with comprehensive tabbed interface
+pub fn render_settings_dialog(
+    frame: &mut Frame,
+    modal_area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    // Calculate modal dimensions (large dialog, nearly full-screen)
+    let modal_width = (modal_area.width * 9 / 10).min(120);
+    let modal_height = (modal_area.height * 9 / 10).min(40);
 
     let area = Rect {
         x: (modal_area.width - modal_width) / 2,
@@ -111,10 +119,16 @@ pub fn render_settings_dialog(frame: &mut Frame, modal_area: Rect, theme: &Theme
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal
+    // Main modal with title showing unsaved changes indicator
+    let title_text = if settings_state.has_unsaved_changes {
+        " Settings * "
+    } else {
+        " Settings "
+    };
+
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
-        Span::raw(" Settings ").style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+        Span::raw(title_text).style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
         Span::raw("├").fg(theme.primary),
     ]);
 
@@ -124,17 +138,476 @@ pub fn render_settings_dialog(frame: &mut Frame, modal_area: Rect, theme: &Theme
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focused))
-        .padding(Padding::new(2, 2, 1, 1))
+        .padding(Padding::new(1, 1, 1, 1))
         .style(Style::default().bg(theme.surface));
 
     frame.render_widget(Clear, area);
     let inner_area = dialog_block.inner(area);
     frame.render_widget(dialog_block, area);
 
-    // Settings content placeholder - would be filled with actual settings UI
-    let content = Paragraph::new("Settings dialog content would go here...")
-        .style(Style::default().fg(theme.text));
-    frame.render_widget(content, inner_area);
+    // Split into tabs, content, and footer
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Tab bar
+            Constraint::Min(0),    // Content area
+            Constraint::Length(3), // Footer (scope selector)
+        ])
+        .split(inner_area);
+
+    // Render tab bar
+    render_settings_tabs(frame, layout[0], settings_state, theme);
+
+    // Render active tab content
+    match settings_state.active_tab {
+        SettingsTab::General => render_general_tab(frame, layout[1], settings_state, theme),
+        SettingsTab::KeyboardShortcuts => {
+            render_keyboard_shortcuts_tab(frame, layout[1], settings_state, theme)
+        }
+        SettingsTab::AgentSettings => {
+            render_agent_settings_tab(frame, layout[1], settings_state, theme)
+        }
+        SettingsTab::ActiveAgents => {
+            render_active_agents_tab(frame, layout[1], settings_state, theme)
+        }
+    }
+
+    // Render footer with scope selector
+    render_settings_footer(frame, layout[2], settings_state, theme);
+}
+
+/// Render tab bar for settings dialog
+fn render_settings_tabs(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    let tabs = SettingsTab::all();
+    let tab_count = tabs.len();
+    let tab_width = area.width / tab_count as u16;
+
+    for (i, tab) in tabs.iter().enumerate() {
+        let is_active = *tab == settings_state.active_tab;
+        let tab_area = Rect {
+            x: area.x + (i as u16 * tab_width),
+            y: area.y,
+            width: tab_width,
+            height: area.height,
+        };
+
+        let tab_style = if is_active {
+            Style::default().fg(theme.text).bg(theme.surface).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+
+        let border_style = if is_active {
+            Style::default().fg(theme.primary)
+        } else {
+            Style::default().fg(theme.border)
+        };
+
+        let tab_block = Block::default().borders(Borders::BOTTOM).border_style(border_style);
+
+        let tab_paragraph = Paragraph::new(tab.display_name())
+            .alignment(Alignment::Center)
+            .style(tab_style)
+            .block(tab_block);
+
+        frame.render_widget(tab_paragraph, tab_area);
+    }
+}
+
+/// Render general settings tab content
+fn render_general_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    // Create owned strings for numeric values to avoid borrow checker issues
+    let activity_lines_str = settings_state.general.activity_lines.to_string();
+    let card_height_str = settings_state.general.card_height.to_string();
+
+    let fields = [
+        (
+            "Theme",
+            settings_state.general.theme.as_str(),
+            "Visual theme for the TUI",
+        ),
+        (
+            "Font Style",
+            match settings_state.general.font_style {
+                crate::settings::FontStyle::Unicode => "Unicode",
+                crate::settings::FontStyle::NerdFont => "Nerd Font",
+                crate::settings::FontStyle::Ascii => "ASCII",
+            },
+            "Font rendering style",
+        ),
+        (
+            "High Contrast",
+            if settings_state.general.high_contrast {
+                "On"
+            } else {
+                "Off"
+            },
+            "Enhanced contrast for accessibility",
+        ),
+        (
+            "Activity Lines",
+            activity_lines_str.as_str(),
+            "Number of activity lines per card",
+        ),
+        (
+            "Card Height",
+            card_height_str.as_str(),
+            "Default height for task cards",
+        ),
+        (
+            "Dialog Style",
+            match settings_state.general.dialog_style {
+                crate::settings::SelectionDialogStyle::Modal => "Modal",
+                crate::settings::SelectionDialogStyle::Inline => "Inline",
+                crate::settings::SelectionDialogStyle::Default => "Default",
+            },
+            "Selection dialog display style",
+        ),
+        (
+            "Word Wrap",
+            if settings_state.general.word_wrap {
+                "On"
+            } else {
+                "Off"
+            },
+            "Wrap long lines in text areas",
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(
+        Span::styled("General Options", Style::default().fg(theme.primary))
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(""));
+
+    for (i, (label, value, description)) in fields.iter().enumerate() {
+        let is_selected = i == settings_state.general.selected_field;
+
+        let field_style = if is_selected {
+            Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(theme.text)
+        };
+
+        let label_style = if is_selected {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<20}", label), label_style),
+            Span::styled(format!("{:<25}", value), field_style),
+            Span::styled(*description, Style::default().fg(theme.muted).italic()),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(
+        "  Use ← → to change values, ↑ ↓ to navigate",
+        Style::default().fg(theme.muted).italic(),
+    )]));
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Render keyboard shortcuts tab content
+fn render_keyboard_shortcuts_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    let mut lines = Vec::new();
+    lines.push(Line::from(
+        Span::styled("Keyboard Shortcuts", Style::default().fg(theme.primary))
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(""));
+
+    // Check if we're in key capture mode
+    if let ShortcutEditingState::CapturingKeys {
+        operation,
+        is_adding,
+    } = &settings_state.keyboard.editing_state
+    {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Press key combination for ",
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(
+                format!("{:?}", operation),
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![Span::styled(
+            if *is_adding {
+                "(Adding additional binding)"
+            } else {
+                "(Replacing current binding)"
+            },
+            Style::default().fg(theme.muted).italic(),
+        )]));
+    } else {
+        lines.push(Line::from(vec![Span::styled(
+            "Select an operation and press Enter to edit, Shift+Enter to add binding",
+            Style::default().fg(theme.muted).italic(),
+        )]));
+    }
+
+    lines.push(Line::from(""));
+
+    // Display placeholder operations (will be populated with actual KeyboardOperation enum)
+    let sample_operations = [
+        ("Move to Beginning of Line", "Ctrl+A, Home"),
+        ("Move to End of Line", "Ctrl+E, End"),
+        ("Delete Character Forward", "Delete, Ctrl+D"),
+        ("Activate Current Item", "Enter"),
+        ("Create New Draft Task", "Ctrl+N"),
+    ];
+
+    for (i, (operation, bindings)) in sample_operations.iter().enumerate() {
+        let is_selected = i == settings_state.keyboard.selected_operation;
+
+        let style = if is_selected {
+            Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(theme.text)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<40}", operation), style),
+            Span::styled(
+                bindings.to_string(),
+                Style::default().fg(theme.accent).italic(),
+            ),
+        ]));
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Render agent settings tab content
+fn render_agent_settings_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    let fields = [
+        (
+            "Sandbox Profile",
+            settings_state.agent.sandbox_profile.as_str(),
+            "Isolation level for agent execution",
+        ),
+        (
+            "Working Copy Mode",
+            settings_state.agent.working_copy_mode.as_str(),
+            "Filesystem isolation strategy",
+        ),
+        (
+            "FS Snapshots Provider",
+            settings_state.agent.fs_snapshots_provider.as_str(),
+            "Snapshot backend selection",
+        ),
+        (
+            "Network Permissions",
+            if settings_state.agent.allow_network {
+                "Allowed"
+            } else {
+                "Blocked"
+            },
+            "Allow agent network access",
+        ),
+        (
+            "Record Sessions",
+            if settings_state.agent.record_sessions {
+                "On"
+            } else {
+                "Off"
+            },
+            "Persist agent session recordings",
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(
+        Span::styled(
+            "Agent Execution Settings",
+            Style::default().fg(theme.primary),
+        )
+        .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(""));
+
+    for (i, (label, value, description)) in fields.iter().enumerate() {
+        let is_selected = i == settings_state.agent.selected_field;
+
+        let field_style = if is_selected {
+            Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(theme.text)
+        };
+
+        let label_style = if is_selected {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<25}", label), label_style),
+            Span::styled(format!("{:<20}", value), field_style),
+            Span::styled(*description, Style::default().fg(theme.muted).italic()),
+        ]));
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Render active agents tab content
+fn render_active_agents_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    let mut lines = vec![
+        Line::from(
+            Span::styled("Active Agents", Style::default().fg(theme.primary))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "Select which agent/model combinations are available in task creation",
+            Style::default().fg(theme.muted).italic(),
+        )]),
+        Line::from(""),
+    ];
+
+    // Sample agents (will be populated from actual available agents)
+    let sample_agents = [
+        ("Claude Sonnet 3.5", true),
+        ("Claude Haiku 3.5", false),
+        ("Codex GPT-5.1", true),
+        ("Gemini (experimental)", false),
+        ("Goose (experimental)", false),
+    ];
+
+    for (i, (agent_name, is_enabled)) in sample_agents.iter().enumerate() {
+        let is_selected = i == settings_state.active_agents.selected_agent;
+
+        let checkbox = if *is_enabled { "[✓]" } else { "[ ]" };
+
+        let style = if is_selected {
+            Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(theme.text)
+        };
+
+        let checkbox_style = if *is_enabled {
+            Style::default().fg(theme.success)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {} ", checkbox), checkbox_style),
+            Span::styled(agent_name.to_string(), style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(
+        "  Press Space to toggle selection",
+        Style::default().fg(theme.muted).italic(),
+    )]));
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Render settings footer with scope selector
+fn render_settings_footer(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+) {
+    let scopes = [
+        ConfigurationScope::User,
+        ConfigurationScope::Project,
+        ConfigurationScope::RepoUser,
+        ConfigurationScope::System,
+    ];
+
+    let scope_texts: Vec<String> = scopes
+        .iter()
+        .map(|s| {
+            let name = s.display_name();
+            if *s == settings_state.config_scope {
+                format!(" [{}] ", name)
+            } else {
+                format!("  {}  ", name)
+            }
+        })
+        .collect();
+
+    let footer_style = if settings_state.scope_selector_focused {
+        Style::default().bg(theme.primary).add_modifier(Modifier::DIM)
+    } else {
+        Style::default().bg(theme.surface)
+    };
+
+    let mut spans = vec![Span::styled("Scope: ", Style::default().fg(theme.muted))];
+
+    for (i, (scope, text)) in scopes.iter().zip(scope_texts.iter()).enumerate() {
+        let is_active = *scope == settings_state.config_scope;
+        let is_writable = scope.is_writable();
+
+        let span_style = if is_active {
+            Style::default()
+                .fg(if is_writable {
+                    theme.primary
+                } else {
+                    theme.warning
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+
+        spans.push(Span::styled(text.clone(), span_style));
+
+        if i < scopes.len() - 1 {
+            spans.push(Span::styled("|", Style::default().fg(theme.border)));
+        }
+    }
+
+    spans.push(Span::styled(
+        "  [Tab: Navigate] [Enter: Save] [Esc: Cancel]",
+        Style::default().fg(theme.muted).italic(),
+    ));
+
+    let footer_line = Line::from(spans);
+    let footer = Paragraph::new(footer_line).style(footer_style).alignment(Alignment::Left);
+
+    frame.render_widget(footer, area);
 }
 
 /// Render fuzzy search modal

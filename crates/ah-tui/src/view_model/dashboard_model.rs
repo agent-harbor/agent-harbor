@@ -1851,6 +1851,9 @@ pub struct ViewModel {
     // Modals
     pub active_modal: Option<ModalViewModel>,
 
+    // Settings Dialog View Model
+    pub settings_dialog: Option<crate::view_model::settings_dialog::SettingsDialogState>,
+
     // Footer
     pub footer: FooterViewModel,
 
@@ -2259,6 +2262,7 @@ impl ViewModel {
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
+            settings_dialog: None,
             footer: footer.clone(),
             status_bar: status_bar.clone(),
             scroll_offset: 0, // Calculated by View layer based on selection
@@ -5180,6 +5184,17 @@ impl ViewModel {
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
         self.modal_state = modal_state;
+
+        // Initialize settings dialog if opening Settings modal
+        if matches!(modal_state, ModalState::Settings) {
+            self.settings_dialog = Some(
+                crate::view_model::settings_dialog::SettingsDialogState::new(
+                    &self.settings,
+                    None, // TODO: Pass actual project root path
+                ),
+            );
+        }
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
@@ -5204,6 +5219,7 @@ impl ViewModel {
     pub fn close_modal(&mut self) {
         self.modal_state = ModalState::None;
         self.active_modal = None;
+        self.settings_dialog = None;
         self.exit_confirmation_armed = false;
     }
 

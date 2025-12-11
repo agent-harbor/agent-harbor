@@ -1,0 +1,1055 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Settings Dialog View Model
+//!
+//! This module provides the comprehensive state and logic for the settings dialog,
+//! including tabbed interface, configuration management, and keyboard shortcut editing.
+
+use crate::settings::{FontStyle, KeyBinding, KeyboardOperation, SelectionDialogStyle, Settings};
+use ah_domain_types::{AgentChoice, AgentSoftware};
+use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Configuration scope determines which configuration file to write to
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigurationScope {
+    /// User-level configuration: ~/.config/agent-harbor/config.toml
+    User,
+    /// Project-level configuration: <repo>/.agents/config.toml
+    Project,
+    /// Repo-user configuration (VCS-ignored): <repo>/.agents/config.user.toml
+    RepoUser,
+    /// System/Global configuration (read-only for users): /etc/agent-harbor/config.toml
+    System,
+}
+
+impl ConfigurationScope {
+    /// Get human-readable name for the scope
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ConfigurationScope::User => "User",
+            ConfigurationScope::Project => "Project",
+            ConfigurationScope::RepoUser => "Repo-User",
+            ConfigurationScope::System => "System (Read-Only)",
+        }
+    }
+
+    /// Check if this scope is writable
+    pub fn is_writable(&self) -> bool {
+        !matches!(self, ConfigurationScope::System)
+    }
+
+    /// Get the configuration file path for this scope
+    pub fn config_path(&self, project_root: Option<&PathBuf>) -> Option<PathBuf> {
+        match self {
+            ConfigurationScope::User => {
+                // Use std::env instead of dirs crate
+                std::env::var("HOME").ok().map(|home| {
+                    let mut p = PathBuf::from(home);
+                    p.push(".config");
+                    p.push("agent-harbor");
+                    p.push("config.toml");
+                    p
+                })
+            }
+            ConfigurationScope::Project => {
+                project_root.map(|root| root.join(".agents").join("config.toml"))
+            }
+            ConfigurationScope::RepoUser => {
+                project_root.map(|root| root.join(".agents").join("config.user.toml"))
+            }
+            ConfigurationScope::System => Some(PathBuf::from("/etc/agent-harbor/config.toml")),
+        }
+    }
+}
+
+/// Tab selection in the settings dialog
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// General UI and TUI options
+    General,
+    /// Keyboard shortcuts configuration
+    KeyboardShortcuts,
+    /// Agent execution environment settings
+    AgentSettings,
+    /// Active agents and models selection
+    ActiveAgents,
+}
+
+impl SettingsTab {
+    /// Get human-readable tab name
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::KeyboardShortcuts => "Keyboard Shortcuts",
+            SettingsTab::AgentSettings => "Agent Settings",
+            SettingsTab::ActiveAgents => "Active Agents",
+        }
+    }
+
+    /// Get all tabs in order
+    pub fn all() -> Vec<SettingsTab> {
+        vec![
+            SettingsTab::General,
+            SettingsTab::KeyboardShortcuts,
+            SettingsTab::AgentSettings,
+            SettingsTab::ActiveAgents,
+        ]
+    }
+
+    /// Get next tab (wraps around)
+    pub fn next(&self) -> SettingsTab {
+        match self {
+            SettingsTab::General => SettingsTab::KeyboardShortcuts,
+            SettingsTab::KeyboardShortcuts => SettingsTab::AgentSettings,
+            SettingsTab::AgentSettings => SettingsTab::ActiveAgents,
+            SettingsTab::ActiveAgents => SettingsTab::General,
+        }
+    }
+
+    /// Get previous tab (wraps around)
+    pub fn previous(&self) -> SettingsTab {
+        match self {
+            SettingsTab::General => SettingsTab::ActiveAgents,
+            SettingsTab::KeyboardShortcuts => SettingsTab::General,
+            SettingsTab::AgentSettings => SettingsTab::KeyboardShortcuts,
+            SettingsTab::ActiveAgents => SettingsTab::AgentSettings,
+        }
+    }
+}
+
+/// Keyboard shortcut editing state
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShortcutEditingState {
+    /// Not editing any shortcut
+    NotEditing,
+    /// Waiting for user to press key combination (operation, is_adding_additional)
+    CapturingKeys {
+        operation: KeyboardOperation,
+        is_adding: bool,
+    },
+}
+
+/// General settings tab state
+#[derive(Debug, Clone)]
+pub struct GeneralTabState {
+    /// Currently selected field index
+    pub selected_field: usize,
+    /// Total number of fields
+    pub field_count: usize,
+    /// Theme name (editable)
+    pub theme: String,
+    /// Font style selection
+    pub font_style: FontStyle,
+    /// High contrast mode toggle
+    pub high_contrast: bool,
+    /// Activity lines per card
+    pub activity_lines: u16,
+    /// Default card height
+    pub card_height: u16,
+    /// Selection dialog style
+    pub dialog_style: SelectionDialogStyle,
+    /// Word wrap toggle
+    pub word_wrap: bool,
+    /// Scroll offset for long lists
+    pub scroll_offset: usize,
+}
+
+impl Default for GeneralTabState {
+    fn default() -> Self {
+        Self {
+            selected_field: 0,
+            field_count: 8,
+            theme: "catppuccin-mocha".to_string(),
+            font_style: FontStyle::Unicode,
+            high_contrast: false,
+            activity_lines: 10,
+            card_height: 20,
+            dialog_style: SelectionDialogStyle::Modal,
+            word_wrap: true,
+            scroll_offset: 0,
+        }
+    }
+}
+
+impl GeneralTabState {
+    /// Move to the previous field
+    pub fn previous_field(&mut self) {
+        if self.selected_field > 0 {
+            self.selected_field -= 1;
+        } else {
+            self.selected_field = self.field_count - 1; // Wrap to last field
+        }
+    }
+
+    /// Move to the next field
+    pub fn next_field(&mut self) {
+        if self.selected_field < self.field_count - 1 {
+            self.selected_field += 1;
+        } else {
+            self.selected_field = 0; // Wrap to first field
+        }
+    }
+}
+
+/// Keyboard shortcuts tab state
+#[derive(Debug, Clone)]
+pub struct KeyboardShortcutsTabState {
+    /// Currently selected operation index
+    pub selected_operation: usize,
+    /// Total number of operations
+    pub operation_count: usize,
+    /// Editing state for keyboard shortcuts
+    pub editing_state: ShortcutEditingState,
+    /// Modified keybindings (operation -> bindings)
+    pub modified_bindings: HashMap<KeyboardOperation, Vec<KeyBinding>>,
+    /// Scroll offset for operation list
+    pub scroll_offset: usize,
+    /// Search filter for operations
+    pub search_filter: String,
+}
+
+impl Default for KeyboardShortcutsTabState {
+    fn default() -> Self {
+        Self {
+            selected_operation: 0,
+            operation_count: 0,
+            editing_state: ShortcutEditingState::NotEditing,
+            modified_bindings: HashMap::new(),
+            scroll_offset: 0,
+            search_filter: String::new(),
+        }
+    }
+}
+
+/// Agent settings tab state
+#[derive(Debug, Clone)]
+pub struct AgentSettingsTabState {
+    /// Currently selected field index
+    pub selected_field: usize,
+    /// Total number of fields
+    pub field_count: usize,
+    /// Sandbox profile selection
+    pub sandbox_profile: String,
+    /// Working copy mode
+    pub working_copy_mode: String,
+    /// FS snapshots provider
+    pub fs_snapshots_provider: String,
+    /// Network permissions toggle
+    pub allow_network: bool,
+    /// Record sessions toggle
+    pub record_sessions: bool,
+    /// Scroll offset
+    pub scroll_offset: usize,
+}
+
+impl Default for AgentSettingsTabState {
+    fn default() -> Self {
+        Self {
+            selected_field: 0,
+            field_count: 6,
+            sandbox_profile: "local".to_string(),
+            working_copy_mode: "auto".to_string(),
+            fs_snapshots_provider: "auto".to_string(),
+            allow_network: true,
+            record_sessions: true,
+            scroll_offset: 0,
+        }
+    }
+}
+
+impl AgentSettingsTabState {
+    /// Move to the previous field
+    pub fn previous_field(&mut self) {
+        if self.selected_field > 0 {
+            self.selected_field -= 1;
+        } else {
+            self.selected_field = self.field_count - 1; // Wrap to last field
+        }
+    }
+
+    /// Move to the next field
+    pub fn next_field(&mut self) {
+        if self.selected_field < self.field_count - 1 {
+            self.selected_field += 1;
+        } else {
+            self.selected_field = 0; // Wrap to first field
+        }
+    }
+}
+
+/// Active agents tab state
+#[derive(Debug, Clone, Default)]
+pub struct ActiveAgentsTabState {
+    /// Currently selected agent index
+    pub selected_agent: usize,
+    /// List of available agent choices
+    pub available_agents: Vec<AgentChoice>,
+    /// Set of enabled agent choices
+    pub enabled_agents: Vec<AgentChoice>,
+    /// Experimental agents toggle states
+    pub experimental_toggles: HashMap<AgentSoftware, bool>,
+    /// Scroll offset
+    pub scroll_offset: usize,
+}
+
+/// Comprehensive settings dialog state
+#[derive(Debug, Clone)]
+pub struct SettingsDialogState {
+    /// Currently active tab
+    pub active_tab: SettingsTab,
+    /// Configuration scope (which file to write to)
+    pub config_scope: ConfigurationScope,
+    /// Whether the scope selector at the bottom is focused
+    pub scope_selector_focused: bool,
+    /// General tab state
+    pub general: GeneralTabState,
+    /// Keyboard shortcuts tab state
+    pub keyboard: KeyboardShortcutsTabState,
+    /// Agent settings tab state
+    pub agent: AgentSettingsTabState,
+    /// Active agents tab state
+    pub active_agents: ActiveAgentsTabState,
+    /// Whether there are unsaved changes
+    pub has_unsaved_changes: bool,
+    /// Project root directory (needed for project/repo-user scopes)
+    pub project_root: Option<PathBuf>,
+}
+
+impl SettingsDialogState {
+    /// Create new settings dialog state from current settings
+    pub fn new(settings: &Settings, project_root: Option<PathBuf>) -> Self {
+        let mut state = Self {
+            active_tab: SettingsTab::General,
+            config_scope: ConfigurationScope::User,
+            scope_selector_focused: false,
+            general: GeneralTabState::default(),
+            keyboard: KeyboardShortcutsTabState::default(),
+            agent: AgentSettingsTabState::default(),
+            active_agents: ActiveAgentsTabState::default(),
+            has_unsaved_changes: false,
+            project_root,
+        };
+
+        // Initialize state from settings
+        state.load_from_settings(settings);
+        state
+    }
+
+    /// Load settings into dialog state
+    pub fn load_from_settings(&mut self, settings: &Settings) {
+        // Load general settings
+        // Note: theme_name not yet in Settings struct, will be added later
+        // TODO: Load other settings as they become available in Settings struct
+
+        // Load active agents
+        if let Some(agents) = &settings.default_agents {
+            self.active_agents.enabled_agents = agents.clone();
+        }
+
+        self.has_unsaved_changes = false;
+    }
+
+    /// Check if current scope is writable
+    pub fn is_scope_writable(&self) -> bool {
+        self.config_scope.is_writable()
+    }
+
+    /// Navigate to next tab
+    pub fn next_tab(&mut self) {
+        self.active_tab = self.active_tab.next();
+    }
+
+    /// Navigate to previous tab
+    pub fn previous_tab(&mut self) {
+        self.active_tab = self.active_tab.previous();
+    }
+
+    /// Navigate up within the current tab
+    pub fn navigate_up(&mut self) {
+        if self.scope_selector_focused {
+            self.scope_selector_focused = false;
+            return;
+        }
+
+        match self.active_tab {
+            SettingsTab::General => {
+                if self.general.selected_field > 0 {
+                    self.general.selected_field -= 1;
+                }
+            }
+            SettingsTab::KeyboardShortcuts => {
+                if self.keyboard.selected_operation > 0 {
+                    self.keyboard.selected_operation -= 1;
+                    // Update scroll if needed
+                    if self.keyboard.selected_operation < self.keyboard.scroll_offset {
+                        self.keyboard.scroll_offset = self.keyboard.selected_operation;
+                    }
+                }
+            }
+            SettingsTab::AgentSettings => {
+                if self.agent.selected_field > 0 {
+                    self.agent.selected_field -= 1;
+                }
+            }
+            SettingsTab::ActiveAgents => {
+                if self.active_agents.selected_agent > 0 {
+                    self.active_agents.selected_agent -= 1;
+                }
+            }
+        }
+    }
+
+    /// Navigate down within the current tab
+    pub fn navigate_down(&mut self) {
+        if self.scope_selector_focused {
+            return;
+        }
+
+        match self.active_tab {
+            SettingsTab::General => {
+                if self.general.selected_field + 1 < self.general.field_count {
+                    self.general.selected_field += 1;
+                } else {
+                    self.scope_selector_focused = true;
+                }
+            }
+            SettingsTab::KeyboardShortcuts => {
+                if self.keyboard.selected_operation + 1 < self.keyboard.operation_count {
+                    self.keyboard.selected_operation += 1;
+                    // Update scroll if needed (assuming 20 visible items)
+                    if self.keyboard.selected_operation >= self.keyboard.scroll_offset + 20 {
+                        self.keyboard.scroll_offset = self.keyboard.selected_operation - 19;
+                    }
+                }
+            }
+            SettingsTab::AgentSettings => {
+                if self.agent.selected_field + 1 < self.agent.field_count {
+                    self.agent.selected_field += 1;
+                } else {
+                    self.scope_selector_focused = true;
+                }
+            }
+            SettingsTab::ActiveAgents => {
+                if self.active_agents.selected_agent + 1 < self.active_agents.available_agents.len()
+                {
+                    self.active_agents.selected_agent += 1;
+                }
+            }
+        }
+    }
+
+    /// Cycle through options for the currently selected field
+    pub fn cycle_current_field(&mut self, forward: bool) {
+        self.has_unsaved_changes = true;
+
+        match self.active_tab {
+            SettingsTab::General => match self.general.selected_field {
+                1 => {
+                    // Font style cycling
+                    self.general.font_style = match self.general.font_style {
+                        FontStyle::Unicode if forward => FontStyle::NerdFont,
+                        FontStyle::NerdFont if forward => FontStyle::Ascii,
+                        FontStyle::Ascii if forward => FontStyle::Unicode,
+                        FontStyle::Unicode => FontStyle::Ascii,
+                        FontStyle::NerdFont => FontStyle::Unicode,
+                        FontStyle::Ascii => FontStyle::NerdFont,
+                    };
+                }
+                2 => {
+                    // High contrast toggle
+                    self.general.high_contrast = !self.general.high_contrast;
+                }
+                5 => {
+                    // Dialog style cycling
+                    self.general.dialog_style = match self.general.dialog_style {
+                        SelectionDialogStyle::Modal if forward => SelectionDialogStyle::Inline,
+                        SelectionDialogStyle::Inline if forward => SelectionDialogStyle::Default,
+                        SelectionDialogStyle::Default if forward => SelectionDialogStyle::Modal,
+                        SelectionDialogStyle::Modal => SelectionDialogStyle::Default,
+                        SelectionDialogStyle::Inline => SelectionDialogStyle::Modal,
+                        SelectionDialogStyle::Default => SelectionDialogStyle::Inline,
+                    };
+                }
+                6 => {
+                    // Word wrap toggle
+                    self.general.word_wrap = !self.general.word_wrap;
+                }
+                _ => {}
+            },
+            SettingsTab::AgentSettings => match self.agent.selected_field {
+                3 => {
+                    // Allow network toggle
+                    self.agent.allow_network = !self.agent.allow_network;
+                }
+                4 => {
+                    // Record sessions toggle
+                    self.agent.record_sessions = !self.agent.record_sessions;
+                }
+                _ => {}
+            },
+            SettingsTab::ActiveAgents => {
+                // Toggle agent enabled state
+                if let Some(agent) =
+                    self.active_agents.available_agents.get(self.active_agents.selected_agent)
+                {
+                    let agent = agent.clone();
+                    if let Some(pos) =
+                        self.active_agents.enabled_agents.iter().position(|a| a == &agent)
+                    {
+                        self.active_agents.enabled_agents.remove(pos);
+                    } else {
+                        self.active_agents.enabled_agents.push(agent);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Start capturing keyboard shortcut for the selected operation
+    pub fn start_shortcut_capture(&mut self, is_adding: bool) {
+        if self.active_tab == SettingsTab::KeyboardShortcuts {
+            // TODO: Get the actual operation from the selected index
+            // For now, use a placeholder operation
+            let operation = KeyboardOperation::MoveToNextLine; // Placeholder
+            self.keyboard.editing_state = ShortcutEditingState::CapturingKeys {
+                operation,
+                is_adding,
+            };
+        }
+    }
+
+    /// Capture a key event for keyboard shortcut binding
+    pub fn capture_key_event(&mut self, event: KeyEvent) -> bool {
+        if let ShortcutEditingState::CapturingKeys {
+            operation,
+            is_adding: _is_adding,
+        } = self.keyboard.editing_state
+        {
+            // Create KeyBinding from the captured event
+            let binding = KeyBinding {
+                key: format!("{:?}", event.code),
+                ctrl: event.modifiers.contains(KeyModifiers::CONTROL),
+                alt: event.modifiers.contains(KeyModifiers::ALT),
+                shift: event.modifiers.contains(KeyModifiers::SHIFT),
+                super_key: event.modifiers.contains(KeyModifiers::SUPER),
+            };
+
+            // Add or replace binding
+            let bindings = self.keyboard.modified_bindings.entry(operation).or_default();
+
+            // Note: is_adding is currently unused but kept for future functionality
+            bindings.push(binding);
+
+            self.keyboard.editing_state = ShortcutEditingState::NotEditing;
+            self.has_unsaved_changes = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply settings changes and return updated Settings object
+    pub fn apply_changes(&self, base_settings: &Settings) -> Settings {
+        let mut new_settings = base_settings.clone();
+
+        // Apply general settings
+        // Note: theme_name not yet in Settings struct, will be added later
+
+        // Apply active agents
+        new_settings.default_agents = Some(self.active_agents.enabled_agents.clone());
+
+        // TODO: Apply other settings as Settings struct is expanded
+
+        new_settings
+    }
+
+    /// Save settings to the selected configuration scope
+    /// Writes settings as TOML with atomic file writes and automatic backups
+    pub fn save_to_scope(&self, settings: &Settings) -> Result<(), std::io::Error> {
+        let config_path =
+            self.config_scope.config_path(self.project_root.as_ref()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Configuration path not available",
+                )
+            })?;
+
+        // Validate scope is writable
+        if !self.config_scope.is_writable() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Cannot write to System scope - it is read-only",
+            ));
+        }
+
+        // Create parent directory if it doesn't exist
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Backup existing file
+        if config_path.exists() {
+            let backup_path = config_path.with_extension("toml.backup");
+            std::fs::copy(&config_path, &backup_path)?;
+        }
+
+        // Build TOML content from current settings
+        let toml_content = self
+            .build_toml_content(settings)
+            .map_err(|e| std::io::Error::other(format!("TOML generation failed: {}", e)))?;
+
+        // Perform atomic write using temporary file + rename
+        self.atomic_write(&config_path, &toml_content)?;
+
+        Ok(())
+    }
+
+    /// Build TOML content string from settings
+    fn build_toml_content(&self, _settings: &Settings) -> Result<String, String> {
+        use std::fmt::Write;
+
+        let mut toml = String::new();
+
+        // Write header
+        writeln!(&mut toml, "# Agent Harbor Configuration")
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "# Generated by Settings Dialog\n")
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+
+        // Write general settings section
+        writeln!(&mut toml, "[general]").map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "theme = \"{}\"", self.general.theme)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "font-style = \"{}\"",
+            match self.general.font_style {
+                FontStyle::Unicode => "unicode",
+                FontStyle::NerdFont => "nerd-font",
+                FontStyle::Ascii => "ascii",
+            }
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "high-contrast = {}", self.general.high_contrast)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "activity-lines = {}",
+            self.general.activity_lines
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "card-height = {}", self.general.card_height)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "dialog-style = \"{}\"",
+            match self.general.dialog_style {
+                SelectionDialogStyle::Modal => "modal",
+                SelectionDialogStyle::Inline => "inline",
+                SelectionDialogStyle::Default => "default",
+            }
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "word-wrap = {}\n", self.general.word_wrap)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+
+        // Write agent settings section
+        writeln!(&mut toml, "[agent]").map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "sandbox-profile = \"{}\"",
+            self.agent.sandbox_profile
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "working-copy-mode = \"{}\"",
+            self.agent.working_copy_mode
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "fs-snapshots-provider = \"{}\"",
+            self.agent.fs_snapshots_provider
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "allow-network = {}", self.agent.allow_network)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "record-sessions = {}\n",
+            self.agent.record_sessions
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+
+        // Write default agents section if any are enabled
+        if !self.active_agents.enabled_agents.is_empty() {
+            writeln!(&mut toml, "[default-agents]")
+                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            writeln!(&mut toml, "agents = [")
+                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            for agent in &self.active_agents.enabled_agents {
+                // Serialize agent as JSON string for TOML
+                let agent_json = serde_json::to_string(agent)
+                    .map_err(|e| format!("Failed to serialize agent: {}", e))?;
+                writeln!(&mut toml, "  {},", agent_json)
+                    .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            }
+            writeln!(&mut toml, "]\n").map_err(|e| format!("Failed to write TOML: {}", e))?;
+        }
+
+        // Write keyboard shortcuts section if any are modified
+        if !self.keyboard.modified_bindings.is_empty() {
+            writeln!(&mut toml, "[keyboard]")
+                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            for (operation, bindings) in &self.keyboard.modified_bindings {
+                let operation_name = format!("{:?}", operation).to_lowercase().replace('_', "-");
+                let bindings_str: Vec<String> =
+                    bindings.iter().map(|b| format!("\"{}\"", b)).collect();
+                writeln!(
+                    &mut toml,
+                    "{} = [{}]",
+                    operation_name,
+                    bindings_str.join(", ")
+                )
+                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+            }
+        }
+
+        Ok(toml)
+    }
+
+    /// Perform atomic write of content to file path
+    /// Uses write-to-temp + rename pattern for atomicity
+    fn atomic_write(&self, path: &PathBuf, content: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+
+        // Create a temporary file in the same directory
+        let mut temp_path = path.clone();
+        temp_path.set_extension("tmp");
+
+        // Write content to temporary file
+        let mut temp_file = std::fs::File::create(&temp_path)?;
+        temp_file.write_all(content.as_bytes())?;
+        temp_file.sync_all()?; // Ensure data is written to disk
+        drop(temp_file); // Close the file
+
+        // Atomically rename temporary file to target path
+        std::fs::rename(&temp_path, path)?;
+
+        Ok(())
+    }
+
+    /// Cycle configuration scope
+    pub fn cycle_scope(&mut self, forward: bool) {
+        self.config_scope = match (self.config_scope, forward) {
+            (ConfigurationScope::User, true) => ConfigurationScope::Project,
+            (ConfigurationScope::Project, true) => ConfigurationScope::RepoUser,
+            (ConfigurationScope::RepoUser, true) => ConfigurationScope::System,
+            (ConfigurationScope::System, true) => ConfigurationScope::User,
+            (ConfigurationScope::User, false) => ConfigurationScope::System,
+            (ConfigurationScope::Project, false) => ConfigurationScope::User,
+            (ConfigurationScope::RepoUser, false) => ConfigurationScope::Project,
+            (ConfigurationScope::System, false) => ConfigurationScope::RepoUser,
+        };
+    }
+
+    /// Handle keyboard input for settings dialog
+    /// Returns true if the event was handled, false otherwise
+    pub fn handle_key_event(&mut self, key: &KeyEvent, settings: &Settings) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        // If capturing shortcut, handle special key capture logic
+        if !matches!(
+            self.keyboard.editing_state,
+            ShortcutEditingState::NotEditing
+        ) {
+            return self.handle_shortcut_capture_key(key);
+        }
+
+        // Tab navigation (Ctrl+Tab / Ctrl+Shift+Tab)
+        if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.previous_tab();
+            } else {
+                self.next_tab();
+            }
+            return true;
+        }
+
+        // Handle tab-specific navigation and actions
+        match self.active_tab {
+            SettingsTab::General => self.handle_general_tab_key(key),
+            SettingsTab::KeyboardShortcuts => self.handle_keyboard_tab_key(key, settings),
+            SettingsTab::AgentSettings => self.handle_agent_tab_key(key),
+            SettingsTab::ActiveAgents => self.handle_active_agents_tab_key(key),
+        }
+    }
+
+    /// Handle key events in General Options tab
+    fn handle_general_tab_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                self.general.previous_field();
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                self.general.next_field();
+                true
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                // Toggle boolean fields or enter edit mode for text fields
+                self.toggle_or_edit_general_field();
+                true
+            }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                // Cycle through enum values backward
+                self.cycle_general_field_value(false);
+                true
+            }
+            KeyCode::Right if key.modifiers.is_empty() => {
+                // Cycle through enum values forward
+                self.cycle_general_field_value(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle key events in Keyboard Shortcuts tab
+    fn handle_keyboard_tab_key(&mut self, key: &KeyEvent, _settings: &Settings) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                if self.keyboard.selected_operation > 0 {
+                    self.keyboard.selected_operation -= 1;
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                // TODO: Get actual operation count from settings
+                let max_operations = 20; // Placeholder
+                if self.keyboard.selected_operation < max_operations - 1 {
+                    self.keyboard.selected_operation += 1;
+                }
+                true
+            }
+            KeyCode::Char('a') if key.modifiers.is_empty() => {
+                // Add new keyboard shortcut
+                self.start_shortcut_capture(true);
+                true
+            }
+            KeyCode::Char('e') | KeyCode::Enter if key.modifiers.is_empty() => {
+                // Edit existing keyboard shortcut
+                self.start_shortcut_capture(false);
+                true
+            }
+            KeyCode::Char('d') | KeyCode::Delete if key.modifiers.is_empty() => {
+                // Delete selected keyboard shortcut
+                self.delete_selected_shortcut();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle key events in Agent Settings tab
+    fn handle_agent_tab_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                self.agent.previous_field();
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                self.agent.next_field();
+                true
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                // Toggle boolean fields or cycle enum values
+                self.toggle_or_cycle_agent_field();
+                true
+            }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                // Cycle through enum values backward
+                self.cycle_agent_field_value(false);
+                true
+            }
+            KeyCode::Right if key.modifiers.is_empty() => {
+                // Cycle through enum values forward
+                self.cycle_agent_field_value(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle key events in Active Agents tab
+    fn handle_active_agents_tab_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                if self.active_agents.selected_agent > 0 {
+                    self.active_agents.selected_agent -= 1;
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                let max_agents = self.active_agents.available_agents.len();
+                if max_agents > 0 && self.active_agents.selected_agent < max_agents - 1 {
+                    self.active_agents.selected_agent += 1;
+                }
+                true
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                // Toggle agent enabled/disabled
+                self.toggle_selected_agent();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle key capture for keyboard shortcuts
+    fn handle_shortcut_capture_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        // Allow Escape to cancel capture
+        if key.code == KeyCode::Esc {
+            self.keyboard.editing_state = ShortcutEditingState::NotEditing;
+            return true;
+        }
+
+        // Use the existing capture_key_event method
+        self.capture_key_event(*key)
+    }
+
+    /// Toggle or edit the selected field in General tab
+    fn toggle_or_edit_general_field(&mut self) {
+        match self.general.selected_field {
+            2 => self.general.high_contrast = !self.general.high_contrast, // High Contrast
+            6 => self.general.word_wrap = !self.general.word_wrap,         // Word Wrap
+            _ => {
+                // For other fields, would enter edit mode (not implemented yet)
+                self.has_unsaved_changes = true;
+            }
+        }
+        self.has_unsaved_changes = true;
+    }
+
+    /// Cycle through general field values
+    fn cycle_general_field_value(&mut self, _forward: bool) {
+        // TODO: Implement cycling for font_style and dialog_style enums
+        self.has_unsaved_changes = true;
+    }
+
+    /// Toggle or cycle the selected field in Agent tab
+    fn toggle_or_cycle_agent_field(&mut self) {
+        match self.agent.selected_field {
+            3 => self.agent.allow_network = !self.agent.allow_network, // Network Permissions
+            4 => self.agent.record_sessions = !self.agent.record_sessions, // Record Sessions
+            _ => {
+                // For enum fields, would cycle through values
+                self.has_unsaved_changes = true;
+            }
+        }
+        self.has_unsaved_changes = true;
+    }
+
+    /// Cycle through agent field values
+    fn cycle_agent_field_value(&mut self, _forward: bool) {
+        // TODO: Implement cycling for sandbox_profile, working_copy_mode, fs_snapshots_provider
+        self.has_unsaved_changes = true;
+    }
+
+    /// Toggle the selected agent's enabled state
+    fn toggle_selected_agent(&mut self) {
+        if let Some(agent) =
+            self.active_agents.available_agents.get(self.active_agents.selected_agent)
+        {
+            let agent_clone = agent.clone();
+            if self.active_agents.enabled_agents.contains(&agent_clone) {
+                self.active_agents.enabled_agents.retain(|a| a != &agent_clone);
+            } else {
+                self.active_agents.enabled_agents.push(agent_clone);
+            }
+            self.has_unsaved_changes = true;
+        }
+    }
+
+    /// Delete the selected keyboard shortcut
+    fn delete_selected_shortcut(&mut self) {
+        // TODO: Implement shortcut deletion
+        // This would remove the binding from modified_bindings
+        self.has_unsaved_changes = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tab_navigation() {
+        assert_eq!(SettingsTab::General.next(), SettingsTab::KeyboardShortcuts);
+        assert_eq!(
+            SettingsTab::KeyboardShortcuts.next(),
+            SettingsTab::AgentSettings
+        );
+        assert_eq!(SettingsTab::AgentSettings.next(), SettingsTab::ActiveAgents);
+        assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::General);
+
+        assert_eq!(SettingsTab::General.previous(), SettingsTab::ActiveAgents);
+        assert_eq!(
+            SettingsTab::KeyboardShortcuts.previous(),
+            SettingsTab::General
+        );
+    }
+
+    #[test]
+    fn test_scope_writable() {
+        assert!(ConfigurationScope::User.is_writable());
+        assert!(ConfigurationScope::Project.is_writable());
+        assert!(ConfigurationScope::RepoUser.is_writable());
+        assert!(!ConfigurationScope::System.is_writable());
+    }
+
+    #[test]
+    fn test_settings_dialog_navigation() {
+        let settings = Settings::default();
+        let mut state = SettingsDialogState::new(&settings, None);
+
+        assert_eq!(state.active_tab, SettingsTab::General);
+        assert_eq!(state.general.selected_field, 0);
+
+        state.navigate_down();
+        assert_eq!(state.general.selected_field, 1);
+
+        state.navigate_up();
+        assert_eq!(state.general.selected_field, 0);
+    }
+
+    #[test]
+    fn test_cycle_general_fields() {
+        let settings = Settings::default();
+        let mut state = SettingsDialogState::new(&settings, None);
+
+        state.general.selected_field = 1; // Font style
+        state.cycle_current_field(true);
+        assert_eq!(state.general.font_style, FontStyle::NerdFont);
+
+        state.general.selected_field = 2; // High contrast
+        state.cycle_current_field(true);
+        assert!(state.general.high_contrast);
+    }
+}
