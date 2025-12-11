@@ -142,6 +142,57 @@ Allows you to start or resume a specific named session. This helps organize diff
 
 Details of your configured MCP servers are stored in the `mcp-config.json` file, which is located, by default, in the `$HOME/.copilot/` (for Linux/macOS) and `%USERPROFILE%\.copilot\` (for Windows) directory. This location can be changed by setting the XDG_CONFIG_HOME environment variable. For information about the JSON structure of a MCP server definition, see [Extending GitHub Copilot coding agent with the Model Context Protocol (MCP)](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/extend-coding-agent-with-mcp#writing-a-json-configuration-for-mcp-servers).
 
+**Agent Harbor Implementation:**
+
+Agent Harbor configures MCP servers programmatically through the `AgentLaunchConfig.mcp_servers` field. The implementation in `crates/ah-agents/src/copilot.rs` follows this approach:
+
+1. **MCP Server Configuration Structure**: Each MCP server is defined with:
+   - `name`: Server identifier
+   - `transport_type`: One of `stdio`, `http`, or `sse`
+   - `command`: Executable command (for stdio transport)
+   - `args`: Command arguments (for stdio transport)
+   - `url`: Server URL (for http/sse transports)
+   - `env`: Environment variables for the server process
+   - `headers`: HTTP headers (for http/sse transports)
+   - `timeout`: Request timeout in milliseconds
+   - `tools`: List of tool names (defaults to `["*"]` if not specified - Copilot-specific)
+
+2. **Configuration File Generation**: When MCP servers are configured:
+   - A JSON configuration file is written to `<home_dir>/mcp-config.json`
+   - The file contains all server definitions in GitHub Copilot's expected format
+   - Transport-specific fields are included based on the `transport_type`
+   - **Copilot-specific**: If `tools` field is not set, it automatically defaults to `["*"]` (all tools)
+
+3. **Command-Line Integration**: The configuration is passed to GitHub Copilot via:
+
+   ```bash
+   copilot --additional-mcp-config @/path/to/mcp-config.json [other args...]
+   ```
+
+   **Note**: GitHub Copilot requires the `@` prefix for file paths, distinguishing it from other MCP-enabled agents.
+
+4. **Supported Transport Types**:
+   - **stdio**: Local process communication via stdin/stdout
+     - Requires: `command`, `args` (optional), `env` (optional)
+     - Example: Node.js MCP servers, Docker-based servers
+
+   - **http**: HTTP-based communication
+     - Requires: `url`, `headers` (optional), `timeout` (optional)
+     - Example: Remote REST API servers
+
+   - **sse**: Server-Sent Events streaming
+     - Requires: `url`, `headers` (optional), `timeout` (optional)
+     - Example: Real-time event streaming servers
+
+5. **Tools Field Management**: GitHub Copilot-specific behavior:
+   - If `tools` is `None` or not specified, it defaults to `["*"]` (all tools)
+   - If `tools` is explicitly set, the custom list is preserved
+   - This ensures servers work out-of-the-box without explicit tool configuration
+
+6. **Multiple Server Support**: The configuration supports multiple MCP servers simultaneously, each with different transport types and settings.
+
+This generates an `mcp-config.json` file and launches GitHub Copilot CLI with `--additional-mcp-config @/path/to/mcp-config.json`, enabling seamless integration of MCP servers.
+
 ### Credentials
 
 The credentials are stored in the `$HOME/.config/gh` directory. Within this directory the `hosts.yml` file can be found. That file maps GitHub hostnames (for example, github.com) to their corresponding oauth_token and other related authentication details. This structure mirrors how the GitHub CLI manages and stores authentication tokens.
