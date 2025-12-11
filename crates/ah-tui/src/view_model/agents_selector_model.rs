@@ -244,7 +244,11 @@ struct AutoSaveRequestPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilteredOption {
     /// A selectable option with text and selection state
-    Option { text: String, selected: bool },
+    Option {
+        text: String,
+        selected: bool,
+        original_index: Option<usize>,
+    },
     /// A separator with an optional label
     Separator { label: Option<String> },
 }
@@ -508,6 +512,7 @@ impl ViewModel {
             .map(|opt| FilteredOption::Option {
                 text: opt,
                 selected: false,
+                original_index: None,
             })
             .collect();
 
@@ -535,7 +540,8 @@ impl ViewModel {
             // First, add models that match the filter
             let matching_count = options
                 .iter()
-                .filter(|option| {
+                .enumerate()
+                .filter(|(_i, option)| {
                     if query.is_empty() {
                         true // Show all options when no query
                     } else {
@@ -546,16 +552,18 @@ impl ViewModel {
 
             let matching_options: Vec<FilteredOption> = options
                 .iter()
-                .filter(|option| {
+                .enumerate()
+                .filter(|(_i, option)| {
                     if query.is_empty() {
                         true // Show all options when no query
                     } else {
                         option.name.to_lowercase().contains(&query)
                     }
                 })
-                .map(|opt| FilteredOption::Option {
+                .map(|(i, opt)| FilteredOption::Option {
                     text: format!("{} (x{})", opt.name, opt.count),
                     selected: false,
+                    original_index: Some(i),
                 })
                 .collect();
 
@@ -565,12 +573,14 @@ impl ViewModel {
             if !query.is_empty() {
                 let already_selected: Vec<FilteredOption> = options
                     .iter()
-                    .filter(|option| {
+                    .enumerate()
+                    .filter(|(_i, option)| {
                         !option.name.to_lowercase().contains(&query) && option.count > 0
                     })
-                    .map(|opt| FilteredOption::Option {
+                    .map(|(i, opt)| FilteredOption::Option {
                         text: format!("{} (x{})", opt.name, opt.count),
                         selected: false,
+                        original_index: Some(i),
                     })
                     .collect();
 
@@ -820,6 +830,7 @@ impl ViewModel {
                     .map(|opt| FilteredOption::Option {
                         text: opt,
                         selected: false,
+                        original_index: None,
                     })
                     .collect();
 
@@ -844,16 +855,18 @@ impl ViewModel {
                 let query = modal.input_value.to_lowercase();
                 let mut filtered: Vec<FilteredOption> = options
                     .iter()
-                    .filter(|option| {
+                    .enumerate()
+                    .filter(|(_i, option)| {
                         if query.is_empty() {
                             true // Show all options when no query
                         } else {
                             option.name.to_lowercase().contains(&query)
                         }
                     })
-                    .map(|opt| FilteredOption::Option {
+                    .map(|(i, opt)| FilteredOption::Option {
                         text: format!("{} (x{})", opt.name, opt.count),
                         selected: false,
+                        original_index: Some(i),
                     })
                     .collect();
 
@@ -975,6 +988,7 @@ impl ViewModel {
                         .map(|opt| FilteredOption::Option {
                             text: opt,
                             selected: false,
+                            original_index: None,
                         })
                         .collect();
 
@@ -1009,16 +1023,18 @@ impl ViewModel {
                             // First, add models that match the filter
                             let matching_options: Vec<FilteredOption> = options
                                 .iter()
-                                .filter(|option| {
+                                .enumerate()
+                                .filter(|(_i, option)| {
                                     if query.is_empty() {
                                         true // Show all options when no query
                                     } else {
                                         option.name.to_lowercase().contains(&query)
                                     }
                                 })
-                                .map(|opt| FilteredOption::Option {
+                                .map(|(i, opt)| FilteredOption::Option {
                                     text: format!("{} (x{})", opt.name, opt.count),
                                     selected: false,
+                                    original_index: Some(i),
                                 })
                                 .collect();
 
@@ -1028,13 +1044,15 @@ impl ViewModel {
                             if !query.is_empty() {
                                 let already_selected: Vec<FilteredOption> = options
                                     .iter()
-                                    .filter(|option| {
+                                    .enumerate()
+                                    .filter(|(_i, option)| {
                                         !option.name.to_lowercase().contains(&query)
                                             && option.count > 0
                                     })
-                                    .map(|opt| FilteredOption::Option {
+                                    .map(|(i, opt)| FilteredOption::Option {
                                         text: format!("{} (x{})", opt.name, opt.count),
                                         selected: false,
+                                        original_index: Some(i),
                                     })
                                     .collect();
 
@@ -1204,6 +1222,7 @@ impl ViewModel {
                             .map(|opt| FilteredOption::Option {
                                 text: opt,
                                 selected: false,
+                                original_index: None,
                             })
                             .collect();
 
@@ -1307,6 +1326,7 @@ impl ViewModel {
                             .map(|opt| FilteredOption::Option {
                                 text: opt,
                                 selected: false,
+                                original_index: None,
                             })
                             .collect();
 
@@ -3244,24 +3264,21 @@ impl ViewModel {
                             let selected_filtered_option =
                                 modal.filtered_options.get(modal.selected_index);
 
-                            if let Some(FilteredOption::Option { text, .. }) =
-                                selected_filtered_option
+                            if let Some(FilteredOption::Option {
+                                text,
+                                original_index,
+                                ..
+                            }) = selected_filtered_option
                             {
-                                // Parse the model name from the text (format: "Model Name (xCOUNT)")
-                                if let Some(selected_model_name) =
-                                    text.split(" (x").next().map(|s| s.trim())
-                                {
-                                    // Parse the current count
-                                    let current_count = text
-                                        .split(" (x")
-                                        .nth(1)
-                                        .and_then(|s| s.trim_end_matches(')').parse::<u32>().ok())
-                                        .unwrap_or(0);
+                                if let Some(idx) = original_index {
+                                    // Use original_index for reliable selection
+                                    let is_zero_count =
+                                        options.get(*idx).map(|o| o.count == 0).unwrap_or(false);
 
-                                    if current_count == 0 {
+                                    if is_zero_count {
                                         // If current row has 0 count: select only this model with count 1, remove all others
-                                        for option in options.iter_mut() {
-                                            if option.name == selected_model_name {
+                                        for (i, option) in options.iter_mut().enumerate() {
+                                            if i == *idx {
                                                 option.count = 1;
                                                 option.is_selected = true;
                                             } else {
@@ -3270,10 +3287,40 @@ impl ViewModel {
                                             }
                                         }
                                     } else {
-                                        // If current row has non-zero count: keep all current non-zero count models with their current counts
-                                        // (They already have the correct counts, just ensure they are marked as selected)
+                                        // If current row has non-zero count: keep all current non-zero count models
                                         for option in options.iter_mut() {
                                             option.is_selected = option.count > 0;
+                                        }
+                                    }
+                                } else {
+                                    // Fallback to name parsing if index is missing
+                                    // Parse the model name from the text (format: "Model Name (xCOUNT)")
+                                    if let Some(selected_model_name) =
+                                        text.split(" (x").next().map(|s| s.trim())
+                                    {
+                                        // Parse the current count
+                                        let current_count = text
+                                            .split(" (x")
+                                            .nth(1)
+                                            .and_then(|s| {
+                                                s.trim_end_matches(')').parse::<u32>().ok()
+                                            })
+                                            .unwrap_or(0);
+
+                                        if current_count == 0 {
+                                            for option in options.iter_mut() {
+                                                if option.name == selected_model_name {
+                                                    option.count = 1;
+                                                    option.is_selected = true;
+                                                } else {
+                                                    option.count = 0;
+                                                    option.is_selected = false;
+                                                }
+                                            }
+                                        } else {
+                                            for option in options.iter_mut() {
+                                                option.is_selected = option.count > 0;
+                                            }
                                         }
                                     }
                                 }
@@ -3344,9 +3391,11 @@ impl ViewModel {
                     if let ModalType::AgentSelection { options } = &modal.modal_type {
                         let mut filtered: Vec<FilteredOption> = options
                             .iter()
-                            .map(|opt| FilteredOption::Option {
+                            .enumerate()
+                            .map(|(i, opt)| FilteredOption::Option {
                                 text: format!("{} (x{})", opt.name, opt.count),
                                 selected: false,
+                                original_index: Some(i),
                             })
                             .collect();
 
@@ -3566,17 +3615,18 @@ impl ViewModel {
                             let query = modal.input_value.to_lowercase();
                             let mut filtered: Vec<FilteredOption> = all_options
                                 .iter()
-                                .filter(|option| {
+                                .enumerate()
+                                .filter(|(_i, option)| {
                                     if query.is_empty() {
                                         true // Show all options when no query
                                     } else {
                                         option.to_lowercase().contains(&query)
                                     }
                                 })
-                                .cloned()
-                                .map(|opt| FilteredOption::Option {
-                                    text: opt,
+                                .map(|(original_index, opt)| FilteredOption::Option {
+                                    text: opt.clone(),
                                     selected: false,
+                                    original_index: Some(original_index),
                                 })
                                 .collect();
 
@@ -5344,13 +5394,17 @@ impl ViewModel {
 
         // Start loading agents if not already loaded
         if !self.loading_models {
+            tracing::info!("Starting background agent loading");
             self.loading_models = true;
             let agents_enumerator = Arc::clone(&self.agents_enumerator);
 
             // Take the sender to move into the async task
             if let Some(sender) = self.agents_sender.take() {
                 tokio::spawn(async move {
-                    match agents_enumerator.enumerate_agents().await {
+                    // Force refresh to ensure we get discovered models (ACP probing)
+                    // enumerate_agents() returns cached/default data immediately which misses
+                    // the background probe results.
+                    match agents_enumerator.refresh().await {
                         Ok(catalog) => {
                             let agents: Vec<AgentChoice> = catalog
                                 .agents
@@ -5418,6 +5472,10 @@ impl ViewModel {
         if let Some(receiver) = self.agents_receiver.as_mut() {
             if let Ok(agents) = receiver.try_recv() {
                 self.available_models = agents;
+                tracing::info!(
+                    "Populated agent picker with {} models",
+                    self.available_models.len()
+                );
                 self.loading_models = false;
                 self.agents_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
@@ -5875,24 +5933,38 @@ impl ViewModel {
             }
             MouseAction::ModelIncrementCount(index) => {
                 if let Some(modal) = &mut self.active_modal {
-                    if let crate::view_model::ModalType::AgentSelection { options } =
-                        &mut modal.modal_type
+                    if let Some(FilteredOption::Option {
+                        original_index: Some(orig_idx),
+                        ..
+                    }) = modal.filtered_options.get(index)
                     {
-                        if index < options.len() {
-                            options[index].count = options[index].count.saturating_add(1);
-                            self.needs_redraw = true;
+                        if let crate::view_model::ModalType::AgentSelection { options } =
+                            &mut modal.modal_type
+                        {
+                            if *orig_idx < options.len() {
+                                options[*orig_idx].count =
+                                    options[*orig_idx].count.saturating_add(1);
+                                self.needs_redraw = true;
+                            }
                         }
                     }
                 }
             }
             MouseAction::ModelDecrementCount(index) => {
                 if let Some(modal) = &mut self.active_modal {
-                    if let crate::view_model::ModalType::AgentSelection { options } =
-                        &mut modal.modal_type
+                    if let Some(FilteredOption::Option {
+                        original_index: Some(orig_idx),
+                        ..
+                    }) = modal.filtered_options.get(index)
                     {
-                        if index < options.len() && options[index].count > 0 {
-                            options[index].count = options[index].count.saturating_sub(1);
-                            self.needs_redraw = true;
+                        if let crate::view_model::ModalType::AgentSelection { options } =
+                            &mut modal.modal_type
+                        {
+                            if *orig_idx < options.len() && options[*orig_idx].count > 0 {
+                                options[*orig_idx].count =
+                                    options[*orig_idx].count.saturating_sub(1);
+                                self.needs_redraw = true;
+                            }
                         }
                     }
                 }
@@ -5902,11 +5974,18 @@ impl ViewModel {
                     match &modal.modal_type {
                         ModalType::AgentSelection { options } => {
                             // For ModelSelection modals, get the option name from the options array
-                            if let Some(option) = options.get(index) {
-                                self.apply_modal_selection(
-                                    modal.modal_type.clone(),
-                                    option.name.clone(),
-                                );
+                            // using the filtered index map
+                            if let Some(FilteredOption::Option {
+                                original_index: Some(orig_idx),
+                                ..
+                            }) = modal.filtered_options.get(index)
+                            {
+                                if let Some(option) = options.get(*orig_idx) {
+                                    self.apply_modal_selection(
+                                        modal.modal_type.clone(),
+                                        option.name.clone(),
+                                    );
+                                }
                             }
                         }
                         _ => {
@@ -6803,7 +6882,7 @@ pub fn create_draft_card_from_task(
             text: task
                 .selected_agents
                 .first()
-                .map(|m| format!("{:?} {}", m.agent.software, m.agent.version))
+                .map(|m| m.display_name.clone().unwrap_or(m.model.clone()))
                 .unwrap_or_else(|| "Select model".to_string()),
             is_focused: false,
             style: ButtonStyle::Normal,
@@ -7159,6 +7238,7 @@ fn create_modal_view_model(
                             draft.selected_agents.iter().find(|m| {
                                 m.agent.software == model_info.agent.software
                                     && m.agent.version == model_info.agent.version
+                                    && m.model == model_info.model
                             })
                         })
                         .map(|m| m.count)
@@ -7181,11 +7261,12 @@ fn create_modal_view_model(
                 .map(|(i, opt)| FilteredOption::Option {
                     text: format!("{} (x{})", opt.name, opt.count),
                     selected: i == selected_index,
+                    original_index: Some(i),
                 })
                 .collect();
 
             Some(ModalViewModel {
-                title: "Select models".to_string(),
+                title: "Agent Selection".to_string(),
                 input_value: String::new(),
                 filtered_options,
                 selected_index,
@@ -7270,6 +7351,7 @@ fn build_modal_options(
             FilteredOption::Option {
                 text: value.clone(),
                 selected: false,
+                original_index: Some(idx),
             }
         })
         .collect::<Vec<_>>();

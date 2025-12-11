@@ -543,8 +543,8 @@ log-level = "debug"  # overrides system
         fs::write(&repo_user_config_path, repo_user_config).unwrap();
 
         // Set environment variables (override repo-user)
-        std::env::set_var("AH_UI", "tui");
-        std::env::set_var("AH_MULTIPLEXER", "screen");
+        unsafe { std::env::set_var("AH_UI", "tui") };
+        unsafe { std::env::set_var("AH_MULTIPLEXER", "screen") };
 
         // Create mock paths
         let mock_paths = config_core::paths::Paths {
@@ -599,8 +599,8 @@ log-level = "debug"  # overrides system
         assert_eq!(config.logging.level, Some(CliLogLevel::Debug)); // repo-user wins
 
         // Clean up environment variables
-        std::env::remove_var("AH_UI");
-        std::env::remove_var("AH_MULTIPLEXER");
+        unsafe { std::env::remove_var("AH_UI") };
+        unsafe { std::env::remove_var("AH_MULTIPLEXER") };
     }
 
     #[test]
@@ -728,9 +728,9 @@ editor = "vim"
         fs::write(&repo_config_path, repo_config).unwrap();
 
         // Set environment variables (should override repo)
-        std::env::set_var("AH_UI", "tui");
-        std::env::set_var("AH_LOG_LEVEL", "error");
-        std::env::set_var("AH_FS_SNAPSHOTS", "git");
+        unsafe { std::env::set_var("AH_UI", "tui") };
+        unsafe { std::env::set_var("AH_LOG_LEVEL", "error") };
+        unsafe { std::env::set_var("AH_FS_SNAPSHOTS", "git") };
 
         // Create mock paths
         let mock_paths = config_core::paths::Paths {
@@ -759,9 +759,9 @@ editor = "vim"
         assert_eq!(config.tui.editor.as_deref(), Some("vim")); // Repo overrides user
 
         // Clean up environment variables
-        std::env::remove_var("AH_UI");
-        std::env::remove_var("AH_LOG_LEVEL");
-        std::env::remove_var("AH_FS_SNAPSHOTS");
+        unsafe { std::env::remove_var("AH_UI") };
+        unsafe { std::env::remove_var("AH_LOG_LEVEL") };
+        unsafe { std::env::remove_var("AH_FS_SNAPSHOTS") };
     }
 
     #[test]
@@ -782,8 +782,8 @@ fs-snapshots = "zfs"
         fs::write(&system_path, system_config).unwrap();
 
         // Set environment variables
-        std::env::set_var("AH_LOG_LEVEL", "info");
-        std::env::set_var("AH_FS_SNAPSHOTS", "btrfs");
+        unsafe { std::env::set_var("AH_LOG_LEVEL", "info") };
+        unsafe { std::env::set_var("AH_FS_SNAPSHOTS", "btrfs") };
 
         // Create mock paths
         let mock_paths = config_core::paths::Paths {
@@ -811,8 +811,8 @@ fs-snapshots = "zfs"
         // Note: experimental_features not yet stored in config
 
         // Clean up
-        std::env::remove_var("AH_LOG_LEVEL");
-        std::env::remove_var("AH_FS_SNAPSHOTS");
+        unsafe { std::env::remove_var("AH_LOG_LEVEL") };
+        unsafe { std::env::remove_var("AH_FS_SNAPSHOTS") };
     }
 
     #[test]
@@ -935,7 +935,7 @@ editor = "vim"
         fs::write(&repo_config_path, repo_config).unwrap();
 
         // Set environment variable
-        std::env::set_var("AH_LOG_LEVEL", "info");
+        unsafe { std::env::set_var("AH_LOG_LEVEL", "info") };
 
         // Create CLI with some overrides
         let cli = Cli {
@@ -986,7 +986,7 @@ editor = "vim"
         );
 
         // Clean up
-        std::env::remove_var("AH_LOG_LEVEL");
+        unsafe { std::env::remove_var("AH_LOG_LEVEL") };
     }
 
     #[test]

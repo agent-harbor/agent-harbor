@@ -21,7 +21,8 @@ use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use futures_util::{SinkExt, future::try_join};
-use serde::{Deserialize, Serialize};
+
+use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -965,16 +966,11 @@ struct AgentDescriptor {
     models: Vec<ModelInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ModelInfo {
-    model_id: String,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+trait ModelInfoExt {
+    fn prefixed(&self, prefix: &str) -> ModelInfo;
 }
 
-impl ModelInfo {
+impl ModelInfoExt for ModelInfo {
     fn prefixed(&self, prefix: &str) -> Self {
         Self {
             model_id: format!("{prefix}/{}", self.model_id),
@@ -1006,7 +1002,9 @@ async fn build_agent_descriptors(commands: Vec<AcpLaunchCommand>) -> Result<Vec<
             models: Vec::new(),
         };
 
-        let (models, agent_name) = probe_agent_models(&descriptor).await.unwrap_or_default();
+        let (models, agent_name) = probe_agent_models(&descriptor.cmd, &descriptor.prefix)
+            .await
+            .unwrap_or_default();
         descriptor.models = models;
         if let Some(name) = agent_name {
             descriptor.prefix = name.clone();
@@ -1035,128 +1033,6 @@ async fn handle_connection(
     };
 
     run_prefixed_proxy(stream, agents, default_agent, registry, agent_pool).await
-}
-
-async fn probe_agent_models(
-    descriptor: &AgentDescriptor,
-) -> Result<(Vec<ModelInfo>, Option<String>)> {
-    let mut child = Command::new(&descriptor.cmd.binary);
-    child
-        .args(&descriptor.cmd.args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .envs(std::env::vars());
-
-    let mut child = match child.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            warn!(?err, prefix = %descriptor.prefix, "failed to spawn agent during model probe");
-            return Ok((Vec::new(), None));
-        }
-    };
-
-    let stdin = match child.stdin.take() {
-        Some(s) => s,
-        None => return Ok((Vec::new(), None)),
-    };
-    let stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => return Ok((Vec::new(), None)),
-    };
-
-    let mut writer = FramedWrite::new(stdin, LinesCodec::new());
-    let mut reader = FramedRead::new(stdout, LinesCodec::new());
-
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false
-            }
-        }
-    });
-    if writer.send(init.to_string()).await.is_err() {
-        return Ok((Vec::new(), None));
-    }
-    // capture initialize response for agentInfo
-    let mut agent_name: Option<String> = None;
-    if let Some(Ok(line)) = reader.next().await {
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            if let Some(result) = val.get("result") {
-                if let Some(info) = result.get("agentInfo").or_else(|| result.get("agent_info")) {
-                    agent_name =
-                        info.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()).or_else(
-                            || info.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        );
-                }
-            }
-        }
-    }
-
-    let cwd = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("/"))
-        .to_string_lossy()
-        .to_string();
-
-    let new_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": {
-            "cwd": cwd,
-            "mcpServers": []
-        }
-    });
-
-    if writer.send(new_req.to_string()).await.is_err() {
-        return Ok((Vec::new(), agent_name));
-    }
-
-    let mut models: Vec<ModelInfo> = Vec::new();
-
-    if let Some(Ok(line)) = reader.next().await {
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            if let Some(result) = val.get("result") {
-                if let Some(models_block) = result.get("models") {
-                    if let Some(arr) =
-                        models_block.get("availableModels").and_then(|v| v.as_array())
-                    {
-                        for m in arr {
-                            if let Some(model_id) = m.get("modelId").and_then(|v| v.as_str()) {
-                                let name = m
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(model_id)
-                                    .to_string();
-                                let description = m
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                models.push(ModelInfo {
-                                    model_id: model_id.to_string(),
-                                    name,
-                                    description,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-
-    debug!(count = models.len(), prefix = %descriptor.prefix, agent = ?agent_name, "probed models from agent");
-    Ok((models, agent_name))
 }
 
 async fn run_prefixed_proxy(

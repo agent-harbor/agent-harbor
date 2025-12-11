@@ -7,6 +7,7 @@
 //! managing agent tasks and sessions, including lifecycle management, state
 //! transitions, and coordination with other AH components.
 
+pub mod acp_probing;
 pub mod agent_binary;
 pub mod agent_catalog;
 pub mod agent_executor;

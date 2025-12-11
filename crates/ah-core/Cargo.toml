@@ -42,6 +42,7 @@ fst = "0.4"
 # Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+tokio-util = { version = "0.7.17", features = ["codec"] }
 
 [features]
 default = [

@@ -559,18 +559,22 @@ fn render_actions_column(
         FilteredOption::Option {
             text: "Launch in new tab (t)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in split view (s)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in horizontal split (h)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in vertical split (v)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Separator {
             label: Some("Focus variants".to_string()),
@@ -578,18 +582,22 @@ fn render_actions_column(
         FilteredOption::Option {
             text: "Launch in new tab and focus (T)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in split view and focus (S)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in horizontal split and focus (H)".to_string(),
             selected: false,
+            original_index: None,
         },
         FilteredOption::Option {
             text: "Launch in vertical split and focus (V)".to_string(),
             selected: false,
+            original_index: None,
         },
     ];
 
