@@ -96,11 +96,11 @@
       },
       "locked": {
         "dir": "nix",
-        "lastModified": 1764234603,
-        "narHash": "sha256-oEydWR3cTyz5K2pVKAXVY1uffoNVVl7dWKzyG9y0dxc=",
+        "lastModified": 1765451516,
+        "narHash": "sha256-X+xTUyydyaiNINbFWek1vVJHCs1XoAUMTQBGUch3jxw=",
         "owner": "metacraft-labs",
         "repo": "codetracer-python-recorder",
-        "rev": "4e28b8fadc53730f7fe954d585fae20d30ef1054",
+        "rev": "0e8deb301a1276e7e439a062f1088c10d5e47ee0",
         "type": "github"
       },
       "original": {

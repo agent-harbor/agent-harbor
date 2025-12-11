@@ -150,9 +150,9 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
             .iter()
             .map(|model| {
                 if model.count > 1 {
-                    format!("{:?} x{}", model.agent.software, model.count)
+                    format!("{} x{}", model.display_name(), model.count)
                 } else {
-                    format!("{:?}", model.agent.software)
+                    model.display_name()
                 }
             })
             .collect();
@@ -176,7 +176,11 @@ fn build_left_segments(
         let repo_label = if card.repository.is_empty() {
             "📁 Repository".to_string()
         } else {
-            format!("📁 {}", card.repository)
+            let repo_name = std::path::Path::new(&card.repository)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&card.repository);
+            format!("📁 {}", repo_name)
         };
         repo_idx = Some(segments.len());
         let repo_style =

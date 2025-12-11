@@ -1074,24 +1074,20 @@ mod viewmodel_tests {
     fn test_model_selection_modal_creation() {
         let mut vm = create_test_view_model();
 
-        // Create a draft task with a model
-        vm.create_draft_task(
-            "Test task".to_string(),
-            "test-repo".to_string(),
-            "main".to_string(),
-            vec![AgentChoice {
+        // Update the default draft task with a model
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.selected_agents = vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
-                model: "sonnet".to_string(),
+                model: "claude-3-5-sonnet".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
                 display_name: Some("Claude Latest".to_string()),
                 acp_stdio_launch_command: None,
-            }],
-            CardFocusElement::TaskDescription,
-        );
+            }];
+        }
 
         // Manually populate available models for test (since background loading is async)
         let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
