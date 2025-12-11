@@ -319,12 +319,6 @@ impl WezTermMultiplexer {
             )));
         }
 
-        // set env var to the pane ID
-        unsafe {
-            std::env::set_var("WEZTERM_PANE", window);
-        }
-        debug!("WEZTERM_PANE set to: {}", window);
-
         debug!("WezTerm tab '{}' focused for pane '{}'", tab_id, window);
         info!("Successfully focused WezTerm tab for pane: {}", window);
         Ok(())
@@ -587,7 +581,7 @@ impl Multiplexer for WezTermMultiplexer {
                 cmd.arg("--right"); // Vertical split creates right pane
             }
             SplitDirection::Auto => {
-                cmd.arg("split-pane").arg("--bottom"); // Fall back to horizontal split for now
+                cmd.arg("--bottom"); // Fall back to horizontal split for now
             }
         }
 
@@ -863,6 +857,51 @@ impl Multiplexer for WezTermMultiplexer {
             result.len()
         );
         Ok(result)
+    }
+
+    #[instrument(skip(self))]
+    fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
+        info!("Getting current WezTerm pane");
+
+        // WezTerm sets the WEZTERM_PANE environment variable with the current pane ID
+        if let Ok(pane_id) = std::env::var("WEZTERM_PANE") {
+            debug!(
+                "Found current WezTerm pane from WEZTERM_PANE env var: {}",
+                pane_id
+            );
+            info!("Successfully retrieved current WezTerm pane: {}", pane_id);
+            Ok(Some(pane_id))
+        } else {
+            debug!("WEZTERM_PANE environment variable not set");
+            Ok(None)
+        }
+    }
+
+    #[instrument(skip(self))]
+    fn current_window(&self) -> Result<Option<WindowId>, MuxError> {
+        info!("Getting current WezTerm window (tab)");
+
+        // Get the current pane first
+        let pane_id = match self.current_pane()? {
+            Some(id) => id,
+            None => {
+                debug!("No current pane found, cannot determine current window");
+                return Ok(None);
+            }
+        };
+
+        // Find the tab (Multiplexer "window") that contains this pane
+        match self.find_tab_for_pane_id(&pane_id) {
+            Ok(tab_id) => {
+                debug!("Found current WezTerm tab (window): {}", tab_id);
+                info!("Successfully retrieved current WezTerm window: {}", tab_id);
+                Ok(Some(tab_id))
+            }
+            Err(e) => {
+                warn!("Failed to find tab for current pane '{}': {}", pane_id, e);
+                Ok(None)
+            }
+        }
     }
 }
 
