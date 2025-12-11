@@ -246,6 +246,139 @@ impl GeminiAgent {
         Ok(())
     }
 
+    /// Configure MCP servers in Gemini's settings.json
+    ///
+    /// This method appends new MCP servers to existing servers in settings.json and
+    /// returns a list of newly added server names. These names can be used with
+    /// the `--allowed-mcp-server-names` flag to activate only the new servers.
+    ///
+    /// Key behaviors:
+    /// - Preserves existing MCP servers in settings.json
+    /// - New servers are appended or update existing servers with the same name
+    /// - HTTP servers use `httpUrl` field (Gemini-specific)
+    /// - SSE servers use `url` field
+    /// - Stdio servers use `command`, `args`, and `cwd` fields
+    /// - Returns list of newly added/updated server names
+    async fn configure_mcp_servers(&self, config: &AgentLaunchConfig) -> AgentResult<Vec<String>> {
+        let gemini_config_dir = self.config_dir(&config.home_dir);
+        tokio::fs::create_dir_all(&gemini_config_dir).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to create .gemini dir: {}", e))
+        })?;
+
+        let settings_path = gemini_config_dir.join("settings.json");
+
+        // Load existing settings or create new
+        let mut settings: serde_json::Value = if settings_path.exists() {
+            let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
+                AgentError::ConfigCreationFailed(format!("Failed to read Gemini settings: {}", e))
+            })?;
+            serde_json::from_str(&content).unwrap_or_else(|e| {
+                warn!(
+                    "Failed to parse existing settings.json: {}. Creating new settings.",
+                    e
+                );
+                serde_json::json!({})
+            })
+        } else {
+            serde_json::json!({})
+        };
+
+        // Get existing mcpServers (if any) and convert to a mutable map
+        let mut mcp_servers_json = if let Some(existing_servers) =
+            settings.get("mcpServers").and_then(|v| v.as_object())
+        {
+            existing_servers.clone()
+        } else {
+            serde_json::Map::new()
+        };
+
+        // Track newly added server names for --allowed-mcp-server-names
+        let mut new_server_names: Vec<String> = Vec::new();
+
+        // Append new servers from config.mcp_servers
+        for server in &config.mcp_servers {
+            let mut server_config = serde_json::Map::new();
+
+            match server.transport_type {
+                crate::mcp_config::McpTransportType::Stdio => {
+                    if let Some(cmd) = &server.command {
+                        server_config.insert("command".to_string(), serde_json::json!(cmd));
+                    }
+                    if let Some(args) = &server.args {
+                        server_config.insert("args".to_string(), serde_json::json!(args));
+                    }
+                    // Add working directory for stdio transport
+                    server_config.insert(
+                        "cwd".to_string(),
+                        serde_json::json!(config.working_dir.to_string_lossy()),
+                    );
+                }
+                crate::mcp_config::McpTransportType::Http => {
+                    // Gemini uses "httpUrl" instead of "url" for HTTP servers
+                    if let Some(url) = &server.url {
+                        server_config.insert("httpUrl".to_string(), serde_json::json!(url));
+                    }
+                }
+                crate::mcp_config::McpTransportType::Sse => {
+                    // Gemini uses "url" for SSE servers
+                    if let Some(url) = &server.url {
+                        server_config.insert("url".to_string(), serde_json::json!(url));
+                    }
+                }
+            }
+
+            // Add environment variables if present
+            if let Some(env) = &server.env {
+                server_config.insert("env".to_string(), serde_json::json!(env));
+            }
+
+            // Add HTTP headers if present (for HTTP/SSE transports)
+            if let Some(headers) = &server.headers {
+                server_config.insert("headers".to_string(), serde_json::json!(headers));
+            }
+
+            // Add timeout (default: 600,000ms = 10 minutes per Gemini spec)
+            let timeout = server.timeout.unwrap_or(600_000);
+            server_config.insert("timeout".to_string(), serde_json::json!(timeout));
+
+            // Add trust flag - set to true if running in non-interactive mode
+            // When true, bypasses all tool call confirmations for this server
+            let trust = !config.interactive;
+            server_config.insert("trust".to_string(), serde_json::json!(trust));
+
+            // Insert or update the server in the map
+            mcp_servers_json.insert(
+                server.name.clone(),
+                serde_json::Value::Object(server_config),
+            );
+
+            // Track this as a newly added/updated server
+            new_server_names.push(server.name.clone());
+
+            debug!("Added MCP server '{}' to Gemini settings.json", server.name);
+        }
+
+        // Update settings with the merged mcpServers
+        settings["mcpServers"] = serde_json::Value::Object(mcp_servers_json);
+
+        // Write updated settings.json
+        let settings_content = serde_json::to_string_pretty(&settings).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to serialize Gemini settings: {}", e))
+        })?;
+
+        tokio::fs::write(&settings_path, settings_content).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to write Gemini settings: {}", e))
+        })?;
+
+        info!(
+            "Gemini CLI: Added {} MCP servers to settings.json at {:?}",
+            new_server_names.len(),
+            settings_path
+        );
+
+        Ok(new_server_names)
+    }
+
     /// Get structured Gemini CLI status information
     ///
     /// This function returns comprehensive status information in a structured format
@@ -387,6 +520,17 @@ impl AgentExecutor for GeminiAgent {
             self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
         }
 
+        // Configure MCP servers if specified
+        let new_server_names = if !config.mcp_servers.is_empty() {
+            info!(
+                "Configuring {} MCP servers for Gemini CLI",
+                config.mcp_servers.len()
+            );
+            Some(self.configure_mcp_servers(&config).await?)
+        } else {
+            None
+        };
+
         // Read authentication type from settings.json after credentials have been copied
         let auth_type = if config.copy_credentials || using_custom_home {
             self.get_auth_type(&config.home_dir).await?
@@ -464,6 +608,12 @@ impl AgentExecutor for GeminiAgent {
             cmd.arg("--prompt-interactive");
         }
 
+        if let Some(prompt) = &config.prompt {
+            if !prompt.is_empty() {
+                cmd.arg(prompt);
+            }
+        }
+
         if let Some(model) = &config.model {
             cmd.arg("--model");
             cmd.arg(model);
@@ -500,10 +650,14 @@ impl AgentExecutor for GeminiAgent {
             }
         }
 
-        if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() {
-                cmd.arg(prompt);
-            }
+        // Add --allowed-mcp-server-names flag if MCP servers were configured
+        if let Some(server_names) = new_server_names {
+            cmd.arg("--allowed-mcp-server-names");
+            cmd.arg(server_names.join(","));
+            info!(
+                "Gemini CLI: Activating MCP servers: {}",
+                server_names.join(", ")
+            );
         }
 
         debug!("Gemini CLI command prepared successfully");
@@ -1326,5 +1480,452 @@ mod tests {
             Some(oauth_creds_path.to_string_lossy().to_string())
         );
         assert_eq!(status.error, None);
+    }
+
+    // MCP configuration tests
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_http() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let mcp_servers = vec![crate::mcp_config::McpServerConfig {
+            name: "http-server".to_string(),
+            transport_type: crate::mcp_config::McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://localhost:8080".to_string()),
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+        }];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path())
+            .interactive(false); // Non-interactive mode
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        // Verify returned server names
+        assert_eq!(new_server_names.len(), 1);
+        assert_eq!(new_server_names[0], "http-server");
+
+        // Verify settings.json was created with httpUrl field
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        assert!(settings_path.exists());
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        assert_eq!(
+            settings["mcpServers"]["http-server"]["httpUrl"],
+            "http://localhost:8080"
+        );
+        assert_eq!(settings["mcpServers"]["http-server"]["timeout"], 30000);
+        // trust should be true in non-interactive mode
+        assert_eq!(settings["mcpServers"]["http-server"]["trust"], true);
+    }
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_sse() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let mcp_servers = vec![crate::mcp_config::McpServerConfig {
+            name: "sse-server".to_string(),
+            transport_type: crate::mcp_config::McpTransportType::Sse,
+            command: None,
+            args: None,
+            url: Some("sse://localhost:9090/events".to_string()),
+            env: None,
+            headers: None,
+            timeout: Some(45000),
+        }];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path())
+            .interactive(true); // Interactive mode
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        assert_eq!(new_server_names.len(), 1);
+        assert_eq!(new_server_names[0], "sse-server");
+
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        // SSE servers use "url" field (not "httpUrl")
+        assert_eq!(
+            settings["mcpServers"]["sse-server"]["url"],
+            "sse://localhost:9090/events"
+        );
+        assert_eq!(settings["mcpServers"]["sse-server"]["timeout"], 45000);
+        // trust should be false in interactive mode
+        assert_eq!(settings["mcpServers"]["sse-server"]["trust"], false);
+    }
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_stdio() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+        let working_dir = temp_dir.path().join("work");
+        std::fs::create_dir_all(&working_dir).unwrap();
+
+        let mcp_servers = vec![crate::mcp_config::McpServerConfig {
+            name: "stdio-server".to_string(),
+            transport_type: crate::mcp_config::McpTransportType::Stdio,
+            command: Some("node".to_string()),
+            args: Some(vec![
+                "server.js".to_string(),
+                "--port".to_string(),
+                "3000".to_string(),
+            ]),
+            url: None,
+            env: Some(
+                [("NODE_ENV".to_string(), "production".to_string())].iter().cloned().collect(),
+            ),
+            headers: None,
+            timeout: Some(60000),
+        }];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(&working_dir)
+            .interactive(false); // Non-interactive mode
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        assert_eq!(new_server_names.len(), 1);
+        assert_eq!(new_server_names[0], "stdio-server");
+
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        assert_eq!(settings["mcpServers"]["stdio-server"]["command"], "node");
+        assert_eq!(
+            settings["mcpServers"]["stdio-server"]["args"],
+            serde_json::json!(["server.js", "--port", "3000"])
+        );
+        assert_eq!(
+            settings["mcpServers"]["stdio-server"]["env"]["NODE_ENV"],
+            "production"
+        );
+        assert_eq!(settings["mcpServers"]["stdio-server"]["timeout"], 60000);
+        // Verify cwd is set to working_dir
+        assert_eq!(
+            settings["mcpServers"]["stdio-server"]["cwd"],
+            working_dir.to_string_lossy().to_string()
+        );
+        // trust should be true in non-interactive mode
+        assert_eq!(settings["mcpServers"]["stdio-server"]["trust"], true);
+    }
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_preserves_existing() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let gemini_dir = home_dir.join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir).await.unwrap();
+
+        // Create existing settings.json with a pre-configured server
+        let existing_settings = serde_json::json!({
+            "mcpServers": {
+                "existing-server": {
+                    "command": "node",
+                    "args": ["old-server.js"]
+                }
+            },
+            "someOtherSetting": "value"
+        });
+        let settings_path = gemini_dir.join("settings.json");
+        tokio::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&existing_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Now add a new MCP server
+        let mcp_servers = vec![crate::mcp_config::McpServerConfig {
+            name: "new-server".to_string(),
+            transport_type: crate::mcp_config::McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://localhost:9090".to_string()),
+            env: None,
+            headers: None,
+            timeout: None,
+        }];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path());
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        // Should only return the newly added server
+        assert_eq!(new_server_names.len(), 1);
+        assert_eq!(new_server_names[0], "new-server");
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        // Existing server should still be there
+        assert!(settings["mcpServers"]["existing-server"].is_object());
+        assert_eq!(settings["mcpServers"]["existing-server"]["command"], "node");
+
+        // New server should be added with httpUrl
+        assert!(settings["mcpServers"]["new-server"].is_object());
+        assert_eq!(
+            settings["mcpServers"]["new-server"]["httpUrl"],
+            "http://localhost:9090"
+        );
+
+        // Other settings should be preserved
+        assert_eq!(settings["someOtherSetting"], "value");
+    }
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_updates_existing() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let gemini_dir = home_dir.join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir).await.unwrap();
+
+        // Create existing settings.json with a server
+        let existing_settings = serde_json::json!({
+            "mcpServers": {
+                "test-server": {
+                    "httpUrl": "http://localhost:8080"
+                }
+            }
+        });
+        let settings_path = gemini_dir.join("settings.json");
+        tokio::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&existing_settings).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Update the server with a new URL
+        let mcp_servers = vec![crate::mcp_config::McpServerConfig {
+            name: "test-server".to_string(),
+            transport_type: crate::mcp_config::McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://localhost:9999".to_string()),
+            env: None,
+            headers: None,
+            timeout: None,
+        }];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path());
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        assert_eq!(new_server_names.len(), 1);
+        assert_eq!(new_server_names[0], "test-server");
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        // Server should be updated with new URL
+        assert_eq!(
+            settings["mcpServers"]["test-server"]["httpUrl"],
+            "http://localhost:9999"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_configure_mcp_servers_multiple() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let mcp_servers = vec![
+            crate::mcp_config::McpServerConfig {
+                name: "server1".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: None, // Should default to 600,000ms
+            },
+            crate::mcp_config::McpServerConfig {
+                name: "server2".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Stdio,
+                command: Some("python".to_string()),
+                args: Some(vec!["server.py".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: None, // Should default to 600,000ms
+            },
+            crate::mcp_config::McpServerConfig {
+                name: "server3".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Sse,
+                command: None,
+                args: None,
+                url: Some("sse://localhost:9090".to_string()),
+                env: None,
+                headers: None,
+                timeout: None, // Should default to 600,000ms
+            },
+        ];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path())
+            .interactive(true); // Interactive mode
+
+        let new_server_names = agent.configure_mcp_servers(&config).await.unwrap();
+
+        assert_eq!(new_server_names.len(), 3);
+        assert!(new_server_names.contains(&"server1".to_string()));
+        assert!(new_server_names.contains(&"server2".to_string()));
+        assert!(new_server_names.contains(&"server3".to_string()));
+
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        assert!(settings["mcpServers"]["server1"].is_object());
+        assert!(settings["mcpServers"]["server2"].is_object());
+        assert!(settings["mcpServers"]["server3"].is_object());
+
+        // Verify default timeout of 600,000ms (10 minutes) for all servers
+        assert_eq!(settings["mcpServers"]["server1"]["timeout"], 600_000);
+        assert_eq!(settings["mcpServers"]["server2"]["timeout"], 600_000);
+        assert_eq!(settings["mcpServers"]["server3"]["timeout"], 600_000);
+
+        // Verify trust is false in interactive mode
+        assert_eq!(settings["mcpServers"]["server1"]["trust"], false);
+        assert_eq!(settings["mcpServers"]["server2"]["trust"], false);
+        assert_eq!(settings["mcpServers"]["server3"]["trust"], false);
+
+        // Verify cwd is set for stdio server
+        assert_eq!(
+            settings["mcpServers"]["server2"]["cwd"],
+            temp_dir.path().to_string_lossy().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_servers() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let mcp_servers = vec![
+            crate::mcp_config::McpServerConfig {
+                name: "test-http".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: None,
+                timeout: Some(30000),
+            },
+            crate::mcp_config::McpServerConfig {
+                name: "test-stdio".to_string(),
+                transport_type: crate::mcp_config::McpTransportType::Stdio,
+                command: Some("node".to_string()),
+                args: Some(vec!["server.js".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: None,
+            },
+        ];
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .mcp_servers(mcp_servers)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        // Verify settings.json was created
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        assert!(settings_path.exists());
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        // Verify both servers are in settings.json
+        assert!(settings["mcpServers"]["test-http"].is_object());
+        assert!(settings["mcpServers"]["test-stdio"].is_object());
+        assert_eq!(
+            settings["mcpServers"]["test-http"]["httpUrl"],
+            "http://localhost:8080"
+        );
+        assert_eq!(settings["mcpServers"]["test-stdio"]["command"], "node");
+
+        // Verify command includes --allowed-mcp-server-names flag
+        let program_and_args: Vec<String> = std::iter::once(cmd.as_std().get_program())
+            .chain(cmd.as_std().get_args())
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+
+        let command_str = program_and_args.join(" ");
+        assert!(command_str.contains("--allowed-mcp-server-names"));
+
+        // Find the argument after --allowed-mcp-server-names
+        let args_vec: Vec<&str> = program_and_args.iter().map(|s| s.as_str()).collect();
+        if let Some(pos) = args_vec.iter().position(|&arg| arg == "--allowed-mcp-server-names") {
+            let server_names_arg = args_vec.get(pos + 1).expect("Should have server names arg");
+            // Should contain both server names (order doesn't matter)
+            assert!(server_names_arg.contains("test-http"));
+            assert!(server_names_arg.contains("test-stdio"));
+            assert!(server_names_arg.contains(",")); // Should be comma-separated
+        } else {
+            panic!("--allowed-mcp-server-names flag not found in command");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_without_mcp_servers() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        // Verify command does NOT include --allowed-mcp-server-names flag
+        let program_and_args: Vec<String> = std::iter::once(cmd.as_std().get_program())
+            .chain(cmd.as_std().get_args())
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+
+        let command_str = program_and_args.join(" ");
+        assert!(!command_str.contains("--allowed-mcp-server-names"));
     }
 }
