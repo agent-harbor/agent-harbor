@@ -713,6 +713,8 @@ impl AgentExecutor for CopilotAgent {
 
 #[cfg(test)]
 mod tests {
+    use ah_domain_types::AgentOutputConfig;
+
     use super::*;
     use std::fs;
 
@@ -1448,7 +1450,7 @@ mod tests {
             snapshot_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             mcp_servers,
         };
 
@@ -1565,7 +1567,7 @@ mod tests {
             snapshot_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             mcp_servers,
         };
 
@@ -1611,7 +1613,7 @@ mod tests {
             snapshot_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             mcp_servers: vec![], // No MCP servers
         };
 

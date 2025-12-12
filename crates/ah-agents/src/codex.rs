@@ -6,12 +6,12 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
-use ah_domain_types::OutputFormat;
+use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Codex CLI agent executor
 pub struct CodexAgent {
@@ -63,6 +63,160 @@ impl CodexAgent {
                 output
             )))
         }
+    }
+
+    fn resolve_env_value(value: &str) -> String {
+        if let Some(env_name) = Self::extract_env_reference(value) {
+            match std::env::var(env_name) {
+                Ok(actual) => actual,
+                Err(_) => {
+                    warn!(
+                        "Environment variable {} referenced in MCP config is not set; using literal value",
+                        env_name
+                    );
+                    value.to_string()
+                }
+            }
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn extract_env_reference(value: &str) -> Option<&str> {
+        value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
+    }
+
+    fn configure_mcp_servers(config: &AgentLaunchConfig, cmd: &mut Command) {
+        // Create isolated .codex directory in agent home
+        let codex_config_dir = config.home_dir.join(".codex");
+        if let Err(e) = std::fs::create_dir_all(&codex_config_dir) {
+            error!(
+                "Failed to create Codex config directory {:?}: {}",
+                codex_config_dir, e
+            );
+            return;
+        }
+
+        let config_path = codex_config_dir.join("config.toml");
+
+        // Build TOML configuration
+        // Codex uses [mcp_servers.<name>] sections (note: underscore, not dot)
+        // The transport type is inferred from which fields are present (command vs url)
+        let mut toml_content = String::new();
+
+        for server in &config.mcp_servers {
+            toml_content.push_str(&format!("[mcp_servers.{}]\n", server.name));
+
+            match server.transport_type {
+                McpTransportType::Stdio | McpTransportType::Local => {
+                    // STDIO transport - identified by presence of 'command' field
+                    if let Some(cmd) = &server.command {
+                        toml_content.push_str(&format!("command = \"{}\"\n", cmd));
+                    }
+                    if let Some(args) = &server.args {
+                        let args_str = args
+                            .iter()
+                            .map(|arg| format!("\"{}\"", arg.replace("\"", "\\\"")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        toml_content.push_str(&format!("args = [{}]\n", args_str));
+                    }
+
+                    // Configure env vars to forward secrets without writing them to disk
+                    if let Some(env) = &server.env {
+                        if !env.is_empty() {
+                            let mut forwarded_vars = Vec::new();
+                            for (key, value) in env {
+                                let resolved_value = Self::resolve_env_value(value);
+                                cmd.env(key, resolved_value);
+
+                                if !forwarded_vars.contains(key) {
+                                    forwarded_vars.push(key.clone());
+                                }
+                            }
+
+                            let env_vars_str = forwarded_vars
+                                .iter()
+                                .map(|var| format!("\"{}\"", var.replace("\"", "\\\"")))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            toml_content.push_str(&format!("env_vars = [{}]\n", env_vars_str));
+                        }
+                    }
+                }
+                McpTransportType::Http | McpTransportType::Sse => {
+                    // Streamable HTTP transport - identified by presence of 'url' field
+                    if let Some(url) = &server.url {
+                        toml_content.push_str(&format!("url = \"{}\"\n", url));
+                    }
+
+                    // Handle bearer token from headers if present
+                    if let Some(headers) = &server.headers {
+                        if let Some(auth_header) = headers.get("Authorization") {
+                            if let Some(token) = auth_header.strip_prefix("Bearer ${") {
+                                if let Some(env_var) = token.strip_suffix("}") {
+                                    toml_content.push_str(&format!(
+                                        "bearer_token_env_var = \"{}\"\n",
+                                        env_var
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Add other HTTP headers as hard-coded values
+                        let other_headers: std::collections::HashMap<_, _> =
+                            headers.iter().filter(|(k, _)| k.as_str() != "Authorization").collect();
+
+                        if !other_headers.is_empty() {
+                            let headers_pairs = other_headers
+                                .iter()
+                                .map(|(k, v)| format!("{} = \"{}\"", k, v.replace("\"", "\\\"")))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            toml_content
+                                .push_str(&format!("http_headers = {{ {} }}\n", headers_pairs));
+                        }
+                    }
+                }
+            }
+
+            // Add timeout configuration
+            // Convert milliseconds to seconds for Codex (uses tool_timeout_sec)
+            if let Some(timeout_ms) = server.timeout {
+                let timeout_sec = timeout_ms / 1000;
+                toml_content.push_str(&format!("tool_timeout_sec = {}\n", timeout_sec));
+            }
+
+            // Add enabled_tools and disabled_tools if present
+            if let Some(tools) = &server.tools {
+                let tools_str = tools
+                    .iter()
+                    .map(|tool| format!("\"{}\"", tool.replace("\"", "\\\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                toml_content.push_str(&format!("enabled_tools = [{}]\n", tools_str));
+            }
+
+            toml_content.push('\n');
+        }
+
+        // Enable rmcp_client feature so Codex knows MCP is configured
+        toml_content.push_str("[features]\nrmcp_client = true\n");
+
+        // Write config.toml
+        if let Err(e) = std::fs::write(&config_path, &toml_content) {
+            error!("Failed to write Codex MCP config {:?}: {}", config_path, e);
+            return;
+        }
+
+        // Set CODEX_CONFIG_DIR environment variable to use isolated config
+        cmd.env("CODEX_CONFIG_DIR", &codex_config_dir);
+
+        info!(
+            "Codex CLI: Configured {} MCP servers in config.toml at {:?}",
+            config.mcp_servers.len(),
+            config_path
+        );
     }
 
     /// Get comprehensive status information for Codex CLI
@@ -280,6 +434,11 @@ impl AgentExecutor for CodexAgent {
         }
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
+
+        // Configure MCP servers if provided
+        if !config.mcp_servers.is_empty() {
+            Self::configure_mcp_servers(&config, &mut cmd);
+        }
 
         // Set custom CODEX_HOME directory (Codex-specific home directory)
         let codex_home = config.home_dir.join(".codex");
@@ -518,7 +677,10 @@ impl AgentExecutor for CodexAgent {
 
 #[cfg(test)]
 mod tests {
+    use ah_domain_types::AgentOutputConfig;
+
     use super::*;
+    use crate::test_support::EnvVarGuard;
 
     #[test]
     fn test_parse_version() {
@@ -550,6 +712,224 @@ mod tests {
         let home = PathBuf::from("/home/user");
         let config = agent.config_dir(&home);
         assert_eq!(config, PathBuf::from("/home/user/.config/codex"));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_with_mcp_servers() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
+        use tempfile::TempDir;
+
+        let _github_pat_guard =
+            EnvVarGuard::set("GITHUB_PERSONAL_ACCESS_TOKEN", "ghp_test_pat_value");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(), // Use harmless binary for testing
+        };
+
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let mcp_servers = vec![
+            McpServerConfig {
+                name: "github".to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some("npx".to_string()),
+                args: Some(vec![
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-github".to_string(),
+                ]),
+                url: None,
+                env: Some(
+                    vec![
+                        (
+                            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                            "${GITHUB_PERSONAL_ACCESS_TOKEN}".to_string(),
+                        ),
+                        (
+                            "STATIC_TOKEN".to_string(),
+                            "static-literal-value".to_string(),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                headers: None,
+                timeout: Some(30000),
+                tools: Some(vec!["repo-sync".to_string(), "pull-request".to_string()]),
+            },
+            McpServerConfig {
+                name: "weather".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:8080".to_string()),
+                env: None,
+                headers: Some(
+                    vec![
+                        ("Authorization".to_string(), "Bearer ${API_KEY}".to_string()),
+                        ("X-Region".to_string(), "us-east-1".to_string()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                timeout: Some(60000),
+                tools: None,
+            },
+        ];
+
+        let config = AgentLaunchConfig {
+            home_dir: temp_home.path().to_path_buf(),
+            working_dir: temp_work.path().to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: Some("test-key".to_string()),
+            api_server: None,
+            model: None,
+            interactive: false,
+            output_config: AgentOutputConfig::default(),
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers,
+            acp_binary: None,
+            acp_stdio_command: None,
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        // Verify TOML config file was created
+        let config_path = temp_home.path().join(".codex").join("config.toml");
+        assert!(
+            config_path.exists(),
+            "TOML config file should exist at {:?}",
+            config_path
+        );
+
+        // Verify file contents
+        let config_content = std::fs::read_to_string(&config_path).unwrap();
+
+        let parsed: toml::Value =
+            toml::from_str(&config_content).expect("Codex MCP config should be valid TOML");
+        let servers = parsed
+            .get("mcp_servers")
+            .and_then(|value| value.as_table())
+            .expect("mcp_servers table missing");
+
+        // Check GitHub server (stdio)
+        let github_config = servers
+            .get("github")
+            .expect("github server config missing")
+            .as_table()
+            .expect("github config should be a table");
+        assert_eq!(
+            github_config.get("command").and_then(|value| value.as_str()),
+            Some("npx")
+        );
+        let github_args: Vec<&str> = github_config
+            .get("args")
+            .and_then(|value| value.as_array())
+            .expect("args should exist for github server")
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            github_args,
+            vec!["-y", "@modelcontextprotocol/server-github"]
+        );
+        let github_env_vars: Vec<&str> = github_config
+            .get("env_vars")
+            .and_then(|value| value.as_array())
+            .expect("env_vars should exist for github server")
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(
+            github_env_vars.contains(&"GITHUB_PERSONAL_ACCESS_TOKEN"),
+            "env_vars should include GITHUB_PERSONAL_ACCESS_TOKEN"
+        );
+        assert!(
+            github_env_vars.contains(&"STATIC_TOKEN"),
+            "env_vars should include STATIC_TOKEN"
+        );
+        assert_eq!(
+            github_config.get("tool_timeout_sec").and_then(|value| value.as_integer()),
+            Some(30)
+        );
+        let enabled_tools: Vec<&str> = github_config
+            .get("enabled_tools")
+            .and_then(|value| value.as_array())
+            .expect("enabled_tools should exist for github server")
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(enabled_tools, vec!["repo-sync", "pull-request"]);
+
+        // Check weather server (http)
+        let weather_config = servers
+            .get("weather")
+            .expect("weather server config missing")
+            .as_table()
+            .expect("weather config should be a table");
+        assert_eq!(
+            weather_config.get("url").and_then(|value| value.as_str()),
+            Some("http://localhost:8080")
+        );
+        assert_eq!(
+            weather_config.get("bearer_token_env_var").and_then(|value| value.as_str()),
+            Some("API_KEY")
+        );
+        assert_eq!(
+            weather_config.get("tool_timeout_sec").and_then(|value| value.as_integer()),
+            Some(60)
+        );
+        let http_headers = weather_config
+            .get("http_headers")
+            .and_then(|value| value.as_table())
+            .expect("http_headers should exist for weather server");
+        assert_eq!(
+            http_headers.get("X-Region").and_then(|value| value.as_str()),
+            Some("us-east-1")
+        );
+
+        // Features block enables rmcp_client
+        let features = parsed
+            .get("features")
+            .and_then(|value| value.as_table())
+            .expect("features table missing in Codex config");
+        assert_eq!(
+            features.get("rmcp_client").and_then(|value| value.as_bool()),
+            Some(true)
+        );
+
+        // Verify MCP env vars were resolved onto the command
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("GITHUB_PERSONAL_ACCESS_TOKEN"),
+            Some(&"ghp_test_pat_value".to_string())
+        );
+        assert_eq!(
+            env_map.get("STATIC_TOKEN"),
+            Some(&"static-literal-value".to_string())
+        );
+        let expected_config_dir = temp_home.path().join(".codex");
+        assert_eq!(
+            env_map.get("CODEX_CONFIG_DIR"),
+            Some(&expected_config_dir.to_string_lossy().to_string())
+        );
     }
 
     #[tokio::test]
