@@ -93,10 +93,10 @@ fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::st
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
-    theme: &Theme,
-    view_model: &mut ViewModel,
+    _theme: &Theme,
+    _view_model: &mut ViewModel,
     cache: &mut ViewCache,
-    hit_registry: &mut HitTestRegistry<MouseAction>,
+    _hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
     // Create padded content area within the header
     let content_area = if area.width >= 6 && area.height >= 4 {
@@ -126,42 +126,6 @@ fn render_header(
         // If area is too small, use the full area (no padding)
         area
     };
-
-    // Render settings button in upper right corner (before logo to ensure it's always visible)
-    if area.width > 15 && area.height > 2 {
-        let button_text = "⚙ Settings";
-        let button_width = button_text.len() as u16 + 2; // +2 for padding
-        let button_x = area.x.saturating_add(area.width.saturating_sub(button_width + 2));
-        let button_area = Rect {
-            x: button_x,   // 2 units from right edge
-            y: area.y + 1, // Just below top padding
-            width: button_width,
-            height: 1,
-        };
-
-        let button_style = if matches!(
-            view_model.focus_element,
-            DashboardFocusState::SettingsButton
-        ) {
-            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(theme.primary)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD)
-        };
-
-        let button_line = Line::from(vec![
-            Span::styled(" ", button_style),
-            Span::styled(button_text, button_style),
-            Span::styled(" ", button_style),
-        ]);
-
-        let button_paragraph = Paragraph::new(button_line);
-        frame.render_widget(button_paragraph, button_area);
-
-        hit_registry.register(button_area, MouseAction::OpenSettings);
-    }
 
     // Try to render the logo as an image first using persisted protocol
     if let Some(protocol) = cache.logo_protocol.as_mut() {

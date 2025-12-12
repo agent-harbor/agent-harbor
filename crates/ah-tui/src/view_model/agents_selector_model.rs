@@ -256,7 +256,6 @@ pub enum FilteredOption {
 /// Focus states specific to the dashboard interface
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DashboardFocusState {
-    SettingsButton,
     FilterBarSeparator,
     FilterBarLine,
     DraftTask(usize),
@@ -430,8 +429,8 @@ impl ViewModel {
                     false
                 }
             }
-            // For other global focus elements, handle normally
-            DashboardFocusState::SettingsButton => {
+            // For other global focus elements, navigate to first available element
+            _ => {
                 if !self.draft_cards.is_empty() {
                     self.change_focus(DashboardFocusState::DraftTask(0));
                     true
@@ -439,12 +438,8 @@ impl ViewModel {
                     self.change_focus(DashboardFocusState::FilterBarLine);
                     true
                 } else {
-                    false // Stay on settings if nothing else
+                    false
                 }
-            }
-            _ => {
-                self.change_focus(DashboardFocusState::SettingsButton);
-                true
             }
         }
     }
@@ -932,8 +927,8 @@ impl ViewModel {
                     false
                 }
             }
-            // For other global focus elements, handle normally
-            DashboardFocusState::SettingsButton => {
+            // For other global focus elements, navigate to first available element
+            _ => {
                 if !self.draft_cards.is_empty() {
                     self.change_focus(DashboardFocusState::DraftTask(0));
                     true
@@ -941,12 +936,8 @@ impl ViewModel {
                     self.change_focus(DashboardFocusState::FilterBarLine);
                     true
                 } else {
-                    false // Stay on settings if nothing else
+                    false
                 }
-            }
-            _ => {
-                self.change_focus(DashboardFocusState::SettingsButton);
-                true
             }
         }
     }
@@ -1442,22 +1433,16 @@ impl ViewModel {
                         );
                     }
                     CardFocusElement::AdvancedOptionsButton => {
-                        // Open advanced launch options modal
-                        let draft_id = card.id.clone();
-                        self.open_launch_options_modal(draft_id);
+                        // Open settings dialog
+                        self.open_modal(ModalState::Settings);
                         return true;
                     }
                 }
             }
         }
 
-        match self.focus_element {
-            DashboardFocusState::SettingsButton => {
-                self.open_modal(ModalState::Settings);
-                true
-            }
-            _ => false,
-        }
+        // Activation now handled by individual card elements (Settings accessible via OPTIONS button)
+        false
     }
 
     /// Launch task from the specified draft card
@@ -2828,11 +2813,12 @@ impl ViewModel {
                                 }
                             }
                             CardFocusElement::AdvancedOptionsButton => {
-                                // Open advanced launch options modal
-                                trace!(
-                                    "handle_task_entry_operation: ActivateCurrentItem on AdvancedOptionsButton"
-                                );
+                                // Open launch options modal for this draft card
                                 let draft_id = card.id.clone();
+                                trace!(
+                                    "handle_task_entry_operation: ActivateCurrentItem on AdvancedOptionsButton - opening LaunchOptions for draft {}",
+                                    draft_id
+                                );
                                 self.open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             }
@@ -2917,11 +2903,12 @@ impl ViewModel {
                                 }
                             } else if card.focus_element == CardFocusElement::AdvancedOptionsButton
                             {
-                                // Open advanced launch options modal
-                                trace!(
-                                    "handle_task_entry_operation: bubbled ActivateCurrentItem on AdvancedOptionsButton"
-                                );
+                                // Open launch options modal for this draft card
                                 let draft_id = card.id.clone();
+                                trace!(
+                                    "handle_task_entry_operation: bubbled ActivateCurrentItem on AdvancedOptionsButton - opening LaunchOptions for draft {}",
+                                    draft_id
+                                );
                                 self.open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             } else {
@@ -3976,9 +3963,8 @@ impl ViewModel {
                                 return true;
                             }
                             CardFocusElement::AdvancedOptionsButton => {
-                                // Open advanced launch options
-                                let draft_id = card.id.clone();
-                                self.open_launch_options_modal(draft_id);
+                                // Open settings dialog
+                                self.open_modal(ModalState::Settings);
                                 return true;
                             }
                             CardFocusElement::TaskDescription => {
@@ -5056,8 +5042,8 @@ impl ViewModel {
                             self.draft_cards.remove(idx);
                             // Adjust focus after removal
                             if self.draft_cards.is_empty() {
-                                // No more draft cards, focus on settings button
-                                self.focus_element = DashboardFocusState::SettingsButton;
+                                // No more draft cards, focus on filter bar
+                                self.focus_element = DashboardFocusState::FilterBarLine;
                             } else if idx >= self.draft_cards.len() {
                                 // Removed last card, focus on new last card
                                 self.focus_element =
@@ -5083,7 +5069,12 @@ impl ViewModel {
                                     self.task_cards.remove(card_index);
                                     // Adjust focus after removal
                                     if self.task_cards.is_empty() {
-                                        self.focus_element = DashboardFocusState::SettingsButton;
+                                        // No more tasks, go to filter bar or first draft
+                                        if !self.draft_cards.is_empty() {
+                                            self.focus_element = DashboardFocusState::DraftTask(0);
+                                        } else {
+                                            self.focus_element = DashboardFocusState::FilterBarLine;
+                                        }
                                     } else if card_index >= self.task_cards.len() {
                                         self.focus_element = DashboardFocusState::ExistingTask(
                                             self.task_cards.len() - 1,
@@ -5099,7 +5090,12 @@ impl ViewModel {
                                     self.task_cards.remove(card_index);
                                     // Adjust focus after removal
                                     if self.task_cards.is_empty() {
-                                        self.focus_element = DashboardFocusState::SettingsButton;
+                                        // No more tasks, go to filter bar or first draft
+                                        if !self.draft_cards.is_empty() {
+                                            self.focus_element = DashboardFocusState::DraftTask(0);
+                                        } else {
+                                            self.focus_element = DashboardFocusState::FilterBarLine;
+                                        }
                                     } else if card_index >= self.task_cards.len() {
                                         self.focus_element = DashboardFocusState::ExistingTask(
                                             self.task_cards.len() - 1,
@@ -5876,12 +5872,6 @@ impl ViewModel {
     pub fn perform_mouse_action(&mut self, action: MouseAction) {
         debug!("Processing mouse action: {:?}", action);
         match action {
-            MouseAction::OpenSettings => {
-                self.close_autocomplete_if_leaving_textarea(DashboardFocusState::SettingsButton);
-                self.change_focus(DashboardFocusState::SettingsButton);
-                self.open_modal(ModalState::Settings);
-                // TODO: Initialize settings form
-            }
             MouseAction::SelectCard(idx) => {
                 self.selected_card = idx;
                 let new_focus = if idx == 0 {
@@ -6301,6 +6291,7 @@ impl ViewModel {
         self.active_modal = None;
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
+        self.needs_redraw = true; // Force redraw to clear settings dialog artifacts
     }
 
     /// Select a repository from modal
@@ -6793,31 +6784,22 @@ impl ViewModel {
     /// Navigate up through the UI hierarchy
     pub fn navigate_up_hierarchy(&mut self) -> bool {
         let new_focus = match self.focus_element {
-            DashboardFocusState::SettingsButton => {
-                // At top, wrap to bottom (last existing task or filter bar line or last draft)
-                if !self.task_cards.is_empty() {
-                    DashboardFocusState::ExistingTask(self.task_cards.len() - 1)
-                } else if self.draft_cards.is_empty() {
-                    DashboardFocusState::FilterBarLine
-                } else {
-                    DashboardFocusState::DraftTask(self.draft_cards.len() - 1)
-                }
-            }
             DashboardFocusState::DraftTask(idx) => {
                 if idx == 0 {
-                    // First draft, go to settings
-                    DashboardFocusState::SettingsButton
+                    // First draft, go to filter bar line
+                    DashboardFocusState::FilterBarLine
                 } else {
                     // Previous draft
                     DashboardFocusState::DraftTask(idx - 1)
                 }
             }
             DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
-                // From filter separator/line, go to last draft or settings
+                // From filter separator/line, go to last draft if any
                 if !self.draft_cards.is_empty() {
                     DashboardFocusState::DraftTask(self.draft_cards.len() - 1)
                 } else {
-                    DashboardFocusState::SettingsButton
+                    // Stay on filter bar if no drafts
+                    DashboardFocusState::FilterBarLine
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
@@ -6862,24 +6844,14 @@ impl ViewModel {
     /// Navigate down through the UI hierarchy
     pub fn navigate_down_hierarchy(&mut self) -> bool {
         let new_focus = match self.focus_element {
-            DashboardFocusState::SettingsButton => {
-                // From settings, go to first draft or filter bar line or first existing
-                if !self.draft_cards.is_empty() {
-                    DashboardFocusState::DraftTask(0)
-                } else if !self.task_cards.is_empty() {
-                    DashboardFocusState::FilterBarLine
-                } else {
-                    DashboardFocusState::ExistingTask(0)
-                }
-            }
             DashboardFocusState::DraftTask(idx) => {
                 if idx >= self.draft_cards.len() - 1 {
                     // Last draft, go to filter bar line if we have existing tasks
                     if !self.task_cards.is_empty() {
                         DashboardFocusState::FilterBarLine
                     } else {
-                        // No existing tasks, wrap to settings
-                        DashboardFocusState::SettingsButton
+                        // No existing tasks, stay on last draft
+                        DashboardFocusState::DraftTask(idx)
                     }
                 } else {
                     // Next draft
@@ -6887,28 +6859,38 @@ impl ViewModel {
                 }
             }
             DashboardFocusState::FilterBarSeparator | DashboardFocusState::FilterBarLine => {
-                // From filter separator/line, go to first existing task or wrap to settings
+                // From filter separator/line, go to first existing task or first draft
                 if !self.task_cards.is_empty() {
                     DashboardFocusState::ExistingTask(0)
+                } else if !self.draft_cards.is_empty() {
+                    DashboardFocusState::DraftTask(0)
                 } else {
-                    DashboardFocusState::SettingsButton
+                    // Stay on filter bar
+                    DashboardFocusState::FilterBarLine
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
                 if idx >= self.task_cards.len() - 1 {
-                    // Last existing task, wrap to settings
-                    DashboardFocusState::SettingsButton
+                    // Last existing task, wrap to first draft or stay here
+                    if !self.draft_cards.is_empty() {
+                        DashboardFocusState::DraftTask(0)
+                    } else {
+                        DashboardFocusState::ExistingTask(idx)
+                    }
                 } else {
                     // Next existing task
                     DashboardFocusState::ExistingTask(idx + 1)
                 }
             }
             DashboardFocusState::Filter(_) => {
-                // From any filter control, go down to first existing task or wrap to settings
+                // From any filter control, go down to first existing task or first draft
                 if !self.task_cards.is_empty() {
                     DashboardFocusState::ExistingTask(0)
+                } else if !self.draft_cards.is_empty() {
+                    DashboardFocusState::DraftTask(0)
                 } else {
-                    DashboardFocusState::SettingsButton
+                    // Stay on filter
+                    self.focus_element
                 }
             }
             // Other focus elements stay the same
