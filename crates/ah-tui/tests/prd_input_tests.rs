@@ -160,7 +160,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
         send_key(&mut vm, KeyCode::Up, KeyModifiers::empty());
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
 
         send_key(&mut vm, KeyCode::Up, KeyModifiers::empty());
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
@@ -187,11 +187,12 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
         // After moving up once, pressing Up again should exit to settings
         send_key(&mut vm, KeyCode::Up, KeyModifiers::empty());
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
     #[test]
-    fn textarea_down_moves_caret_then_leaves_task() {
+    fn textarea_down_moves_caret_then_wraps() {
+        // When there are no existing tasks, Down navigation from last draft wraps back to first draft
         let mut vm = new_view_model();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.description.insert_str("Line A\nLine B");
@@ -200,11 +201,13 @@ mod keyboard {
 
         send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
         send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        // Without existing tasks, navigation wraps back to DraftTask(0)
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
     #[test]
-    fn textarea_down_moves_to_line_end_before_bubbling() {
+    fn textarea_down_moves_to_line_end_before_wrapping() {
+        // When there are no existing tasks, Down navigation wraps back to first draft
         let mut vm = new_view_model();
 
         if let Some(card) = vm.draft_cards.first_mut() {
@@ -221,7 +224,142 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
         send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        // Without existing tasks, navigation wraps back to DraftTask(0)
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+    }
+
+    #[test]
+    fn textarea_down_moves_to_filter_bar_when_existing_tasks_present() {
+        // When there ARE existing tasks, Down from last draft moves to FilterBarLine
+        let mut vm = new_view_model();
+
+        // Add an existing task to the view model
+        let task = TaskExecution {
+            id: "task-1".to_string(),
+            repository: "test-repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Completed,
+            timestamp: "2025-01-01".to_string(),
+            activity: vec![],
+            delivery_status: vec![DeliveryStatus::BranchCreated],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: "task-1".to_string(),
+                task: task.clone(),
+                title: "Test Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                height: 2,
+                card_type: TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                },
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+
+        // Focus on the draft card and insert multiline text
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.description.insert_str("Line A\nLine B");
+            card.description.move_cursor(tui_textarea::CursorMove::Head);
+        }
+
+        // Press Down once - moves caret within textarea
+        send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+
+        // Press Down again - with existing tasks, should move to FilterBarLine
+        send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::FilterBarLine,
+            "Down from last draft line should move to FilterBarLine when existing tasks are present"
+        );
+    }
+
+    #[test]
+    fn textarea_down_bubbles_to_filter_bar_from_single_line_with_existing_tasks() {
+        // When existing tasks are present, Down from single-line draft moves to FilterBarLine
+        let mut vm = new_view_model();
+
+        // Add an existing task
+        let task = TaskExecution {
+            id: "task-2".to_string(),
+            repository: "another-repo".to_string(),
+            branch: "develop".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Running,
+            timestamp: "2025-01-02".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: "task-2".to_string(),
+                task: task.clone(),
+                title: "Running Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+
+        // Focus on draft with single-line content
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.description.insert_str("Single line task");
+        }
+
+        // Press Down - should move directly to FilterBarLine since cursor is on the last line
+        send_key(&mut vm, KeyCode::Down, KeyModifiers::empty());
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::FilterBarLine,
+            "Down from single-line draft should move to FilterBarLine when existing tasks are present"
+        );
     }
 
     #[test]
@@ -271,7 +409,7 @@ mod keyboard {
             bubbled,
             "second non-shift Up should bubble to dashboard and be handled"
         );
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
         if let Some(card) = vm.draft_cards.first() {
             assert!(card.description.selection_range().is_none());
         }
@@ -873,20 +1011,24 @@ mod keyboard {
         // Initially focused on draft task
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
+        // There are no existing tasks, so we do not move the focus away from the draft task
+
         // Test that KeyEventKind::Press is processed
         let press_event =
             KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::empty(), KeyEventKind::Press);
         vm.handle_key_event(press_event);
 
-        // Should have moved to next focus element (from DraftTask(0) to SettingsButton)
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        // Should have moved to next focus element (from DraftTask(0) to DraftTask(0))
+        // as there are no existing tasks
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
         // Test that KeyEventKind::Repeat is also processed
         let repeat_event =
             KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::empty(), KeyEventKind::Repeat);
         vm.handle_key_event(repeat_event);
 
-        // Should have moved to the next focus element again (SettingsButton wraps to DraftTask(0))
+        // Should have moved to the next focus element again (DraftTask(0) wraps to DraftTask(0))
+        // as there are no existing tasks
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
 
         // Test that KeyEventKind::Release is ignored (filtered at main event loop)
@@ -894,8 +1036,63 @@ mod keyboard {
             KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::empty(), KeyEventKind::Release);
         vm.handle_key_event(release_event);
 
-        // Should have moved to SettingsButton (navigation cycles: DraftTask(0) -> SettingsButton -> DraftTask(0) -> SettingsButton)
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        // Should have moved to DraftTask(0) (navigation cycles: DraftTask(0) -> DraftTask(0) -> DraftTask(0) -> DraftTask(0))
+        // as there are no existing tasks
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
+
+        // Now lets add an existing task
+        // Add an existing task
+        let task = TaskExecution {
+            id: "task-2".to_string(),
+            repository: "another-repo".to_string(),
+            branch: "develop".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Running,
+            timestamp: "2025-01-02".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+        };
+
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: "task-2".to_string(),
+                task: task.clone(),
+                title: "Running Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+            },
+        )));
+
+        // Test that KeyEventKind::Press is processed
+        let press_event =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::empty(), KeyEventKind::Press);
+        vm.handle_key_event(press_event);
+
+        // Should have moved to next focus element (from DraftTask(0) to FilterBarLine)
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
     #[test]
@@ -1219,15 +1416,6 @@ mod mouse {
             width: 10,
             height: 2,
         }
-    }
-
-    #[test]
-    fn clicking_settings_opens_modal() {
-        let mut vm = new_view_model();
-
-        click(&mut vm, MouseAction::OpenSettings, sample_bounds(), 2, 1);
-        assert_eq!(vm.modal_state, ah_tui::view_model::ModalState::Settings);
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
     }
 
     #[test]
@@ -1696,7 +1884,7 @@ mod mouse {
         }
 
         vm.update(Msg::MouseScrollUp).unwrap();
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
 
         vm.update(Msg::MouseScrollDown).unwrap();
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
@@ -2229,8 +2417,8 @@ mod mouse {
         assert!(vm.is_dragging);
 
         // Change focus away from textarea
-        vm.close_autocomplete_if_leaving_textarea(DashboardFocusState::SettingsButton);
-        vm.focus_element = DashboardFocusState::SettingsButton;
+        vm.close_autocomplete_if_leaving_textarea(DashboardFocusState::FilterBarLine);
+        vm.focus_element = DashboardFocusState::FilterBarLine;
 
         // Verify dragging stopped
         assert!(!vm.is_dragging);
@@ -2292,7 +2480,7 @@ mod mouse {
         if let Some(card) = vm.draft_cards.first_mut() {
             card.description = tui_textarea::TextArea::from(["Hello World"]);
         }
-        vm.focus_element = DashboardFocusState::SettingsButton; // Focus elsewhere
+        vm.focus_element = DashboardFocusState::FilterBarLine; // Focus elsewhere
 
         let bounds = Rect {
             x: 5,
@@ -2605,9 +2793,9 @@ mod mouse {
             assert!(card.description.selection_range().is_some());
         }
 
-        // Navigate away from textarea (to settings button)
-        vm.close_autocomplete_if_leaving_textarea(DashboardFocusState::SettingsButton);
-        vm.focus_element = DashboardFocusState::SettingsButton;
+        // Navigate away from textarea (to filter bar)
+        vm.close_autocomplete_if_leaving_textarea(DashboardFocusState::FilterBarLine);
+        vm.focus_element = DashboardFocusState::FilterBarLine;
 
         // Selection should be cleared
         if let Some(card) = vm.draft_cards.first() {
@@ -3193,9 +3381,9 @@ mod mouse {
         // Should have handled the operation
         assert!(handled);
 
-        // Draft card should be deleted and focus should move to settings
+        // Draft card should be deleted and focus should move to filter bar
         assert_eq!(vm.draft_cards.len(), 0);
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
     #[test]
@@ -3290,8 +3478,8 @@ mod mouse {
 
         // Task card should be removed
         assert_eq!(vm.task_cards.len(), 0);
-        // Focus should move to settings button
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        // Focus should move to draft task
+        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
     #[test]
@@ -3338,8 +3526,8 @@ mod mouse {
     fn delete_current_task_only_works_when_focused_on_task() {
         let mut vm = new_view_model();
 
-        // Focus on settings button instead of a task
-        vm.focus_element = DashboardFocusState::SettingsButton;
+        // Focus on filter bar instead of a task
+        vm.focus_element = DashboardFocusState::FilterBarLine;
 
         // Send DeleteCurrentTask operation
         let ctrl_w_event = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
@@ -3351,7 +3539,7 @@ mod mouse {
 
         // Cards should remain unchanged
         assert_eq!(vm.draft_cards.len(), 1);
-        assert_eq!(vm.focus_element, DashboardFocusState::SettingsButton);
+        assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
     #[test]

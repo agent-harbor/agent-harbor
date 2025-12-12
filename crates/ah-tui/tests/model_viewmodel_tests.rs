@@ -329,14 +329,6 @@ mod viewmodel_tests {
         vm.draft_cards[0].focus_element = CardFocusElement::ModelSelector;
         assert!(vm.handle_enter(false));
         assert_eq!(vm.modal_state, ModalState::ModelSearch);
-
-        // Reset modal state
-        vm.modal_state = ModalState::None;
-
-        // Test settings button (global focus)
-        vm.focus_element = DashboardFocusState::SettingsButton;
-        assert!(vm.handle_enter(false));
-        assert_eq!(vm.modal_state, ModalState::Settings);
     }
 
     #[test]

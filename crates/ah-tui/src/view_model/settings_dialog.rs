@@ -795,6 +795,25 @@ impl SettingsDialogState {
     fn handle_general_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
+        // If scope selector is focused, handle left/right for scope cycling
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 self.general.previous_field();
@@ -809,14 +828,14 @@ impl SettingsDialogState {
                 self.toggle_or_edit_general_field();
                 true
             }
-            KeyCode::Left if key.modifiers.is_empty() => {
+            KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
                 // Cycle through enum values backward
-                self.cycle_general_field_value(false);
+                self.cycle_current_field(false);
                 true
             }
-            KeyCode::Right if key.modifiers.is_empty() => {
+            KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
                 // Cycle through enum values forward
-                self.cycle_general_field_value(true);
+                self.cycle_current_field(true);
                 true
             }
             _ => false,
@@ -865,6 +884,25 @@ impl SettingsDialogState {
     fn handle_agent_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
+        // If scope selector is focused, handle left/right for scope cycling
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 self.agent.previous_field();
@@ -876,17 +914,17 @@ impl SettingsDialogState {
             }
             KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
                 // Toggle boolean fields or cycle enum values
-                self.toggle_or_cycle_agent_field();
+                self.cycle_current_field(true);
                 true
             }
-            KeyCode::Left if key.modifiers.is_empty() => {
+            KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
                 // Cycle through enum values backward
-                self.cycle_agent_field_value(false);
+                self.cycle_current_field(false);
                 true
             }
-            KeyCode::Right if key.modifiers.is_empty() => {
+            KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
                 // Cycle through enum values forward
-                self.cycle_agent_field_value(true);
+                self.cycle_current_field(true);
                 true
             }
             _ => false,
@@ -944,31 +982,6 @@ impl SettingsDialogState {
                 self.has_unsaved_changes = true;
             }
         }
-        self.has_unsaved_changes = true;
-    }
-
-    /// Cycle through general field values
-    fn cycle_general_field_value(&mut self, _forward: bool) {
-        // TODO: Implement cycling for font_style and dialog_style enums
-        self.has_unsaved_changes = true;
-    }
-
-    /// Toggle or cycle the selected field in Agent tab
-    fn toggle_or_cycle_agent_field(&mut self) {
-        match self.agent.selected_field {
-            3 => self.agent.allow_network = !self.agent.allow_network, // Network Permissions
-            4 => self.agent.record_sessions = !self.agent.record_sessions, // Record Sessions
-            _ => {
-                // For enum fields, would cycle through values
-                self.has_unsaved_changes = true;
-            }
-        }
-        self.has_unsaved_changes = true;
-    }
-
-    /// Cycle through agent field values
-    fn cycle_agent_field_value(&mut self, _forward: bool) {
-        // TODO: Implement cycling for sandbox_profile, working_copy_mode, fs_snapshots_provider
         self.has_unsaved_changes = true;
     }
 
