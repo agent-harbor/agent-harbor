@@ -599,6 +599,13 @@ fn render_actions_column(
             selected: false,
             original_index: None,
         },
+        FilteredOption::Separator {
+            label: Some("Other".to_string()),
+        },
+        FilteredOption::Option {
+            text: "Open Settings (⚙)".to_string(),
+            selected: false,
+        },
     ];
 
     // Content starts after title

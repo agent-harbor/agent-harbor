@@ -718,7 +718,7 @@ impl ViewModel {
                             }
                         }
                         LaunchOptionsColumn::Actions => {
-                            let max_actions = 8; // 4 regular + 4 focus variants
+                            let max_actions = 12; // 8 launch options + 2 separators + 1 settings + 1 separator = 12 total
                             match direction {
                                 NavigationDirection::Next => {
                                     view_model.selected_action_index =
@@ -1433,8 +1433,9 @@ impl ViewModel {
                         );
                     }
                     CardFocusElement::AdvancedOptionsButton => {
-                        // Open settings dialog
-                        self.open_modal(ModalState::Settings);
+                        // Open advanced launch options modal
+                        let draft_id = card.id.clone();
+                        self.open_launch_options_modal(draft_id);
                         return true;
                     }
                 }
@@ -2813,12 +2814,11 @@ impl ViewModel {
                                 }
                             }
                             CardFocusElement::AdvancedOptionsButton => {
-                                // Open launch options modal for this draft card
-                                let draft_id = card.id.clone();
+                                // Open advanced launch options modal
                                 trace!(
-                                    "handle_task_entry_operation: ActivateCurrentItem on AdvancedOptionsButton - opening LaunchOptions for draft {}",
-                                    draft_id
+                                    "handle_task_entry_operation: ActivateCurrentItem on AdvancedOptionsButton"
                                 );
+                                let draft_id = card.id.clone();
                                 self.open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             }
@@ -2903,12 +2903,11 @@ impl ViewModel {
                                 }
                             } else if card.focus_element == CardFocusElement::AdvancedOptionsButton
                             {
-                                // Open launch options modal for this draft card
-                                let draft_id = card.id.clone();
+                                // Open advanced launch options
                                 trace!(
-                                    "handle_task_entry_operation: bubbled ActivateCurrentItem on AdvancedOptionsButton - opening LaunchOptions for draft {}",
-                                    draft_id
+                                    "handle_task_entry_operation: bubbled ActivateCurrentItem on AdvancedOptionsButton"
                                 );
+                                let draft_id = card.id.clone();
                                 self.open_launch_options_modal(draft_id);
                                 KeyboardOperationResult::Handled
                             } else {
@@ -3199,6 +3198,13 @@ impl ViewModel {
                                     5 => "Launch in split view and focus (S)",
                                     6 => "Launch in horizontal split and focus (H)",
                                     7 => "Launch in vertical split and focus (V)",
+                                    11 => {
+                                        // Open Settings (⚙)
+                                        // Close launch options modal and open settings
+                                        self.close_modal(false); // Don't save launch options changes
+                                        self.open_modal(ModalState::Settings);
+                                        return true;
+                                    }
                                     _ => "",
                                 };
                                 let modal_type = modal.modal_type.clone();
@@ -3332,11 +3338,21 @@ impl ViewModel {
                         ModalType::LaunchOptions { view_model } => {
                             if view_model.active_column == LaunchOptionsColumn::Actions {
                                 let action_str = match view_model.selected_action_index {
-                                    0 => "Go (Enter)",
-                                    1 => "Launch in background (b)",
-                                    2 => "Launch in split view (s)",
-                                    3 => "Launch in horizontal split (h)",
-                                    4 => "Launch in vertical split (v)",
+                                    0 => "Launch in new tab (t)",
+                                    1 => "Launch in split view (s)",
+                                    2 => "Launch in horizontal split (h)",
+                                    3 => "Launch in vertical split (v)",
+                                    5 => "Launch in new tab and focus (T)",
+                                    6 => "Launch in split view and focus (S)",
+                                    7 => "Launch in horizontal split and focus (H)",
+                                    8 => "Launch in vertical split and focus (V)",
+                                    11 => {
+                                        // Open Settings (⚙)
+                                        // Close launch options modal and open settings
+                                        self.close_modal(false); // Don't save launch options changes
+                                        self.open_modal(ModalState::Settings);
+                                        return true;
+                                    }
                                     _ => return false,
                                 };
                                 let modal_type = modal.modal_type.clone();
@@ -3963,8 +3979,9 @@ impl ViewModel {
                                 return true;
                             }
                             CardFocusElement::AdvancedOptionsButton => {
-                                // Open settings dialog
-                                self.open_modal(ModalState::Settings);
+                                // Open advanced launch options
+                                let draft_id = card.id.clone();
+                                self.open_launch_options_modal(draft_id);
                                 return true;
                             }
                             CardFocusElement::TaskDescription => {
