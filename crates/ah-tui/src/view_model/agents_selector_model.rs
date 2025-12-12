@@ -2361,9 +2361,6 @@ pub struct ViewModel {
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
 
-    // Settings dialog state
-    pub settings_dialog_state: Option<crate::view_model::settings_dialog::SettingsDialogState>,
-
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
 }
@@ -2663,7 +2660,6 @@ impl ViewModel {
 
             needs_redraw: true,
             temp_launch_options: None,
-            settings_dialog_state: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
         };
@@ -3579,7 +3575,7 @@ impl ViewModel {
         if self.modal_state != ModalState::None {
             // Settings dialog has its own input handling
             if self.modal_state == ModalState::Settings {
-                if let Some(settings_state) = self.settings_dialog_state.as_mut() {
+                if let Some(settings_state) = self.settings_dialog.as_mut() {
                     // Handle Ctrl+S to save settings
                     if key.code == KeyCode::Char('s')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
