@@ -3203,8 +3203,15 @@ impl ViewModel {
                                     10 => {
                                         // Open Settings (⚙)
                                         // Close launch options modal and open settings
+                                        tracing::debug!("⚙️  Opening Settings from Launch Options");
                                         self.close_modal(false); // Don't save launch options changes
                                         self.open_modal(ModalState::Settings);
+                                        self.needs_redraw = true; // Force redraw to show settings modal
+                                        tracing::debug!(
+                                            "⚙️  Settings modal state: {:?}, settings_dialog present: {}",
+                                            self.modal_state,
+                                            self.settings_dialog.is_some()
+                                        );
                                         return true;
                                     }
                                     _ => "",
@@ -3353,8 +3360,15 @@ impl ViewModel {
                                     10 => {
                                         // Open Settings (⚙)
                                         // Close launch options modal and open settings
+                                        tracing::debug!("⚙️  Opening Settings from Launch Options");
                                         self.close_modal(false); // Don't save launch options changes
                                         self.open_modal(ModalState::Settings);
+                                        self.needs_redraw = true; // Force redraw to show settings modal
+                                        tracing::debug!(
+                                            "⚙️  Settings modal state: {:?}, settings_dialog present: {}",
+                                            self.modal_state,
+                                            self.settings_dialog.is_some()
+                                        );
                                         return true;
                                     }
                                     _ => return false,
