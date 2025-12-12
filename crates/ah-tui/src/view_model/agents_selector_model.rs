@@ -718,7 +718,7 @@ impl ViewModel {
                             }
                         }
                         LaunchOptionsColumn::Actions => {
-                            let max_actions = 12; // 8 launch options + 2 separators + 1 settings + 1 separator = 12 total
+                            let max_actions = 11; // 8 launch options + 2 separators + 1 settings = 11 total
                             match direction {
                                 NavigationDirection::Next => {
                                     view_model.selected_action_index =
@@ -3194,11 +3194,13 @@ impl ViewModel {
                                     1 => "Launch in split view (s)",
                                     2 => "Launch in horizontal split (h)",
                                     3 => "Launch in vertical split (v)",
-                                    4 => "Launch in new tab and focus (T)", // separator is index 4, so these shift
-                                    5 => "Launch in split view and focus (S)",
-                                    6 => "Launch in horizontal split and focus (H)",
-                                    7 => "Launch in vertical split and focus (V)",
-                                    11 => {
+                                    4 => return true, // Separator - do nothing
+                                    5 => "Launch in new tab and focus (T)",
+                                    6 => "Launch in split view and focus (S)",
+                                    7 => "Launch in horizontal split and focus (H)",
+                                    8 => "Launch in vertical split and focus (V)",
+                                    9 => return true, // Separator - do nothing
+                                    10 => {
                                         // Open Settings (⚙)
                                         // Close launch options modal and open settings
                                         self.close_modal(false); // Don't save launch options changes
@@ -3342,11 +3344,13 @@ impl ViewModel {
                                     1 => "Launch in split view (s)",
                                     2 => "Launch in horizontal split (h)",
                                     3 => "Launch in vertical split (v)",
+                                    4 => return true, // Separator - do nothing
                                     5 => "Launch in new tab and focus (T)",
                                     6 => "Launch in split view and focus (S)",
                                     7 => "Launch in horizontal split and focus (H)",
                                     8 => "Launch in vertical split and focus (V)",
-                                    11 => {
+                                    9 => return true, // Separator - do nothing
+                                    10 => {
                                         // Open Settings (⚙)
                                         // Close launch options modal and open settings
                                         self.close_modal(false); // Don't save launch options changes
