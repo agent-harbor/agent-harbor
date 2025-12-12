@@ -897,7 +897,9 @@ mod tests {
         let args = AgentStartArgs {
             agent: AgentType::Claude,
             non_interactive: false,
-            output: OutputFormat::Text,
+            output_format: OutputFormat::Text,
+            output_flavor: OutputFlavor::Native,
+            strict_output_spec: false,
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,
@@ -973,7 +975,9 @@ mod tests {
         let args = AgentStartArgs {
             agent: AgentType::Claude,
             non_interactive: false,
-            output: OutputFormat::Text,
+            output_format: OutputFormat::Text,
+            output_flavor: OutputFlavor::Native,
+            strict_output_spec: false,
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,

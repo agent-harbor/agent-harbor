@@ -878,6 +878,8 @@ impl CredentialAcquirer for ClaudeAgent {
 
 #[cfg(test)]
 mod tests {
+    use ah_domain_types::AgentOutputConfig;
+
     use super::*;
 
     #[test]
@@ -1677,7 +1679,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
@@ -1745,7 +1747,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
@@ -1802,7 +1804,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
@@ -1868,7 +1870,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
@@ -1951,7 +1953,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
@@ -1998,7 +2000,7 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
+            output_config: AgentOutputConfig::default(),
             unrestricted: false,
             web_search: false,
             copy_credentials: false,
