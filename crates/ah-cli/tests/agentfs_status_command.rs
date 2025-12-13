@@ -48,9 +48,10 @@ fn status_reports_agentfs_capabilities_in_json() {
         .get("score")
         .and_then(|v| v.as_u64())
         .expect("agentfs capability score missing");
+    // Score is 5 when no FUSE mount is available (baseline), 80 with FUSE mount
     assert!(
-        score >= 10,
-        "expected agentfs experimental score >= 10 when opt-in is enabled, got {score}"
+        score >= 5,
+        "expected agentfs experimental score >= 5 when opt-in is enabled, got {score}"
     );
     assert!(
         capabilities

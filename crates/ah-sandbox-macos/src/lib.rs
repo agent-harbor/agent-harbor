@@ -283,7 +283,13 @@ mod macos {
         pub fn allow_file_map_executable(self) -> Self {
             self
         }
+        pub fn allow_file_map(self) -> Self {
+            self
+        }
         pub fn allow_file_map_executable_subpath(self, _p: impl Into<String>) -> Self {
+            self
+        }
+        pub fn allow_unix_socket(self, _p: impl Into<String>) -> Self {
             self
         }
         pub fn allow_network(self) -> Self {

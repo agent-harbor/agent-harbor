@@ -255,7 +255,12 @@ impl FsSnapshotProvider for AgentFsProvider {
                                     repo.display(),
                                     err
                                 ));
-                                score = 0;
+                                // Provide a baseline score to indicate AgentFS is available
+                                // as an experimental provider, even without a FUSE mount.
+                                // This allows the CLI to report AgentFS as an option while
+                                // indicating it's not currently configured.
+                                // Score of 5 ensures Git (score 10) is preferred when available.
+                                score = 5;
                             }
                         }
                     }
