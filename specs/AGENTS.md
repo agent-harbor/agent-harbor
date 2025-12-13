@@ -20,27 +20,48 @@ Some of the markdown files have standardized Obsidian headers indicating their c
 
 Implementation efforts have now started on the agent-harbor MVP. Implementation plans break down the work into granular tasks and milestones, each with well-defined success criteria that can be tested with fully automated tests.
 
-The planning and status file typically exists as a separate markdown file with an extension `.status.md` . It may be named after a corresponding spec file. The [MVP.status.md](Public/MVP.status.md) file serves as the primary example for other status.md files, demonstrating the expected structure with clearly specified deliverables and verification criteria based on automated tests.
+### Status Files
 
-When a task is complete, the implementation plan should be updated with an implementation status section featuring references to key files that can serve as a good starting point for someone who would like to study the implementation.
+Status files track implementation progress and coordinate work between agents and humans. They use **Emacs Org-mode format** (`.status.org`) for stricter structure and machine-parseability.
 
-When a task proves difficult to complete according to the plan, you should NEVER deviate significantly from the original goal. Instead, you must update the milestone status section with a link to a markdown report detailing what have been tried and what problems were observed. These reports will be forwarded to senior developers and management who may adjust the plan in response. The reports should describe the context of the problem in extreme detail as they may be shared with online AI agents who are not familiar with our project.
+**Full specification:** See [Status-Files.md](Public/Status-Files.md) for the complete status file specification, including:
 
-### Expected Structure for Status Files
+- Document structure and mandatory properties
+- Session update patterns (agents MUST update status files at session end)
+- Test name requirements (greppable, unique, prefixed)
+- Linting rules and validation
 
-Each milestone in a status.md file should contain:
+**Legacy files:** Existing `.status.md` files will be migrated to `.status.org` format. During the transition period, both formats may exist.
 
-- **Deliverables:** A bullet-point list of specific features, components, or capabilities that must be implemented
-- **Verification:** A bullet-point list of automated test scenarios that validate the deliverables, with emphasis on end-to-end integration tests that demonstrate the feature working in real-world conditions
+### Key Principles
 
-When milestones are completed, their sections should be expanded with additional documentation:
+1. **Granular milestones**: Break work into small, testable tasks
+2. **Automated verification**: Every deliverable must have automated tests
+3. **Session discipline**: Every agent session MUST end with a status file update
+4. **No deviation**: When blocked, document the problem rather than changing goals
+5. **Test-first planning**: Define verification criteria before implementation
 
-- **Implementation Details:** Detailed description of architectural decisions, implementation approaches, and key technical insights
-- **Key Source Files:** References to specific source files that serve as good starting points for understanding the implementation
-- **Outstanding Tasks:** Any remaining work, bugs, or improvements that still need to be addressed
-- The **Verification** section should be updated with checkboxes showing which verification criteria have been met (`[x]`) and which are still pending (`[ ]`).
+### When Tasks Are Difficult
 
-This structure ensures that every milestone has clear, testable completion criteria and that completed work is thoroughly documented for future reference and maintenance.
+When a task proves difficult to complete according to the plan, you should NEVER deviate significantly from the original goal. Instead, you must:
+
+1. Update the milestone's Outstanding Tasks with what was tried
+2. Create a detailed problem report if the issue is complex
+3. Update the `next_steps` property with recommended approach
+4. Set milestone status to `blocked` if unable to proceed
+
+These reports will be forwarded to senior developers and management who may adjust the plan in response. The reports should describe the context of the problem in extreme detail as they may be shared with online AI agents who are not familiar with our project.
+
+### Integration with Long-Horizon Task Execution
+
+Status files are the primary coordination mechanism for the [Long-Horizon Task Execution](Public/Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
+
+1. Reads the status file to understand current state
+2. Launches implementation agents to work on the next milestone
+3. Reviews status file updates at session boundaries
+4. Decides whether to continue, review, or escalate
+
+### Testing Strategy
 
 It's extremely important that the tasks are very granular and that they can be verified with automated tests. Prefer integration tests over unit tests, but apply reasonable judgment on a case-by-case basis.
 

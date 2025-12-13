@@ -1396,6 +1396,35 @@ repomix-command-tracing *args:
         --include "{{REPOMIX_COMMAND_TRACING_PATTERNS}}" \
         {{args}}
 
+# Anti-Halting / Long-Horizon Task Execution include patterns
+REPOMIX_ANTI_HALTING_PATTERNS := replace("""
+README.md
+specs/AGENTS.md
+specs/Public/Long-Horizon-Task-Execution.md
+specs/Public/Status-Files.md
+specs/Public/Agent-Time-Travel.md
+specs/Public/ah-agent-record.md
+specs/Public/Command-Execution-Tracing.md
+specs/Public/Browser-Automation/README.md
+specs/Public/REST-Service/API.md
+specs/Public/Code-Review-Agents/**
+specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Public/Multi-OS-Testing.md
+specs/Public/Prompt-Engineering.md
+""", "\n", ",")
+
+# Create repomix bundle of anti-halting and long-horizon task execution specs
+repomix-anti-halting-specs *args:
+    @echo "📦 Creating Anti-Halting / Long-Horizon Task Execution repomix snapshot..."
+    mkdir -p {{REPOMIX_OUT_DIR}}
+    repomix \
+        . \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Anti-Halting-Specs.md \
+        --style markdown \
+        --header-text "Anti-Halting and Long-Horizon Task Execution - Specifications and Code Review Agents" \
+        --include "{{REPOMIX_ANTI_HALTING_PATTERNS}}" \
+        {{args}}
+
 # Inspect AHR recording files
 # Usage: just inspect-ahr <path/to/recording.ahr>
 run-raw-acp-client-opencode:
