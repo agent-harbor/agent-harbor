@@ -35,6 +35,9 @@ pub struct LauncherConfig {
     pub allow_write: Vec<String>,
     /// Paths to allow executing under
     pub allow_exec: Vec<String>,
+    /// Paths to explicitly deny reading (blacklist for sensitive dirs like ~/.ssh).
+    /// Deny rules are applied after allow rules, so they take precedence.
+    pub deny_read: Vec<String>,
     /// AF_UNIX socket paths the sandboxed process may connect to
     pub allow_unix_sockets: Vec<String>,
     /// Allow network egress (default: off per strategy)
@@ -60,6 +63,7 @@ impl LauncherConfig {
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             allow_exec: Vec::new(),
+            deny_read: Vec::new(),
             allow_unix_sockets: Vec::new(),
             allow_network: false,
             harden_process: false,
@@ -97,6 +101,13 @@ impl LauncherConfig {
     /// Add a path to allow executing
     pub fn allow_exec(mut self, path: impl Into<String>) -> Self {
         self.allow_exec.push(path.into());
+        self
+    }
+
+    /// Add a path to deny reading (blacklist for sensitive directories).
+    /// Deny rules are applied after allow rules, so they take precedence.
+    pub fn deny_read(mut self, path: impl Into<String>) -> Self {
+        self.deny_read.push(path.into());
         self
     }
 
@@ -172,6 +183,10 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
     }
     for p in &config.allow_exec {
         builder = builder.allow_exec_subpath(p.clone());
+    }
+    // Deny rules must come after allow rules for precedence in SBPL
+    for p in &config.deny_read {
+        builder = builder.deny_read_subpath(p.clone());
     }
     for sock in &config.allow_unix_sockets {
         builder = builder.allow_unix_socket(sock.clone());

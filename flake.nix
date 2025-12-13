@@ -524,6 +524,12 @@
                       export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
                       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
                       export PUPPETEER_EXECUTABLE_PATH="${pkgs.google-chrome}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+                      # SIP-safe sandbox tools for DYLD_INSERT_LIBRARIES injection
+                      # macOS SIP (System Integrity Protection) strips DYLD_INSERT_LIBRARIES from
+                      # binaries under /bin, /usr/bin, etc. This directory provides Nix-compiled
+                      # equivalents that don't have this limitation.
+                      export AH_SANDBOX_TOOLS_DIR="${config.flake.packages.${system}.sandbox-tools}"
                     ''
                   else
                     "";

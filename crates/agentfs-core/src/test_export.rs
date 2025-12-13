@@ -114,8 +114,9 @@ fn test_export_snapshot_upper_layer() {
             visible_subdir: None,
             ..Default::default()
         },
+        // Disable interpose mode since this test uses direct VFS API calls with VFS-style paths
         interpose: InterposeConfig {
-            enabled: true,
+            enabled: false,
             max_copy_bytes: 64 * 1024 * 1024,
             require_reflink: false,
             allow_windows_reparse: false,

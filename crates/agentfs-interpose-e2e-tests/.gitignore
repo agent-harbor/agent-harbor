@@ -1,0 +1,3 @@
+# Test artifacts that may be created during test execution
+# These should normally be in tempdir but may leak if tests fail or are interrupted
+*.txt

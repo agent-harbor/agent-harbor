@@ -12,7 +12,7 @@ use std::thread;
 use tracing::{debug, error, info};
 
 // AgentFS daemon library
-use agentfs_daemon::{AgentFsDaemon, decode_ssz_message, encode_ssz_message};
+use agentfs_daemon::{AgentFsDaemon, decode_ssz_message, encode_ssz_message, send_fd_response};
 
 // Logging
 use ah_logging::{CliLogLevel, CliLoggingArgs};
@@ -259,9 +259,28 @@ fn handle_client_after_handshake(
     client_gid: u32,
     session_id: String,
 ) {
+    debug!(
+        component = COMPONENT,
+        session_id = %session_id,
+        pid = client_pid,
+        "handle_client_after_handshake: ENTERED handler thread"
+    );
+
     // Register the process with the daemon now that we know its identity
     {
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            pid = client_pid,
+            "handle_client_after_handshake: acquiring daemon lock for registration"
+        );
         let mut daemon = daemon.lock().unwrap();
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            pid = client_pid,
+            "handle_client_after_handshake: daemon lock acquired, registering process"
+        );
         if let Err(err) = daemon.register_process(client_pid, client_ppid, client_uid, client_gid) {
             error!(
                 component = COMPONENT,
@@ -269,11 +288,30 @@ fn handle_client_after_handshake(
             );
             return;
         }
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            pid = client_pid,
+            "handle_client_after_handshake: process registered, cloning stream for connection"
+        );
         daemon.register_connection(
             client_pid,
             stream.try_clone().expect("Failed to clone stream"),
         );
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            pid = client_pid,
+            "handle_client_after_handshake: connection registered, releasing daemon lock"
+        );
     }
+
+    debug!(
+        component = COMPONENT,
+        session_id = %session_id,
+        pid = client_pid,
+        "handle_client_after_handshake: entering request read loop"
+    );
 
     // Ensure cleanup happens when function exits
     let daemon_clone = daemon.clone();
@@ -286,12 +324,39 @@ fn handle_client_after_handshake(
 
     loop {
         let mut len_buf = [0u8; 4];
+        debug!(
+            component = COMPONENT,
+            session_id = %session_id,
+            pid = client_pid,
+            "handle_client_after_handshake: waiting for request length (blocking read)"
+        );
         match stream.read_exact(&mut len_buf) {
-            Ok(()) => {}
+            Ok(()) => {
+                debug!(
+                    component = COMPONENT,
+                    session_id = %session_id,
+                    pid = client_pid,
+                    len = u32::from_le_bytes(len_buf),
+                    "handle_client_after_handshake: received request length"
+                );
+            }
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                debug!(
+                    component = COMPONENT,
+                    session_id = %session_id,
+                    pid = client_pid,
+                    "handle_client_after_handshake: client disconnected (EOF)"
+                );
                 break;
             }
-            Err(_) => {
+            Err(err) => {
+                debug!(
+                    component = COMPONENT,
+                    session_id = %session_id,
+                    pid = client_pid,
+                    error = %err,
+                    "handle_client_after_handshake: read error, cleaning up"
+                );
                 cleanup();
                 return;
             }
@@ -326,11 +391,15 @@ fn handle_client_after_handshake(
                             }
                         };
 
-                        match daemon
+                        // Capture result before the match to release locks before send_response
+                        // NOTE: handle_snapshot_export does blocking I/O (temp dir creation,
+                        // snapshot materialization, permission changes) - this is unavoidable,
+                        // but we at least release the lock before send_response
+                        let result = daemon
                             .lock()
                             .unwrap()
-                            .handle_snapshot_export(snapshot_id, Some(client_pid))
-                        {
+                            .handle_snapshot_export(snapshot_id, Some(client_pid));
+                        match result {
                             Ok((path, token)) => {
                                 let response = Response::snapshot_export(
                                     path.to_string_lossy().to_string(),
@@ -362,7 +431,10 @@ fn handle_client_after_handshake(
                             }
                         };
 
-                        match daemon.lock().unwrap().handle_snapshot_export_release(token.clone()) {
+                        // Capture result before the match to release locks before send_response
+                        let result =
+                            daemon.lock().unwrap().handle_snapshot_export_release(token.clone());
+                        match result {
                             Ok(()) => {
                                 let response = Response::snapshot_export_release(token);
                                 send_response(&mut stream, &response);
@@ -395,11 +467,13 @@ fn handle_client_after_handshake(
                             None => None,
                         };
 
-                        match daemon.lock().unwrap().handle_snapshot_create(
+                        // Capture result before the match to release locks before send_response
+                        let result = daemon.lock().unwrap().handle_snapshot_create(
                             pid.as_u32(),
                             name,
                             &session_id,
-                        ) {
+                        );
+                        match result {
                             Ok(snapshot_info) => {
                                 let response = Response::snapshot_create(snapshot_info);
                                 send_response(&mut stream, &response);
@@ -411,7 +485,9 @@ fn handle_client_after_handshake(
                         }
                     }
                     Request::SnapshotList(_version) => {
-                        match daemon.lock().unwrap().handle_snapshot_list() {
+                        // Capture result before the match to release locks before send_response
+                        let result = daemon.lock().unwrap().handle_snapshot_list();
+                        match result {
                             Ok(snapshots) => {
                                 let response = Response::snapshot_list(snapshots);
                                 send_response(&mut stream, &response);
@@ -447,11 +523,13 @@ fn handle_client_after_handshake(
                             None => None,
                         };
 
-                        match daemon.lock().unwrap().handle_branch_create(
+                        // Capture result before the match to release locks before send_response
+                        let result = daemon.lock().unwrap().handle_branch_create(
                             snapshot_id,
                             name,
                             &session_id,
-                        ) {
+                        );
+                        match result {
                             Ok(branch_info) => {
                                 let response = Response::branch_create(branch_info);
                                 send_response(&mut stream, &response);
@@ -475,7 +553,10 @@ fn handle_client_after_handshake(
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let target_pid = branch_req.pid.unwrap_or(pid.as_u32());
 
-                        match daemon.lock().unwrap().handle_branch_bind(branch_id, target_pid) {
+                        // Capture result before the match to release locks before send_response
+                        let result =
+                            daemon.lock().unwrap().handle_branch_bind(branch_id, target_pid);
+                        match result {
                             Ok(()) => {
                                 let response =
                                     Response::branch_bind(branch_id_to_vec(branch_id), target_pid);
@@ -489,20 +570,33 @@ fn handle_client_after_handshake(
                     }
                     Request::FdOpen((_version, fd_open_req)) => {
                         let path = String::from_utf8_lossy(&fd_open_req.path).to_string();
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_fd_open(
-                            path,
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().handle_fd_open(
+                            path.clone(),
                             fd_open_req.flags,
                             fd_open_req.mode,
                             client_pid,
                             &session_id,
-                        ) {
+                        );
+                        match result {
                             Ok(fd) => {
-                                // For now, send a simple success response with the fd number
-                                // TODO: Implement proper SCM_RIGHTS
+                                // Send fd to client via SCM_RIGHTS
                                 let response = Response::fd_open(fd as u32);
-                                send_response(&mut stream, &response);
-                                // Close our copy of the fd
+                                if let Err(e) = send_fd_response(&stream, &response, fd) {
+                                    error!(
+                                        component = COMPONENT,
+                                        session_id = %session_id,
+                                        "fd_open: failed to send fd via SCM_RIGHTS: {}", e
+                                    );
+                                } else {
+                                    debug!(
+                                        component = COMPONENT,
+                                        session_id = %session_id,
+                                        "fd_open: sent fd {} via SCM_RIGHTS for path '{}'", fd, path
+                                    );
+                                }
+                                // Close our copy of the fd after sending
                                 unsafe {
                                     libc::close(fd);
                                 }
@@ -516,8 +610,11 @@ fn handle_client_after_handshake(
                     }
                     Request::DirOpen((_version, dir_open_req)) => {
                         let path = String::from_utf8_lossy(&dir_open_req.path).to_string();
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_dir_open(path, client_pid, &session_id) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result =
+                            daemon.lock().unwrap().handle_dir_open(path, client_pid, &session_id);
+                        match result {
                             Ok(handle) => {
                                 let response = Response::dir_open(handle);
                                 send_response(&mut stream, &response);
@@ -532,8 +629,10 @@ fn handle_client_after_handshake(
                     Request::DaemonStateProcesses(DaemonStateProcessesRequest {
                         data: _version,
                     }) => {
-                        let daemon = daemon.lock().unwrap();
-                        match daemon.get_daemon_state_processes() {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().get_daemon_state_processes();
+                        match result {
                             Ok(response) => {
                                 let response = Response::DaemonState(response);
                                 send_response(&mut stream, &response);
@@ -548,8 +647,10 @@ fn handle_client_after_handshake(
                         }
                     }
                     Request::DaemonStateStats(DaemonStateStatsRequest { data: _version }) => {
-                        let daemon = daemon.lock().unwrap();
-                        match daemon.get_daemon_state_stats() {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().get_daemon_state_stats();
+                        match result {
                             Ok(response) => {
                                 let response = Response::DaemonState(response);
                                 send_response(&mut stream, &response);
@@ -570,8 +671,11 @@ fn handle_client_after_handshake(
                             session_id = %session_id,
                             "AgentFS Daemon: readlink({}, pid={})", path, client_pid
                         );
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_readlink(path, client_pid, &session_id) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result =
+                            daemon.lock().unwrap().handle_readlink(path, client_pid, &session_id);
+                        match result {
                             Ok(target) => {
                                 debug!(
                                     component = COMPONENT,
@@ -599,8 +703,10 @@ fn handle_client_after_handshake(
                             component = COMPONENT,
                             "AgentFS Daemon: dir_read(handle={})", handle
                         );
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_dir_read(handle, client_pid) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().handle_dir_read(handle, client_pid);
+                        match result {
                             Ok(entries) => {
                                 debug!(
                                     component = COMPONENT,
@@ -627,8 +733,10 @@ fn handle_client_after_handshake(
                             component = COMPONENT,
                             "AgentFS Daemon: dir_close(handle={})", handle
                         );
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_dir_close(handle, client_pid) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().handle_dir_close(handle, client_pid);
+                        match result {
                             Ok(()) => {
                                 debug!(
                                     component = COMPONENT,
@@ -651,8 +759,10 @@ fn handle_client_after_handshake(
                     Request::FdDup((_version, fd_dup_req)) => {
                         let fd = fd_dup_req.fd;
                         debug!(component = COMPONENT, "AgentFS Daemon: fd_dup(fd={})", fd);
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_fd_dup(fd, client_pid) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().handle_fd_dup(fd, client_pid);
+                        match result {
                             Ok(duped_fd) => {
                                 debug!(
                                     component = COMPONENT,
@@ -679,8 +789,15 @@ fn handle_client_after_handshake(
                             component = COMPONENT,
                             "AgentFS Daemon: path_op(path={}, op={})", path, operation
                         );
-                        let mut daemon = daemon.lock().unwrap();
-                        match daemon.handle_path_op(path, operation, path_op_req.args, client_pid) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().handle_path_op(
+                            path,
+                            operation,
+                            path_op_req.args,
+                            client_pid,
+                        );
+                        match result {
                             Ok(result) => {
                                 debug!(component = COMPONENT, "AgentFS Daemon: path_op succeeded");
                                 let response = Response::path_op(result);
@@ -705,8 +822,10 @@ fn handle_client_after_handshake(
                             query.include_overlay,
                             query.max_file_size
                         );
-                        let daemon = daemon.lock().unwrap();
-                        match daemon.get_daemon_state_filesystem(&query) {
+                        // Acquire lock, perform operation, release lock BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().get_daemon_state_filesystem(&query);
+                        match result {
                             Ok(response) => {
                                 let entry_count = match &response.response {
                                     DaemonStateResponse::FilesystemState(filesystem_state) => {
@@ -953,14 +1072,11 @@ fn handle_client_after_handshake(
                     Request::Stat((_version, stat_req)) => {
                         let path = String::from_utf8_lossy(&stat_req.path).to_string();
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .core()
-                            .lock()
-                            .unwrap()
-                            .stat(&pid, path.as_ref())
-                        {
+                        // Acquire locks, perform operation, release locks BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result =
+                            daemon.lock().unwrap().core().lock().unwrap().stat(&pid, path.as_ref());
+                        match result {
                             Ok(stat_data) => {
                                 let response = Response::stat(stat_data);
                                 send_response(&mut stream, &response);
@@ -974,15 +1090,58 @@ fn handle_client_after_handshake(
                     }
                     Request::Lstat((_version, lstat_req)) => {
                         let path = String::from_utf8_lossy(&lstat_req.path).to_string();
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: starting, about to get client pid"
+                        );
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .core()
-                            .lock()
-                            .unwrap()
-                            .lstat(&pid, path.as_ref())
-                        {
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: got pid, about to acquire daemon lock"
+                        );
+                        // Acquire locks, perform operation, release locks BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let daemon_guard = daemon.lock().unwrap();
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: acquired daemon lock, about to acquire core lock"
+                        );
+                        let core_guard = daemon_guard.core().lock().unwrap();
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: acquired core lock, calling lstat"
+                        );
+                        let result = core_guard.lstat(&pid, path.as_ref());
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            success = result.is_ok(),
+                            "Lstat: lstat returned, dropping locks"
+                        );
+                        drop(core_guard);
+                        drop(daemon_guard);
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: locks dropped, sending response"
+                        );
+                        match result {
                             Ok(stat_data) => {
                                 let response = Response::lstat(stat_data);
                                 send_response(&mut stream, &response);
@@ -993,11 +1152,22 @@ fn handle_client_after_handshake(
                                 send_response(&mut stream, &response);
                             }
                         }
+                        debug!(
+                            component = COMPONENT,
+                            session_id = %session_id,
+                            pid = client_pid,
+                            path = %path,
+                            "Lstat: response sent"
+                        );
                     }
                     Request::Fstat((_version, fstat_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let handle_id = agentfs_core::HandleId(fstat_req.fd as u64);
-                        match daemon.lock().unwrap().core().lock().unwrap().fstat(&pid, handle_id) {
+                        // Acquire locks, perform operation, release locks BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result =
+                            daemon.lock().unwrap().core().lock().unwrap().fstat(&pid, handle_id);
+                        match result {
                             Ok(stat_data) => {
                                 let response = Response::fstat(stat_data);
                                 send_response(&mut stream, &response);
@@ -1012,11 +1182,14 @@ fn handle_client_after_handshake(
                     Request::Fstatat((_version, fstatat_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let path = String::from_utf8_lossy(&fstatat_req.path).to_string();
-                        match daemon.lock().unwrap().core().lock().unwrap().fstatat(
+                        // Acquire locks, perform operation, release locks BEFORE send_response
+                        // to avoid holding locks during potentially blocking I/O
+                        let result = daemon.lock().unwrap().core().lock().unwrap().fstatat(
                             &pid,
                             path.as_ref(),
                             fstatat_req.flags,
-                        ) {
+                        );
+                        match result {
                             Ok(stat_data) => {
                                 let response = Response::fstatat(stat_data);
                                 send_response(&mut stream, &response);
@@ -1024,6 +1197,350 @@ fn handle_client_after_handshake(
                             Err(e) => {
                                 let response =
                                     Response::error(format!("fstatat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    // Metadata operations
+                    Request::Chmod((_version, chmod_req)) => {
+                        let path = String::from_utf8_lossy(&chmod_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().set_mode(
+                            &pid,
+                            path.as_ref(),
+                            chmod_req.mode,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::chmod();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("chmod failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Fchmod((_version, fchmod_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let handle_id = agentfs_core::HandleId(fchmod_req.fd as u64);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().fchmod(
+                            &pid,
+                            handle_id,
+                            fchmod_req.mode,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::fchmod();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("fchmod failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    // Namespace operations
+                    Request::Link((_version, link_req)) => {
+                        let old_path = String::from_utf8_lossy(&link_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&link_req.new_path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        // Use linkat with flags=0 for link() semantics
+                        let result = daemon.lock().unwrap().core().lock().unwrap().linkat(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                            0,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::link();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("link failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Linkat((_version, linkat_req)) => {
+                        let old_path = String::from_utf8_lossy(&linkat_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&linkat_req.new_path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().linkat(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                            linkat_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::linkat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("linkat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Symlink((_version, symlink_req)) => {
+                        let target = String::from_utf8_lossy(&symlink_req.target).to_string();
+                        let linkpath = String::from_utf8_lossy(&symlink_req.linkpath).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().symlinkat(
+                            &pid,
+                            &target,
+                            linkpath.as_ref(),
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::symlink();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("symlink failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Unlink((_version, unlink_req)) => {
+                        let path = String::from_utf8_lossy(&unlink_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon
+                            .lock()
+                            .unwrap()
+                            .core()
+                            .lock()
+                            .unwrap()
+                            .unlink(&pid, path.as_ref());
+                        match result {
+                            Ok(()) => {
+                                let response = Response::unlink();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("unlink failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Remove((_version, remove_req)) => {
+                        let path = String::from_utf8_lossy(&remove_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon
+                            .lock()
+                            .unwrap()
+                            .core()
+                            .lock()
+                            .unwrap()
+                            .remove(&pid, path.as_ref());
+                        match result {
+                            Ok(()) => {
+                                let response = Response::remove();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("remove failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Rename((_version, rename_req)) => {
+                        let old_path = String::from_utf8_lossy(&rename_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&rename_req.new_path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().rename(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::rename();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("rename failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkdir((_version, mkdir_req)) => {
+                        let path = String::from_utf8_lossy(&mkdir_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().mkdir(
+                            &pid,
+                            path.as_ref(),
+                            mkdir_req.mode,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::mkdir();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("mkdir failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Truncate((_version, truncate_req)) => {
+                        let path = String::from_utf8_lossy(&truncate_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        // For path-based truncate, we need to open the file first
+                        let core_guard = daemon.lock().unwrap();
+                        let core = core_guard.core().lock().unwrap();
+                        // Use open() instead of create() since we're opening existing file
+                        match core.open(
+                            &pid,
+                            path.as_ref(),
+                            &agentfs_core::OpenOptions {
+                                read: true,
+                                write: true,
+                                create: false,
+                                truncate: false,
+                                append: false,
+                                share: vec![],
+                                stream: None,
+                            },
+                        ) {
+                            Ok(handle) => match core.ftruncate(&pid, handle, truncate_req.length) {
+                                Ok(()) => {
+                                    let _ = core.close(&pid, handle);
+                                    drop(core);
+                                    drop(core_guard);
+                                    let response = Response::truncate();
+                                    send_response(&mut stream, &response);
+                                }
+                                Err(e) => {
+                                    let _ = core.close(&pid, handle);
+                                    drop(core);
+                                    drop(core_guard);
+                                    let response =
+                                        Response::error(format!("truncate failed: {}", e), Some(2));
+                                    send_response(&mut stream, &response);
+                                }
+                            },
+                            Err(e) => {
+                                drop(core);
+                                drop(core_guard);
+                                let response =
+                                    Response::error(format!("truncate failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Futimes((_version, futimes_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let handle_id = agentfs_core::HandleId(futimes_req.fd as u64);
+                        let times = futimes_req.times.map(|t| (t.0, t.1));
+                        let result = daemon
+                            .lock()
+                            .unwrap()
+                            .core()
+                            .lock()
+                            .unwrap()
+                            .futimes(&pid, handle_id, times);
+                        match result {
+                            Ok(()) => {
+                                let response = Response::futimes();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("futimes failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Utimes((_version, utimes_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&utimes_req.path).to_string();
+                        // utimes is equivalent to utimensat with flags=0
+                        let result = daemon.lock().unwrap().core().lock().unwrap().utimensat(
+                            &pid,
+                            path.as_ref(),
+                            utimes_req.times,
+                            0,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::utimes();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("utimes failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Utimensat((_version, utimensat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&utimensat_req.path).to_string();
+                        let result = daemon.lock().unwrap().core().lock().unwrap().utimensat(
+                            &pid,
+                            path.as_ref(),
+                            utimensat_req.times,
+                            utimensat_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::utimensat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("utimensat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Fstatfs((_version, fstatfs_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let handle_id = agentfs_core::HandleId(fstatfs_req.fd as u64);
+                        let result =
+                            daemon.lock().unwrap().core().lock().unwrap().fstatfs(&pid, handle_id);
+                        match result {
+                            Ok(statfs_data) => {
+                                let response = Response::fstatfs(statfs_data);
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("fstatfs failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Statfs((_version, statfs_req)) => {
+                        let path = String::from_utf8_lossy(&statfs_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon
+                            .lock()
+                            .unwrap()
+                            .core()
+                            .lock()
+                            .unwrap()
+                            .statfs(&pid, path.as_ref());
+                        match result {
+                            Ok(statfs_data) => {
+                                let response = Response::statfs(statfs_data);
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("statfs failed: {}", e), Some(2));
                                 send_response(&mut stream, &response);
                             }
                         }

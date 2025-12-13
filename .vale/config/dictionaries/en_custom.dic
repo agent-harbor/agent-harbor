@@ -1,4 +1,4 @@
-1394
+1401
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -47,6 +47,7 @@ CMSG
 COMPREPLY
 CONSOLAS
 CWORD
+Carveout
 Carveouts
 Catppuccin
 Ccolumn
@@ -78,6 +79,7 @@ Docson
 Dskip
 EACCES
 EACCESS
+EAGAIN
 EBADF
 EBUSY
 EDQUOT
@@ -311,6 +313,7 @@ TIOCFLUSH
 TIOCGWINSZ
 TIOCSCTTY
 TIOCSTI
+TIOCSWINSZ
 TOCTOU
 TRUNC
 TSAN
@@ -373,6 +376,7 @@ advapi
 affordances
 agentclientprotocol
 agentfs
+agentfsd
 agentharbor
 agentic
 ahfs
@@ -503,6 +507,7 @@ conv
 cooldown
 copyfile
 copyup
+coreutils
 creat
 creds
 critcmp
@@ -599,6 +604,7 @@ euid
 eventlist
 eventsource
 exampleagentrules
+execing
 execpolicy
 execv
 execve
@@ -858,6 +864,7 @@ mlink
 mlock
 mlterm
 mmap
+mmaps
 mmio
 mobileconfig
 mockagent

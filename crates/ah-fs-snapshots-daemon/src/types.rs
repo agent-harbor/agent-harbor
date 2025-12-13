@@ -59,6 +59,9 @@ pub struct MacosLaunchRequest {
     pub allow_read: Vec<Vec<u8>>,
     pub allow_write: Vec<Vec<u8>>,
     pub allow_exec: Vec<Vec<u8>>,
+    /// Seatbelt: paths to explicitly deny reading (blacklist for sensitive dirs).
+    /// Deny rules are applied after allow rules, so they take precedence.
+    pub deny_read: Vec<Vec<u8>>,
     /// Seatbelt: AF_UNIX sockets allowed.
     pub allow_unix_sockets: Vec<Vec<u8>>,
     /// Seatbelt: network egress allowed.

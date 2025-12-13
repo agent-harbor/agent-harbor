@@ -13,6 +13,7 @@ pub mod types;
 // Re-export key types for convenience
 pub use config::{
     CachePolicy, CaseSensitivity, FsConfig, FsLimits, MaterializationMode, MemoryPolicy,
+    OutsideWorkspacePolicy, PathPolicyConfig,
 };
 pub use error::FsError;
 pub use types::*;
@@ -2113,12 +2114,9 @@ mod tests {
             let core = FsCore::new(config).unwrap();
 
             // Test fd_open on small file (should succeed with copy)
-            let result = core.fd_open(
-                1,
-                std::path::Path::new("/small.txt"),
-                libc::O_RDONLY as u32,
-                0o644,
-            );
+            // In interpose mode, paths come from real syscalls so we use full host paths
+            let small_path = lower_dir.join("small.txt");
+            let result = core.fd_open(1, &small_path, libc::O_RDONLY as u32, 0o644);
             match result {
                 Ok(fd) => {
                     // Verify the file was copied to backstore and opened
@@ -2139,12 +2137,8 @@ mod tests {
             }
 
             // Test fd_open on large file (should fail due to size limit)
-            let result = core.fd_open(
-                1,
-                std::path::Path::new("/large.txt"),
-                libc::O_RDONLY as u32,
-                0o644,
-            );
+            let large_path = lower_dir.join("large.txt");
+            let result = core.fd_open(1, &large_path, libc::O_RDONLY as u32, 0o644);
             match result {
                 Ok(_) => panic!("fd_open should fail for large file"),
                 Err(e) => assert!(
@@ -2202,12 +2196,8 @@ mod tests {
             let core = FsCore::new(config).unwrap();
 
             // Test fd_open with require_reflink=true (should fail)
-            let result = core.fd_open(
-                1,
-                std::path::Path::new("/small.txt"),
-                libc::O_RDONLY as u32,
-                0o644,
-            );
+            let small_path = lower_dir.join("small.txt");
+            let result = core.fd_open(1, &small_path, libc::O_RDONLY as u32, 0o644);
             match result {
                 Ok(_) => panic!("fd_open should fail when reflink is required but not supported"),
                 Err(e) => assert!(
@@ -2281,7 +2271,7 @@ mod tests {
             }
         }
 
-        // Test write operations (should fail)
+        // Test write operations (should succeed for files in workspace)
         {
             let config = FsConfig {
                 case_sensitivity: CaseSensitivity::Sensitive,
@@ -2327,22 +2317,477 @@ mod tests {
 
             let core = FsCore::new(config).unwrap();
 
-            // Test write operations (should fail)
-            let result = core.fd_open(
-                1,
-                std::path::Path::new("/small.txt"),
-                libc::O_WRONLY as u32,
-                0o644,
-            );
+            // Test write operations on file in workspace (should succeed with copy-up)
+            let small_path = lower_dir.join("small.txt");
+            let result = core.fd_open(1, &small_path, libc::O_WRONLY as u32, 0o644);
             match result {
-                Ok(_) => panic!("fd_open should fail for write operations"),
-                Err(e) => assert!(
-                    e.contains("not yet supported"),
-                    "Should fail with write operations error: {}",
-                    e
-                ),
+                Ok(fd) => {
+                    // Write succeeded - verify file was copied to backstore
+                    let backstore_path = temp_dir.path().join("backstore4/small.txt");
+                    assert!(
+                        backstore_path.exists(),
+                        "File should be copied to backstore for write"
+                    );
+                    // Close the file descriptor
+                    unsafe { libc::close(fd) };
+                }
+                Err(e) => panic!("fd_open should succeed for write operations: {}", e),
             }
         }
+    }
+
+    /// Test fd_open write to existing file in upper layer with truncate flag
+    #[test]
+    fn test_fd_open_write_existing_upper_truncate() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = temp_dir.path().join("lower");
+        let backstore_dir = temp_dir.path().join("backstore");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::create_dir_all(&backstore_dir).unwrap();
+
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: backstore_dir.clone(),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+        let upper_file = backstore_dir.join("existing.txt");
+
+        // Create the file using fd_open with O_CREAT | O_WRONLY
+        let host_path = lower_dir.join("existing.txt");
+        let fd = core
+            .fd_open(
+                1,
+                &host_path,
+                (libc::O_CREAT | libc::O_WRONLY) as u32,
+                0o644,
+            )
+            .expect("fd_open with O_CREAT should succeed");
+
+        // Write initial content
+        let initial_content = b"original content that should be truncated";
+        let bytes_written = unsafe {
+            libc::write(
+                fd,
+                initial_content.as_ptr() as *const _,
+                initial_content.len(),
+            )
+        };
+        assert_eq!(bytes_written as usize, initial_content.len());
+        unsafe { libc::close(fd) };
+
+        // Verify initial content was written
+        let content = std::fs::read(&upper_file).unwrap();
+        assert_eq!(content, initial_content.as_slice());
+
+        // Now reopen with O_WRONLY | O_TRUNC using fd_open
+        let fd = core
+            .fd_open(
+                1,
+                &host_path,
+                (libc::O_WRONLY | libc::O_TRUNC) as u32,
+                0o644,
+            )
+            .expect("fd_open with truncate should succeed");
+
+        // Write new content
+        let new_content = b"new short";
+        let bytes_written =
+            unsafe { libc::write(fd, new_content.as_ptr() as *const _, new_content.len()) };
+        assert_eq!(bytes_written as usize, new_content.len());
+        unsafe { libc::close(fd) };
+
+        // Verify the file was truncated and contains only new content
+        let content = std::fs::read(&upper_file).unwrap();
+        assert_eq!(
+            content, b"new short",
+            "File should be truncated to new content only"
+        );
+    }
+
+    /// Test fd_open write to existing file in upper layer with append flag
+    #[test]
+    fn test_fd_open_write_existing_upper_append() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = temp_dir.path().join("lower");
+        let backstore_dir = temp_dir.path().join("backstore");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::create_dir_all(&backstore_dir).unwrap();
+
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: backstore_dir.clone(),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+        let upper_file = backstore_dir.join("append_test.txt");
+
+        // Create the file using fd_open with O_CREAT | O_WRONLY
+        let host_path = lower_dir.join("append_test.txt");
+        let fd = core
+            .fd_open(
+                1,
+                &host_path,
+                (libc::O_CREAT | libc::O_WRONLY) as u32,
+                0o644,
+            )
+            .expect("fd_open with O_CREAT should succeed");
+
+        // Write initial content
+        let initial_content = b"initial";
+        let bytes_written = unsafe {
+            libc::write(
+                fd,
+                initial_content.as_ptr() as *const _,
+                initial_content.len(),
+            )
+        };
+        assert_eq!(bytes_written as usize, initial_content.len());
+        unsafe { libc::close(fd) };
+
+        // Verify initial content was written
+        let content = std::fs::read(&upper_file).unwrap();
+        assert_eq!(content, initial_content.as_slice());
+
+        // Now reopen with O_WRONLY | O_APPEND using fd_open
+        let fd = core
+            .fd_open(
+                1,
+                &host_path,
+                (libc::O_WRONLY | libc::O_APPEND) as u32,
+                0o644,
+            )
+            .expect("fd_open with append should succeed");
+
+        // Write appended content
+        let append_content = b"_appended";
+        let bytes_written = unsafe {
+            libc::write(
+                fd,
+                append_content.as_ptr() as *const _,
+                append_content.len(),
+            )
+        };
+        assert_eq!(bytes_written as usize, append_content.len());
+        unsafe { libc::close(fd) };
+
+        // Verify the file contains both initial and appended content
+        let content = std::fs::read(&upper_file).unwrap();
+        assert_eq!(
+            content, b"initial_appended",
+            "File should contain initial + appended content"
+        );
+    }
+
+    /// Test fd_open write with copy-up from lower layer
+    #[test]
+    fn test_fd_open_write_copyup_from_lower() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = temp_dir.path().join("lower");
+        let backstore_dir = temp_dir.path().join("backstore");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::create_dir_all(&backstore_dir).unwrap();
+
+        // Create a file in the LOWER layer only
+        let lower_file = lower_dir.join("lower_only.txt");
+        std::fs::write(&lower_file, b"lower layer content").unwrap();
+
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: backstore_dir.clone(),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Verify the file does NOT exist in backstore yet
+        let upper_file = backstore_dir.join("lower_only.txt");
+        assert!(
+            !upper_file.exists(),
+            "File should not exist in backstore before copy-up"
+        );
+
+        // Open with write access - this should trigger copy-up
+        let host_path = lower_dir.join("lower_only.txt");
+        let fd = core
+            .fd_open(1, &host_path, (libc::O_RDWR) as u32, 0o644)
+            .expect("fd_open for write should trigger copy-up");
+
+        // Verify the file now exists in backstore (copy-up occurred)
+        assert!(
+            upper_file.exists(),
+            "File should exist in backstore after copy-up"
+        );
+
+        // Verify content was copied
+        let copied_content = std::fs::read(&upper_file).unwrap();
+        assert_eq!(
+            copied_content, b"lower layer content",
+            "Copied content should match lower layer"
+        );
+
+        // Write to the file
+        let new_content = b"modified in upper";
+        unsafe {
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            libc::write(fd, new_content.as_ptr() as *const _, new_content.len());
+            libc::close(fd);
+        }
+
+        // Verify upper layer was modified
+        let modified_content = std::fs::read(&upper_file).unwrap();
+        assert!(
+            modified_content.starts_with(b"modified in upper"),
+            "Upper layer should be modified"
+        );
+
+        // Verify lower layer was NOT modified (overlay semantics)
+        let lower_content = std::fs::read(&lower_file).unwrap();
+        assert_eq!(
+            lower_content, b"lower layer content",
+            "Lower layer should remain unchanged"
+        );
+    }
+
+    /// Test fd_open create new file with write access
+    #[test]
+    fn test_fd_open_create_new_file_with_write() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = temp_dir.path().join("lower");
+        let backstore_dir = temp_dir.path().join("backstore");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::create_dir_all(&backstore_dir).unwrap();
+
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: backstore_dir.clone(),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Create a new file with O_CREAT | O_WRONLY
+        let host_path = lower_dir.join("brand_new.txt");
+        let fd = core
+            .fd_open(
+                1,
+                &host_path,
+                (libc::O_CREAT | libc::O_WRONLY) as u32,
+                0o644,
+            )
+            .expect("fd_open with O_CREAT should create new file");
+
+        // Write content
+        let content = b"brand new file content";
+        let bytes_written = unsafe { libc::write(fd, content.as_ptr() as *const _, content.len()) };
+        assert_eq!(bytes_written as usize, content.len());
+        unsafe { libc::close(fd) };
+
+        // Verify file was created in backstore
+        let backstore_file = backstore_dir.join("brand_new.txt");
+        assert!(
+            backstore_file.exists(),
+            "New file should be created in backstore"
+        );
+
+        // Verify content
+        let read_content = std::fs::read(&backstore_file).unwrap();
+        assert_eq!(
+            read_content, content,
+            "Content should match what was written"
+        );
+    }
+
+    /// Test fd_open write to read-only passthrough path is denied
+    #[test]
+    fn test_fd_open_write_readonly_passthrough_denied() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lower_dir = temp_dir.path().join("lower");
+        let backstore_dir = temp_dir.path().join("backstore");
+        let outside_dir = temp_dir.path().join("outside");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::create_dir_all(&backstore_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Create a file OUTSIDE the workspace
+        let outside_file = outside_dir.join("readonly.txt");
+        std::fs::write(&outside_file, b"read only content").unwrap();
+
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: backstore_dir.clone(),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Try to open the outside file with write access - should fail
+        let result = core.fd_open(1, &outside_file, (libc::O_WRONLY) as u32, 0o644);
+
+        assert!(
+            result.is_err(),
+            "Write to path outside workspace should be denied"
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("Read-only") || err.contains("cannot write"),
+            "Error should indicate read-only filesystem: {}",
+            err
+        );
+
+        // Verify file was not modified
+        let content = std::fs::read(&outside_file).unwrap();
+        assert_eq!(
+            content, b"read only content",
+            "Outside file should remain unchanged"
+        );
     }
 
     #[test]

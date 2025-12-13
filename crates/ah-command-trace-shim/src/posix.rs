@@ -467,6 +467,7 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
+        // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 return stackable_hooks::call_next!(
@@ -476,12 +477,14 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(path, argv, envp)
     }
 }
 
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
+        // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             let envp_ptr = environ as *const *mut libc::c_char;
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
@@ -492,12 +495,14 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(file, argv)
     }
 }
 
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
+        // Check passthrough mode (command recording)
         if let Some(cfg) = PassthroughConfig::from_env() {
             let envp_ptr = environ as *const *mut libc::c_char;
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp_ptr) } {
@@ -508,6 +513,7 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         stackable_hooks::call_next!(file, argv)
     }
 }
@@ -548,8 +554,11 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawn {
+        // Check passthrough mode (command recording)
         let rewrite_cfg = PassthroughConfig::from_env();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
+
+        // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 _rewrite_buffers = Some(buffers);
@@ -631,8 +640,11 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawnp(pid: *mut libc::pid_t, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawnp {
+        // Check passthrough mode (command recording)
         let rewrite_cfg = PassthroughConfig::from_env();
         let mut _rewrite_buffers: Option<RewriteBuffers> = None;
+
+        // Note: SIP path rewriting is handled by stackable-hooks propagation layer
         let (exec_path, exec_argv, exec_envp) = if let Some(cfg) = rewrite_cfg.as_ref() {
             if let Some(buffers) = unsafe { cfg.rewrite(argv, envp) } {
                 _rewrite_buffers = Some(buffers);

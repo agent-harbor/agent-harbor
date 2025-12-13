@@ -6,7 +6,11 @@ This document specifies the filesystem API hooks required for AgentFS Interpose/
 
 Interpose at the POSIX/libSystem boundary (`libsystem_c` and `libsystem_kernel` in libSystem.B.dylib). Hook both path-based and fd-based variants where metadata might diverge between overlay and backstore. Prefer to forward **heavy data I/O** to the real kernel FD (no hook on read/write/mmap), but **always** mediate _path_ operations and _metadata-changing_ calls.
 
+**Full-filesystem overlay:** When interpose mode is used, the AgentFS core **must be instantiated with the overlay root at the filesystem root** (`/`). The interposed process sees a unified namespace where every path is governed by AgentFS policy—no paths escape mediation. This matches the semantics of the chroot-based FSKit implementation.
+
 **Symbol variants:** On macOS many functions have `$INODE64` / `$DARWIN_EXTSN` aliases. Interpose **both the base symbol and its 64-bit alias** where present (e.g., `stat` and `stat$INODE64`).
+
+**Performance:** Interpose mode achieves near-native data I/O throughput because read/write/mmap operations go directly to the kernel on the forwarded FD—the daemon is completely out of the data path. See [AgentFS.md: I/O Mode Deep Dive](AgentFS.md#io-mode-deep-dive) for detailed performance analysis.
 
 ## A. Opens & Creation (**Must-hook**)
 
@@ -68,11 +72,25 @@ Interpose at the POSIX/libSystem boundary (`libsystem_c` and `libsystem_kernel` 
 
 ## Cross-cutting Guidance
 
-### 1) Priority & Fallback
+### 0) No Fallback to Real Syscalls (Critical Invariant)
+
+The interpose shim **must never fall back to real (unhooked) syscalls** for operations within its hook scope. If the AgentFS server is unreachable or returns an error, the shim must **fail the operation** with an appropriate error code (e.g., `EIO`, `EACCES`), not silently bypass to the real filesystem.
+
+**Why this matters:** Falling back to real syscalls would break the Agent Harbor sandbox semantics by allowing:
+
+- Reads from blacklisted paths (e.g., `~/.ssh`, `~/.gnupg`)
+- Writes directly to the host filesystem instead of the overlay
+- Access to paths that should require interactive approval
+
+The **only acceptable fallback** is to the mounted AgentFS volume (KBP) when FD-forwarding is declined for a specific file. This still routes through AgentFS and maintains sandbox semantics.
+
+See [AgentFS.md: Interpose Mode Critical Requirements](AgentFS.md#interpose-mode-critical-requirements) for the complete specification.
+
+### 1) Priority & Unhooked Operations
 
 - **Absolute minimum for correctness:** A-D + G on both platforms.
 - For **developer-tool fidelity** (IDEs, Finder integration, installers), add E + F + macOS rich metadata (E/F).
-- Leave heavy I/O and mmap **unhooked**; that's the whole point of FD-forwarding.
+- Leave heavy I/O and mmap **unhooked**; that's the whole point of FD-forwarding—once you have an FD from AgentFS, data I/O goes directly to the kernel.
 
 ### 2) Reentrancy & Bypass Guards
 

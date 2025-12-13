@@ -34,7 +34,18 @@ impl LowerFs for HostLowerFs {
     fn stat(&self, abs_path: &Path) -> FsResult<Attributes> {
         // Convert overlay path to host path
         let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
-        let metadata = std::fs::metadata(&host_path)?;
+        // Use symlink_metadata (lstat) to get symlink info without following
+        // This is important for:
+        // 1. Correctly detecting symlinks (is_symlink = true)
+        // 2. Not failing on broken symlinks (metadata() would return NotFound)
+        let metadata = std::fs::symlink_metadata(&host_path).map_err(|e| {
+            // Convert io::ErrorKind::NotFound to FsError::NotFound for proper error handling
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else {
+                FsError::Io(e)
+            }
+        })?;
         let to_parts = |time: std::io::Result<std::time::SystemTime>| {
             let ts = time.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             match ts.duration_since(std::time::SystemTime::UNIX_EPOCH) {
@@ -95,13 +106,25 @@ impl LowerFs for HostLowerFs {
 
     fn open_ro(&self, abs_path: &Path) -> FsResult<Box<dyn Read + Send>> {
         let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
-        let file = std::fs::File::open(&host_path)?;
+        let file = std::fs::File::open(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else {
+                FsError::Io(e)
+            }
+        })?;
         Ok(Box::new(file))
     }
 
     fn readdir(&self, abs_dir: &Path) -> FsResult<Vec<DirEntry>> {
         let host_path = self.root.join(abs_dir.strip_prefix("/").unwrap_or(abs_dir));
-        let entries = std::fs::read_dir(&host_path)?;
+        let entries = std::fs::read_dir(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else {
+                FsError::Io(e)
+            }
+        })?;
 
         let mut result = Vec::new();
         for entry in entries {
@@ -122,7 +145,13 @@ impl LowerFs for HostLowerFs {
 
     fn readlink(&self, abs_path: &Path) -> FsResult<std::path::PathBuf> {
         let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
-        Ok(std::fs::read_link(&host_path)?)
+        std::fs::read_link(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else {
+                FsError::Io(e)
+            }
+        })
     }
 
     fn getxattr(&self, _abs_path: &Path, _name: &str) -> FsResult<Vec<u8>> {

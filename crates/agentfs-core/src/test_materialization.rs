@@ -16,7 +16,7 @@ use std::time::Instant;
 use crate::FsCore;
 use crate::config::{
     BackstoreMode, CachePolicy, CaseSensitivity, CopyUpMode, FsConfig, FsLimits, InterposeConfig,
-    MaterializationMode, MemoryPolicy, OverlayConfig,
+    MaterializationMode, MemoryPolicy, OverlayConfig, PathPolicyConfig,
 };
 
 /// Helper to create read-only open options
@@ -73,6 +73,7 @@ fn create_overlay_core(
             visible_subdir: None,
             materialization,
             require_clone_support,
+            path_policy: PathPolicyConfig::default(),
         },
         interpose: InterposeConfig::default(),
     };

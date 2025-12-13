@@ -1,0 +1,1258 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! PTY utilities for creating and managing pseudo-terminal pairs.
+//!
+//! This module provides low-level PTY primitives that can be used independently
+//! of command spawning, enabling use cases like:
+//!
+//! - Creating a PTY pair and sending the slave FD to another process via SCM_RIGHTS
+//! - Attaching an existing PTY master to a session socket relay
+//! - Testing PTY handling without spawning real processes
+//!
+//! # Architecture
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                     PTY Pair Creation                           │
+//! │                                                                  │
+//! │  create_pty_pair(cols, rows)                                    │
+//! │         │                                                        │
+//! │         ├──────────────────────┬─────────────────────────────── │
+//! │         │                      │                                 │
+//! │         v                      v                                 │
+//! │  ┌─────────────┐        ┌─────────────┐                        │
+//! │  │ PTY Master  │        │ PTY Slave   │                        │
+//! │  │ (OwnedFd)   │        │ (OwnedFd)   │                        │
+//! │  └─────────────┘        └─────────────┘                        │
+//! │         │                      │                                 │
+//! │         v                      v                                 │
+//! │  PtyMasterHandle         Send via SCM_RIGHTS                   │
+//! │  - async read/write      to daemon/child process               │
+//! │  - resize (TIOCSWINSZ)                                          │
+//! └─────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! # Example Usage
+//!
+//! ```no_run
+//! use ah_recorder::pty_utils::{create_pty_pair, PtyMasterHandle};
+//!
+//! #[tokio::main]
+//! async fn main() -> anyhow::Result<()> {
+//!     // Create a PTY pair with 80x24 terminal size
+//!     let pair = create_pty_pair(80, 24)?;
+//!
+//!     // Convert the master FD to an async handle
+//!     let mut master = PtyMasterHandle::from_owned_fd(pair.master)?;
+//!
+//!     // The slave FD can be sent to another process via SCM_RIGHTS
+//!     // or used directly in a forked child
+//!     let slave_fd = pair.slave;
+//!
+//!     // Read from the PTY master
+//!     let mut buf = [0u8; 1024];
+//!     let n = master.read(&mut buf).await?;
+//!
+//!     // Write to the PTY master
+//!     master.write(b"hello\n").await?;
+//!
+//!     // Resize the terminal
+//!     master.resize(120, 40)?;
+//!
+//!     Ok(())
+//! }
+//! ```
+
+use anyhow::{Context, Result};
+use nix::pty::OpenptyResult;
+use std::io;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tracing::{debug, trace};
+
+/// A PTY pair consisting of master and slave file descriptors.
+///
+/// The master side is typically kept by the controlling process (e.g., terminal
+/// emulator, session recorder) while the slave side is attached to a child
+/// process's stdin/stdout/stderr.
+pub struct PtyPair {
+    /// The master side of the PTY. Read from this to get output from the slave,
+    /// write to this to send input to the slave.
+    pub master: OwnedFd,
+    /// The slave side of the PTY. This should be attached to a process's
+    /// stdin/stdout/stderr (typically via dup2 after fork).
+    pub slave: OwnedFd,
+}
+
+impl std::fmt::Debug for PtyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtyPair")
+            .field("master_fd", &self.master.as_raw_fd())
+            .field("slave_fd", &self.slave.as_raw_fd())
+            .finish()
+    }
+}
+
+/// Create a new PTY pair with the specified terminal size.
+///
+/// This creates a pseudo-terminal pair using the system's PTY implementation.
+/// The returned `PtyPair` contains both the master and slave file descriptors.
+///
+/// # Arguments
+///
+/// * `cols` - Number of columns (width) for the terminal
+/// * `rows` - Number of rows (height) for the terminal
+///
+/// # Returns
+///
+/// A `PtyPair` containing the master and slave file descriptors.
+///
+/// # Errors
+///
+/// Returns an error if PTY creation fails (e.g., out of PTY devices).
+pub fn create_pty_pair(cols: u16, rows: u16) -> Result<PtyPair> {
+    // Create the PTY pair using nix
+    let OpenptyResult { master, slave } =
+        nix::pty::openpty(None, None).context("Failed to create PTY pair via openpty")?;
+
+    debug!(
+        master_fd = master.as_raw_fd(),
+        slave_fd = slave.as_raw_fd(),
+        cols,
+        rows,
+        "Created PTY pair"
+    );
+
+    // Set the initial window size on the master
+    let winsize = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+
+    // SAFETY: We're passing a valid fd and a properly initialized winsize struct
+    let ret = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &winsize) };
+    if ret != 0 {
+        let err = io::Error::last_os_error();
+        debug!(error = %err, "Failed to set initial PTY window size (non-fatal)");
+        // Non-fatal: continue even if resize fails
+    }
+
+    Ok(PtyPair { master, slave })
+}
+
+/// An async-capable handle to a PTY master.
+///
+/// This wraps a PTY master file descriptor and provides async read/write
+/// operations via tokio, as well as terminal control operations like resize.
+///
+/// # Thread Safety
+///
+/// The handle itself is `Send` but not `Sync`. For concurrent access from
+/// multiple tasks, wrap in an `Arc<Mutex<_>>` or use `split()` to get
+/// separate read and write halves.
+pub struct PtyMasterHandle {
+    /// The underlying async file for read/write operations
+    inner: tokio::fs::File,
+    /// Raw fd kept for ioctl operations (resize, etc.)
+    raw_fd: RawFd,
+}
+
+impl std::fmt::Debug for PtyMasterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtyMasterHandle").field("fd", &self.raw_fd).finish()
+    }
+}
+
+impl PtyMasterHandle {
+    /// Create a `PtyMasterHandle` from an owned file descriptor.
+    ///
+    /// This takes ownership of the provided file descriptor and sets it to
+    /// non-blocking mode for async I/O.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - An owned file descriptor for the PTY master
+    ///
+    /// # Returns
+    ///
+    /// A new `PtyMasterHandle` ready for async operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if setting non-blocking mode fails.
+    pub fn from_owned_fd(fd: OwnedFd) -> Result<Self> {
+        let raw_fd = fd.as_raw_fd();
+
+        // Set non-blocking mode for async I/O
+        // SAFETY: We own the fd and are setting valid flags
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error())
+                .context("Failed to get file flags for PTY master");
+        }
+
+        let ret = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if ret == -1 {
+            return Err(io::Error::last_os_error())
+                .context("Failed to set non-blocking mode on PTY master");
+        }
+
+        // Convert to std::fs::File, then to tokio::fs::File
+        // SAFETY: We own the fd
+        let std_file = unsafe { std::fs::File::from_raw_fd(fd.into_raw_fd()) };
+        let inner = tokio::fs::File::from_std(std_file);
+
+        debug!(fd = raw_fd, "Created PtyMasterHandle");
+
+        Ok(Self { inner, raw_fd })
+    }
+
+    /// Create a `PtyMasterHandle` from a raw file descriptor.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - The fd is a valid, open file descriptor
+    /// - The fd refers to a PTY master
+    /// - Ownership of the fd is being transferred (it will be closed when
+    ///   the handle is dropped)
+    pub unsafe fn from_raw_fd(fd: RawFd) -> Result<Self> {
+        Self::from_owned_fd(OwnedFd::from_raw_fd(fd))
+    }
+
+    /// Read data from the PTY master.
+    ///
+    /// This reads output from any process attached to the PTY slave.
+    /// Returns the number of bytes read, or 0 on EOF.
+    pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf).await?;
+        trace!(bytes = n, "Read from PTY master");
+        Ok(n)
+    }
+
+    /// Write data to the PTY master.
+    ///
+    /// This sends input to any process attached to the PTY slave.
+    pub async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf).await?;
+        trace!(bytes = n, "Wrote to PTY master");
+        Ok(n)
+    }
+
+    /// Write all data to the PTY master.
+    ///
+    /// This ensures all bytes are written before returning.
+    pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_all(buf).await?;
+        trace!(bytes = buf.len(), "Wrote all to PTY master");
+        Ok(())
+    }
+
+    /// Flush the PTY master write buffer.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush().await
+    }
+
+    /// Resize the terminal.
+    ///
+    /// This sends a TIOCSWINSZ ioctl to update the terminal size, which
+    /// will cause a SIGWINCH signal to be sent to the foreground process
+    /// group of the slave.
+    ///
+    /// # Arguments
+    ///
+    /// * `cols` - New number of columns (width)
+    /// * `rows` - New number of rows (height)
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let winsize = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+
+        // SAFETY: We have a valid fd and properly initialized winsize
+        let ret = unsafe { libc::ioctl(self.raw_fd, libc::TIOCSWINSZ, &winsize) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error()).context("Failed to resize PTY");
+        }
+
+        debug!(cols, rows, "Resized PTY");
+        Ok(())
+    }
+
+    /// Get the current terminal size.
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (cols, rows) representing the current terminal size.
+    pub fn get_size(&self) -> Result<(u16, u16)> {
+        let mut winsize = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+
+        // SAFETY: We have a valid fd and properly initialized winsize
+        let ret = unsafe { libc::ioctl(self.raw_fd, libc::TIOCGWINSZ, &mut winsize) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error()).context("Failed to get PTY size");
+        }
+
+        Ok((winsize.ws_col, winsize.ws_row))
+    }
+
+    /// Get the raw file descriptor.
+    ///
+    /// This is useful for operations that need the raw fd, such as
+    /// passing to ioctl or other system calls.
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd
+    }
+
+    /// Split the handle into separate read and write halves.
+    ///
+    /// This allows concurrent reading and writing from different tasks.
+    /// Note that both halves share the same underlying fd, so resize
+    /// operations can be done through either.
+    pub fn split(self) -> (PtyMasterReader, PtyMasterWriter) {
+        let (reader, writer) = tokio::io::split(self.inner);
+        (
+            PtyMasterReader {
+                inner: reader,
+                raw_fd: self.raw_fd,
+            },
+            PtyMasterWriter {
+                inner: writer,
+                raw_fd: self.raw_fd,
+            },
+        )
+    }
+}
+
+impl AsRawFd for PtyMasterHandle {
+    fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd
+    }
+}
+
+impl AsFd for PtyMasterHandle {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: self.raw_fd is valid for the lifetime of self
+        unsafe { BorrowedFd::borrow_raw(self.raw_fd) }
+    }
+}
+
+/// The read half of a split `PtyMasterHandle`.
+pub struct PtyMasterReader {
+    inner: tokio::io::ReadHalf<tokio::fs::File>,
+    raw_fd: RawFd,
+}
+
+impl PtyMasterReader {
+    /// Read data from the PTY master.
+    pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).await
+    }
+
+    /// Get the raw file descriptor.
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd
+    }
+
+    /// Resize the terminal (can be done from either half).
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let winsize = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+
+        let ret = unsafe { libc::ioctl(self.raw_fd, libc::TIOCSWINSZ, &winsize) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error()).context("Failed to resize PTY");
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for PtyMasterReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// The write half of a split `PtyMasterHandle`.
+pub struct PtyMasterWriter {
+    inner: tokio::io::WriteHalf<tokio::fs::File>,
+    raw_fd: RawFd,
+}
+
+impl PtyMasterWriter {
+    /// Write data to the PTY master.
+    pub async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf).await
+    }
+
+    /// Write all data to the PTY master.
+    pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_all(buf).await
+    }
+
+    /// Flush the write buffer.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush().await
+    }
+
+    /// Get the raw file descriptor.
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.raw_fd
+    }
+
+    /// Resize the terminal (can be done from either half).
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let winsize = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+
+        let ret = unsafe { libc::ioctl(self.raw_fd, libc::TIOCSWINSZ, &winsize) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error()).context("Failed to resize PTY");
+        }
+        Ok(())
+    }
+}
+
+impl AsyncWrite for PtyMasterWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Duplicate a file descriptor.
+///
+/// This is useful for creating copies of the PTY slave fd to attach to
+/// stdin, stdout, and stderr of a child process.
+pub fn dup_fd<Fd: AsFd>(fd: Fd) -> io::Result<OwnedFd> {
+    let new_fd = nix::unistd::dup(fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+    Ok(new_fd)
+}
+
+/// Duplicate a raw file descriptor.
+///
+/// # Safety
+///
+/// The caller must ensure the fd is valid.
+pub unsafe fn dup_raw_fd(fd: RawFd) -> io::Result<OwnedFd> {
+    let borrowed = BorrowedFd::borrow_raw(fd);
+    dup_fd(borrowed)
+}
+
+/// Set up a file descriptor as a controlling terminal for the current process.
+///
+/// This should be called in a child process after fork, before exec, to
+/// establish the PTY slave as the controlling terminal.
+///
+/// # Safety
+///
+/// This function performs unsafe operations and should only be called
+/// in a child process after fork.
+pub unsafe fn setup_controlling_terminal(slave_fd: RawFd) -> io::Result<()> {
+    // Create a new session (detach from parent's controlling terminal)
+    if libc::setsid() == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Set the slave as the controlling terminal
+    // TIOCSCTTY with arg 0 means "don't steal if already owned"
+    if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Duplicate slave to stdin/stdout/stderr
+    if libc::dup2(slave_fd, libc::STDIN_FILENO) == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if libc::dup2(slave_fd, libc::STDOUT_FILENO) == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if libc::dup2(slave_fd, libc::STDERR_FILENO) == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Close the original slave fd if it's not one of the standard fds
+    if slave_fd > libc::STDERR_FILENO {
+        libc::close(slave_fd);
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// SCM_RIGHTS helpers for file descriptor transfer over Unix sockets
+// ============================================================================
+
+/// Maximum number of file descriptors that can be sent in a single message.
+///
+/// This is a conservative limit that works across platforms. The actual
+/// kernel limit may be higher (typically SCM_MAX_FD or similar).
+pub const MAX_FDS_PER_MESSAGE: usize = 16;
+
+/// Send file descriptors over a Unix socket using SCM_RIGHTS.
+///
+/// This allows passing file descriptors between processes over a Unix domain
+/// socket. The receiving process will get new file descriptors that refer to
+/// the same underlying kernel objects (files, sockets, PTYs, etc.).
+///
+/// # Arguments
+///
+/// * `socket` - The Unix socket to send over (must be a Unix domain socket)
+/// * `fds` - Slice of file descriptors to send (max 16)
+/// * `data` - Optional data bytes to send alongside the FDs (can be empty)
+///
+/// # Returns
+///
+/// The number of data bytes sent.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Too many file descriptors are provided
+/// - The socket operation fails
+///
+/// # Example
+///
+/// ```no_run
+/// use std::os::unix::net::UnixStream;
+/// use ah_recorder::pty_utils::{create_pty_pair, send_fds};
+///
+/// let (sock_a, sock_b) = UnixStream::pair().unwrap();
+/// let pty = create_pty_pair(80, 24).unwrap();
+///
+/// // Send the slave FD to another process
+/// send_fds(&sock_a, &[pty.slave.as_raw_fd()], b"pty_slave").unwrap();
+/// ```
+pub fn send_fds<S: AsRawFd>(socket: &S, fds: &[RawFd], data: &[u8]) -> io::Result<usize> {
+    use std::mem;
+
+    if fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "At least one file descriptor must be provided",
+        ));
+    }
+
+    if fds.len() > MAX_FDS_PER_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Too many file descriptors ({} > {})",
+                fds.len(),
+                MAX_FDS_PER_MESSAGE
+            ),
+        ));
+    }
+
+    // We need to send at least one byte of data for the ancillary data to be delivered
+    let send_data = if data.is_empty() { &[0u8] } else { data };
+
+    // Calculate the space needed for the control message
+    // CMSG_SPACE rounds up to alignment
+    let fds_size = mem::size_of_val(fds);
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_size as u32) };
+
+    // Allocate control message buffer with proper alignment
+    let mut cmsg_buf = vec![0u8; cmsg_space as usize];
+
+    // Set up the iovec for the data
+    let mut iov = libc::iovec {
+        iov_base: send_data.as_ptr() as *mut libc::c_void,
+        iov_len: send_data.len(),
+    };
+
+    // Set up the message header
+    // Note: msg_controllen type varies by platform (u32 on macOS, usize on Linux)
+    let mut msg = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
+        msg_controllen: cmsg_space as _,
+        msg_flags: 0,
+    };
+
+    // Fill in the control message header
+    // SAFETY: We've allocated enough space and properly initialized the buffer
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other("Failed to get CMSG_FIRSTHDR"));
+        }
+
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        // cmsg_len type varies by platform
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_size as u32) as _;
+
+        // Copy the file descriptors into the control message data area
+        let cmsg_data = libc::CMSG_DATA(cmsg);
+        std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, cmsg_data, fds_size);
+
+        // Update the control message length to the actual used size
+        msg.msg_controllen = libc::CMSG_SPACE(fds_size as u32) as _;
+    }
+
+    // Send the message
+    let sock_fd = socket.as_raw_fd();
+    let ret = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    debug!(
+        fd_count = fds.len(),
+        data_len = send_data.len(),
+        bytes_sent = ret,
+        "Sent file descriptors via SCM_RIGHTS"
+    );
+
+    Ok(ret as usize)
+}
+
+/// Receive file descriptors from a Unix socket using SCM_RIGHTS.
+///
+/// This receives file descriptors that were sent by another process via
+/// `send_fds`. The returned file descriptors are owned by the calling process
+/// and must be closed when no longer needed.
+///
+/// # Arguments
+///
+/// * `socket` - The Unix socket to receive from
+/// * `max_fds` - Maximum number of FDs to receive (up to MAX_FDS_PER_MESSAGE)
+/// * `data_buf` - Buffer to receive accompanying data (should be at least 1 byte)
+///
+/// # Returns
+///
+/// A tuple of (received_fds, data_len) where:
+/// - `received_fds` is a Vec of owned file descriptors
+/// - `data_len` is the number of data bytes received
+///
+/// # Errors
+///
+/// Returns an error if the socket operation fails.
+///
+/// # Example
+///
+/// ```no_run
+/// use std::os::unix::net::UnixStream;
+/// use ah_recorder::pty_utils::recv_fds;
+///
+/// let (sock_a, sock_b) = UnixStream::pair().unwrap();
+///
+/// // In the receiving process:
+/// let mut data_buf = [0u8; 64];
+/// let (fds, data_len) = recv_fds(&sock_b, 1, &mut data_buf).unwrap();
+/// ```
+pub fn recv_fds<S: AsRawFd>(
+    socket: &S,
+    max_fds: usize,
+    data_buf: &mut [u8],
+) -> io::Result<(Vec<OwnedFd>, usize)> {
+    use std::mem;
+
+    let max_fds = max_fds.min(MAX_FDS_PER_MESSAGE);
+
+    // Ensure we have at least one byte buffer for receiving
+    if data_buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Data buffer must have at least one byte",
+        ));
+    }
+
+    // Calculate the space needed for the control message
+    let fds_size = max_fds * mem::size_of::<RawFd>();
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_size as u32) };
+
+    // Allocate control message buffer
+    let mut cmsg_buf = vec![0u8; cmsg_space as usize];
+
+    // Set up the iovec for receiving data
+    let mut iov = libc::iovec {
+        iov_base: data_buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: data_buf.len(),
+    };
+
+    // Set up the message header
+    // Note: msg_controllen type varies by platform (u32 on macOS, usize on Linux)
+    let mut msg = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
+        msg_controllen: cmsg_space as _,
+        msg_flags: 0,
+    };
+
+    // Receive the message
+    let sock_fd = socket.as_raw_fd();
+    let ret = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
+
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let data_len = ret as usize;
+
+    // Extract file descriptors from the control message
+    let mut received_fds = Vec::new();
+
+    // SAFETY: We properly initialized the msg structure
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let cmsg_data = libc::CMSG_DATA(cmsg);
+                // cmsg_len type varies by platform, cast to usize for arithmetic
+                let cmsg_len_base = libc::CMSG_LEN(0) as usize;
+                let fd_data_len = ((*cmsg).cmsg_len as usize).saturating_sub(cmsg_len_base);
+                let num_fds = fd_data_len / mem::size_of::<RawFd>();
+
+                for i in 0..num_fds {
+                    let fd_ptr = (cmsg_data as *const RawFd).add(i);
+                    let fd = *fd_ptr;
+                    if fd >= 0 {
+                        // Take ownership of the received fd
+                        received_fds.push(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+
+    debug!(
+        fd_count = received_fds.len(),
+        data_len, "Received file descriptors via SCM_RIGHTS"
+    );
+
+    Ok((received_fds, data_len))
+}
+
+/// Send a PTY slave file descriptor to another process.
+///
+/// This is a convenience wrapper around `send_fds` specifically for PTY transfer.
+/// It sends the slave FD along with the terminal size information encoded in the
+/// data payload.
+///
+/// # Arguments
+///
+/// * `socket` - The Unix socket to send over
+/// * `slave_fd` - The PTY slave file descriptor
+/// * `cols` - Current terminal width
+/// * `rows` - Current terminal height
+///
+/// # Wire Format
+///
+/// The data payload is encoded as: `cols:rows` (e.g., "80:24")
+pub fn send_pty_slave<S: AsRawFd>(
+    socket: &S,
+    slave_fd: &impl AsFd,
+    cols: u16,
+    rows: u16,
+) -> io::Result<()> {
+    let data = format!("{}:{}", cols, rows);
+    send_fds(socket, &[slave_fd.as_fd().as_raw_fd()], data.as_bytes())?;
+    Ok(())
+}
+
+/// Receive a PTY slave file descriptor from another process.
+///
+/// This is a convenience wrapper around `recv_fds` specifically for PTY transfer.
+/// It expects the sender to have used `send_pty_slave` to send the FD with size info.
+///
+/// # Arguments
+///
+/// * `socket` - The Unix socket to receive from
+///
+/// # Returns
+///
+/// A tuple of (slave_fd, cols, rows) containing:
+/// - The received PTY slave as an OwnedFd
+/// - The terminal width
+/// - The terminal height
+pub fn recv_pty_slave<S: AsRawFd>(socket: &S) -> io::Result<(OwnedFd, u16, u16)> {
+    let mut data_buf = [0u8; 32];
+    let (fds, data_len) = recv_fds(socket, 1, &mut data_buf)?;
+
+    if fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No file descriptor received",
+        ));
+    }
+
+    // Parse the size data
+    let size_str = std::str::from_utf8(&data_buf[..data_len])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let (cols, rows) = parse_size_str(size_str)?;
+
+    // Take the first fd (there should be exactly one)
+    let mut fds = fds;
+    let slave_fd = fds.remove(0);
+
+    Ok((slave_fd, cols, rows))
+}
+
+/// Parse a size string in "cols:rows" format.
+fn parse_size_str(s: &str) -> io::Result<(u16, u16)> {
+    let parts: Vec<&str> = s.trim_matches('\0').split(':').collect();
+    if parts.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid size format: expected 'cols:rows', got '{}'", s),
+        ));
+    }
+
+    let cols: u16 = parts[0].parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid cols value: {}", e),
+        )
+    })?;
+
+    let rows: u16 = parts[1].parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid rows value: {}", e),
+        )
+    })?;
+
+    Ok((cols, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Test basic PTY pair creation
+    #[test]
+    fn test_create_pty_pair() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        assert!(pair.master.as_raw_fd() >= 0);
+        assert!(pair.slave.as_raw_fd() >= 0);
+        assert_ne!(pair.master.as_raw_fd(), pair.slave.as_raw_fd());
+    }
+
+    /// Test PTY pair creation with various sizes
+    #[test]
+    fn test_create_pty_pair_various_sizes() {
+        for (cols, rows) in [(80, 24), (120, 40), (200, 60), (40, 10)] {
+            let pair = create_pty_pair(cols, rows).expect("Failed to create PTY pair");
+            assert!(pair.master.as_raw_fd() >= 0);
+            assert!(pair.slave.as_raw_fd() >= 0);
+        }
+    }
+
+    /// Test PtyMasterHandle creation from owned fd
+    #[tokio::test]
+    async fn test_pty_master_handle_creation() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let handle = PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+        assert!(handle.as_raw_fd() >= 0);
+    }
+
+    /// Test PTY resize operation
+    #[tokio::test]
+    async fn test_pty_resize() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let handle = PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+
+        // Resize to new dimensions
+        handle.resize(120, 40).expect("Failed to resize");
+
+        // Verify the new size
+        let (cols, rows) = handle.get_size().expect("Failed to get size");
+        assert_eq!(cols, 120);
+        assert_eq!(rows, 40);
+    }
+
+    /// Test PTY read/write by writing directly to slave from a thread
+    #[tokio::test]
+    async fn test_pty_read_write_basic() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+
+        // Convert slave to std file for write in another thread
+        let slave_dup = dup_fd(&pair.slave).expect("Failed to dup slave");
+        drop(pair.slave);
+
+        // Spawn a thread that writes to the slave side
+        let write_thread = std::thread::spawn(move || {
+            use std::io::Write;
+            // SAFETY: We own this duplicated fd
+            let mut slave_file = unsafe { std::fs::File::from_raw_fd(slave_dup.into_raw_fd()) };
+            std::thread::sleep(Duration::from_millis(50));
+            slave_file.write_all(b"hello from slave\n").expect("Failed to write");
+            slave_file.flush().expect("Failed to flush");
+        });
+
+        let mut handle =
+            PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+
+        // Read from master with retry for EAGAIN (non-blocking fd)
+        let mut buf = [0u8; 64];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut total_read = 0;
+
+        while tokio::time::Instant::now() < deadline {
+            match handle.read(&mut buf[total_read..]).await {
+                Ok(0) => break, // EOF
+                Ok(n) => {
+                    total_read += n;
+                    let output = String::from_utf8_lossy(&buf[..total_read]);
+                    if output.contains("hello") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Data not ready yet, wait a bit
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("Read error: {}", e),
+            }
+        }
+
+        assert!(total_read > 0, "No data read from PTY");
+        let output = String::from_utf8_lossy(&buf[..total_read]);
+        assert!(
+            output.contains("hello"),
+            "Expected 'hello' in output, got: {}",
+            output
+        );
+
+        write_thread.join().expect("Write thread panicked");
+    }
+
+    /// Test PTY bidirectional communication
+    #[tokio::test]
+    async fn test_pty_bidirectional() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+
+        let slave_dup = dup_fd(&pair.slave).expect("Failed to dup slave");
+        drop(pair.slave);
+
+        let mut handle =
+            PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+
+        // Write from master to slave
+        handle.write_all(b"master says hi\n").await.expect("Failed to write");
+
+        // Read from slave side in a thread
+        let read_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut slave_file = unsafe { std::fs::File::from_raw_fd(slave_dup.into_raw_fd()) };
+            let mut buf = [0u8; 64];
+            let n = slave_file.read(&mut buf).expect("Failed to read");
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+
+        let result = read_thread.join().expect("Read thread panicked");
+        assert!(
+            result.contains("master"),
+            "Expected 'master' in output, got: {}",
+            result
+        );
+    }
+
+    /// Test PTY split into read/write halves
+    #[tokio::test]
+    async fn test_pty_split() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+
+        let slave_dup = dup_fd(&pair.slave).expect("Failed to dup slave");
+        drop(pair.slave);
+
+        let handle = PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+        let (mut reader, mut writer) = handle.split();
+
+        // Spawn a thread that reads from slave and writes back
+        let echo_thread = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut slave_file = unsafe { std::fs::File::from_raw_fd(slave_dup.into_raw_fd()) };
+            let mut buf = [0u8; 64];
+            // Read what master writes
+            let n = slave_file.read(&mut buf).expect("Failed to read");
+            // Echo it back
+            slave_file.write_all(&buf[..n]).expect("Failed to write");
+            slave_file.flush().expect("Failed to flush");
+        });
+
+        // Write from writer half
+        writer.write_all(b"split test\n").await.expect("Failed to write");
+        writer.flush().await.expect("Failed to flush");
+
+        // Give the echo thread time to process
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Read the echo from reader half
+        let mut buf = [0u8; 64];
+        let result = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buf)).await;
+
+        match result {
+            Ok(Ok(n)) if n > 0 => {
+                let output = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    output.contains("split"),
+                    "Expected 'split' in output, got: {}",
+                    output
+                );
+            }
+            Ok(Ok(_)) => panic!("Read returned 0 bytes"),
+            Ok(Err(e)) => panic!("Read error: {}", e),
+            Err(_) => panic!("Read timed out"),
+        }
+
+        echo_thread.join().expect("Echo thread panicked");
+    }
+
+    /// Test dup_fd
+    #[test]
+    fn test_dup_fd() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let original_fd = pair.slave.as_raw_fd();
+        let duped = dup_fd(&pair.slave).expect("Failed to dup fd");
+        assert!(duped.as_raw_fd() >= 0);
+        assert_ne!(duped.as_raw_fd(), original_fd);
+    }
+
+    /// Test resize from split halves
+    #[tokio::test]
+    async fn test_resize_from_split_halves() {
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let handle = PtyMasterHandle::from_owned_fd(pair.master).expect("Failed to create handle");
+
+        let (reader, writer) = handle.split();
+
+        // Resize from reader half
+        reader.resize(100, 30).expect("Failed to resize from reader");
+
+        // Resize from writer half
+        writer.resize(120, 40).expect("Failed to resize from writer");
+    }
+
+    // ========================================================================
+    // SCM_RIGHTS tests
+    // ========================================================================
+
+    /// Test basic SCM_RIGHTS fd transfer over Unix socket pair
+    #[test]
+    fn test_scm_rights_basic() {
+        use std::os::unix::net::UnixStream;
+
+        // Create a Unix socket pair
+        let (sock_a, sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        // Create a PTY to send
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+        let original_slave_fd = pair.slave.as_raw_fd();
+
+        // Send the slave fd over the socket
+        let sent =
+            send_fds(&sock_a, &[original_slave_fd], b"test_data").expect("Failed to send fds");
+        assert!(sent > 0);
+
+        // Receive the fd on the other end
+        let mut data_buf = [0u8; 32];
+        let (fds, data_len) = recv_fds(&sock_b, 1, &mut data_buf).expect("Failed to receive fds");
+
+        // Verify we received one fd
+        assert_eq!(fds.len(), 1, "Expected exactly one fd");
+
+        // The received fd should be different from the original (it's a new fd in this process)
+        let received_fd = fds[0].as_raw_fd();
+        // Note: In the same process, the fds might be the same or different depending on
+        // available fd numbers, but the important thing is that both are valid
+        assert!(received_fd >= 0);
+
+        // Verify the data was received
+        let data_str = std::str::from_utf8(&data_buf[..data_len]).expect("Invalid UTF-8");
+        assert_eq!(data_str, "test_data");
+    }
+
+    /// Test SCM_RIGHTS with multiple fds
+    #[test]
+    fn test_scm_rights_multiple_fds() {
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        // Create two PTY pairs
+        let pair1 = create_pty_pair(80, 24).expect("Failed to create PTY pair 1");
+        let pair2 = create_pty_pair(120, 40).expect("Failed to create PTY pair 2");
+
+        // Send both slave fds
+        let fds_to_send = [pair1.slave.as_raw_fd(), pair2.slave.as_raw_fd()];
+        send_fds(&sock_a, &fds_to_send, b"two_fds").expect("Failed to send fds");
+
+        // Receive on the other end
+        let mut data_buf = [0u8; 32];
+        let (fds, _data_len) = recv_fds(&sock_b, 2, &mut data_buf).expect("Failed to receive fds");
+
+        assert_eq!(fds.len(), 2, "Expected exactly two fds");
+        assert!(fds[0].as_raw_fd() >= 0);
+        assert!(fds[1].as_raw_fd() >= 0);
+    }
+
+    /// Test SCM_RIGHTS error case: no fds provided
+    #[test]
+    fn test_scm_rights_no_fds_error() {
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, _sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        let result = send_fds(&sock_a, &[], b"no_fds");
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// Test SCM_RIGHTS error case: too many fds
+    #[test]
+    fn test_scm_rights_too_many_fds_error() {
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, _sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        // Create more fds than allowed
+        let pairs: Vec<_> = (0..MAX_FDS_PER_MESSAGE + 1)
+            .map(|_| create_pty_pair(80, 24).expect("Failed to create PTY pair"))
+            .collect();
+
+        let fds: Vec<_> = pairs.iter().map(|p| p.slave.as_raw_fd()).collect();
+
+        let result = send_fds(&sock_a, &fds, b"too_many");
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// Test the PTY-specific convenience functions
+    #[test]
+    fn test_send_recv_pty_slave() {
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        // Create a PTY
+        let pair = create_pty_pair(100, 30).expect("Failed to create PTY pair");
+
+        // Send using the PTY-specific function
+        send_pty_slave(&sock_a, &pair.slave, 100, 30).expect("Failed to send PTY slave");
+
+        // Receive using the PTY-specific function
+        let (slave_fd, cols, rows) = recv_pty_slave(&sock_b).expect("Failed to receive PTY slave");
+
+        // Verify the received fd is valid
+        assert!(slave_fd.as_raw_fd() >= 0);
+
+        // Verify the size was correctly transmitted
+        assert_eq!(cols, 100);
+        assert_eq!(rows, 30);
+    }
+
+    /// Test that received PTY fd is actually functional
+    #[test]
+    fn test_scm_rights_fd_functional() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, sock_b) = UnixStream::pair().expect("Failed to create socket pair");
+
+        // Create a PTY
+        let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
+
+        // Send the slave fd
+        send_pty_slave(&sock_a, &pair.slave, 80, 24).expect("Failed to send PTY slave");
+
+        // Take ownership of master (consume the OwnedFd)
+        let master_fd = pair.master;
+        // Drop original slave so we're testing the received one
+        drop(pair.slave);
+
+        // Receive the slave fd
+        let (slave_fd, _, _) = recv_pty_slave(&sock_b).expect("Failed to receive PTY slave");
+
+        // Write to master using the OwnedFd
+        // SAFETY: We properly consume the OwnedFd here
+        let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd.into_raw_fd()) };
+        master_file.write_all(b"test message\n").expect("Failed to write to master");
+
+        // Read from the received slave fd
+        // SAFETY: We received this fd via SCM_RIGHTS
+        let mut slave_file = unsafe { std::fs::File::from_raw_fd(slave_fd.into_raw_fd()) };
+        let mut buf = [0u8; 64];
+        let n = slave_file.read(&mut buf).expect("Failed to read from slave");
+
+        let received = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            received.contains("test message"),
+            "Expected 'test message' in '{}' (n={})",
+            received,
+            n
+        );
+    }
+
+    /// Test parse_size_str helper function
+    #[test]
+    fn test_parse_size_str() {
+        // Valid cases
+        assert_eq!(parse_size_str("80:24").unwrap(), (80, 24));
+        assert_eq!(parse_size_str("120:40").unwrap(), (120, 40));
+        assert_eq!(parse_size_str("1:1").unwrap(), (1, 1));
+
+        // With null bytes (as might come from socket recv)
+        assert_eq!(parse_size_str("80:24\0\0\0").unwrap(), (80, 24));
+
+        // Invalid cases
+        assert!(parse_size_str("80").is_err()); // Missing rows
+        assert!(parse_size_str("80:24:extra").is_err()); // Too many parts
+        assert!(parse_size_str("abc:24").is_err()); // Non-numeric cols
+        assert!(parse_size_str("80:xyz").is_err()); // Non-numeric rows
+        assert!(parse_size_str("").is_err()); // Empty string
+    }
+}

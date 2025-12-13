@@ -307,6 +307,7 @@ dependencies = [
  "fsevent-sys",
  "libc",
  "once_cell",
+ "rstest",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -844,6 +845,7 @@ dependencies = [
  "agentfs-core",
  "ah-core",
  "ah-logging",
+ "ah-recorder",
  "ah-sandbox-macos",
  "anyhow",
  "clap",
@@ -1020,6 +1022,8 @@ dependencies = [
  "crossterm 0.28.1",
  "ethereum_ssz",
  "ethereum_ssz_derive",
+ "libc",
+ "nix 0.30.1",
  "portable-pty",
  "ratatui 0.29.0",
  "serde",
@@ -7734,6 +7738,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 
 [[package]]
+name = "relative-path"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
+
+[[package]]
 name = "remove_dir_all"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7929,6 +7939,36 @@ dependencies = [
  "spki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rstest"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2c585be59b6b5dd66a9d2084aa1d8bd52fbdb806eafdeffb52791147862035"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "rstest_macros",
+ "rustc_version 0.4.1",
+]
+
+[[package]]
+name = "rstest_macros"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "825ea780781b15345a146be27eaefb05085e337e869bff01b4306a4fd4a9ad5a"
+dependencies = [
+ "cfg-if",
+ "glob",
+ "proc-macro-crate 3.4.0",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "relative-path",
+ "rustc_version 0.4.1",
+ "syn 2.0.111",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -9037,6 +9077,7 @@ dependencies = [
  "ctor",
  "libc",
  "paste",
+ "tempfile",
 ]
 
 [[package]]

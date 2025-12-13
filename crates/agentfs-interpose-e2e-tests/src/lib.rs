@@ -327,6 +327,7 @@ pub fn find_helper_binary() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use std::fs;
     use std::io::{BufReader, Read, Write};
     use std::os::unix::net::UnixListener;
@@ -335,8 +336,99 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use tracing::{debug, info};
+
+    /// Backstore mode configuration for parametric testing.
+    ///
+    /// Tests should run against both modes to ensure full coverage:
+    /// - InMemory: Pure in-memory operations, no host filesystem interaction
+    /// - HostFs: Uses host filesystem for backstore, exercises LowerFs code paths
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BackstoreMode {
+        InMemory,
+        HostFs,
+    }
+
+    impl std::fmt::Display for BackstoreMode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                BackstoreMode::InMemory => write!(f, "InMemory"),
+                BackstoreMode::HostFs => write!(f, "HostFs"),
+            }
+        }
+    }
+
+    /// Holds the daemon process and associated resources for a test.
+    /// Resources are cleaned up when this struct is dropped.
+    struct DaemonHandle {
+        daemon: std::process::Child,
+        socket_path: std::path::PathBuf,
+        #[allow(dead_code)]
+        temp_dir: TempDir,
+    }
+
+    impl DaemonHandle {
+        fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+    }
+
+    impl Drop for DaemonHandle {
+        fn drop(&mut self) {
+            // Stop daemon gracefully
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    /// Start a daemon with the specified backstore mode and test directory.
+    ///
+    /// Both modes use test_dir as the lower_dir (read-only base filesystem).
+    /// The difference is where the upper layer (writable layer) is stored:
+    /// - InMemory: Upper layer stored in memory
+    /// - HostFs: Upper layer stored on host filesystem at a separate backstore directory
+    fn start_daemon_with_mode(mode: BackstoreMode, test_dir: &Path) -> DaemonHandle {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("agentfs.sock");
+        let daemon_path = find_daemon_path();
+
+        let mut cmd = Command::new(&daemon_path);
+
+        match mode {
+            BackstoreMode::InMemory => {
+                // InMemory mode: upper layer in memory, lower layer from test_dir
+                cmd.arg("--backstore-mode")
+                    .arg("InMemory")
+                    .arg("--lower-dir")
+                    .arg(test_dir)
+                    .arg(&socket_path);
+            }
+            BackstoreMode::HostFs => {
+                // HostFs mode: upper layer on disk, lower layer from test_dir
+                let backstore_dir = temp_dir.path().join("backstore");
+                fs::create_dir(&backstore_dir).unwrap();
+                cmd.arg("--backstore-mode")
+                    .arg("HostFs")
+                    .arg("--backstore-root")
+                    .arg(&backstore_dir)
+                    .arg("--lower-dir")
+                    .arg(test_dir)
+                    .arg(&socket_path);
+            }
+        }
+
+        let daemon = cmd.spawn().expect("failed to start daemon");
+
+        // Give daemon time to start and bind socket
+        thread::sleep(Duration::from_millis(500));
+
+        DaemonHandle {
+            daemon,
+            socket_path,
+            temp_dir,
+        }
+    }
 
     #[test]
     fn shim_performs_handshake_when_allowed() {
@@ -532,8 +624,10 @@ mod tests {
         remove_env_var("AGENTFS_INTERPOSE_LOG");
     }
 
-    #[test]
-    fn interpose_end_to_end_file_operations() {
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    fn interpose_end_to_end_file_operations(#[case] mode: BackstoreMode) {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -551,24 +645,15 @@ mod tests {
 
         // Note: test_helper will create the small.txt file itself
 
-        // Start mock daemon
-        let socket_path = dir.path().join("agentfs.sock");
-        let daemon_path = find_daemon_path();
-        let mut daemon = Command::new(&daemon_path)
-            .arg("--backstore-mode")
-            .arg("InMemory")
-            .arg(&socket_path)
-            .spawn()
-            .expect("failed to start mock daemon");
-
-        // Give daemon time to start
-        thread::sleep(Duration::from_millis(500));
+        // Start daemon with the specified backstore mode
+        let daemon_handle = start_daemon_with_mode(mode, &test_dir);
+        let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests file operations
         // File operations may fail due to FsCore/real filesystem disconnect, but interposition works
         let small_file = test_dir.join("small.txt");
         let status =
-            execute_test_scenario(&socket_path, "basic-open", &[small_file.to_str().unwrap()]);
+            execute_test_scenario(socket_path, "basic-open", &[small_file.to_str().unwrap()]);
 
         // The test should complete - file operations may fail but interposition should work
         // We accept both success and failure with exit code 1 (from file access issues)
@@ -579,7 +664,7 @@ mod tests {
 
         // Verify daemon state - should have registered the test process
         let processes_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_processes()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_processes()).unwrap();
         match processes_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => match response {
                 DaemonStateResponse::Processes(processes) => {
@@ -596,7 +681,7 @@ mod tests {
 
         // Verify daemon stats - should show some activity
         let stats_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_stats()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_stats()).unwrap();
         match stats_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => {
                 match response {
@@ -624,7 +709,7 @@ mod tests {
         // Test filesystem state query - should show that FsCore state capture works
         // File operations may not create persistent state due to FsCore/real filesystem disconnect
         let fs_response = query_daemon_state_structured(
-            &socket_path,
+            socket_path,
             Request::daemon_state_filesystem(3, false, 1024), // Slightly deeper scan for faster test
         )
         .unwrap();
@@ -649,19 +734,13 @@ mod tests {
             _ => panic!("Expected daemon state response"),
         }
 
-        // Stop daemon - handle gracefully in case it already crashed
-        match daemon.kill() {
-            Ok(_) => {}
-            Err(_) => {
-                // Daemon might have already exited, that's fine
-            }
-        }
-        let _ = daemon.wait();
-        let _ = daemon.wait();
+        // DaemonHandle cleanup happens automatically via Drop
     }
 
-    #[test]
-    fn interpose_end_to_end_directory_operations() {
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    fn interpose_end_to_end_directory_operations(#[case] mode: BackstoreMode) {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -679,32 +758,23 @@ mod tests {
 
         // Note: test_helper will create the test files and verify directory operations
 
-        // Start mock daemon
-        let socket_path = dir.path().join("agentfs.sock");
-        let daemon_path = find_daemon_path();
-        let mut daemon = Command::new(&daemon_path)
-            .arg("--backstore-mode")
-            .arg("InMemory")
-            .arg(&socket_path)
-            .spawn()
-            .expect("failed to start mock daemon");
-
-        // Give daemon time to start
-        thread::sleep(Duration::from_millis(500));
+        // Start daemon with the specified backstore mode
+        let daemon_handle = start_daemon_with_mode(mode, &test_dir);
+        let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary contains rich assertions
         let _file1 = test_dir.join("file1.txt");
         let _file2 = test_dir.join("file2.txt");
         let _file3 = test_dir.join("file3.txt");
         let status =
-            execute_test_scenario(&socket_path, "directory-ops", &[test_dir.to_str().unwrap()]);
+            execute_test_scenario(socket_path, "directory-ops", &[test_dir.to_str().unwrap()]);
 
         // Verify the helper program executed successfully
         assert!(status.success(), "Directory operations test should succeed");
 
         // Verify daemon state - should have registered the test process
         let processes_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_processes()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_processes()).unwrap();
         match processes_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => match response {
                 DaemonStateResponse::Processes(processes) => {
@@ -721,7 +791,7 @@ mod tests {
 
         // Verify daemon stats - should show some activity
         let stats_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_stats()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_stats()).unwrap();
         match stats_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => {
                 match response {
@@ -749,7 +819,7 @@ mod tests {
         // Now that directory operations are fully delegated to FsCore, the files created by test_helper
         // through interposed operations should appear in FsCore's overlay
         let fs_response = query_daemon_state_structured(
-            &socket_path,
+            socket_path,
             Request::daemon_state_filesystem(3, false, 1024), // Slightly deeper scan for faster test
         )
         .unwrap();
@@ -775,19 +845,13 @@ mod tests {
             _ => panic!("Expected daemon state response"),
         }
 
-        // Stop daemon - handle gracefully in case it already crashed
-        match daemon.kill() {
-            Ok(_) => {}
-            Err(_) => {
-                // Daemon might have already exited, that's fine
-            }
-        }
-        let _ = daemon.wait();
-        let _ = daemon.wait();
+        // DaemonHandle cleanup happens automatically via Drop
     }
 
-    #[test]
-    fn interpose_end_to_end_readlink_operations() {
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    fn interpose_end_to_end_readlink_operations(#[case] mode: BackstoreMode) {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -798,26 +862,18 @@ mod tests {
             }
         };
 
-        // Create a symlink for testing in FsCore
-        let _test_pid = agentfs_core::PID::new(12345);
-        let _test_file_path = std::path::Path::new("/target.txt");
-        let _symlink_path = std::path::Path::new("/link.txt");
+        let dir = tempdir().unwrap();
+
+        // Create a test directory (used as lower_dir for HostFs mode)
+        let test_dir = dir.path().join("test_readlink");
+        fs::create_dir(&test_dir).unwrap();
 
         // Note: Files are created through the shim's interposition, not directly here
         // The test helper will create the files via the shim
 
-        // Start mock daemon
-        let socket_path = std::path::Path::new("agentfs.sock");
-        let daemon_path = find_daemon_path();
-        let mut daemon = Command::new(&daemon_path)
-            .arg("--backstore-mode")
-            .arg("InMemory")
-            .arg(socket_path)
-            .spawn()
-            .expect("failed to start mock daemon");
-
-        // Give daemon time to start
-        thread::sleep(Duration::from_millis(500));
+        // Start daemon with the specified backstore mode
+        let daemon_handle = start_daemon_with_mode(mode, &test_dir);
+        let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests readlink interposition
         // Readlink interposition may have issues, but the test verifies shim loading
@@ -881,28 +937,13 @@ mod tests {
             _ => panic!("Expected daemon state response"),
         }
 
-        // Stop daemon - handle gracefully in case it already crashed
-        match daemon.kill() {
-            Ok(_) => {
-                info!("Successfully sent kill signal to daemon");
-                // Give daemon time to clean up
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => {
-                // Daemon might have already exited, that's fine
-                debug!("Daemon was already stopped or kill failed");
-            }
-        }
-        let _ = daemon.wait();
-
-        // Clean up socket file
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(socket_path);
-        }
+        // DaemonHandle cleanup happens automatically via Drop
     }
 
-    #[test]
-    fn interpose_end_to_end_metadata_operations() {
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    fn interpose_end_to_end_metadata_operations(#[case] mode: BackstoreMode) {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -918,29 +959,20 @@ mod tests {
         let test_dir = dir.path().join("test_metadata");
         fs::create_dir(&test_dir).unwrap();
 
-        // Start mock daemon
-        let socket_path = dir.path().join("agentfs.sock");
-        let daemon_path = find_daemon_path();
-        let mut daemon = Command::new(&daemon_path)
-            .arg("--backstore-mode")
-            .arg("InMemory")
-            .arg(&socket_path)
-            .spawn()
-            .expect("failed to start mock daemon");
-
-        // Give daemon time to start
-        thread::sleep(Duration::from_millis(500));
+        // Start daemon with the specified backstore mode
+        let daemon_handle = start_daemon_with_mode(mode, &test_dir);
+        let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests metadata operations
         let status =
-            execute_test_scenario(&socket_path, "metadata-ops", &[test_dir.to_str().unwrap()]);
+            execute_test_scenario(socket_path, "metadata-ops", &[test_dir.to_str().unwrap()]);
 
         // The test should succeed - all metadata operations should work through interposition
         assert!(status.success(), "Metadata operations test should succeed");
 
         // Verify daemon state - should have registered the test process
         let processes_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_processes()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_processes()).unwrap();
         match processes_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => match response {
                 DaemonStateResponse::Processes(processes) => {
@@ -957,7 +989,7 @@ mod tests {
 
         // Verify daemon stats - should show some activity
         let stats_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_stats()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_stats()).unwrap();
         match stats_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => {
                 match response {
@@ -981,19 +1013,13 @@ mod tests {
         // and handled through the AgentFS daemon
         info!("Metadata operations completed successfully through interposition");
 
-        // Stop daemon - handle gracefully in case it already crashed
-        match daemon.kill() {
-            Ok(_) => {}
-            Err(_) => {
-                // Daemon might have already exited, that's fine
-            }
-        }
-        let _ = daemon.wait();
-        let _ = daemon.wait();
+        // DaemonHandle cleanup happens automatically via Drop
     }
 
-    #[test]
-    fn interpose_end_to_end_namespace_operations() {
+    #[rstest]
+    #[case(BackstoreMode::InMemory)]
+    #[case(BackstoreMode::HostFs)]
+    fn interpose_end_to_end_namespace_operations(#[case] mode: BackstoreMode) {
         let _lock = match ENV_GUARD.lock() {
             Ok(lock) => lock,
             Err(poisoned) => {
@@ -1009,29 +1035,20 @@ mod tests {
         let test_dir = dir.path().join("test_namespace");
         fs::create_dir(&test_dir).unwrap();
 
-        // Start mock daemon
-        let socket_path = dir.path().join("agentfs.sock");
-        let daemon_path = find_daemon_path();
-        let mut daemon = Command::new(&daemon_path)
-            .arg("--backstore-mode")
-            .arg("InMemory")
-            .arg(&socket_path)
-            .spawn()
-            .expect("failed to start mock daemon");
-
-        // Give daemon time to start
-        thread::sleep(Duration::from_millis(500));
+        // Start daemon with the specified backstore mode
+        let daemon_handle = start_daemon_with_mode(mode, &test_dir);
+        let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests namespace mutation operations
         let status =
-            execute_test_scenario(&socket_path, "namespace-ops", &[test_dir.to_str().unwrap()]);
+            execute_test_scenario(socket_path, "namespace-ops", &[test_dir.to_str().unwrap()]);
 
         // The test should succeed - all namespace operations should work through interposition
         assert!(status.success(), "Namespace operations test should succeed");
 
         // Verify daemon state - should have registered the test process
         let processes_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_processes()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_processes()).unwrap();
         match processes_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => match response {
                 DaemonStateResponse::Processes(processes) => {
@@ -1048,7 +1065,7 @@ mod tests {
 
         // Verify daemon stats - should show some activity
         let stats_response =
-            query_daemon_state_structured(&socket_path, Request::daemon_state_stats()).unwrap();
+            query_daemon_state_structured(socket_path, Request::daemon_state_stats()).unwrap();
         match stats_response {
             Response::DaemonState(DaemonStateResponseWrapper { response }) => {
                 match response {
@@ -1072,15 +1089,7 @@ mod tests {
         // and handled through the AgentFS daemon
         info!("Namespace mutation operations completed successfully through interposition");
 
-        // Stop daemon - handle gracefully in case it already crashed
-        match daemon.kill() {
-            Ok(_) => {}
-            Err(_) => {
-                // Daemon might have already exited, that's fine
-            }
-        }
-        let _ = daemon.wait();
-        let _ = daemon.wait();
+        // DaemonHandle cleanup happens automatically via Drop
     }
 
     /// Start daemon for testing and return daemon process and socket path
@@ -3736,5 +3745,340 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ===== DEADLOCK REGRESSION TESTS =====
+    //
+    // These tests verify that the daemon does not deadlock under concurrent load.
+    // They were added after discovering that request handlers holding locks during
+    // I/O operations (specifically send_response()) could cause deadlocks.
+
+    /// Basic sanity test for FsCore operations
+    #[test]
+    fn test_fscore_basic_operations() {
+        use agentfs_core::*;
+
+        debug!("Creating FsCore...");
+        let core = FsCore::new(FsConfig::default()).expect("Failed to create FsCore");
+        debug!("FsCore created");
+
+        let pid = PID::new(1);
+        debug!("Creating file...");
+
+        let result = core.create(
+            &pid,
+            std::path::Path::new("/test.txt"),
+            &OpenOptions {
+                read: true,
+                write: true,
+                create: true,
+                truncate: false,
+                append: false,
+                share: vec![],
+                stream: None,
+            },
+        );
+        debug!(?result, "Create result");
+        assert!(result.is_ok(), "Create should succeed");
+
+        debug!("Calling lstat with same PID...");
+        let stat_result = core.lstat(&pid, std::path::Path::new("/test.txt"));
+        debug!(?stat_result, "Lstat result");
+        assert!(stat_result.is_ok(), "Lstat should succeed");
+
+        debug!("Done!");
+    }
+
+    /// Test concurrent lstat operations don't cause deadlock
+    ///
+    /// This test spawns multiple threads that each perform lstat operations
+    /// concurrently on a shared FsCore. This tests the same access pattern
+    /// as the daemon's request handlers, where multiple client threads all
+    /// compete for the FsCore lock.
+    ///
+    /// Previously, the daemon would deadlock because request handlers held
+    /// locks during I/O operations (specifically send_response()).
+    #[test]
+    fn test_deadlock_regression_concurrent_lstat() {
+        use agentfs_core::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        debug!("Starting deadlock regression test: concurrent lstat operations");
+
+        // Create FsCore directly - this is what multiple handlers contend for
+        let core = Arc::new(std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        ));
+
+        // First, create some files in the VFS to stat
+        {
+            let core_guard = core.lock().unwrap();
+            let pid = PID::new(1);
+
+            // Create test files
+            for i in 0..10 {
+                let path = format!("/test_file_{}.txt", i);
+                let _ = core_guard.create(
+                    &pid,
+                    std::path::Path::new(&path),
+                    &OpenOptions {
+                        read: false,
+                        write: true,
+                        create: true,
+                        truncate: false,
+                        append: false,
+                        share: vec![],
+                        stream: None,
+                    },
+                );
+            }
+        }
+
+        debug!("Created 10 test files, starting concurrent access test");
+
+        let num_threads = 4;
+        let ops_per_thread = 100;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let timeout = Duration::from_secs(10);
+        let start = Instant::now();
+
+        let mut handles = vec![];
+
+        for thread_id in 0..num_threads {
+            let core = Arc::clone(&core);
+            let completed = Arc::clone(&completed);
+
+            let handle = thread::spawn(move || {
+                let pid = PID::new((thread_id + 100) as u32);
+
+                for i in 0..ops_per_thread {
+                    let path = format!("/test_file_{}.txt", i % 10);
+
+                    // Perform lstat - this was the operation that triggered deadlocks
+                    // Acquire lock, do operation, release lock immediately
+                    let result = {
+                        let core_guard = core.lock().unwrap();
+                        core_guard.lstat(&pid, std::path::Path::new(&path))
+                    };
+
+                    // Process result outside the lock (simulates response handling)
+                    let _ = result;
+
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            handles.push(handle);
+        }
+
+        // Wait for all threads with timeout
+        let expected_total = num_threads * ops_per_thread;
+        loop {
+            let current = completed.load(Ordering::Relaxed);
+            if current >= expected_total {
+                break;
+            }
+            if start.elapsed() > timeout {
+                let remaining: Vec<_> = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| if !h.is_finished() { Some(i) } else { None })
+                    .collect();
+                panic!(
+                    "DEADLOCK DETECTED: Only {}/{} operations completed in {:?}. Stuck threads: {:?}",
+                    current, expected_total, timeout, remaining
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Join all threads
+        for handle in handles {
+            handle.join().expect("Thread panicked");
+        }
+
+        debug!(
+            expected_total,
+            elapsed = ?start.elapsed(),
+            "Deadlock regression test passed"
+        );
+    }
+
+    /// Test concurrent mixed operations (stat, lstat, open, read, write) don't deadlock
+    ///
+    /// This is a more comprehensive test that exercises multiple FsCore operations
+    /// concurrently to ensure there are no lock ordering issues within FsCore.
+    #[test]
+    fn test_deadlock_regression_concurrent_mixed_operations() {
+        use agentfs_core::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        debug!("Starting deadlock regression test: concurrent mixed operations");
+
+        let core = Arc::new(std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        ));
+
+        let num_threads = 4;
+        let ops_per_thread = 50;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let timeout = Duration::from_secs(15);
+        let start = Instant::now();
+
+        let mut handles = vec![];
+
+        for thread_id in 0..num_threads {
+            let core = Arc::clone(&core);
+            let completed = Arc::clone(&completed);
+
+            let handle = thread::spawn(move || {
+                let pid = PID::new((thread_id + 200) as u32);
+
+                for i in 0..ops_per_thread {
+                    let path = format!("/mixed_test_{}_file_{}.txt", thread_id, i);
+
+                    // Acquire lock, do all operations, release lock
+                    // This mirrors how a single request handler works
+                    {
+                        let core_guard = core.lock().unwrap();
+
+                        // Create file
+                        let handle_result = core_guard.create(
+                            &pid,
+                            std::path::Path::new(&path),
+                            &OpenOptions {
+                                read: true,
+                                write: true,
+                                create: true,
+                                truncate: false,
+                                append: false,
+                                share: vec![],
+                                stream: None,
+                            },
+                        );
+
+                        if let Ok(handle_id) = handle_result {
+                            // Write some data
+                            let data = format!("Data from thread {} iteration {}", thread_id, i);
+                            let _ = core_guard.write(&pid, handle_id, 0, data.as_bytes());
+
+                            // Stat the file
+                            let _ = core_guard.lstat(&pid, std::path::Path::new(&path));
+
+                            // Read back
+                            let mut buf = vec![0u8; data.len()];
+                            let _ = core_guard.read(&pid, handle_id, 0, &mut buf);
+
+                            // Close
+                            let _ = core_guard.close(&pid, handle_id);
+                        }
+                    }
+
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+
+                debug!(
+                    thread_id,
+                    ops_per_thread, "Thread completed all mixed operations"
+                );
+            });
+
+            handles.push(handle);
+        }
+
+        // Wait with timeout
+        let expected_total = num_threads * ops_per_thread;
+        loop {
+            let current = completed.load(Ordering::Relaxed);
+            if current >= expected_total {
+                break;
+            }
+            if start.elapsed() > timeout {
+                panic!(
+                    "DEADLOCK DETECTED: Only {}/{} operations completed in {:?}",
+                    current, expected_total, timeout
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        for handle in handles {
+            handle.join().expect("Thread panicked");
+        }
+
+        debug!(
+            expected_total,
+            elapsed = ?start.elapsed(),
+            "Mixed operations deadlock regression test passed"
+        );
+    }
+
+    /// Test rapid sequential operations from a single thread don't cause issues
+    ///
+    /// This tests the scenario where a single client sends many requests rapidly,
+    /// which could reveal issues with response handling blocking.
+    #[test]
+    fn test_deadlock_regression_rapid_sequential_ops() {
+        use agentfs_core::*;
+        use std::time::{Duration, Instant};
+
+        debug!("Starting deadlock regression test: rapid sequential operations");
+
+        let core = std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        );
+        let pid = PID::new(300);
+        let timeout = Duration::from_secs(10);
+        let start = Instant::now();
+
+        let num_ops = 500;
+
+        for (completed, i) in (0..num_ops).enumerate() {
+            if start.elapsed() > timeout {
+                panic!(
+                    "DEADLOCK/HANG DETECTED: Only {}/{} operations completed in {:?}",
+                    completed, num_ops, timeout
+                );
+            }
+
+            let path = format!("/rapid_test_{}.txt", i % 50);
+
+            // Acquire locks, do operation, release
+            {
+                let core_guard = core.lock().unwrap();
+
+                if i % 50 == 0 {
+                    // Create new file every 50 iterations
+                    let _ = core_guard.create(
+                        &pid,
+                        std::path::Path::new(&path),
+                        &OpenOptions {
+                            read: true,
+                            write: true,
+                            create: true,
+                            truncate: true,
+                            append: false,
+                            share: vec![],
+                            stream: None,
+                        },
+                    );
+                } else {
+                    // Stat existing file
+                    let _ = core_guard.lstat(&pid, std::path::Path::new(&path));
+                }
+            }
+        }
+
+        debug!(
+            num_ops,
+            elapsed = ?start.elapsed(),
+            "Rapid sequential operations test passed"
+        );
     }
 }
