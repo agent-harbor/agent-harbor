@@ -1,0 +1,12 @@
+build-pmars
+distribution-search
+dna-assembly
+extract-elf
+feal-differential-cryptanalysis
+git-leak-recovery
+git-multibranch
+headless-terminal
+hf-model-inference
+kv-store-grpc
+large-scale-text-editing
+llm-inference-batching-scheduler
