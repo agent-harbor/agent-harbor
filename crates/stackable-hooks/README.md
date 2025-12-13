@@ -175,6 +175,41 @@ stackable_hooks::disable_auto_propagation();
 DYLD_INSERT_LIBRARIES=/path/to/your/lib.dylib ./your-program
 ```
 
+#### macOS SIP Limitations and `AH_SANDBOX_TOOLS_DIR`
+
+On macOS, **System Integrity Protection (SIP)** strips `DYLD_INSERT_LIBRARIES` from
+binaries located in protected directories (`/bin`, `/usr/bin`, `/sbin`, etc.). This
+means that when your hooked process spawns a child process using a SIP-protected
+binary (e.g., `/bin/cat`, `/usr/bin/env`), the hooks will not propagate to that child.
+
+To work around this limitation, set the `AH_SANDBOX_TOOLS_DIR` environment variable
+to point to a directory containing Nix-compiled (non-SIP) equivalents of common
+Unix utilities:
+
+```bash
+export AH_SANDBOX_TOOLS_DIR=/path/to/sandbox-tools
+DYLD_INSERT_LIBRARIES=/path/to/your/lib.dylib ./your-program
+```
+
+When this variable is set, the propagation hooks will automatically rewrite paths
+to SIP-protected binaries (like `/bin/bash`, `/bin/cat`, `/usr/bin/env`) to their
+non-SIP equivalents in the sandbox-tools directory. This ensures that
+`DYLD_INSERT_LIBRARIES` is preserved and hooks propagate correctly throughout the
+entire process tree.
+
+The sandbox-tools directory typically contains non-SIP versions of:
+
+- `bash` (bashInteractive)
+- `coreutils` (cat, ls, cp, mv, etc.)
+- `findutils` (find, xargs)
+- `grep`, `sed`, `awk`
+- `tar`, `gzip`, `xz`
+- `git`
+
+**Note:** This workaround is only necessary on macOS. Linux does not have SIP
+restrictions, so `LD_PRELOAD` propagates normally to all child processes regardless
+of their location.
+
 ### Linux
 
 ```bash

@@ -56,8 +56,9 @@ if [ -e "$SOCKET_PATH" ]; then
   fi
 fi
 
-echo "Building ah-fs-snapshots-daemon (daemon + ctl) and agentfs-fuse-host (release)..."
+echo "Building ah-fs-snapshots-daemon (daemon + ctl), agentfs-daemon, and agentfs-fuse-host (release)..."
 cargo build --release --package ah-fs-snapshots-daemon --bins
+cargo build --release --package agentfs-daemon
 cargo build --release --package agentfs-fuse-host --features fuse
 
 echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."

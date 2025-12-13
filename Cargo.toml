@@ -337,6 +337,12 @@ unicode-width = "=0.2.0"
 # agent-client-protocol = { path = "./vendor/acp-rust-sdk" }
 
 [profile.release]
-lto = true
+# Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
+# cdylib shim crates that use stackable-hooks. These crates define multiple
+# hooks for the same functions via the hook! macro, creating #[no_mangle]
+# symbols like __STACKABLE_SHARED_execv. With fat LTO, LLVM merges all bitcode
+# and sees duplicate global symbols. Thin LTO performs optimization per-module
+# and avoids this issue while still providing most LTO benefits.
+lto = "thin"
 codegen-units = 1
 panic = "abort"

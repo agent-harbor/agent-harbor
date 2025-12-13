@@ -1929,6 +1929,7 @@ fn m7_overlay_copy_up_on_write_then_snapshot() -> Result<(), Box<dyn std::error:
             visible_subdir: None,
             materialization: MaterializationMode::Lazy,
             require_clone_support: false,
+            path_policy: PathPolicyConfig::default(),
         },
         interpose: InterposeConfig::default(),
     };
@@ -2023,6 +2024,7 @@ fn m7_branch_from_snapshot_clones_only_metadata() -> Result<(), Box<dyn std::err
             visible_subdir: None,
             materialization: MaterializationMode::Lazy,
             require_clone_support: false,
+            path_policy: PathPolicyConfig::default(),
         },
         limits: FsLimits::default(),
         ..Default::default()
@@ -2115,6 +2117,7 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
             visible_subdir: None,
             materialization: MaterializationMode::Lazy,
             require_clone_support: false,
+            path_policy: PathPolicyConfig::default(),
         },
         interpose: InterposeConfig {
             enabled: true,
@@ -2220,6 +2223,7 @@ fn m7_concurrent_writers_snapshot_read() -> Result<(), Box<dyn std::error::Error
             visible_subdir: None,
             materialization: MaterializationMode::Lazy,
             require_clone_support: false,
+            path_policy: PathPolicyConfig::default(),
         },
         limits: FsLimits {
             max_open_handles: 1000,
@@ -2442,6 +2446,7 @@ mod benches {
                 visible_subdir: None,
                 materialization: agentfs_core::config::MaterializationMode::Lazy,
                 require_clone_support: false,
+                path_policy: agentfs_core::config::PathPolicyConfig::default(),
             },
             interpose: agentfs_core::config::InterposeConfig::default(),
         };
@@ -2583,6 +2588,7 @@ mod benches {
                 visible_subdir: None,
                 materialization: agentfs_core::config::MaterializationMode::Lazy,
                 require_clone_support: false,
+                path_policy: agentfs_core::config::PathPolicyConfig::default(),
             },
             interpose: agentfs_core::config::InterposeConfig::default(),
         };

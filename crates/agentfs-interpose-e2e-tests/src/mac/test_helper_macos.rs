@@ -909,8 +909,11 @@ fn test_namespace_operations(args: &[String]) {
         println!("link succeeded");
 
         // Test symlink
+        // Note: symlink target must be a relative path for FsCore security validation
+        // (absolute paths are rejected to prevent escaping the workspace)
         println!("Testing symlink...");
-        let symlink_result = libc::symlink(c_file1.as_ptr(), c_symlink.as_ptr());
+        let symlink_target = std::ffi::CString::new("file1.txt").unwrap();
+        let symlink_result = libc::symlink(symlink_target.as_ptr(), c_symlink.as_ptr());
         if symlink_result < 0 {
             let err = std::io::Error::last_os_error();
             eprintln!("symlink failed: {}", err);

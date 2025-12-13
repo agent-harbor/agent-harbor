@@ -267,7 +267,8 @@ lint-rust:
 
 # Format Rust code
 fmt-rust:
-    pre-commit run rustfmt --all-files || true
+    # The - prefix below means that errors from this command are ignored
+    - pre-commit run rustfmt --all-files
 
 # Check Rust code formatting (used by CI)
 fmt-rust-check:
@@ -388,6 +389,15 @@ restart-ah-fs-snapshots-daemon:
 # Check status of the new Rust AH filesystem snapshots daemon
 check-ah-fs-snapshots-daemon:
     scripts/check-ah-fs-snapshots-daemon.sh
+
+clean-restart-ah-fs-snapshots-daemon:
+    just stop-ah-fs-snapshots-daemon
+    just cleanup-test-filesystems
+    # The - prefix below means that errors from these commands are ignored
+    - sudo killall agentfs-daemon
+    - sudo killall ah-fs-snapshots-daemon
+    just create-test-filesystems
+    just start-ah-fs-snapshots-daemon
 
 # Run comprehensive daemon integration tests (requires test filesystems)
 test-daemon-integration: build-daemon-tests
@@ -594,7 +604,7 @@ test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection
 # Requires: AgentFS daemon running (just start-ah-fs-snapshots-daemon)
 test-agentfs-sandbox:
     cargo build -p ah-cli --features agentfs
-    ./scripts/test-agentfs-sandbox.sh
+    AH_ENABLE_AGENTFS_PROVIDER=1 ./scripts/test-agentfs-sandbox.sh
 
 # F19 user-mode restart/orphan cleanup harness (no sudo required)
 test-agentfs-user-restart:

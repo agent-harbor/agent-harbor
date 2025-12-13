@@ -262,6 +262,19 @@ pub(crate) struct User {
     pub(crate) groups: Vec<u32>,
 }
 
+/// Path category for access control and policy enforcement
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathCategory {
+    /// Inside the workspace - full overlay semantics
+    Workspace,
+    /// Outside workspace but in writable carve-outs - passthrough writes
+    WritableCarveout,
+    /// Outside workspace and read-only - passthrough reads, deny writes
+    ReadOnlyPassthrough,
+    /// Blacklisted - deny all access
+    Blacklisted,
+}
+
 /// The main filesystem core implementation
 pub struct FsCore {
     config: FsConfig,
@@ -1164,6 +1177,49 @@ impl FsCore {
         }
     }
 
+    /// Classify a path to determine access policy
+    ///
+    /// This method determines which category a path falls into for access control:
+    /// - Workspace: Inside any of the configured workspace_roots (full overlay semantics)
+    /// - WritableCarveout: Outside workspace but in writable carve-outs list
+    /// - Blacklisted: In the blacklist (all access denied)
+    /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
+    fn classify_path(&self, path: &Path) -> PathCategory {
+        // Check blacklist first (highest priority)
+        for blacklisted in &self.config.overlay.path_policy.blacklisted_paths {
+            if path.starts_with(blacklisted) {
+                return PathCategory::Blacklisted;
+            }
+        }
+
+        // Check if inside any workspace root
+        for workspace_root in &self.config.overlay.path_policy.workspace_roots {
+            if path == workspace_root || path.starts_with(workspace_root) {
+                return PathCategory::Workspace;
+            }
+        }
+
+        // Also check lower_root for backward compatibility
+        // (if workspace_roots is empty, lower_root acts as the workspace)
+        if self.config.overlay.path_policy.workspace_roots.is_empty() {
+            if let Some(ref lower_root) = self.config.overlay.lower_root {
+                if path == lower_root || path.starts_with(lower_root) {
+                    return PathCategory::Workspace;
+                }
+            }
+        }
+
+        // Check writable carve-outs
+        for carveout in &self.config.overlay.path_policy.writable_carveouts {
+            if path.starts_with(carveout) {
+                return PathCategory::WritableCarveout;
+            }
+        }
+
+        // Default to read-only passthrough based on policy
+        PathCategory::ReadOnlyPassthrough
+    }
+
     /// Resolve a path to a node ID and parent information (read-only)
     /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
     fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
@@ -1172,7 +1228,37 @@ impl FsCore {
         let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
         let mut current_node_id = branch.root_id;
 
-        let components: Vec<&str> = path
+        // Handle absolute paths when interpose mode is enabled:
+        // In interpose mode, paths come from real syscalls and need to be normalized:
+        // - If path equals lower_root → treat as VFS root "/"
+        // - If path starts with lower_root → strip prefix and use relative path
+        // - If path is absolute but outside lower_root → return PathOutsideWorkspace error
+        //   (caller should handle this by proxying to real filesystem for reads)
+        //
+        // In FUSE/overlay mode (non-interpose), paths are already VFS paths like "/file.txt"
+        // and should be used directly without workspace checking.
+        let effective_path: std::borrow::Cow<'_, Path> =
+            if path.is_absolute() && self.config.interpose.enabled {
+                if let Some(ref lower_root) = self.config.overlay.lower_root {
+                    if path == lower_root {
+                        // Path equals the workspace root - treat as VFS "/"
+                        std::borrow::Cow::Borrowed(Path::new("/"))
+                    } else if let Ok(relative) = path.strip_prefix(lower_root) {
+                        // Path is within workspace - use the relative portion
+                        std::borrow::Cow::Owned(PathBuf::from("/").join(relative))
+                    } else {
+                        // Path is outside the workspace - return specific error
+                        // The caller (stat/lstat) should handle this by proxying to real filesystem
+                        return Err(FsError::PathOutsideWorkspace);
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(path)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(path)
+            };
+
+        let components: Vec<&str> = effective_path
             .components()
             .filter_map(|c| match c {
                 std::path::Component::Normal(s) => s.to_str(),
@@ -3294,12 +3380,29 @@ impl FsCore {
     /// - Returns a file descriptor to the upper file for direct I/O
     /// - Falls back to FORWARDING_UNAVAILABLE error if conditions aren't met
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<RawFd, String> {
-        use std::os::unix::io::AsRawFd;
-
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
         }
+
+        // Convert host path to VFS-relative path
+        // In interpose mode, paths come from real syscalls with the lower_root prefix
+        let vfs_path: std::borrow::Cow<'_, Path> = if path.is_absolute() {
+            if let Some(ref lower_root) = self.config.overlay.lower_root {
+                if path == lower_root {
+                    std::borrow::Cow::Borrowed(Path::new("/"))
+                } else if let Ok(relative) = path.strip_prefix(lower_root) {
+                    std::borrow::Cow::Owned(PathBuf::from("/").join(relative))
+                } else {
+                    // Path is outside the workspace - will be handled by PathOutsideWorkspace
+                    std::borrow::Cow::Borrowed(path)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(path)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
 
         // Convert flags to OpenOptions for internal use
         let has_write = (flags & (libc::O_WRONLY as u32)) != 0;
@@ -3309,42 +3412,49 @@ impl FsCore {
         let create = (flags & (libc::O_CREAT as u32)) != 0;
 
         // Support file creation and writing for interpose mode
-        // For now, implement basic file creation
-
-        if !read {
-            return Err("Write operations not yet supported".to_string());
-        }
+        let truncate = (flags & (libc::O_TRUNC as u32)) != 0;
+        let append = (flags & (libc::O_APPEND as u32)) != 0;
 
         let pid_struct = PID(pid);
 
-        // Check if path exists in upper layer
+        // Check if path exists in upper layer (use original path for resolve_path
+        // since it does its own path normalization)
         match self.resolve_path(&pid_struct, path) {
             Ok(_) => {
-                // File exists in upper layer, use normal open
-                let opts = OpenOptions {
-                    read: true,
-                    write: false,
-                    create: false,
-                    truncate: false,
-                    append: false,
-                    share: vec![],
-                    stream: None,
-                };
+                // File exists in upper layer - open directly from backstore
+                if let Some(backstore) = &self.backstore {
+                    use std::os::unix::io::IntoRawFd;
 
-                match self.open(&pid_struct, path, &opts) {
-                    Ok(_handle_id) => {
-                        // Get the file descriptor from the handle
-                        // For now, this is a simplified implementation
-                        // In a real implementation, we'd need to track file descriptors per handle
-                        Err("Upper layer files not yet supported for fd_open".to_string())
+                    // Use vfs_path for constructing the upper path
+                    let upper_path =
+                        backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+
+                    let mut open_options = std::fs::OpenOptions::new();
+                    open_options.read(read);
+                    if write {
+                        open_options.write(true);
                     }
-                    Err(e) => Err(format!("Failed to open upper file: {:?}", e)),
+                    if truncate {
+                        open_options.truncate(true);
+                    }
+                    if append {
+                        open_options.append(true);
+                    }
+                    // Don't set create here - file already exists
+
+                    match open_options.open(&upper_path) {
+                        Ok(file) => Ok(file.into_raw_fd()),
+                        Err(e) => Err(format!("Failed to open upper file: {}", e)),
+                    }
+                } else {
+                    Err("No backstore configured for interpose mode".to_string())
                 }
             }
             Err(FsError::NotFound) => {
                 // Check if file exists in lower layer
+                // Use vfs_path for lower_fs operations since it expects VFS-relative paths
                 if let Some(lower_fs) = &self.lower_fs {
-                    match lower_fs.stat(path) {
+                    match lower_fs.stat(&vfs_path) {
                         Ok(attrs) => {
                             // File exists in lower layer, check size limits
                             if attrs.len > self.config.interpose.max_copy_bytes {
@@ -3367,10 +3477,10 @@ impl FsCore {
 
                             // Create upper entry with copy-up
                             if let Some(backstore) = &self.backstore {
-                                // Create the upper file path
+                                // Create the upper file path using vfs_path
                                 let upper_path = backstore
                                     .root_path()
-                                    .join(path.strip_prefix("/").unwrap_or(path));
+                                    .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
                                 // Ensure parent directories exist
                                 if let Some(parent) = upper_path.parent() {
@@ -3382,15 +3492,15 @@ impl FsCore {
                                     }
                                 }
 
-                                // Get the lower file path
+                                // Get the lower file path using vfs_path
                                 let lower_root = self
                                     .config
                                     .overlay
                                     .lower_root
                                     .as_ref()
                                     .ok_or("No lower root configured")?;
-                                let lower_path =
-                                    lower_root.join(path.strip_prefix("/").unwrap_or(path));
+                                let lower_path = lower_root
+                                    .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
                                 // Try reflink first, then copy
                                 let copy_result = if backstore_supports_reflink {
@@ -3405,9 +3515,23 @@ impl FsCore {
 
                                 match copy_result {
                                     Ok(()) => {
-                                        // Now open the upper file and return its file descriptor
-                                        match std::fs::File::open(&upper_path) {
-                                            Ok(file) => Ok(file.as_raw_fd()),
+                                        // Now open the upper file with proper flags
+                                        use std::os::unix::io::IntoRawFd;
+
+                                        let mut open_options = std::fs::OpenOptions::new();
+                                        open_options.read(read);
+                                        if write {
+                                            open_options.write(true);
+                                        }
+                                        if truncate {
+                                            open_options.truncate(true);
+                                        }
+                                        if append {
+                                            open_options.append(true);
+                                        }
+
+                                        match open_options.open(&upper_path) {
+                                            Ok(file) => Ok(file.into_raw_fd()),
                                             Err(e) => {
                                                 Err(format!("Failed to open upper file: {}", e))
                                             }
@@ -3423,12 +3547,14 @@ impl FsCore {
                             // File not found in lower filesystem
                             if create {
                                 // Create a new file in the overlay
-                                let parent_path = path.parent().unwrap_or(Path::new("/"));
-                                let file_name = path.file_name().ok_or("Invalid file name")?;
+                                // Use vfs_path for file_name extraction, but use original path's parent
+                                // for resolve_path since it expects host paths in interpose mode
+                                let parent_host_path = path.parent().unwrap_or(Path::new("/"));
+                                let file_name = vfs_path.file_name().ok_or("Invalid file name")?;
 
-                                // Resolve parent directory
+                                // Resolve parent directory using original host path
                                 let (parent_node_id, _) = match self
-                                    .resolve_path(&pid_struct, parent_path)
+                                    .resolve_path(&pid_struct, parent_host_path)
                                 {
                                     Ok(info) => info,
                                     Err(FsError::NotFound) => {
@@ -3491,14 +3617,46 @@ impl FsCore {
                                     }
                                 }
 
-                                // For create without write, return a dummy fd
-                                if !write {
-                                    return Ok(999);
-                                }
+                                // Create the file in backstore and return a real fd
+                                if let Some(backstore) = &self.backstore {
+                                    use std::os::unix::io::IntoRawFd;
 
-                                // For write, we need to create a handle
-                                // For now, return error for write
-                                Err("Write not yet supported for new files".to_string())
+                                    // Use vfs_path for the backstore path
+                                    let upper_path = backstore
+                                        .root_path()
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+
+                                    // Ensure parent directories exist in backstore
+                                    if let Some(parent) = upper_path.parent() {
+                                        if let Err(e) = std::fs::create_dir_all(parent) {
+                                            return Err(format!(
+                                                "Failed to create parent directories: {}",
+                                                e
+                                            ));
+                                        }
+                                    }
+
+                                    // Create and open the file with appropriate flags
+                                    let mut open_options = std::fs::OpenOptions::new();
+                                    open_options.read(read);
+                                    open_options.create(true);
+                                    if write {
+                                        open_options.write(true);
+                                    }
+                                    if truncate {
+                                        open_options.truncate(true);
+                                    }
+                                    if append {
+                                        open_options.append(true);
+                                    }
+
+                                    match open_options.open(&upper_path) {
+                                        Ok(file) => Ok(file.into_raw_fd()),
+                                        Err(e) => Err(format!("Failed to create new file: {}", e)),
+                                    }
+                                } else {
+                                    Err("No backstore configured for interpose mode".to_string())
+                                }
                             } else {
                                 Err("File not found in lower filesystem".to_string())
                             }
@@ -3506,6 +3664,57 @@ impl FsCore {
                     }
                 } else {
                     Err("Overlay mode not enabled".to_string())
+                }
+            }
+            Err(FsError::PathOutsideWorkspace) => {
+                // Path is outside the workspace - handle according to path category
+                let category = self.classify_path(path);
+
+                match category {
+                    PathCategory::Blacklisted => {
+                        Err("Access denied: path is blacklisted".to_string())
+                    }
+                    PathCategory::ReadOnlyPassthrough => {
+                        // Read-only passthrough: open directly from host filesystem
+                        if write {
+                            Err(
+                                "Read-only filesystem: cannot write to path outside workspace"
+                                    .to_string(),
+                            )
+                        } else {
+                            // Open the file directly from the host filesystem
+                            match std::fs::File::open(path) {
+                                Ok(file) => {
+                                    use std::os::unix::io::IntoRawFd;
+                                    Ok(file.into_raw_fd())
+                                }
+                                Err(e) => Err(format!("Failed to open host file: {}", e)),
+                            }
+                        }
+                    }
+                    PathCategory::WritableCarveout => {
+                        // Writable carve-out: open directly from host filesystem (allow writes)
+                        let mut open_options = std::fs::OpenOptions::new();
+                        open_options.read(read);
+                        if write {
+                            open_options.write(true);
+                        }
+                        if create {
+                            open_options.create(true);
+                        }
+
+                        match open_options.open(path) {
+                            Ok(file) => {
+                                use std::os::unix::io::IntoRawFd;
+                                Ok(file.into_raw_fd())
+                            }
+                            Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
+                        }
+                    }
+                    PathCategory::Workspace => {
+                        // This shouldn't happen since PathOutsideWorkspace was returned
+                        Err("Unexpected workspace path in outside-workspace handler".to_string())
+                    }
                 }
             }
             Err(err) => Err(format!("Failed to resolve upper file: {:?}", err)),
@@ -4639,6 +4848,45 @@ impl FsCore {
 
     /// Open a directory handle
     pub fn opendir(&self, pid: &PID, path: &Path) -> FsResult<HandleId> {
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let category = self.classify_path(path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    // Paths outside workspace - read directory from host filesystem
+                    let entries = self.readdir_from_host_filesystem(path)?;
+
+                    // Create a dummy node ID for outside-workspace directories
+                    let node_id = NodeId(0);
+
+                    // Create directory handle
+                    let handle_id = self.allocate_handle_id();
+                    let handle = Handle {
+                        id: handle_id,
+                        node_id,
+                        path: path.to_path_buf(),
+                        kind: HandleType::Directory {
+                            position: 0,
+                            entries,
+                        },
+                    };
+
+                    self.handles.lock().unwrap().insert(handle_id, handle);
+                    return Ok(handle_id);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
         // Resolve the path to get the node
         let (node_id, _) = self.resolve_path(pid, path)?;
 
@@ -5565,55 +5813,105 @@ impl FsCore {
 
     /// Get file status (stat) for a path - follows symlinks
     pub fn stat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
-        let (attrs, node_id) = self.getattr_with_node_id(pid, path)?;
-        self.attributes_to_stat_data(attrs, node_id, Some(path))
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let category = self.classify_path(path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    // Paths outside workspace - passthrough to host filesystem
+                    return self.stat_from_host_filesystem(path, true);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
+        match self.getattr_with_node_id(pid, path) {
+            Ok((attrs, node_id)) => self.attributes_to_stat_data(attrs, node_id, Some(path)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Get file status (lstat) for a path - does not follow symlinks
     pub fn lstat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        // Path classification is only used in interpose mode where paths come from
+        // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
+        // all paths are VFS paths within the virtual filesystem.
+        if self.config.interpose.enabled {
+            let category = self.classify_path(path);
+
+            match category {
+                PathCategory::Blacklisted => {
+                    return Err(FsError::AccessDenied);
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    // Paths outside workspace - passthrough to host filesystem
+                    return self.stat_from_host_filesystem(path, false);
+                }
+                PathCategory::Workspace => {
+                    // Fall through to normal VFS handling below
+                }
+            }
+        }
+
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
         // For lstat, we need to check if it's a symlink without following it
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
-                // Get the node directly to check if it's a symlink
-                let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                if let NodeKind::Symlink { target } = &node.kind {
-                    // For symlinks, return symlink-specific attributes
-                    let attrs = Attributes {
-                        len: target.len() as u64,
-                        times: node.times,
-                        uid: node.uid,
-                        gid: node.gid,
-                        is_dir: false,
-                        is_symlink: true,
-                        special_kind: node.special_kind.clone(),
-                        nlink: node.nlink,
-                        mode_user: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IRUSR)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWUSR)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXUSR)) != 0,
-                        },
-                        mode_group: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IRGRP)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWGRP)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXGRP)) != 0,
-                        },
-                        mode_other: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IROTH)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWOTH)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXOTH)) != 0,
-                        },
-                        mode_bits: node.mode,
-                    };
+                // Check if it's a symlink and get symlink attrs if so.
+                // We must release the lock before calling get_node_attributes to avoid deadlock,
+                // since get_node_attributes also acquires the nodes lock.
+                let symlink_attrs = {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    if let NodeKind::Symlink { target } = &node.kind {
+                        // For symlinks, return symlink-specific attributes
+                        Some(Attributes {
+                            len: target.len() as u64,
+                            times: node.times,
+                            uid: node.uid,
+                            gid: node.gid,
+                            is_dir: false,
+                            is_symlink: true,
+                            special_kind: node.special_kind.clone(),
+                            nlink: node.nlink,
+                            mode_user: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IRUSR)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWUSR)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXUSR)) != 0,
+                            },
+                            mode_group: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IRGRP)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWGRP)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXGRP)) != 0,
+                            },
+                            mode_other: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IROTH)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWOTH)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXOTH)) != 0,
+                            },
+                            mode_bits: node.mode,
+                        })
+                    } else {
+                        None
+                    }
+                }; // nodes lock released here
+
+                if let Some(attrs) = symlink_attrs {
                     return self.attributes_to_stat_data(attrs, Some(node_id), Some(path));
                 }
-                // Not a symlink, fall through to stat-style handling below
+
+                // Not a symlink, get regular attributes
                 let attrs = self.get_node_attributes(node_id)?;
                 self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
-            }
-            Err(FsError::NotFound) => {
-                // For non-existent entries, behave like stat (which will also return NotFound)
-                self.stat(pid, path)
             }
             Err(e) => Err(e),
         }
@@ -5635,6 +5933,92 @@ impl FsCore {
         } else {
             self.stat(pid, path)
         }
+    }
+
+    /// Get file status from the host filesystem (passthrough for paths outside workspace)
+    ///
+    /// This is used when a path is outside the overlay workspace - we proxy the read
+    /// to the real filesystem while maintaining sandbox isolation (reads allowed, writes blocked).
+    fn stat_from_host_filesystem(&self, path: &Path, follow_symlinks: bool) -> FsResult<StatData> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = if follow_symlinks {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+
+        let metadata = metadata.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        Ok(StatData {
+            st_dev: metadata.dev(),
+            st_ino: metadata.ino(),
+            st_mode: metadata.mode(),
+            st_nlink: metadata.nlink() as u32,
+            st_uid: metadata.uid(),
+            st_gid: metadata.gid(),
+            st_rdev: metadata.rdev(),
+            st_size: metadata.size(),
+            st_blksize: metadata.blksize() as u32,
+            st_blocks: metadata.blocks(),
+            st_atime: metadata.atime() as u64,
+            st_atime_nsec: metadata.atime_nsec() as u32,
+            st_mtime: metadata.mtime() as u64,
+            st_mtime_nsec: metadata.mtime_nsec() as u32,
+            st_ctime: metadata.ctime() as u64,
+            st_ctime_nsec: metadata.ctime_nsec() as u32,
+        })
+    }
+
+    /// Read directory entries from the host filesystem
+    ///
+    /// This is used when a path is outside the overlay workspace - we proxy the read
+    /// to the real filesystem while maintaining sandbox isolation (reads allowed, writes blocked).
+    fn readdir_from_host_filesystem(&self, path: &Path) -> FsResult<Vec<DirEntry>> {
+        let read_dir = std::fs::read_dir(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FsError::AccessDenied
+            } else {
+                FsError::Io(e)
+            }
+        })?;
+
+        let mut entries = Vec::new();
+        for entry_result in read_dir {
+            let entry = entry_result.map_err(FsError::Io)?;
+            let file_type = entry.file_type().map_err(FsError::Io)?;
+            let metadata = entry.metadata().map_err(FsError::Io)?;
+
+            let name = entry.file_name().to_string_lossy().to_string();
+
+            let is_dir = file_type.is_dir();
+            let is_symlink = file_type.is_symlink();
+            let len = if is_dir || is_symlink {
+                0
+            } else {
+                use std::os::unix::fs::MetadataExt;
+                metadata.size()
+            };
+
+            entries.push(DirEntry {
+                name,
+                is_dir,
+                is_symlink,
+                len,
+            });
+        }
+
+        Ok(entries)
     }
 
     /// Change file mode (fchmod) for an open file descriptor
@@ -6251,6 +6635,46 @@ impl FsCore {
 
         self.unlink_child_from_parent(src_parent_id, &src_name);
         self.link_child_into_parent(dst_parent_id, &new_name, src_id)?;
+
+        // If using a host filesystem backstore, also rename the physical file.
+        // This ensures that fd_open can find the file at its new path.
+        if self.config.interpose.enabled {
+            if let (Some(backstore), Some(lower_root)) =
+                (&self.backstore, &self.config.overlay.lower_root)
+            {
+                // Convert full host paths to VFS-relative paths for backstore operations
+                let old_vfs = if let Ok(relative) = old.strip_prefix(lower_root) {
+                    relative
+                } else {
+                    old.strip_prefix("/").unwrap_or(old)
+                };
+                let new_vfs = if let Ok(relative) = new.strip_prefix(lower_root) {
+                    relative
+                } else {
+                    new.strip_prefix("/").unwrap_or(new)
+                };
+
+                let old_upper = backstore.root_path().join(old_vfs);
+                let new_upper = backstore.root_path().join(new_vfs);
+
+                // Only rename if the old path exists in the backstore
+                if old_upper.exists() {
+                    // Ensure parent directory exists
+                    if let Some(parent) = new_upper.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    // Rename the physical file
+                    if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
+                        tracing::warn!(
+                            "Failed to rename backstore file from {:?} to {:?}: {}",
+                            old_upper,
+                            new_upper,
+                            e
+                        );
+                    }
+                }
+            }
+        }
 
         {
             let mut nodes = self.nodes.lock().unwrap();

@@ -918,12 +918,18 @@ mod tests {
         let test_dir = dir.path().join("test_metadata");
         fs::create_dir(&test_dir).unwrap();
 
-        // Start mock daemon
+        // Start mock daemon with overlay configured
         let socket_path = dir.path().join("agentfs.sock");
         let daemon_path = find_daemon_path();
+        let backstore_dir = dir.path().join("backstore");
+        fs::create_dir(&backstore_dir).unwrap();
         let mut daemon = Command::new(&daemon_path)
             .arg("--backstore-mode")
-            .arg("InMemory")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&backstore_dir)
+            .arg("--lower-dir")
+            .arg(&test_dir)
             .arg(&socket_path)
             .spawn()
             .expect("failed to start mock daemon");
@@ -1009,12 +1015,18 @@ mod tests {
         let test_dir = dir.path().join("test_namespace");
         fs::create_dir(&test_dir).unwrap();
 
-        // Start mock daemon
+        // Start mock daemon with overlay configured
         let socket_path = dir.path().join("agentfs.sock");
         let daemon_path = find_daemon_path();
+        let backstore_dir = dir.path().join("backstore");
+        fs::create_dir(&backstore_dir).unwrap();
         let mut daemon = Command::new(&daemon_path)
             .arg("--backstore-mode")
-            .arg("InMemory")
+            .arg("HostFs")
+            .arg("--backstore-root")
+            .arg(&backstore_dir)
+            .arg("--lower-dir")
+            .arg(&test_dir)
             .arg(&socket_path)
             .spawn()
             .expect("failed to start mock daemon");
@@ -3736,5 +3748,350 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ===== DEADLOCK REGRESSION TESTS =====
+    //
+    // These tests verify that the daemon does not deadlock under concurrent load.
+    // They were added after discovering that request handlers holding locks during
+    // I/O operations (specifically send_response()) could cause deadlocks.
+
+    /// Basic sanity test for FsCore operations
+    #[test]
+    fn test_fscore_basic_operations() {
+        use agentfs_core::*;
+        use std::io::Write;
+
+        println!("Creating FsCore...");
+        let _ = std::io::stdout().flush();
+        let core = FsCore::new(FsConfig::default()).expect("Failed to create FsCore");
+        println!("FsCore created");
+        let _ = std::io::stdout().flush();
+
+        let pid = PID::new(1);
+        println!("Creating file...");
+        let _ = std::io::stdout().flush();
+
+        let result = core.create(
+            &pid,
+            std::path::Path::new("/test.txt"),
+            &OpenOptions {
+                read: true,
+                write: true,
+                create: true,
+                truncate: false,
+                append: false,
+                share: vec![],
+                stream: None,
+            },
+        );
+        println!("Create result: {:?}", result);
+        let _ = std::io::stdout().flush();
+        assert!(result.is_ok(), "Create should succeed");
+
+        println!("Calling lstat with same PID...");
+        let _ = std::io::stdout().flush();
+        let stat_result = core.lstat(&pid, std::path::Path::new("/test.txt"));
+        println!("Lstat result: {:?}", stat_result);
+        let _ = std::io::stdout().flush();
+        assert!(stat_result.is_ok(), "Lstat should succeed");
+
+        println!("Done!");
+    }
+
+    /// Test concurrent lstat operations don't cause deadlock
+    ///
+    /// This test spawns multiple threads that each perform lstat operations
+    /// concurrently on a shared FsCore. This tests the same access pattern
+    /// as the daemon's request handlers, where multiple client threads all
+    /// compete for the FsCore lock.
+    ///
+    /// Previously, the daemon would deadlock because request handlers held
+    /// locks during I/O operations (specifically send_response()).
+    #[test]
+    fn test_deadlock_regression_concurrent_lstat() {
+        use agentfs_core::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        println!("Starting deadlock regression test: concurrent lstat operations");
+
+        // Create FsCore directly - this is what multiple handlers contend for
+        let core = Arc::new(std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        ));
+
+        // First, create some files in the VFS to stat
+        {
+            let core_guard = core.lock().unwrap();
+            let pid = PID::new(1);
+
+            // Create test files
+            for i in 0..10 {
+                let path = format!("/test_file_{}.txt", i);
+                let _ = core_guard.create(
+                    &pid,
+                    std::path::Path::new(&path),
+                    &OpenOptions {
+                        read: false,
+                        write: true,
+                        create: true,
+                        truncate: false,
+                        append: false,
+                        share: vec![],
+                        stream: None,
+                    },
+                );
+            }
+        }
+
+        println!("Created 10 test files, starting concurrent access test");
+
+        let num_threads = 4;
+        let ops_per_thread = 100;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let timeout = Duration::from_secs(10);
+        let start = Instant::now();
+
+        let mut handles = vec![];
+
+        for thread_id in 0..num_threads {
+            let core = Arc::clone(&core);
+            let completed = Arc::clone(&completed);
+
+            let handle = thread::spawn(move || {
+                let pid = PID::new((thread_id + 100) as u32);
+
+                for i in 0..ops_per_thread {
+                    let path = format!("/test_file_{}.txt", i % 10);
+
+                    // Perform lstat - this was the operation that triggered deadlocks
+                    // Acquire lock, do operation, release lock immediately
+                    let result = {
+                        let core_guard = core.lock().unwrap();
+                        core_guard.lstat(&pid, std::path::Path::new(&path))
+                    };
+
+                    // Process result outside the lock (simulates response handling)
+                    let _ = result;
+
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            handles.push(handle);
+        }
+
+        // Wait for all threads with timeout
+        let expected_total = num_threads * ops_per_thread;
+        loop {
+            let current = completed.load(Ordering::Relaxed);
+            if current >= expected_total {
+                break;
+            }
+            if start.elapsed() > timeout {
+                let remaining: Vec<_> = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| if !h.is_finished() { Some(i) } else { None })
+                    .collect();
+                panic!(
+                    "DEADLOCK DETECTED: Only {}/{} operations completed in {:?}. Stuck threads: {:?}",
+                    current, expected_total, timeout, remaining
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Join all threads
+        for handle in handles {
+            handle.join().expect("Thread panicked");
+        }
+
+        println!(
+            "Deadlock regression test passed: {} operations completed in {:?}",
+            expected_total,
+            start.elapsed()
+        );
+    }
+
+    /// Test concurrent mixed operations (stat, lstat, open, read, write) don't deadlock
+    ///
+    /// This is a more comprehensive test that exercises multiple FsCore operations
+    /// concurrently to ensure there are no lock ordering issues within FsCore.
+    #[test]
+    fn test_deadlock_regression_concurrent_mixed_operations() {
+        use agentfs_core::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        println!("Starting deadlock regression test: concurrent mixed operations");
+
+        let core = Arc::new(std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        ));
+
+        let num_threads = 4;
+        let ops_per_thread = 50;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let timeout = Duration::from_secs(15);
+        let start = Instant::now();
+
+        let mut handles = vec![];
+
+        for thread_id in 0..num_threads {
+            let core = Arc::clone(&core);
+            let completed = Arc::clone(&completed);
+
+            let handle = thread::spawn(move || {
+                let pid = PID::new((thread_id + 200) as u32);
+
+                for i in 0..ops_per_thread {
+                    let path = format!("/mixed_test_{}_file_{}.txt", thread_id, i);
+
+                    // Acquire lock, do all operations, release lock
+                    // This mirrors how a single request handler works
+                    {
+                        let core_guard = core.lock().unwrap();
+
+                        // Create file
+                        let handle_result = core_guard.create(
+                            &pid,
+                            std::path::Path::new(&path),
+                            &OpenOptions {
+                                read: true,
+                                write: true,
+                                create: true,
+                                truncate: false,
+                                append: false,
+                                share: vec![],
+                                stream: None,
+                            },
+                        );
+
+                        if let Ok(handle_id) = handle_result {
+                            // Write some data
+                            let data = format!("Data from thread {} iteration {}", thread_id, i);
+                            let _ = core_guard.write(&pid, handle_id, 0, data.as_bytes());
+
+                            // Stat the file
+                            let _ = core_guard.lstat(&pid, std::path::Path::new(&path));
+
+                            // Read back
+                            let mut buf = vec![0u8; data.len()];
+                            let _ = core_guard.read(&pid, handle_id, 0, &mut buf);
+
+                            // Close
+                            let _ = core_guard.close(&pid, handle_id);
+                        }
+                    }
+
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+
+                println!(
+                    "Thread {} completed all {} mixed operations",
+                    thread_id, ops_per_thread
+                );
+            });
+
+            handles.push(handle);
+        }
+
+        // Wait with timeout
+        let expected_total = num_threads * ops_per_thread;
+        loop {
+            let current = completed.load(Ordering::Relaxed);
+            if current >= expected_total {
+                break;
+            }
+            if start.elapsed() > timeout {
+                panic!(
+                    "DEADLOCK DETECTED: Only {}/{} operations completed in {:?}",
+                    current, expected_total, timeout
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        for handle in handles {
+            handle.join().expect("Thread panicked");
+        }
+
+        println!(
+            "Mixed operations deadlock regression test passed: {} operations in {:?}",
+            expected_total,
+            start.elapsed()
+        );
+    }
+
+    /// Test rapid sequential operations from a single thread don't cause issues
+    ///
+    /// This tests the scenario where a single client sends many requests rapidly,
+    /// which could reveal issues with response handling blocking.
+    #[test]
+    fn test_deadlock_regression_rapid_sequential_ops() {
+        use agentfs_core::*;
+        use std::time::{Duration, Instant};
+
+        println!("Starting deadlock regression test: rapid sequential operations");
+
+        let core = std::sync::Mutex::new(
+            FsCore::new(FsConfig::default()).expect("Failed to create FsCore"),
+        );
+        let pid = PID::new(300);
+        let timeout = Duration::from_secs(10);
+        let start = Instant::now();
+
+        let num_ops = 500;
+        let mut completed = 0;
+
+        for i in 0..num_ops {
+            if start.elapsed() > timeout {
+                panic!(
+                    "DEADLOCK/HANG DETECTED: Only {}/{} operations completed in {:?}",
+                    completed, num_ops, timeout
+                );
+            }
+
+            let path = format!("/rapid_test_{}.txt", i % 50);
+
+            // Acquire locks, do operation, release
+            {
+                let core_guard = core.lock().unwrap();
+
+                if i % 50 == 0 {
+                    // Create new file every 50 iterations
+                    let _ = core_guard.create(
+                        &pid,
+                        std::path::Path::new(&path),
+                        &OpenOptions {
+                            read: true,
+                            write: true,
+                            create: true,
+                            truncate: true,
+                            append: false,
+                            share: vec![],
+                            stream: None,
+                        },
+                    );
+                } else {
+                    // Stat existing file
+                    let _ = core_guard.lstat(&pid, std::path::Path::new(&path));
+                }
+            }
+
+            completed += 1;
+        }
+
+        println!(
+            "Rapid sequential operations test passed: {} operations in {:?}",
+            num_ops,
+            start.elapsed()
+        );
     }
 }

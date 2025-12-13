@@ -38,6 +38,10 @@ pub enum FsError {
     Unsupported,
     #[error("not implemented")]
     NotImplemented,
+    #[error("path outside workspace")]
+    PathOutsideWorkspace,
+    #[error("read-only filesystem")]
+    ReadOnlyFilesystem,
 }
 
 pub type FsResult<T> = Result<T, FsError>;

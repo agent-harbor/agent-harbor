@@ -6,6 +6,10 @@ This document specifies the filesystem API hooks required for AgentFS Interpose/
 
 Hook **Win32 wide-char** entry points in `kernel32/KernelBase` and **NT Native** calls in `ntdll` to catch libraries that bypass Win32. Add **CRT hooks** as a belt-and-suspenders for statically linked code. Mediate _path_ and _metadata_ ops; allow heavy I/O to proceed on the forwarded NTFS handle. Where Windows collapsed operations into `SetFileInformationByHandle`, hook that single choke point.
 
+**Full-filesystem overlay:** When interpose mode is used, the AgentFS core **must be instantiated with the overlay root encompassing all relevant drive letters**. The interposed process sees a unified namespace where every path is governed by AgentFS policy—no paths escape mediation. This matches the semantics of other AgentFS adapters.
+
+**Performance:** Interpose mode achieves near-native data I/O throughput because read/write/mmap operations go directly to the kernel on the forwarded handle—the daemon is completely out of the data path. See [AgentFS.md: I/O Mode Deep Dive](AgentFS.md#io-mode-deep-dive) for detailed performance analysis.
+
 ## A. Open / Create / Directory-handle (**Must-hook**)
 
 - `CreateFileW`, `CreateFile2` (and optionally `CreateFileA`)
@@ -91,7 +95,21 @@ Hook Unicode and narrow forms (wide is primary in modern apps):
 
 ## Cross-cutting Guidance
 
-### 1) Priority & Fallback
+### 0) No Fallback to Real Syscalls (Critical Invariant)
+
+The interpose shim **must never fall back to real (unhooked) syscalls** for operations within its hook scope. If the AgentFS server is unreachable or returns an error, the shim must **fail the operation** with an appropriate error code (e.g., `ERROR_GEN_FAILURE`, `ERROR_ACCESS_DENIED`), not silently bypass to the real filesystem.
+
+**Why this matters:** Falling back to real syscalls would break the Agent Harbor sandbox semantics by allowing:
+
+- Reads from blacklisted paths (e.g., `%USERPROFILE%\.ssh`, credential stores)
+- Writes directly to the host filesystem instead of the overlay
+- Access to paths that should require interactive approval
+
+The **only acceptable fallback** is to the mounted AgentFS volume (KBP) when FD-forwarding is declined for a specific file. This still routes through AgentFS and maintains sandbox semantics.
+
+See [AgentFS.md: Interpose Mode Critical Requirements](AgentFS.md#interpose-mode-critical-requirements) for the complete specification.
+
+### 1) Priority & Unhooked Operations
 
 - **Absolute minimum for correctness:** A-D + G on both platforms.
 - For **developer-tool fidelity** (IDEs, Explorer integration, installers), add E + F + Windows ACLs/EAs.

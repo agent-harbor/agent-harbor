@@ -40,6 +40,8 @@ On first mutation (`create`, `write`, `setattr`, etc.), core:
 
 ### Interpose / FD forwarding control-plane
 
+**Full-filesystem overlay requirement:** When interpose mode is used, the AgentFS core **must be instantiated with the overlay root at the filesystem root** (`/` on Unix, or encompassing all relevant drive letters on Windows). This ensures every filesystem operation is mediated by AgentFS with no paths escaping policy enforcement. This matches the semantics of the chroot-based FSKit implementation. See [AgentFS.md: Interpose Mode Critical Requirements](AgentFS.md#interpose-mode-critical-requirements).
+
 Core provides `fd_open(req)` which **always materializes an upper entry** for interposed processes:
 
 - On first interposed open of a path—even if O_RDONLY—AgentFS creates an upper entry via:
@@ -49,7 +51,7 @@ Core provides `fd_open(req)` which **always materializes an upper entry** for in
 - Returns a **transferable upper handle** descriptor:
   - Unix: sent via `SCM_RIGHTS` to shim.
   - Windows: duplicated via `DuplicateHandle` to shim process.
-- **Fallback**: When forwarding unavailable, shim falls back to KBP (mounted volume) for that process/file.
+- **Fallback (KBP only, never real syscalls)**: When forwarding is unavailable, the shim falls back to the **mounted AgentFS volume (KBP)** for that process/file—this still routes through AgentFS and maintains sandbox semantics. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentFS.md: Interpose Mode Critical Requirements](AgentFS.md#interpose-mode-critical-requirements) for the full invariants.
   Core maintains path ↔ handle bookkeeping for snapshots/branch isolation and validates path ops (`rename/unlink/chmod/...`) via control messages.
 
 **Why reads also require upperization in interpose mode**:
@@ -63,6 +65,87 @@ When FD forwarding is enabled, even read-only opens must receive an upper-layer 
 If process A received a lower-layer FD, it would never see process B's writes—the two processes would be reading/writing different files. By always materializing an upper entry on first interposed open (including reads), all subsequent opens within the same branch share the same upper file, preserving intra-branch coherence.
 
 This is why `OverlayConfig.materialization` mode is less relevant for interpose workflows: FD forwarding inherently requires eager upperization to maintain correct semantics. The materialization mode primarily affects KBP (Kernel-Backstore Proxy) workflows where the FUSE/FSKit adapter can intercept each read/write individually.
+
+### Path Categories and Access Policies
+
+AgentFS handles paths differently based on their location relative to the configured workspace. Paths are classified into four categories:
+
+| Category                  | Description                                               | Read Access     | Write Access               | Upperization                  |
+| ------------------------- | --------------------------------------------------------- | --------------- | -------------------------- | ----------------------------- |
+| **Workspace**             | Paths inside the configured workspace root                | Full overlay    | Full overlay (upper layer) | Yes (eager in interpose mode) |
+| **Writable Carve-out**    | Paths in configured carve-out list (e.g., package caches) | Direct host FS  | Direct host FS             | No                            |
+| **Read-only Passthrough** | All other paths outside workspace                         | Direct host FS  | Denied (EROFS)             | No                            |
+| **Blacklisted**           | Paths in configured blacklist (e.g., `~/.ssh`)            | Denied (EACCES) | Denied (EACCES)            | N/A                           |
+
+**Path classification algorithm** (in order of priority):
+
+1. Check if path matches any **blacklisted** pattern → deny all access
+2. Check if path is inside **workspace** root → apply full overlay semantics
+3. Check if path matches any **writable carve-out** pattern → direct passthrough with write
+4. Default to **read-only passthrough** → direct passthrough, deny writes
+
+#### FD Forwarding and Path Categories
+
+When FD forwarding (interpose mode) is enabled:
+
+- **Workspace paths**: Eager upperization on first open (even for reads) to maintain intra-branch coherence. Returns upper-layer FD via SCM_RIGHTS.
+
+- **Writable carve-out paths**: Open the host file directly and return the host FD. No upperization needed since these paths are intentionally writable and changes persist to the real filesystem. Use case: package manager caches (`~/.cargo/registry`, `~/.cache/pip`, `~/.npm/_cacache`, etc.).
+
+- **Read-only passthrough paths**: Open the host file directly (read-only) and return the host FD. No upperization needed since files cannot be modified. Writes are rejected with `EROFS`. These are typically system binaries, libraries, and other read-only content.
+
+- **Blacklisted paths**: Return `EACCES`. No FD is returned.
+
+#### Configuration
+
+Path policies are configured via `PathPolicyConfig`:
+
+```rust
+pub struct PathPolicyConfig {
+    /// Directories that get full overlay semantics (workspace directories).
+    /// Paths inside these directories are overlaid with upper layer for writes.
+    /// In interpose mode with FD forwarding, eager upperization is performed.
+    /// Multiple workspace roots can be specified to support multi-project scenarios.
+    pub workspace_roots: Vec<PathBuf>,
+
+    /// Paths that can be written to outside the workspace (package caches, etc.)
+    /// Writes go directly to host filesystem, no overlay.
+    pub writable_carveouts: Vec<PathBuf>,
+
+    /// Paths that are completely blocked (sensitive directories like ~/.ssh, ~/.gnupg)
+    pub blacklisted_paths: Vec<PathBuf>,
+
+    /// Default policy for paths outside workspace: ReadOnly or Deny
+    pub default_outside_policy: OutsideWorkspacePolicy,
+}
+
+pub enum OutsideWorkspacePolicy {
+    /// Read-only passthrough to host filesystem (default)
+    ReadOnly,
+    /// Deny all access (strict sandbox)
+    Deny,
+}
+```
+
+**Multiple workspace roots**: The `workspace_roots` field accepts multiple directories, all of which receive full overlay semantics. This is useful for:
+
+- Multi-project development where multiple repositories need to be writable
+- Monorepo setups with separate workspace directories
+- Projects with external dependencies that need to be modified during development
+
+For backward compatibility, if `workspace_roots` is empty, `OverlayConfig.lower_root` is used as the single workspace root.
+
+These policies are configured at session/branch creation time and apply to all subsequent operations within that branch.
+
+#### Incremental Upperization
+
+The daemon cannot upperize the entire filesystem at startup—this would be impractical. Instead, upperization happens incrementally:
+
+1. Files are upperized on first access (open) in interpose mode
+2. Only **workspace paths** require upperization; other categories use direct host FD
+3. **Optimization**: For files opened read-only where the sandbox cannot modify them (e.g., files outside workspace, or files the process lacks write permission to), upperization can be skipped even within the workspace, since no coherence issue can arise if the file cannot be written
+
+This incremental approach ensures fast sandbox startup while maintaining correctness.
 
 ### Snapshot semantics with backstore
 

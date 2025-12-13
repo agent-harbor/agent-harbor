@@ -839,6 +839,7 @@ dependencies = [
  "agentfs-core",
  "ah-core",
  "ah-logging",
+ "ah-recorder",
  "ah-sandbox-macos",
  "anyhow",
  "clap",
@@ -1015,6 +1016,8 @@ dependencies = [
  "crossterm 0.28.1",
  "ethereum_ssz",
  "ethereum_ssz_derive",
+ "libc",
+ "nix 0.30.1",
  "portable-pty",
  "ratatui 0.29.0",
  "serde",
@@ -9032,6 +9035,7 @@ dependencies = [
  "ctor",
  "libc",
  "paste",
+ "tempfile",
 ]
 
 [[package]]

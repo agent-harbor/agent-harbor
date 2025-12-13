@@ -112,6 +112,35 @@ use agentfs_core::{
     error::FsResult,
 };
 
+/// Returns default writable carve-out directories for the daemon.
+///
+/// These directories are allowed for writes outside the main workspace.
+/// This is needed for:
+/// - Temp directories used by tests and build tools
+/// - Package caches (cargo, npm, etc.)
+fn default_writable_carveouts() -> Vec<PathBuf> {
+    let mut carveouts = Vec::new();
+
+    // macOS temp directories
+    #[cfg(target_os = "macos")]
+    {
+        // Per-user temp directory (/var/folders/xx/xxx.../T/)
+        carveouts.push(PathBuf::from("/var/folders"));
+        // System temp (symlink to /private/tmp)
+        carveouts.push(PathBuf::from("/tmp"));
+        carveouts.push(PathBuf::from("/private/tmp"));
+    }
+
+    // Linux temp directories
+    #[cfg(target_os = "linux")]
+    {
+        carveouts.push(PathBuf::from("/tmp"));
+        carveouts.push(PathBuf::from("/var/tmp"));
+    }
+
+    carveouts
+}
+
 // AgentFS proto imports
 use agentfs_proto::*;
 
@@ -221,11 +250,17 @@ impl AgentFsDaemon {
                 },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
-                    lower_root: Some(lower),
+                    lower_root: Some(lower.clone()),
                     copyup_mode: agentfs_core::config::CopyUpMode::Lazy,
                     visible_subdir: None,
                     materialization: agentfs_core::config::MaterializationMode::Lazy,
                     require_clone_support: false,
+                    path_policy: agentfs_core::config::PathPolicyConfig {
+                        workspace_roots: vec![lower],
+                        // Allow writes to temp directories (needed for tests and general usage)
+                        writable_carveouts: default_writable_carveouts(),
+                        ..Default::default()
+                    },
                 },
                 ..Default::default()
             }
@@ -313,11 +348,17 @@ impl AgentFsDaemon {
                 },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
-                    lower_root: Some(lower),
+                    lower_root: Some(lower.clone()),
                     copyup_mode: agentfs_core::config::CopyUpMode::Lazy,
                     visible_subdir: None,
                     materialization: agentfs_core::config::MaterializationMode::Lazy,
                     require_clone_support: false,
+                    path_policy: agentfs_core::config::PathPolicyConfig {
+                        workspace_roots: vec![lower],
+                        // Allow writes to temp directories (needed for tests and general usage)
+                        writable_carveouts: default_writable_carveouts(),
+                        ..Default::default()
+                    },
                 },
                 backstore: backstore_mode,
                 ..Default::default()
@@ -1897,10 +1938,16 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             "unused-session",
                         ) {
                             Ok(fd) => {
-                                // For now, send a simple success response with the fd number
-                                // TODO: Implement proper SCM_RIGHTS
+                                // Send the fd via SCM_RIGHTS along with the response
                                 let response = Response::fd_open(fd as u32);
-                                send_response(&mut stream, &response);
+                                if let Err(e) = send_fd_response(&stream, &response, fd) {
+                                    tracing::warn!("send_fd_response failed: {}", e);
+                                    let error_response = Response::error(
+                                        format!("fd_open failed to send fd: {}", e),
+                                        Some(libc::EIO as u32),
+                                    );
+                                    send_response(&mut stream, &error_response);
+                                }
                                 // Close our copy of the fd
                                 unsafe {
                                     libc::close(fd);
@@ -2492,6 +2539,122 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             }
                         }
                     }
+                    // Non-"at" namespace operations
+                    Request::Unlink((_version, unlink_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&unlink_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().unlink(
+                            &pid,
+                            path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::unlink();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("unlink failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Remove((_version, remove_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&remove_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().remove(
+                            &pid,
+                            path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::remove();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("remove failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkdir((_version, mkdir_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkdir_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkdir(
+                            &pid,
+                            path.as_ref(),
+                            mkdir_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkdir();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("mkdir failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Rename((_version, rename_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let old_path = String::from_utf8_lossy(&rename_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&rename_req.new_path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().rename(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::rename();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("rename failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Link((_version, link_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let old_path = String::from_utf8_lossy(&link_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&link_req.new_path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().link(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::link();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("link failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Symlink((_version, symlink_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let target = String::from_utf8_lossy(&symlink_req.target).to_string();
+                        let linkpath = String::from_utf8_lossy(&symlink_req.linkpath).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().symlink(
+                            &pid,
+                            &target,
+                            linkpath.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::symlink();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("symlink failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
                     Request::Futimens((_version, futimens_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let handle_id = HandleId(futimens_req.fd as u64);
@@ -2933,4 +3096,89 @@ fn send_response(stream: &mut UnixStream, response: &Response) {
     let _ = stream.write_all(&len_bytes);
     let _ = stream.write_all(&encoded);
     let _ = stream.flush();
+}
+
+/// Send an FdOpen response with the actual file descriptor via SCM_RIGHTS.
+/// The response message is sent as data, and the fd is passed as ancillary data.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn send_fd_response(stream: &UnixStream, response: &Response, fd: RawFd) -> Result<(), String> {
+    use libc::{iovec, msghdr};
+
+    // Encode the response message with length prefix
+    let encoded = encode_ssz_message(response);
+    let len_bytes = (encoded.len() as u32).to_le_bytes();
+
+    // Combine length prefix and message into a single buffer
+    let mut message_buf = Vec::with_capacity(4 + encoded.len());
+    message_buf.extend_from_slice(&len_bytes);
+    message_buf.extend_from_slice(&encoded);
+
+    let mut iov = iovec {
+        iov_base: message_buf.as_ptr() as *mut libc::c_void,
+        iov_len: message_buf.len(),
+    };
+
+    let mut msg: msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    #[cfg(target_os = "linux")]
+    {
+        msg.msg_controllen = cmsg_buf.len() as usize;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        msg.msg_controllen = cmsg_buf.len() as libc::c_uint;
+    }
+
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    if cmsg.is_null() {
+        return Err("failed to get control message header".to_string());
+    }
+
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            (*cmsg).cmsg_len =
+                libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as usize;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint);
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;
+    }
+
+    tracing::debug!(
+        "send_fd_response: sending fd={} via SCM_RIGHTS, message_len={}",
+        fd,
+        message_buf.len()
+    );
+
+    let result = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    if result < 0 {
+        return Err(format!(
+            "sendmsg failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    tracing::debug!("send_fd_response: sendmsg succeeded, bytes_sent={}", result);
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn send_fd_response(
+    _stream: &UnixStream,
+    _response: &Response,
+    _fd: RawFd,
+) -> Result<(), String> {
+    Err("send_fd_response is not supported on this platform".to_string())
 }
