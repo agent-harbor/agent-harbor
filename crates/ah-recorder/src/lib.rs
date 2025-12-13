@@ -13,6 +13,7 @@ pub mod format;
 pub mod ipc;
 pub mod passthrough_recorder;
 pub mod pty;
+pub mod pty_utils;
 pub mod snapshots;
 pub mod terminal_state;
 pub mod writer;
@@ -26,6 +27,21 @@ pub use ipc::{
     Response as IpcResponse,
 };
 pub use pty::{PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession};
+pub use pty_utils::{
+    // SCM_RIGHTS helpers for FD transfer
+    MAX_FDS_PER_MESSAGE,
+    PtyMasterHandle,
+    PtyMasterReader,
+    PtyMasterWriter,
+    PtyPair,
+    create_pty_pair,
+    dup_fd,
+    recv_fds,
+    recv_pty_slave,
+    send_fds,
+    send_pty_slave,
+    setup_controlling_terminal,
+};
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };

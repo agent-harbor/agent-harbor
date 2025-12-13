@@ -225,6 +225,34 @@ output_or_log_contains() {
   return 1
 }
 
+# Platform-aware namespace failure detection.
+# On Linux, "Operation not permitted" may indicate namespace privilege issues.
+# On macOS, there are no Linux-style namespaces; "Operation not permitted" usually
+# means Seatbelt denials which are expected sandbox behavior, not namespace failures.
+# Returns 0 if a namespace failure is detected, 1 otherwise.
+is_namespace_failure() {
+  local output="$1"
+
+  # unshare failures are Linux-only and always indicate namespace issues
+  if echo "$output" | grep -qiE "(unshare.*failed|Failed to.*namespace|namespace.*failed)"; then
+    return 0
+  fi
+
+  # On Linux, also check for EPERM/EINVAL related to namespace operations
+  # and "Operation not permitted" as a generic namespace failure indicator
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    if echo "$output" | grep -qiE "(EPERM.*namespace|EINVAL.*namespace|Operation not permitted)"; then
+      return 0
+    fi
+  fi
+
+  # On macOS, don't treat "Operation not permitted" as namespace failure
+  # since macOS uses Seatbelt for sandboxing, not Linux namespaces.
+  # Such errors are typically Seatbelt denials, not missing privileges.
+
+  return 1
+}
+
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [--test <name> ...] [--list]
@@ -337,15 +365,28 @@ run_sandbox() {
 # Helper to run sandbox with explicit socket path (for external workspaces outside FUSE mount)
 # This is needed for F18 bind-mount testing where the workspace is outside the FUSE mount
 # and auto-discovery would fail.
+#
+# On macOS with interpose mode:
+#   - Uses AGENTFS_SOCKET if available (the interpose daemon socket)
+#   - Otherwise, omits --agentfs-socket to let sandbox auto-discover/start a daemon
+# On Linux with FUSE:
+#   - Uses AGENTFS_SOCKET if available
+#   - Otherwise, uses FUSE control socket path ($AGENTFS_MOUNT/.agentfs/control)
 run_sandbox_external() {
   local test_log="$1"
   shift
-  local socket_path="$AGENTFS_MOUNT/.agentfs/control"
-  local provider_socket="$socket_path"
+  local cmd=("$AH_BINARY" agent sandbox --fs-snapshots agentfs)
+
   if [[ $AGENTFS_SOCKET_AVAILABLE -eq 1 ]]; then
-    provider_socket="$AGENTFS_SOCKET"
+    # Use the interpose/daemon socket if available
+    cmd+=(--agentfs-socket "$AGENTFS_SOCKET")
+  elif [[ "$(uname -s)" != "Darwin" ]]; then
+    # On Linux only, fall back to FUSE control socket
+    cmd+=(--agentfs-socket "$AGENTFS_MOUNT/.agentfs/control")
   fi
-  "$AH_BINARY" agent sandbox --fs-snapshots agentfs --agentfs-socket "$provider_socket" "$@" 2>&1 | tee "$test_log"
+  # On macOS without AGENTFS_SOCKET, let sandbox auto-discover/start daemon
+
+  "${cmd[@]}" "$@" 2>&1 | tee "$test_log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -497,9 +538,10 @@ test_transport_no_seatbelt() {
 
   # Disable seatbelt and chroot to focus on PTY/control transport from CLI -> daemon.
   # Run with a hard timeout so failures don't hang the harness.
+  # Note: Do not set AH_FS_SNAPSHOTS_DAEMON_SOCKET here - let the Rust code find the
+  # correct platform-specific default (~/Library/Caches/.../agentfsd/ah-fs-snapshots-daemon on macOS)
   set +e
-  AH_FS_SNAPSHOTS_DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-/tmp/agentfsd-user.sock}" \
-    AH_MACOS_DISABLE_SEATBELT=1 AH_MACOS_DISABLE_CHROOT=1 \
+  AH_MACOS_DISABLE_SEATBELT=1 AH_MACOS_DISABLE_CHROOT=1 \
     run_sandbox "$test_log" -- bash -c 'cat' <<<"$payload" &
   local pid=$!
   local deadline=$((SECONDS + 30))
@@ -662,7 +704,7 @@ test_filesystem_isolation() {
   log_info "Sandbox exit code: $exit_code"
 
   # Check if namespace operations failed (expected in some environments)
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "2 Filesystem Isolation" "skip" "0" "Namespace setup failed (requires privileges)"
     rm -rf "$workspace" 2>/dev/null || true
     return 0
@@ -715,6 +757,12 @@ test_read_through_bind() {
   local start_time=$(date +%s)
   local test_log="$LOG_DIR/t18_3_read_through_bind.log"
 
+  # This test requires the FUSE/FSKit mount to be available
+  if [[ $AGENTFS_MOUNT_AVAILABLE -eq 0 ]]; then
+    record_result "3 Read Through Bind" "skip" "0" "Requires AgentFS FUSE/FSKit mount (mountless mode)" "T18"
+    return 0
+  fi
+
   local workspace
   workspace=$(create_external_test_workspace "read-bind-$$-$(date +%s)")
   cd "$workspace"
@@ -733,7 +781,7 @@ test_read_through_bind() {
   local exit_code=0
   output=$(run_sandbox_external "$test_log" -- bash -c "cat '$relative_path'") || exit_code=$?
 
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "3 Read Through Bind" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     rm -rf "$workspace" "$agentfs_seed_dir"
     return 0
@@ -771,6 +819,12 @@ test_modify_isolation_via_bind() {
   local start_time=$(date +%s)
   local test_log="$LOG_DIR/t18_4_modify_isolation.log"
 
+  # This test requires the FUSE/FSKit mount to be available
+  if [[ $AGENTFS_MOUNT_AVAILABLE -eq 0 ]]; then
+    record_result "4 Modify Isolation via Bind" "skip" "0" "Requires AgentFS FUSE/FSKit mount (mountless mode)" "T18"
+    return 0
+  fi
+
   local workspace
   workspace=$(create_external_test_workspace "modify-bind-$$-$(date +%s)")
   cd "$workspace"
@@ -793,7 +847,7 @@ test_modify_isolation_via_bind() {
   local exit_code=0
   output=$(run_sandbox_external "$test_log" -- bash -c "echo '$modified_content' > '$relative_path' && cat '$relative_path'") || exit_code=$?
 
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "4 Modify Isolation via Bind" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     rm -rf "$workspace" "$agentfs_seed_dir"
     return 0
@@ -829,6 +883,14 @@ test_modify_isolation_via_bind() {
 # ═══════════════════════════════════════════════════════════════════════════════
 test_orphan_cleanup_on_restart() {
   log_section "T18.6 Orphan Cleanup on Restart"
+
+  # Skip on macOS: This test uses Linux-specific daemon restart logic (systemd/sudo)
+  # that is not applicable on macOS where we use interpose mode without FUSE.
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    record_result "6 Orphan Cleanup on Restart" "skip" "0" "macOS: uses Linux-specific daemon restart logic" "T18"
+    return 0
+  fi
+
   local start_time=$(date +%s)
   local pre_log="$LOG_DIR/t18_6_orphan_pre.log"
   local post_log="$LOG_DIR/t18_6_orphan_post.log"
@@ -844,7 +906,7 @@ test_orphan_cleanup_on_restart() {
   local output_pre exit_pre=0
   output_pre=$(run_sandbox_external "$pre_log" -- bash -c "echo '$marker_pre' > orphan.txt && cat orphan.txt") || exit_pre=$?
 
-  if echo "$output_pre" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output_pre"; then
     record_result "6 Orphan Cleanup on Restart" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     rm -rf "$workspace"
     return 0
@@ -911,7 +973,7 @@ test_orphan_cleanup_on_restart() {
   local output_post exit_post=0
   output_post=$(run_sandbox_external "$post_log" -- bash -c "echo '$marker_post' > orphan.txt && cat orphan.txt && ls -a .") || exit_post=$?
 
-  if echo "$output_post" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output_post"; then
     record_result "6 Orphan Cleanup on Restart" "skip" "0" "Namespace setup failed after restart (requires privileges)" "T18"
     rm -rf "$workspace"
     return 0
@@ -968,7 +1030,7 @@ test_isolation_agentfs_from_outside() {
         grep "$PWD" /proc/self/mounts || true
       ') || exit_code=$?
 
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "7 Isolation AgentFS from Outside" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     rm -rf "$workspace"
     return 0
@@ -1030,7 +1092,7 @@ test_isolation_zfs_provider() {
   local output exit_code=0
   output=$(run_sandbox_with_provider zfs "$test_log" -- bash -c "echo '$marker' > zfs_sandbox_file && cat zfs_sandbox_file") || exit_code=$?
 
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "8 Isolation ZFS Provider" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     return 0
   fi
@@ -1093,7 +1155,7 @@ test_isolation_git_provider() {
   log_info "Running git provider sandbox command"
   output=$(run_sandbox_with_provider git "$test_log" -- bash -c "echo '$marker' > git_sandbox_file && cat git_sandbox_file") || exit_code=$?
 
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "9 Isolation Git Provider" "skip" "0" "Namespace setup failed (requires privileges)" "T18"
     rm -rf "$workspace"
     return 0
@@ -1294,7 +1356,7 @@ test_process_isolation() {
   output=$(run_sandbox "$test_log" -- ps aux 2>&1) || exit_code=$?
 
   # Check if namespace operations actually failed (not just debug log messages)
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|EPERM.*namespace|EINVAL.*namespace|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "5 Process Isolation" "skip" "0" "PID namespace requires privileges"
     return 0
   fi
@@ -1348,7 +1410,7 @@ test_network_isolation() {
   output=$(run_sandbox "$test_log" -- timeout 5 bash -c "curl -s --connect-timeout 3 https://example.com" 2>&1) || exit_code=$?
 
   # Check if namespace operations actually failed (permissions issue)
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|EPERM.*namespace|EINVAL.*namespace|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "6 Network Isolation" "skip" "0" "Network namespace requires privileges"
     return 0
   fi
@@ -1400,7 +1462,7 @@ test_network_egress_enabled() {
   output=$(run_sandbox "$test_log" --allow-network yes -- timeout 15 bash -c "curl -s --connect-timeout 8 https://example.com" 2>&1) || exit_code=$?
 
   # Check if namespace operations actually failed (permissions issue)
-  if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|EPERM.*namespace|Operation not permitted)"; then
+  if is_namespace_failure "$output"; then
     record_result "7 Network Egress" "skip" "0" "Network namespace requires privileges"
     return 0
   fi
@@ -1446,7 +1508,7 @@ test_secrets_protection() {
     output=$(run_sandbox "$test_log" -- bash -c "cat ~/.ssh/id_rsa 2>&1 || echo 'ACCESS_DENIED'" 2>&1) || exit_code=$?
 
     # Check if namespace operations actually failed
-    if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+    if is_namespace_failure "$output"; then
       record_result "8 Secrets Protection" "skip" "0" "Filesystem namespace requires privileges for secrets isolation"
       return 0
     fi
@@ -1502,7 +1564,7 @@ test_writable_carveouts() {
   fi
 
   # Check if the issue is namespace permissions
-  if echo "$output" | grep -qi "namespace\|EPERM\|EINVAL"; then
+  if is_namespace_failure "$output"; then
     rm -rf "$test_cache"
     record_result "9 Writable Carveouts" "skip" "0" "Requires namespace privileges for bind mounts"
     return 0
@@ -1544,7 +1606,7 @@ test_cleanup_on_exit() {
   fi
 
   # If namespace operations failed, cleanup might not be relevant
-  if echo "$output" | grep -qi "namespace\|EPERM"; then
+  if is_namespace_failure "$output"; then
     record_result "10 Cleanup on Exit" "skip" "0" "Namespace cleanup not applicable without privileges"
     return 0
   fi
@@ -1745,7 +1807,7 @@ test_child_process_fork() {
     fi
 
     # Check if namespace operations actually failed
-    if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+    if is_namespace_failure "$output"; then
       record_result "17 Child Process Fork [$provider]" "skip" "0" "Namespace setup failed"
       continue
     fi
@@ -1792,7 +1854,7 @@ test_child_process_pipeline() {
     fi
 
     # Check if namespace operations actually failed
-    if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+    if is_namespace_failure "$output"; then
       record_result "23 Child Process Pipeline [$provider]" "skip" "0" "Namespace setup failed"
       continue
     fi
@@ -1840,7 +1902,7 @@ test_child_process_subshell() {
     fi
 
     # Check if namespace operations actually failed
-    if echo "$output" | grep -qiE "(namespace.*failed|Failed to.*namespace|unshare.*failed|Operation not permitted)"; then
+    if is_namespace_failure "$output"; then
       record_result "24 Child Process Subshell [$provider]" "skip" "0" "Namespace setup failed"
       continue
     fi

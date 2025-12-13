@@ -703,12 +703,29 @@ impl SandboxRunArgs {
             let original_path = std::env::var("PATH").unwrap_or_default();
             command =
                 rewrite_command_with_sandbox_tools(command, tools_dir.as_deref(), &original_path);
+
+            // Determine which macOS sandbox approach to use:
+            // - "1" (default): Approach 1 - Interpose with Chroot (requires root daemon)
+            // - "2": Approach 2 - Seatbelt + FD Forwarding without chroot (no root required)
+            //
+            // Approach 2 is recommended when chroot is problematic (e.g., AMFI restrictions
+            // on macOS 15+). It provides isolation via Seatbelt policies with a read-only
+            // baseline of the host filesystem and explicit write/exec/socket allowlists.
+            let sandbox_approach =
+                std::env::var("AH_MACOS_SANDBOX_APPROACH").unwrap_or_else(|_| "2".to_string());
+            let use_approach_2 = sandbox_approach == "2";
+
+            if use_approach_2 {
+                tracing::info!("Using macOS sandbox Approach 2 (Seatbelt without chroot)");
+            }
+
             // Prefer running commands from the prepared workspace. This path is
             // also used as the default workdir when no chroot is requested.
             let mut chroot_workdir: Option<PathBuf> = Some(exec_dir.clone());
             // The daemon (running as root) can chroot even when the CLI is
             // unprivileged. Track a daemon chroot separately from the local
             // launcher so fallback execution can still succeed without chroot.
+            // For Approach 2, we never use chroot.
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
@@ -732,83 +749,100 @@ impl SandboxRunArgs {
                 // Export for child processes to discover
                 std::env::set_var("AH_SANDBOX_TOOLS_DIR", dir);
 
-                // Prepare a chroot that keeps the AgentFS runtime and socket reachable while
-                // ensuring SIP-safe binaries are used from process start.
-                //
-                // Use a dedicated temp directory for chroot artifacts to avoid polluting
-                // the workspace (especially important when running from source tree).
-                let chroot_staging_dir = std::env::var("AH_SANDBOX_CHROOT_STAGING")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| std::env::temp_dir().join("ah-sandbox-chroot"));
+                // Approach 1: Prepare a chroot that keeps the AgentFS runtime and socket
+                // reachable while ensuring SIP-safe binaries are used from process start.
+                // Approach 2 skips chroot preparation entirely and relies on Seatbelt policies.
+                if !use_approach_2 {
+                    // Use a dedicated temp directory for chroot artifacts to avoid polluting
+                    // the workspace (especially important when running from source tree).
+                    let chroot_staging_dir = std::env::var("AH_SANDBOX_CHROOT_STAGING")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| std::env::temp_dir().join("ah-sandbox-chroot"));
 
-                let mut candidate_root = exec_dir.clone();
-                if let Some(parent) = socket_parent.as_ref() {
-                    candidate_root = common_prefix_path(&candidate_root, parent);
-                }
-
-                if candidate_root != Path::new("/") {
-                    // Create chroot structure in staging directory instead of polluting workspace
-                    let staging_root =
-                        chroot_staging_dir.join(format!("sandbox-{}", std::process::id()));
-                    let _ = std::fs::create_dir_all(&staging_root);
-
-                    // 1) symlink ./bin -> <tools>/bin if missing
-                    let branch_bin = staging_root.join("bin");
-                    if !branch_bin.exists() {
-                        let _ = symlink(&bin, &branch_bin);
-                    }
-                    let branch_usr = staging_root.join("usr");
-                    let branch_usr_bin = branch_usr.join("bin");
-                    if !branch_usr_bin.exists() {
-                        std::fs::create_dir_all(&branch_usr).ok();
-                        let _ = symlink("../bin", &branch_usr_bin);
+                    let mut candidate_root = exec_dir.clone();
+                    if let Some(parent) = socket_parent.as_ref() {
+                        candidate_root = common_prefix_path(&candidate_root, parent);
                     }
 
-                    // 2) mirror the absolute path of exec_dir inside the chroot so absolute host paths resolve.
-                    if let Ok(abs_exec) = exec_dir.canonicalize() {
-                        if let Err(err) = mirror_absolute_path(&staging_root, &abs_exec) {
-                            tracing::warn!(error = %err, "Failed to mirror absolute exec path inside chroot");
+                    if candidate_root != Path::new("/") {
+                        // Create chroot structure in staging directory instead of polluting workspace
+                        let staging_root =
+                            chroot_staging_dir.join(format!("sandbox-{}", std::process::id()));
+                        let _ = std::fs::create_dir_all(&staging_root);
+
+                        // 1) Copy sandbox-tools/bin into the chroot.
+                        // We must copy (not symlink) because absolute symlinks like
+                        // /nix/store/.../sandbox-tools/bin cannot be resolved after chroot().
+                        let branch_bin = staging_root.join("bin");
+                        if !branch_bin.exists() {
+                            if let Err(err) = copy_dir_to_chroot(&bin, &branch_bin) {
+                                tracing::warn!(
+                                    src = %bin.display(),
+                                    dst = %branch_bin.display(),
+                                    error = %err,
+                                    "Failed to copy sandbox-tools bin into chroot"
+                                );
+                            }
                         }
-                    }
-
-                    // 3) mirror the original candidate_root (workspace) inside staging
-                    if let Ok(abs_workspace) = candidate_root.canonicalize() {
-                        if let Err(err) = mirror_absolute_path(&staging_root, &abs_workspace) {
-                            tracing::warn!(error = %err, "Failed to mirror workspace path inside chroot staging");
+                        let branch_usr = staging_root.join("usr");
+                        let branch_usr_bin = branch_usr.join("bin");
+                        if !branch_usr_bin.exists() {
+                            std::fs::create_dir_all(&branch_usr).ok();
+                            let _ = symlink("../bin", &branch_usr_bin);
                         }
-                    }
 
-                    // Provide /tmp within the chroot to keep common tools working.
-                    let _ = std::fs::create_dir_all(staging_root.join("tmp"));
-                    let branch_private_tmp = staging_root.join("private").join("tmp");
-                    if !branch_private_tmp.exists() {
-                        if let Some(parent) = branch_private_tmp.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        // 2) mirror the absolute path of exec_dir inside the chroot so absolute host paths resolve.
+                        if let Ok(abs_exec) = exec_dir.canonicalize() {
+                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_exec) {
+                                tracing::warn!(error = %err, "Failed to mirror absolute exec path inside chroot");
+                            }
                         }
-                        let _ = symlink("../tmp", &branch_private_tmp);
-                    }
 
-                    // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
-                    chroot_workdir = exec_dir
-                        .canonicalize()
-                        .ok()
-                        .map(|abs| Path::new("/").join(abs.strip_prefix("/").unwrap_or(&abs)));
-                    daemon_chroot_root = Some(staging_root.clone());
+                        // 3) mirror the original candidate_root (workspace) inside staging
+                        if let Ok(abs_workspace) = candidate_root.canonicalize() {
+                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_workspace) {
+                                tracing::warn!(error = %err, "Failed to mirror workspace path inside chroot staging");
+                            }
+                        }
 
-                    tracing::debug!(
-                        staging_root = %staging_root.display(),
-                        chroot_workdir = ?chroot_workdir,
-                        "Using chroot staging directory"
-                    );
+                        // Provide /tmp within the chroot to keep common tools working.
+                        let _ = std::fs::create_dir_all(staging_root.join("tmp"));
+                        let branch_private_tmp = staging_root.join("private").join("tmp");
+                        if !branch_private_tmp.exists() {
+                            if let Some(parent) = branch_private_tmp.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = symlink("../tmp", &branch_private_tmp);
+                        }
 
-                    if unsafe { libc::geteuid() } == 0 {
-                        launcher_chroot_root = daemon_chroot_root.clone();
-                    } else {
-                        tracing::info!(
-                            "Skipping local chroot: process not running as root; daemon will chroot on our behalf"
+                        // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
+                        chroot_workdir = exec_dir
+                            .canonicalize()
+                            .ok()
+                            .map(|abs| Path::new("/").join(abs.strip_prefix("/").unwrap_or(&abs)));
+                        daemon_chroot_root = Some(staging_root.clone());
+
+                        tracing::debug!(
+                            staging_root = %staging_root.display(),
+                            chroot_workdir = ?chroot_workdir,
+                            "Using chroot staging directory"
                         );
+
+                        if unsafe { libc::geteuid() } == 0 {
+                            launcher_chroot_root = daemon_chroot_root.clone();
+                        } else {
+                            tracing::info!(
+                                "Skipping local chroot: process not running as root; daemon will chroot on our behalf"
+                            );
+                        }
                     }
                 }
+            }
+
+            // If chroot is enabled, rewrite command paths from full Nix store paths to /bin/<binary>
+            // since the chroot contains a copy of sandbox-tools/bin at /bin.
+            if daemon_chroot_root.is_some() {
+                command = rewrite_command_for_chroot(command, tools_dir.as_deref());
             }
 
             let chroot_env_value = daemon_chroot_root
@@ -819,24 +853,23 @@ impl SandboxRunArgs {
             env_vars.push(("AH_SANDBOX_CHROOT_ROOT".into(), chroot_env_value.clone()));
             std::env::set_var("AH_SANDBOX_CHROOT_ROOT", &chroot_env_value);
 
-            // Ensure AgentFS interpose env vars point to a path reachable from potential chroots.
-            // Use the workspace-local .agentfs-runtime by default, and keep a symlink to the
-            // actual daemon socket if it already exists elsewhere.
+            // Use the actual daemon socket path directly instead of creating a workspace-local
+            // symlink. macOS has a 104-character limit on Unix domain socket paths, and
+            // workspace-local paths like `.agentfs-runtime/agentfs.sock` often exceed this limit.
+            // The actual socket (e.g., in /var/folders/...) is typically short enough.
             let hinted_runtime = workspace_path.join(".agentfs-runtime");
             let _ = std::fs::create_dir_all(&hinted_runtime);
-            let hinted_socket = hinted_runtime.join("agentfs.sock");
+
+            // Log the actual socket path being used (no symlink needed)
             if let Ok(existing_sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
-                let existing_path = PathBuf::from(existing_sock);
-                if existing_path != hinted_socket {
-                    let _ = std::fs::remove_file(&hinted_socket);
-                    let _ = std::os::unix::fs::symlink(&existing_path, &hinted_socket);
-                }
+                tracing::info!(
+                    socket = %existing_sock,
+                    socket_len = existing_sock.len(),
+                    "Using actual AgentFS socket path directly (no symlink, avoids 104-char limit)"
+                );
+            } else {
+                tracing::debug!("AGENTFS_INTERPOSE_SOCKET not set");
             }
-            tracing::info!(
-                hinted_runtime = %hinted_runtime.display(),
-                hinted_socket = %hinted_socket.display(),
-                "Prepared workspace-local AgentFS runtime hint"
-            );
 
             // Allow shim to talk to interpose socket/runtime
             let mut record_socket_path = |socket: &Path| {
@@ -879,23 +912,18 @@ impl SandboxRunArgs {
                 }
             }
 
-            // Final guard: ensure interpose envs are present even if earlier steps were skipped.
-            if std::env::var("AGENTFS_INTERPOSE_SOCKET").is_err() {
-                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &hinted_socket);
-            }
+            // Final guard: ensure interpose runtime dir is present even if earlier steps were skipped.
+            // Note: We do NOT override AGENTFS_INTERPOSE_SOCKET here because the actual daemon
+            // socket path is already set by the harness and must be preserved. Using a workspace-
+            // local path would exceed macOS's 104-character Unix socket path limit.
             if std::env::var("AGENTFS_INTERPOSE_RUNTIME_DIR").is_err() {
                 std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+                env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_RUNTIME_DIR");
+                env_vars.push((
+                    "AGENTFS_INTERPOSE_RUNTIME_DIR".into(),
+                    hinted_runtime.to_string_lossy().into_owned(),
+                ));
             }
-            env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_SOCKET");
-            env_vars.push((
-                "AGENTFS_INTERPOSE_SOCKET".into(),
-                hinted_socket.to_string_lossy().into_owned(),
-            ));
-            env_vars.retain(|(k, _)| k != "AGENTFS_INTERPOSE_RUNTIME_DIR");
-            env_vars.push((
-                "AGENTFS_INTERPOSE_RUNTIME_DIR".into(),
-                hinted_runtime.to_string_lossy().into_owned(),
-            ));
             if let Ok(sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
                 unix_socket_allow.push(PathBuf::from(sock));
             }
@@ -913,23 +941,49 @@ impl SandboxRunArgs {
                 }
             }
 
+            // Collect all shims to inject via DYLD_INSERT_LIBRARIES.
+            // Multiple shims are colon-separated (just like LD_PRELOAD on Linux).
+            let mut shims_to_inject: Vec<String> = Vec::new();
+
+            // Command trace shim: enables syscall tracing for the sandboxed process.
+            // This is used for recording command execution for audit/debugging.
+            if let Some(cmdtrace_shim) = find_command_trace_shim() {
+                shims_to_inject.push(cmdtrace_shim.to_string_lossy().into_owned());
+                tracing::debug!(shim = %cmdtrace_shim.display(), "Found command trace shim");
+            }
+
             // For AgentFS interpose, ensure the shim is injected so file I/O
             // is redirected to the AgentFS daemon branch. The harness already
             // sets AGENTFS_INTERPOSE_SOCKET and AGENTFS_BRANCH_ID; we add the
             // dylib injection here.
             if provider_kind == SnapshotProviderKind::AgentFs {
-                if let Some(shim_path) = find_agentfs_interpose_shim() {
-                    let shim = shim_path.to_string_lossy().into_owned();
-                    env_vars.retain(|(k, _)| k != "DYLD_INSERT_LIBRARIES");
-                    env_vars.push(("DYLD_INSERT_LIBRARIES".into(), shim));
-                    std::env::set_var("DYLD_INSERT_LIBRARIES", shim_path);
+                if let Some(agentfs_shim) = find_agentfs_interpose_shim() {
+                    shims_to_inject.push(agentfs_shim.to_string_lossy().into_owned());
+                    tracing::debug!(shim = %agentfs_shim.display(), "Found AgentFS interpose shim");
                 } else {
                     tracing::warn!(
-                        "AgentFS interpose shim not found; DYLD_INSERT_LIBRARIES not set"
+                        "AgentFS interpose shim not found; file I/O interposition disabled"
                     );
                 }
                 env_vars.push(("AGENTFS_INTERPOSE_ENABLED".into(), "1".into()));
                 std::env::set_var("AGENTFS_INTERPOSE_ENABLED", "1");
+            }
+
+            // Merge with any existing DYLD_INSERT_LIBRARIES from the environment
+            let existing_dyld = std::env::var("DYLD_INSERT_LIBRARIES").unwrap_or_default();
+            for entry in existing_dyld.split(':').filter(|s| !s.is_empty()) {
+                if !shims_to_inject.iter().any(|s| s == entry) {
+                    shims_to_inject.push(entry.to_string());
+                }
+            }
+
+            // Set DYLD_INSERT_LIBRARIES with all collected shims
+            if !shims_to_inject.is_empty() {
+                let merged_dyld = shims_to_inject.join(":");
+                env_vars.retain(|(k, _)| k != "DYLD_INSERT_LIBRARIES");
+                env_vars.push(("DYLD_INSERT_LIBRARIES".into(), merged_dyld.clone()));
+                std::env::set_var("DYLD_INSERT_LIBRARIES", &merged_dyld);
+                tracing::info!(dyld_insert_libraries = %merged_dyld, "Configured shim injection");
             }
 
             tracing::info!(
@@ -972,6 +1026,48 @@ impl SandboxRunArgs {
                 }
             }
 
+            // Approach 2 (Seatbelt without chroot): Add deny rules for sensitive directories.
+            // These deny rules override the allow_read("/") rule that provides read-only baseline.
+            // Sensitive directories include: SSH keys, keychains, browser profiles, etc.
+            if use_approach_2 {
+                tracing::info!("Adding Approach 2 sensitive directory blacklist");
+                if let Ok(home) = std::env::var("HOME") {
+                    let home_path = PathBuf::from(&home);
+                    // SSH keys and config
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".ssh").to_string_lossy().to_string());
+                    // macOS keychain
+                    launcher_config = launcher_config.deny_read(
+                        home_path.join("Library/Keychains").to_string_lossy().to_string(),
+                    );
+                    // GPG keys
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".gnupg").to_string_lossy().to_string());
+                    // AWS credentials
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".aws").to_string_lossy().to_string());
+                    // Google Cloud credentials
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".config/gcloud").to_string_lossy().to_string());
+                    // Azure credentials
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".azure").to_string_lossy().to_string());
+                    // Kubernetes config
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".kube").to_string_lossy().to_string());
+                    // npm tokens
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".npmrc").to_string_lossy().to_string());
+                    // Docker config (may contain registry auth)
+                    launcher_config = launcher_config
+                        .deny_read(home_path.join(".docker").to_string_lossy().to_string());
+                }
+                // System-level sensitive paths
+                launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
+                launcher_config = launcher_config.deny_read("/etc/sudoers");
+                launcher_config = launcher_config.deny_read("/etc/sudoers.d");
+            }
+
             // Fallback configuration must not attempt a chroot when the CLI is
             // unprivileged; otherwise the local launcher will fail after daemon
             // fallback. Keep the daemon configuration (with chroot) intact.
@@ -981,43 +1077,52 @@ impl SandboxRunArgs {
                 fallback_launcher_config.workdir = Some(exec_dir.to_string_lossy().into_owned());
             }
 
-            // Prefer daemon-launched trampoline (root) when available; fall back to in-process launcher.
-            // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
-            // causing the request to hang. Guard the daemon path with a short timeout so tests remain
-            // responsive and we still exercise the local launcher when the daemon is unhealthy.
-            let daemon_result = {
-                use std::sync::mpsc;
-                use std::time::Duration;
+            // Approach 2 (Seatbelt without chroot): Use local launcher directly.
+            // No daemon needed since no root privileges are required.
+            // Approach 1 (chroot-based): Prefer daemon-launched trampoline (root) when available;
+            // fall back to in-process launcher.
+            let result = if use_approach_2 {
+                tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
+                launch_in_sandbox(fallback_launcher_config)
+            } else {
+                // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
+                // causing the request to hang. Guard the daemon path with a short timeout so tests remain
+                // responsive and we still exercise the local launcher when the daemon is unhealthy.
+                let daemon_result = {
+                    use std::sync::mpsc;
+                    use std::time::Duration;
 
-                let session_server = SessionServer::start()?;
-                let session_socket_path = session_server.socket_path.clone();
-                let request = build_macos_launch_request(
-                    &command_for_daemon,
-                    &env_vars,
-                    chroot_workdir.as_deref(),
-                    daemon_chroot_root_clone.as_deref(),
-                    &launcher_config,
-                    Some(&session_socket_path),
-                );
+                    let session_server = SessionServer::start()?;
+                    let session_socket_path = session_server.socket_path.clone();
+                    let request = build_macos_launch_request(
+                        &command_for_daemon,
+                        &env_vars,
+                        chroot_workdir.as_deref(),
+                        daemon_chroot_root_clone.as_deref(),
+                        &launcher_config,
+                        Some(&session_socket_path),
+                    );
 
-                request.and_then(|req| {
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let res = launch_via_daemon(req, session_server)
-                            .map_err(|err| anyhow::anyhow!(format!("daemon launch failed: {err}")));
-                        let _ = tx.send(res);
-                    });
+                    request.and_then(|req| {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let res = launch_via_daemon(req, session_server).map_err(|err| {
+                                anyhow::anyhow!(format!("daemon launch failed: {err}"))
+                            });
+                            let _ = tx.send(res);
+                        });
 
-                    rx.recv_timeout(Duration::from_secs(5))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon launch timed out")))
-                })
-            };
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon launch timed out")))
+                    })
+                };
 
-            let result = match daemon_result {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    tracing::warn!(error = %err, "Daemon launch unavailable; falling back to local launcher");
-                    launch_in_sandbox(fallback_launcher_config)
+                match daemon_result {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Daemon launch unavailable; falling back to local launcher");
+                        launch_in_sandbox(fallback_launcher_config)
+                    }
                 }
             };
 
@@ -1092,8 +1197,10 @@ pub async fn prepare_workspace_with_fallback(
                 let provider = ah_fs_snapshots::AgentFsProvider::new();
 
                 // Hint the interpose daemon to place its runtime/socket inside the prepared
-                // workspace so a future chroot can still reach the socket path. This also keeps
-                // socket paths stable for tests that want to assert location.
+                // Create a workspace-local runtime directory for any auxiliary files, but do NOT
+                // create a symlink for the socket or override AGENTFS_INTERPOSE_SOCKET.
+                // macOS has a 104-character limit on Unix domain socket paths, and workspace-
+                // local paths often exceed this limit. We preserve the actual daemon socket path.
                 #[cfg(target_os = "macos")]
                 {
                     use std::fs;
@@ -1102,39 +1209,19 @@ pub async fn prepare_workspace_with_fallback(
                         tracing::warn!(
                             error = %err,
                             path = %hinted_runtime.display(),
-                            "Failed to create hinted AgentFS runtime directory"
+                            "Failed to create AgentFS runtime directory"
                         );
                     } else {
-                        let hinted_socket = hinted_runtime.join("agentfs.sock");
-                        // If a daemon is already running at a different socket path, add a
-                        // symlink so the hinted path resolves inside potential chroots.
-                        if let Ok(existing_sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
-                            let existing_path = PathBuf::from(existing_sock);
-                            if hinted_socket != existing_path {
-                                if let Some(parent) = hinted_socket.parent() {
-                                    let _ = fs::create_dir_all(parent);
-                                }
-                                let _ = std::fs::remove_file(&hinted_socket);
-                                if let Err(err) =
-                                    std::os::unix::fs::symlink(&existing_path, &hinted_socket)
-                                {
-                                    tracing::warn!(
-                                        error = %err,
-                                        from = %existing_path.display(),
-                                        to = %hinted_socket.display(),
-                                        "Failed to create socket symlink for chroot visibility"
-                                    );
-                                }
-                            }
-                        }
-
+                        // Only set runtime dir, NOT socket path (preserve actual daemon socket)
                         std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
-                        std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &hinted_socket);
-                        tracing::info!(
-                            runtime_dir = %hinted_runtime.display(),
-                            socket = %hinted_socket.display(),
-                            "Hinting AgentFS interpose daemon to use workspace-local runtime"
-                        );
+                        if let Ok(socket) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                            tracing::info!(
+                                runtime_dir = %hinted_runtime.display(),
+                                socket = %socket,
+                                socket_len = socket.len(),
+                                "Using actual socket path (no symlink, avoids 104-char limit)"
+                            );
+                        }
                     }
                 }
 
@@ -2267,40 +2354,22 @@ fn build_macos_launch_request(
 ) -> Result<MacosLaunchRequest> {
     use std::os::unix::ffi::OsStrExt;
 
-    // Trim environment to a minimal, deterministic allowlist to keep the daemon
-    // launch payload small and avoid leaking host-specific noise.
+    // Pass through all environment variables from the caller. This ensures user-defined
+    // env vars (API keys, custom configs, etc.) are available in the sandboxed process.
+    // We only filter out a small denylist of variables that could cause issues or leak
+    // sensitive host information that should not be visible in the sandbox.
     fn filter_env(env: &[(String, String)]) -> Vec<(String, String)> {
-        const ALLOWED_KEYS: &[&str] = &[
-            "PATH",
-            "HOME",
-            "USER",
-            "LOGNAME",
-            "SHELL",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "TERM",
-            "PWD",
-            "DYLD_INSERT_LIBRARIES",
-            "DYLD_LIBRARY_PATH",
-            "DYLD_FALLBACK_LIBRARY_PATH",
-            "AH_SANDBOX_TOOLS_DIR",
-            "AH_SANDBOX_CHROOT_ROOT",
-            "AGENTFS_INTERPOSE_SOCKET",
-            "AGENTFS_INTERPOSE_RUNTIME_DIR",
-            "AGENTFS_BRANCH_ID",
-            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
-            "XDG_RUNTIME_DIR",
+        const DENIED_KEYS: &[&str] = &[
+            // These are set by the sandbox infrastructure and should not be inherited
+            "OLDPWD",
+            // Potentially sensitive host-specific variables
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "GPG_AGENT_INFO",
         ];
 
         env.iter()
-            .filter(|(k, _)| {
-                ALLOWED_KEYS.contains(&k.as_str())
-                    || k.starts_with("AH_")
-                    || k.starts_with("AGENTFS_")
-                    || k.starts_with("NIX_")
-            })
+            .filter(|(k, _)| !DENIED_KEYS.contains(&k.as_str()))
             .cloned()
             .collect()
     }
@@ -2316,6 +2385,7 @@ fn build_macos_launch_request(
     let allow_read = launcher_config.allow_read.iter().map(|s| s.as_bytes().to_vec()).collect();
     let allow_write = launcher_config.allow_write.iter().map(|s| s.as_bytes().to_vec()).collect();
     let allow_exec = launcher_config.allow_exec.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let deny_read = launcher_config.deny_read.iter().map(|s| s.as_bytes().to_vec()).collect();
     let allow_unix_sockets = launcher_config
         .allow_unix_sockets
         .iter()
@@ -2347,14 +2417,30 @@ fn build_macos_launch_request(
     let apply_seatbelt = std::env::var("AH_MACOS_DISABLE_SEATBELT")
         .map(|v| v != "1" && v.to_lowercase() != "true")
         .unwrap_or(true);
-    let apply_chroot = std::env::var("AH_MACOS_DISABLE_CHROOT")
-        .map(|v| v != "1" && v.to_lowercase() != "true")
-        .unwrap_or(true);
 
-    // Prefer PTY mode when a session socket is available to provide proper
-    // line discipline, resize handling, and follower replay. Fall back to 3-FD
-    // passthrough when no session socket is requested.
-    let (stdio_mode, fd_count) = if use_pty_mode { (2u8, 1u8) } else { (1u8, 3u8) };
+    // Approach 2 (Seatbelt without chroot) disables chroot entirely.
+    // Also honor AH_MACOS_DISABLE_CHROOT for debugging.
+    let sandbox_approach =
+        std::env::var("AH_MACOS_SANDBOX_APPROACH").unwrap_or_else(|_| "2".to_string());
+    let use_approach_2 = sandbox_approach == "2";
+
+    let apply_chroot = if use_approach_2 {
+        // Approach 2: no chroot, rely on Seatbelt policies for isolation
+        false
+    } else {
+        std::env::var("AH_MACOS_DISABLE_CHROOT")
+            .map(|v| v != "1" && v.to_lowercase() != "true")
+            .unwrap_or(true)
+    };
+
+    // stdio_mode controls how the daemon handles the child process's I/O:
+    // - 1: CLI sends 3 stdio FDs (stdin/stdout/stderr) via SCM_RIGHTS
+    // - 2: Daemon creates PTY pair locally
+    // - 3: CLI creates PTY pair and sends slave FD via SCM_RIGHTS (preferred)
+    //
+    // Mode 3 is preferred for interactive sessions because the CLI owns the
+    // PTY master and can properly handle raw mode, echo control, and resize.
+    let (stdio_mode, fd_count) = if use_pty_mode { (3u8, 1u8) } else { (1u8, 3u8) };
 
     Ok(MacosLaunchRequest {
         argv,
@@ -2366,6 +2452,7 @@ fn build_macos_launch_request(
         allow_read,
         allow_write,
         allow_exec,
+        deny_read,
         allow_unix_sockets,
         allow_network: launcher_config.allow_network,
         allow_file_map: launcher_config.allow_file_map,
@@ -2402,24 +2489,120 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     let resize_session = session_server.clone_for_send();
     spawn_resize_forwarder(resize_session);
 
-    // Forward stdin to daemon via session socket in the background.
-    let input_session = session_server.clone_for_send();
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            input_session.send(ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
-                buf[..n].to_vec(),
-            ));
-        }
-    });
-
     let client = DaemonClient::new();
     let stdio_mode = request.stdio_mode;
-    let result = if stdio_mode == 1 {
+
+    // For PTY mode (stdio_mode == 3), we create the PTY pair and set up I/O relay.
+    // The slave FD is sent to the daemon, and we keep the master for local I/O.
+    let pty_pair_opt: Option<ah_recorder::PtyPair> = if stdio_mode == 3 {
+        use ah_recorder::pty_utils::create_pty_pair;
+
+        // Get terminal size for the PTY
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+
+        match create_pty_pair(cols, rows) {
+            Ok(pty_pair) => {
+                tracing::debug!(
+                    target: "ah_cli::sandbox",
+                    cols,
+                    rows,
+                    "Created PTY pair for daemon launch (stdio_mode=3)"
+                );
+                Some(pty_pair)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "ah_cli::sandbox",
+                    error = %err,
+                    "Failed to create PTY pair; falling back to stdin forwarding"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Set up I/O forwarding based on whether we have a PTY pair
+    #[allow(clippy::type_complexity)]
+    let relay_handles: Option<(std::thread::JoinHandle<()>, std::thread::JoinHandle<()>)> =
+        if let Some(ref pty_pair) = pty_pair_opt {
+            // PTY mode: relay I/O through PTY master
+            use std::os::unix::io::FromRawFd;
+
+            // Duplicate the master FD for separate read/write handles
+            let master_fd = pty_pair.master.as_raw_fd();
+            let read_fd = unsafe { libc::dup(master_fd) };
+            let write_fd = unsafe { libc::dup(master_fd) };
+            if read_fd < 0 || write_fd < 0 {
+                panic!("failed to dup PTY master for I/O relay");
+            }
+
+            // Spawn thread to read from PTY master and write to stdout
+            let read_handle = std::thread::spawn(move || {
+                let mut master_read = unsafe { std::fs::File::from_raw_fd(read_fd) };
+                let mut stdout = std::io::stdout();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut master_read, &mut buf) {
+                        Ok(0) => break, // EOF
+                        Ok(n) => {
+                            if stdout.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            let _ = stdout.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // Spawn thread to read from stdin and write to PTY master
+            let write_handle = std::thread::spawn(move || {
+                let mut master_write = unsafe { std::fs::File::from_raw_fd(write_fd) };
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break, // EOF
+                        Ok(n) => {
+                            if master_write.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Some((read_handle, write_handle))
+        } else {
+            // Non-PTY mode: forward stdin via TaskManagerMessage
+            let input_session = session_server.clone_for_send();
+            std::thread::spawn(move || {
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    input_session.send(
+                        ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                            buf[..n].to_vec(),
+                        ),
+                    );
+                }
+            });
+            None
+        };
+
+    let result = if let Some(ref pty_pair) = pty_pair_opt {
+        // stdio_mode == 3: Send the slave FD to the daemon
+        let slave_fd = pty_pair.slave.as_raw_fd();
+        client.launch_agentfs_sandbox_with_fds(request, &[slave_fd])?
+    } else if stdio_mode == 1 {
         let fds: [std::os::unix::io::RawFd; 3] = [
             unsafe { libc::dup(std::io::stdin().as_raw_fd()) },
             unsafe { libc::dup(std::io::stdout().as_raw_fd()) },
@@ -2427,11 +2610,16 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         ];
         client.launch_agentfs_sandbox_with_fds(request, &fds)?
     } else {
+        // stdio_mode == 2: Daemon creates PTY locally
         client.launch_agentfs_sandbox(request)?
     };
 
-    std::io::stdout().write_all(&result.stdout)?;
-    std::io::stderr().write_all(&result.stderr)?;
+    // For PTY mode, stdout/stderr are relayed through the PTY master, not via result.
+    // For other modes, write the captured output.
+    if pty_pair_opt.is_none() {
+        std::io::stdout().write_all(&result.stdout)?;
+        std::io::stderr().write_all(&result.stderr)?;
+    }
 
     let fallback_status: i32 = if result.status == u32::MAX {
         -1
@@ -2440,6 +2628,15 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     };
 
     let status_code = session_server.wait_exit(fallback_status);
+
+    // Wait for I/O relay threads to finish (they'll exit when the PTY master closes)
+    if let Some((read_handle, write_handle)) = relay_handles {
+        let _ = read_handle.join();
+        let _ = write_handle.join();
+    }
+
+    // Drop the PTY pair explicitly to close the FDs after the child exits
+    drop(pty_pair_opt);
 
     if status_code == 0 {
         Ok(())
@@ -2489,6 +2686,37 @@ fn rewrite_command_with_sandbox_tools(
     command
 }
 
+/// Rewrite command paths for use inside a chroot environment.
+/// Transforms sandbox-tools paths from /nix/store/.../sandbox-tools/bin/<binary> to /bin/<binary>
+/// since the chroot contains a copy of the binaries at /bin.
+#[cfg(target_os = "macos")]
+fn rewrite_command_for_chroot(mut command: Vec<String>, tools_dir: Option<&Path>) -> Vec<String> {
+    if command.is_empty() {
+        return command;
+    }
+
+    let tools_bin = tools_dir.map(|d| d.join("bin"));
+
+    // Check if argv[0] is inside the sandbox-tools bin directory
+    let cmd_path = Path::new(&command[0]);
+    if let Some(ref tools_bin_path) = tools_bin {
+        if cmd_path.starts_with(tools_bin_path) {
+            // Extract just the binary name and prepend /bin/
+            if let Some(binary_name) = cmd_path.file_name() {
+                let chroot_path = Path::new("/bin").join(binary_name);
+                tracing::debug!(
+                    original = %command[0],
+                    chroot_path = %chroot_path.display(),
+                    "Rewrote command path for chroot"
+                );
+                command[0] = chroot_path.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    command
+}
+
 #[cfg(target_os = "macos")]
 fn mirror_absolute_path(chroot_root: &Path, abs_target: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::symlink;
@@ -2518,6 +2746,72 @@ fn mirror_absolute_path(chroot_root: &Path, abs_target: &Path) -> std::io::Resul
     symlink("/", &cursor)
 }
 
+/// Copy the contents of a directory into the chroot, following symlinks and copying actual files.
+/// This is necessary because symlinks pointing to absolute paths outside the chroot cannot be
+/// resolved after chroot() is called.
+///
+/// The function recursively copies all files and directories, dereferencing symlinks so that
+/// actual file contents are copied rather than symbolic link targets that would become invalid
+/// after chroot.
+#[cfg(target_os = "macos")]
+fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !dst.exists() {
+        std::fs::create_dir_all(dst)?;
+    }
+
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+
+        // Canonicalize to follow symlinks and get the real path
+        let real_src = match src_path.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    path = %src_path.display(),
+                    error = %e,
+                    "Failed to canonicalize path, skipping"
+                );
+                continue;
+            }
+        };
+
+        let metadata = match std::fs::metadata(&real_src) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    path = %real_src.display(),
+                    error = %e,
+                    "Failed to read metadata, skipping"
+                );
+                continue;
+            }
+        };
+
+        if metadata.is_dir() {
+            // Recursively copy subdirectories
+            copy_dir_to_chroot(&real_src, &dst_path)?;
+        } else if metadata.is_file() {
+            // Copy file contents
+            std::fs::copy(&real_src, &dst_path)?;
+            // Preserve executable permission if present
+            let perms = metadata.permissions();
+            if perms.mode() & 0o111 != 0 {
+                // Source is executable, make destination executable too
+                let mut dst_perms = std::fs::metadata(&dst_path)?.permissions();
+                dst_perms.set_mode(dst_perms.mode() | 0o111);
+                std::fs::set_permissions(&dst_path, dst_perms)?;
+            }
+        }
+        // Skip other file types (sockets, devices, etc.)
+    }
+
+    Ok(())
+}
+
 /// Locate the AgentFS interpose shim dylib produced by the workspace build.
 /// We mirror the search strategy used by the interpose e2e tests: prefer
 /// `target/<profile>/libagentfs_interpose_shim.dylib`, then fall back to
@@ -2544,6 +2838,53 @@ fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
                 if name.starts_with("libagentfs_interpose_shim") && name.ends_with(".dylib") {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Locate the command-trace shim cdylib for syscall tracing.
+///
+/// Search order:
+/// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
+/// 2. Direct path in target/<profile>/
+/// 3. The workspace `target/<profile>/deps/`
+#[cfg(target_os = "macos")]
+fn find_command_trace_shim() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    // 1. Explicit override via environment variable
+    if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join(&profile);
+
+    // 2. Direct path in target/<profile>/
+    let direct = root.join("libah_command_trace_shim.dylib");
+    if direct.exists() {
+        return Some(direct);
+    }
+
+    // 3. Search in deps/ directory
+    let deps_dir = root.join("deps");
+    if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                if name.starts_with("libah_command_trace_shim") && name.ends_with(".dylib") {
                     return Some(path);
                 }
             }

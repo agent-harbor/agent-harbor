@@ -6,7 +6,7 @@
 use crate::core::{self, SHIM_STATE, ShimState};
 
 use ctor::ctor;
-use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
+use stackable_hooks::enable_auto_propagation;
 use tracing::info;
 
 /// Initialize the shim on library load
@@ -19,16 +19,19 @@ fn initialize_shim() {
     // Store the state globally
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
 
-    if let ShimState::Ready { .. } = &state {
-        info!("[ah-command-trace-shim] Shim initialized (connection will be lazy)");
-        // Keep the shim loaded through nested exec/spawn chains (bash, Python, etc.).
-        enable_auto_propagation();
-    } else {
-        // Explicitly opt out when the shim is disabled to avoid contaminating children.
-        disable_auto_propagation();
-    }
+    // Always enable auto-propagation for SIP path rewriting to work in child processes.
+    // This ensures DYLD_INSERT_LIBRARIES propagates and SIP-protected binaries like
+    // /bin/cat get rewritten to sandbox-tools equivalents.
+    enable_auto_propagation();
 
-    stackable_hooks::enable_hooks();
+    if let ShimState::Ready { .. } = &state {
+        info!("[ah-command-trace-shim] Shim initialized with hooks (connection will be lazy)");
+        // Enable hooks for command tracing when a socket is configured
+        stackable_hooks::enable_hooks();
+    } else {
+        // No socket configured - skip hooks but auto-propagation is still active
+        info!("[ah-command-trace-shim] Shim in propagation-only mode (no socket configured)");
+    }
 }
 
 /// Check if the shim is enabled and ready

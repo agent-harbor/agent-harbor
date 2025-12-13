@@ -140,6 +140,47 @@ pub enum BackstoreMode {
     },
 }
 
+/// Policy for paths outside the workspace
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum OutsideWorkspacePolicy {
+    /// Read-only passthrough to host filesystem (default)
+    #[default]
+    ReadOnly,
+    /// Deny all access (strict sandbox)
+    Deny,
+}
+
+/// Path policy configuration for overlay filesystem
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PathPolicyConfig {
+    /// Directories that get full overlay semantics (workspace directories).
+    /// Paths inside these directories are overlaid with upper layer for writes.
+    /// In interpose mode with FD forwarding, eager upperization is performed.
+    #[serde(default)]
+    pub workspace_roots: Vec<PathBuf>,
+    /// Paths that can be written to outside the workspace (package caches, etc.)
+    /// Writes go directly to host filesystem, no overlay.
+    #[serde(default)]
+    pub writable_carveouts: Vec<PathBuf>,
+    /// Paths that are completely blocked (sensitive directories)
+    #[serde(default)]
+    pub blacklisted_paths: Vec<PathBuf>,
+    /// Default policy for paths outside workspace: ReadOnly or Deny
+    #[serde(default)]
+    pub default_outside_policy: OutsideWorkspacePolicy,
+}
+
+impl Default for PathPolicyConfig {
+    fn default() -> Self {
+        Self {
+            workspace_roots: vec![],
+            writable_carveouts: vec![],
+            blacklisted_paths: vec![],
+            default_outside_policy: OutsideWorkspacePolicy::ReadOnly,
+        }
+    }
+}
+
 /// Overlay configuration
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OverlayConfig {
@@ -164,6 +205,9 @@ pub struct OverlayConfig {
     /// When false, CloneEager falls back to Eager mode.
     #[serde(default)]
     pub require_clone_support: bool,
+    /// Path access policy (writable carve-outs, blacklist, default policy for outside-workspace paths)
+    #[serde(default)]
+    pub path_policy: PathPolicyConfig,
 }
 
 impl Default for OverlayConfig {
@@ -175,6 +219,7 @@ impl Default for OverlayConfig {
             visible_subdir: None,
             materialization: MaterializationMode::default(),
             require_clone_support: false,
+            path_policy: PathPolicyConfig::default(),
         }
     }
 }

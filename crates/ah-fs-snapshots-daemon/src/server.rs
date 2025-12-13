@@ -531,6 +531,11 @@ impl DaemonState {
             .into_iter()
             .filter_map(|b| String::from_utf8(b).ok())
             .collect();
+        let deny_read: Vec<String> = request
+            .deny_read
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
         let allow_unix_sockets: Vec<String> = request
             .allow_unix_sockets
             .into_iter()
@@ -595,7 +600,37 @@ impl DaemonState {
                     recv_fds[2],
                 )));
             }
+        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.is_empty() {
+            // stdio_mode == 3: Receive PTY slave FD via SCM_RIGHTS from CLI.
+            // The CLI creates the PTY pair and sends the slave FD to us.
+            // We use this slave as stdin/stdout/stderr for the sandboxed process.
+            // This mode is preferred because it keeps the PTY master on the CLI side,
+            // giving the user direct terminal control.
+            let slave_fd = recv_fds[0];
+            append_log(
+                &log_file,
+                &format!(
+                    "received PTY slave fd={} via SCM_RIGHTS (stdio_mode=3)",
+                    slave_fd
+                ),
+            );
+            unsafe {
+                let slave_stdout_fd = libc::dup(slave_fd);
+                let slave_stderr_fd = libc::dup(slave_fd);
+                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_fd,
+                )));
+                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_stdout_fd,
+                )));
+                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
+                    slave_stderr_fd,
+                )));
+            }
+            // No PTY master relay needed here - CLI owns the master and handles the relay
         } else if use_pty {
+            // stdio_mode == 2: Daemon creates PTY pair locally.
+            // This is the fallback when the CLI cannot send FDs via SCM_RIGHTS.
             match nix::pty::openpty(None, None) {
                 Ok(pty) => {
                     let master_file: std::fs::File = pty.master.into();
@@ -656,9 +691,34 @@ impl DaemonState {
         let allow_read_cloned = allow_read.clone();
         let allow_write_cloned = allow_write.clone();
         let allow_exec_cloned = allow_exec.clone();
+        let deny_read_cloned = deny_read.clone();
         let allow_unix_sockets_cloned = allow_unix_sockets.clone();
         let mmap_exec_allowlist_cloned = mmap_exec_allowlist.clone();
         let _workdir_for_log = workdir.clone();
+
+        // Helper to write pre_exec errors to log file (can be used inside forked child)
+        // This is needed because Rust's spawn error communication only passes the errno,
+        // not custom error messages from pre_exec closures.
+        fn preexec_log(log_path: &std::path::Path, msg: &str) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path)
+            {
+                let _ = writeln!(f, "pre_exec error: {}", msg);
+                let _ = f.sync_all(); // Force flush to disk
+            }
+        }
+
+        // Write to stderr using raw syscall - works even after chroot() since fd 2 is already open.
+        // This is crucial because after chroot(), file-based logging fails (paths don't exist).
+        fn preexec_stderr(msg: &str) {
+            let full_msg = format!("PREEXEC: {}\n", msg);
+            let bytes = full_msg.as_bytes();
+            unsafe {
+                libc::write(2, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            }
+        }
+        let log_file_for_preexec = log_file.clone();
+
         if apply_chroot && !chroot_path.is_empty() {
             let chroot_c = match CString::new(chroot_path.clone()) {
                 Ok(c) => c,
@@ -667,24 +727,77 @@ impl DaemonState {
             let workdir_c =
                 CString::new(workdir.clone()).unwrap_or_else(|_| CString::new("/").unwrap());
             let workdir_for_preexec = workdir.clone();
+            let log_for_chroot = log_file_for_preexec.clone();
+            let chroot_path_for_log = chroot_path.clone();
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::chroot(chroot_c.as_ptr()) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                    // Log ACTUAL current uid/euid to verify child is running as root
+                    let current_uid = libc::getuid();
+                    let current_euid = libc::geteuid();
+                    let current_gid = libc::getgid();
+                    let current_egid = libc::getegid();
+                    preexec_log(&log_for_chroot, &format!(
+                        "pre_exec starting: current_uid={} current_euid={} current_gid={} current_egid={} target_uid={} target_gid={} chroot={:?}",
+                        current_uid, current_euid, current_gid, current_egid, uid, gid, chroot_path_for_log
+                    ));
+                    // Use stderr for logging - works even after chroot since fd 2 is already open
+                    preexec_stderr(&format!(
+                        "pre_exec: uid={} euid={} gid={} egid={} target_uid={} target_gid={}",
+                        current_uid, current_euid, current_gid, current_egid, uid, gid
+                    ));
+
+                    // Log exact CString path being passed to chroot
+                    preexec_log(&log_for_chroot, &format!(
+                        "attempting chroot() with path: {:?} (len={})",
+                        chroot_c, chroot_c.as_bytes().len()
+                    ));
+                    preexec_stderr(&format!("attempting chroot({:?})", chroot_c));
+                    let chroot_ret = libc::chroot(chroot_c.as_ptr());
+                    // Log return value immediately - use stderr since it works across chroot
+                    preexec_stderr(&format!("chroot ret={}", chroot_ret));
+                    preexec_log(&log_for_chroot, &format!("chroot ret={}", chroot_ret));
+                    if chroot_ret != 0 {
+                        let err = std::io::Error::last_os_error();
+                        preexec_stderr(&format!("chroot FAILED: {:?}", err));
+                        preexec_log(&log_for_chroot, &format!("chroot failed: {}", err));
+                        return Err(err);
                     }
+                    preexec_stderr("chroot succeeded");
+                    preexec_log(&log_for_chroot, "chroot succeeded");
                     // If the provided workdir is relative, interpret it from inside the
                     // chroot; if it is absolute, leave as-is. Skip chdir when empty to keep
                     // chroot default.
-                    if !workdir_for_preexec.is_empty() && libc::chdir(workdir_c.as_ptr()) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                    if !workdir_for_preexec.is_empty() {
+                        preexec_stderr(&format!("attempting chdir({:?})", workdir_c));
+                        if libc::chdir(workdir_c.as_ptr()) != 0 {
+                            let err = std::io::Error::last_os_error();
+                            let msg = format!("chdir({:?}) after chroot failed: {}", workdir_c, err);
+                            preexec_stderr(&format!("chdir FAILED: {:?}", err));
+                            preexec_log(&log_for_chroot, &msg);
+                            return Err(err);
+                        }
+                        preexec_stderr("chdir succeeded");
                     }
+                    preexec_stderr(&format!("attempting setgid({})", gid));
                     if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        let err = std::io::Error::last_os_error();
+                        let msg = format!("setgid({}) failed: {}", gid, err);
+                        preexec_stderr(&format!("setgid FAILED: {:?}", err));
+                        preexec_log(&log_for_chroot, &msg);
+                        return Err(err);
                     }
+                    preexec_stderr("setgid succeeded");
+                    preexec_stderr(&format!("attempting setuid({})", uid));
                     if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        let err = std::io::Error::last_os_error();
+                        let msg = format!("setuid({}) failed: {}", uid, err);
+                        preexec_stderr(&format!("setuid FAILED: {:?}", err));
+                        preexec_log(&log_for_chroot, &msg);
+                        return Err(err);
                     }
+                    preexec_stderr("setuid succeeded");
                     if apply_seatbelt {
+                        preexec_stderr("applying seatbelt...");
                         // Apply seatbelt to child
                         let mut builder = SbplBuilder::new();
                         for p in allow_read_cloned.iter() {
@@ -695,6 +808,10 @@ impl DaemonState {
                         }
                         for p in allow_exec_cloned.iter() {
                             builder = builder.allow_exec_subpath(p.clone());
+                        }
+                        // Deny rules must come after allow rules for proper precedence in SBPL
+                        for p in deny_read_cloned.iter() {
+                            builder = builder.deny_read_subpath(p.clone());
                         }
                         for s in allow_unix_sockets_cloned.iter() {
                             builder = builder.allow_unix_socket(s.clone());
@@ -718,27 +835,41 @@ impl DaemonState {
                             builder = builder.harden_process_info();
                         }
                         builder = builder.allow_process_fork();
-                        apply_builder(builder).map_err(|e| std::io::Error::other(e.to_string()))?;
+                        if let Err(e) = apply_builder(builder) {
+                            let msg = format!("seatbelt apply_builder failed: {}", e);
+                            preexec_log(&log_for_chroot, &msg);
+                            return Err(std::io::Error::other(msg));
+                        }
                     }
                     Ok(())
                 });
             }
         } else {
+            let log_for_no_chroot = log_file_for_preexec.clone();
             unsafe {
                 let workdir_clone = workdir.clone();
                 cmd.pre_exec(move || {
                     if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        let err = std::io::Error::last_os_error();
+                        let msg = format!("setgid({}) failed (no chroot): {}", gid, err);
+                        preexec_log(&log_for_no_chroot, &msg);
+                        return Err(err);
                     }
                     if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        let err = std::io::Error::last_os_error();
+                        let msg = format!("setuid({}) failed (no chroot): {}", uid, err);
+                        preexec_log(&log_for_no_chroot, &msg);
+                        return Err(err);
                     }
                     // Honor workdir even without chroot to keep launch behavior predictable.
                     if !workdir_clone.is_empty() {
                         let wd_c = CString::new(workdir_clone.clone())
                             .unwrap_or_else(|_| CString::new("/").unwrap());
                         if libc::chdir(wd_c.as_ptr()) != 0 {
-                            return Err(std::io::Error::last_os_error());
+                            let err = std::io::Error::last_os_error();
+                            let msg = format!("chdir({:?}) failed (no chroot): {}", wd_c, err);
+                            preexec_log(&log_for_no_chroot, &msg);
+                            return Err(err);
                         }
                     }
                     if apply_seatbelt {
@@ -752,6 +883,10 @@ impl DaemonState {
                         }
                         for p in allow_exec.iter() {
                             builder = builder.allow_exec_subpath(p.clone());
+                        }
+                        // Deny rules must come after allow rules for proper precedence in SBPL
+                        for p in deny_read.iter() {
+                            builder = builder.deny_read_subpath(p.clone());
                         }
                         for s in allow_unix_sockets.iter() {
                             builder = builder.allow_unix_socket(s.clone());
@@ -775,7 +910,11 @@ impl DaemonState {
                             builder = builder.harden_process_info();
                         }
                         builder = builder.allow_process_fork();
-                        apply_builder(builder).map_err(|e| std::io::Error::other(e.to_string()))?;
+                        if let Err(e) = apply_builder(builder) {
+                            let msg = format!("seatbelt apply_builder failed (no chroot): {}", e);
+                            preexec_log(&log_for_no_chroot, &msg);
+                            return Err(std::io::Error::other(msg));
+                        }
                     }
                     Ok(())
                 });
@@ -1077,6 +1216,7 @@ mod tests {
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             allow_exec: Vec::new(),
+            deny_read: Vec::new(),
             allow_unix_sockets: Vec::new(),
             allow_network: false,
             allow_file_map: false,

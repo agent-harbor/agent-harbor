@@ -41,7 +41,7 @@ pub mod core {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tracing::{debug, error, info, warn};
+    use tracing::{debug, info, warn};
 
     // One-time tracing subscriber initialization guard
     static TRACING_INIT: AtomicBool = AtomicBool::new(false);
@@ -115,8 +115,11 @@ pub mod core {
                 path
             }
             _ => {
-                error!("Socket path not set or empty");
-                return ShimState::Error("AH_CMDTRACE_SOCKET not set or empty".into());
+                // Socket not configured - gracefully disable the shim (safe default)
+                // This allows the shim to be injected without causing errors when
+                // no command trace recorder is running.
+                info!("Socket path not set or empty - disabling shim (safe default)");
+                return ShimState::Disabled;
             }
         };
 

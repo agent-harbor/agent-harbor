@@ -26,6 +26,11 @@ pub use dyld_insert_libraries::{
 pub mod auto_propagation;
 pub use auto_propagation::{disable_auto_propagation, enable_auto_propagation};
 
+// SIP binary rewriting module for macOS
+// Rewrites paths like /bin/bash to sandbox-tools equivalents when available
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod sip_rewrite;
+
 // Subprocess spawning hooks for auto-propagation
 // Enabled by default via the `propagation-hooks` feature. An optional
 // `propagation-hooks-env-control` feature gates runtime environment variable

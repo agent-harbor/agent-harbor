@@ -26,6 +26,7 @@ AgentFS implements the necessary filesystem snapshot and per-process mounting ca
 - **Interpose Mode (optional, zero-overhead data path)**: For selected processes, AgentFS may run without a visible mount by using **API interposition** (e.g., `DYLD_INSERT_LIBRARIES` / Windows hooks).
   - The injected shim requests file opens from the AgentFS server and receives **real OS handles** (SCM_RIGHTS / DuplicateHandle). Data I/O bypasses the adapter entirely; path-level ops still route to AgentFS for overlay semantics.
   - **Eager Upperization**: When FD-forwarding is enabled, the system **always returns an upper handle**. If the path has not yet been copied-up, the core **creates the upper via reflink/clone** when available or by bounded copy subject to `interpose-max-copy-bytes`. If not feasible, the server declines FD-forwarding for that open and the shim **falls back to the mounted volume** (KBP).
+  - **Full-filesystem overlay (interpose mode):** When interpose mode is used, the AgentFS core **must be instantiated with the overlay root at the filesystem root** (`/` on Unix, or encompassing all relevant drive letters on Windows). This matches the semantics of the chroot-based FsKit implementation and ensures complete mediation of all filesystem operations. The interposed process sees a unified namespace where every path is governed by AgentFS policy. See [Interpose Mode: Critical Requirements](#interpose-mode-critical-requirements) for invariants.
   - Intended for controlled developer workflows where maximum throughput is required; not universal due to platform hardening policies.
   - **Implementation details:** See [macOS-FS-Hooks.md](macOS-FS-Hooks.md) and [Windows-FS-Hooks.md](Windows-FS-Hooks.md) for complete hook specifications.
 - **Windows open-redirect (experimental)**: An optional **open-redirect** path may return STATUS_REPARSE to a backstore path for certain opens, handing the handle to NTFS. This bypasses adapter I/O but has caveats (handle-based rename/delete, share modes) and is disabled by default.
@@ -114,6 +115,31 @@ AgentFS supports multiple materialization strategies that trade off between perf
 - **Interpose / FD-Forwarding (optional, zero-overhead data path):** a per-process shim asks AgentFS to **open** and then receives a **real OS handle/FD** (SCM_RIGHTS / DuplicateHandle). Data I/O bypasses the adapter entirely; path-level ops still route to AgentFS for overlay semantics.
 - **Windows open-redirect (experimental):** for eligible opens, the WinFsp adapter may return **STATUS_REPARSE** to a backstore path so the I/O manager completes the open directly on NTFS. Guarded by policy; semantics caveats documented below.
 
+### Interpose Mode: Critical Requirements
+
+When AgentFS operates in interpose mode, the following invariants **must** be maintained to ensure correct sandbox semantics (see [Agent-Harbor-Sandboxing-Strategies.md](../Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) for the overarching security requirements):
+
+1. **Full-filesystem overlay:** The AgentFS core **must be instantiated with the overlay root at the filesystem root** (`/` on Unix, or encompassing all relevant drive letters on Windows). This ensures that every filesystem operation performed by the interposed process is mediated by AgentFS, with no paths escaping policy enforcement. This matches the semantics of the chroot-based FsKit/FSKit adapter, which also creates an overlay over the entire filesystem.
+
+2. **No fallback to real syscalls:** The interpose shim implementation **must not provide any fallbacks to real (unhooked) syscalls** for operations that are within its hook scope. If the shim were to fall back to the real `open()`, `stat()`, `rename()`, etc. when AgentFS communication fails or for certain paths, this would **break the sandbox semantics** by allowing:
+   - Reads from files that should be blocked (blacklisted paths like `~/.ssh`)
+   - Writes to the real filesystem that should be captured in the overlay
+   - Access to paths that should require interactive approval
+
+   **Acceptable fallback behavior:**
+   - When FD-forwarding is declined (e.g., file too large for bounded copy and no reflink available), the shim may fall back to the **mounted AgentFS volume (KBP)** for that file—this still routes through AgentFS and maintains sandbox semantics.
+   - If the AgentFS server is unreachable or returns an error, the shim **must fail the operation** with an appropriate error code (e.g., `EIO`, `EACCES`), not silently fall back to the real filesystem.
+
+3. **Complete path mediation:** All path-based operations (open, stat, readdir, rename, unlink, etc.) must be routed through AgentFS. The only operations that bypass AgentFS are data I/O on already-opened file descriptors that were obtained from AgentFS (this is the "zero-overhead data path" benefit of interpose mode).
+
+**Rationale:** These requirements derive from the Agent Harbor sandboxing strategy's core principles:
+
+- **Read-only baseline:** The host filesystem must be treated as read-only; all writes go to the overlay.
+- **Sensitive areas shielded:** Paths like credentials directories must be blocked, not bypassed.
+- **Dynamic read allow-list:** First access to non-allowed paths should block for approval, which requires all accesses to be mediated.
+
+Implementations that violate these invariants may appear to work but will have security holes that defeat the purpose of the sandbox.
+
 ### Capability negotiation
 
 At mount time AgentFS detects and records:
@@ -137,6 +163,20 @@ Adapters consult these to choose optimal paths; correctness is invariant to capa
 ### Interpose
 
 `InterposeConfig` (optional component): handshake sockets, policy (allowlist of pids/bundles), default branch binding. Disabled by default.
+
+### Path Policies
+
+AgentFS supports configurable path policies to handle paths outside the primary workspace:
+
+- **Workspace paths**: Full overlay semantics with upper layer for writes. In interpose mode with FD forwarding, eager upperization is performed even on reads to maintain intra-branch coherence.
+
+- **Writable carve-outs**: Paths like package manager caches (`~/.cargo/registry`, `~/.cache/pip`, `~/.npm/_cacache`) that are outside the workspace but should be writable. Reads and writes go directly to the host filesystem—no overlay, no upperization.
+
+- **Read-only passthrough**: All other paths outside the workspace. Reads access the host filesystem directly; writes are denied with `EROFS`.
+
+- **Blacklisted paths**: Sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.aws`) where all access is denied with `EACCES`.
+
+Path policies are configured at session/branch creation time via `PathPolicyConfig`. See [AgentFS-Core.md](AgentFS-Core.md#path-categories-and-access-policies) for detailed semantics and FD forwarding interaction.
 
 ## Current Implementation Approach
 
@@ -177,14 +217,182 @@ On copy-up, initial **mode/owner/ACLs** are cloned from the lower entry. Policy 
 
 ## Performance
 
-- **KBP (cache-warm sequential)**: ≥ 90% of direct host-FS throughput for 1–4 GiB reads/writes.
-- **Interpose**: ≈ native for direct FD I/O; metadata ops within 10–20% of baseline.
-- **Snapshot (active set ≤ 5k files)**: ≤ 300 ms when native snapshotting is available; ≤ 2 s when selective copy is required.
+### Performance Targets
+
+| Scenario                        | Target                      | Notes                                 |
+| ------------------------------- | --------------------------- | ------------------------------------- |
+| **KBP (cache-warm sequential)** | ≥90% of direct host-FS      | Kernel cache serves most requests     |
+| **Interpose mode data I/O**     | ≈native                     | Direct FD I/O bypasses adapter        |
+| **Metadata operations**         | Within 10–20% overhead      | Context switch cost                   |
+| **Snapshot (≤5k active files)** | ≤300ms native, ≤2s fallback | Depends on backstore snapshot support |
+
+### I/O Mode Deep Dive
+
+AgentFS provides three data path modes with different performance characteristics and use cases. Understanding these modes is critical for achieving optimal performance.
+
+#### 1. KBP (Kernel-Backstore Proxy) Mode
+
+**What it is:** The default mode where the FUSE/FSKit/WinFsp adapter mediates all I/O, but uses hidden kernel file handles to the backstore for actual data operations.
+
+**Data path:**
+
+```
+App → Kernel VFS → FUSE/FSKit → Adapter → read(backstore_handle) → Adapter → FUSE/FSKit → App
+```
+
+**Why it exists:** KBP's primary benefit is **memory efficiency**, not raw throughput:
+
+1. **Memory management**: Without KBP, the adapter would need to hold all modified file contents in heap memory. With 10GB of modified files, that's 10GB of daemon memory. KBP stores data in the backstore filesystem, allowing the kernel's page cache to manage caching and eviction.
+
+2. **Shared page cache**: When multiple processes read the same file via AgentFS, the kernel caches the backstore file once. Without KBP, each FUSE response would copy data separately.
+
+3. **Persistence**: Backstore files survive daemon crashes; restart and resume without data loss.
+
+4. **Native snapshots**: KBP on APFS/Btrfs/ZFS can use `clonefile()`/reflink for O(1) snapshots.
+
+**Performance reality:** A naive KBP implementation involves **3 data copies** per read:
+
+1. Kernel → Adapter buffer (FUSE callback delivers request)
+2. Backstore file → Adapter buffer (adapter reads from backstore handle)
+3. Adapter buffer → Kernel → App (FUSE response)
+
+This is actually **slower** than pure in-memory storage (2 copies). The "≥90% of native" target assumes cache-warm workloads where the kernel page cache dominates.
+
+#### 2. FUSE Splice Optimization (Linux) — Not Currently Implemented
+
+**What it is:** Linux libfuse supports `splice()` to move data between kernel buffers without copying through user space. This is enabled via `write_buf`/`read_buf` handlers in the C libfuse API.
+
+**How it works in libfuse (C):**
+
+```c
+// read_buf: Return FD instead of copying data
+src->buf[0].flags = FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK;
+src->buf[0].fd = backing_file_fd;
+src->buf[0].pos = offset;
+// Kernel splices directly from backing_file_fd to application
+
+// write_buf: Splice from pipe to backing file
+dst.buf[0].flags = FUSE_BUF_IS_FD | FUSE_BUF_FD_SEEK;
+dst.buf[0].fd = backing_file_fd;
+fuse_buf_copy(&dst, buf, FUSE_BUF_SPLICE_NONBLOCK);
+```
+
+**Data path with splice:**
+
+```
+App → Kernel → FUSE → Kernel pipe ←splice→ Backstore file
+                              ↑
+                    No user-space copy!
+```
+
+**Why AgentFS doesn't use splice:**
+
+The Rust `fuser` crate (v0.16) does **not** implement `write_buf`/`read_buf` methods. The `fuser::Filesystem` trait only provides traditional `read(&[u8])` and `write(&[u8])` methods that require data to pass through user-space buffers. This is a limitation of the Rust FUSE ecosystem, not a design choice.
+
+To enable splice, one would need to:
+
+1. Contribute `write_buf`/`read_buf` support to the upstream `fuser` crate, OR
+2. Use raw libfuse C bindings via `libfuse-sys`, OR
+3. Implement direct `/dev/fuse` handling with splice support
+
+**Theoretical benefit:** Splice would reduce KBP from 3 copies to 2 kernel-to-kernel copies, potentially improving throughput by 20-50% for large I/O. However, **FUSE passthrough mode provides a much larger improvement** (25-40x) by completely removing the daemon from the data path, making splice optimization lower priority.
+
+**Platform limitations:**
+
+- Only available on Linux with kernel splice support
+- Only activates for I/O larger than 4KB (single page)
+- **Not available on FSKit or WinFsp** — these platforms have no equivalent mechanism
+
+#### 3. FUSE Passthrough Mode (Linux 6.9+)
+
+**What it is:** The kernel forwards read/write/mmap operations **directly** to the backing file, completely bypassing the FUSE daemon for data I/O. The daemon only handles metadata and control operations.
+
+**Data path:**
+
+```
+App → Kernel VFS → Backing file (direct!)
+         ↓
+   FUSE daemon only sees: open, stat, rename, unlink, etc.
+```
+
+**How it works:**
+
+1. During FUSE_INIT, daemon negotiates `FUSE_PASSTHROUGH` capability
+2. Daemon registers backing files via `FUSE_DEV_IOC_BACKING_OPEN` ioctl
+3. On file open, daemon includes `backing_id` and sets `FOPEN_PASSTHROUGH`
+4. Kernel routes data I/O directly to backing file
+
+**Requirements:**
+
+- Linux kernel 6.9+
+- `CAP_SYS_ADMIN` on the FUSE connection (for security reasons)
+- `CONFIG_FUSE_PASSTHROUGH` enabled in kernel
+
+**Performance:** Reports show improvements from 60-90MB/s to 2-2.5GB/s for streaming I/O—a 25-40x improvement.
+
+**Implementation status:** AgentFS FUSE adapter implements passthrough. Enable with `AGENTFS_FUSE_PASSTHROUGH=1` environment variable. The adapter:
+
+- Negotiates `FUSE_PASSTHROUGH` capability at init
+- Registers backing files when available
+- Falls back to standard KBP when passthrough fails (permission denied, no backing path)
+- Tracks passthrough metrics for monitoring
+
+See `try_passthrough_open()` in `crates/agentfs-fuse-host/src/adapter.rs:1389`.
+
+#### 4. Interpose Mode (FD Forwarding)
+
+**What it is:** For selected processes, AgentFS injects a syscall interposition shim (via `DYLD_INSERT_LIBRARIES` on macOS, `LD_PRELOAD` on Linux). The shim redirects filesystem calls to the AgentFS daemon, which returns **real OS file descriptors** for data I/O.
+
+**Data path:**
+
+```
+App calls open("/workspace/file.txt")
+    ↓
+Shim intercepts, sends request to daemon
+    ↓
+Daemon: creates/opens backstore file, sends FD via SCM_RIGHTS
+    ↓
+Shim: receives real FD, returns to app
+    ↓
+App calls read(fd, buf, size) → goes directly to kernel!
+```
+
+**Why it achieves native performance:**
+
+- Path operations (open, stat, rename) go through daemon for overlay semantics
+- Data operations (read, write, mmap) go directly to kernel on the forwarded FD
+- The daemon is completely out of the data path
+
+**Implementation:** See `crates/agentfs-interpose-shim/src/macos/mod.rs` for the macOS implementation.
+
+### Performance Comparison Table
+
+| Mode             | Data Copies | Daemon in Data Path | Memory Efficiency     | Requirements              | Status                             |
+| ---------------- | ----------- | ------------------- | --------------------- | ------------------------- | ---------------------------------- |
+| Pure in-memory   | 2           | Yes                 | Poor (holds all data) | None                      | Supported                          |
+| KBP (current)    | 3           | Yes                 | Good                  | Backstore directory       | **Default**                        |
+| KBP + Splice     | 2 (kernel)  | Orchestrates        | Good                  | Linux, libfuse C API      | Not implemented (fuser limitation) |
+| FUSE Passthrough | 0 (direct)  | No                  | Good                  | Linux 6.9+, CAP_SYS_ADMIN | **Implemented**                    |
+| Interpose Mode   | 0 (direct)  | No                  | Good                  | Process injection         | **Implemented**                    |
+
+### When to Use Each Mode
+
+| Use Case                   | Recommended Mode             | Rationale                                  |
+| -------------------------- | ---------------------------- | ------------------------------------------ |
+| CI/containers (Linux 6.9+) | KBP + Passthrough            | Best of both worlds                        |
+| macOS developer machines   | Interpose                    | No kernel support for passthrough          |
+| Windows                    | KBP (+ experimental reparse) | Interpose limited, passthrough unavailable |
+| Large datasets (10GB+)     | KBP mandatory                | Memory efficiency                          |
+| Maximum throughput         | Interpose or Passthrough     | Bypasses adapter                           |
+| Compatibility priority     | KBP                          | Works everywhere                           |
 
 ## Limitations
 
-- FSKit/WinFsp do **not** support general cross-FS handle splicing; thus KBP still receives read/write callbacks.
-- Windows reparse open-redirect may expose **handle-based** rename/delete that bypasses overlay policy unless interposed; keep off by default or combine with shim.
+- **FUSE splice (KBP optimization)**: The Rust `fuser` crate does not implement `write_buf`/`read_buf`, so splice-based zero-copy is unavailable. This is a Rust ecosystem limitation; the C libfuse library supports splice via these methods. The workaround is to use FUSE passthrough mode instead, which provides even better performance.
+- **FSKit/WinFsp**: Do **not** support splice or passthrough; KBP always receives read/write callbacks. Performance depends heavily on adapter efficiency and kernel caching.
+- **FUSE Passthrough**: Requires `CAP_SYS_ADMIN` and Linux 6.9+. Falls back to standard KBP when unavailable.
+- **Interpose mode**: Requires ability to inject libraries (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`). SIP-protected binaries on macOS and some hardened processes cannot be interposed.
+- **Windows reparse open-redirect**: May expose **handle-based** rename/delete that bypasses overlay policy unless combined with interposition shim; disabled by default.
 
 ## Use Cases
 

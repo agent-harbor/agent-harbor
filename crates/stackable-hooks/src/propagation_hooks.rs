@@ -7,6 +7,11 @@
 //! automatically modify the environment to include LD_PRELOAD or DYLD_INSERT_LIBRARIES
 //! when auto-propagation is enabled.
 //!
+//! On macOS, when propagation is active, SIP-protected binaries (under /bin, /usr/bin, etc.)
+//! are automatically rewritten to use sandbox-tools equivalents when available. This ensures
+//! that DYLD_INSERT_LIBRARIES is not stripped by SIP, allowing shim injection to work
+//! transitively through child processes.
+//!
 //! The hooks use a low priority (1000) to ensure they run after application-specific hooks.
 
 // Suppress expected warnings from macro-generated code
@@ -20,6 +25,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::auto_propagation::{free_modified_envp, modify_envp_with_injection};
 #[allow(unused_imports)]
 use crate::{call_next, hook};
+
+// Import SIP rewriting on macOS
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::sip_rewrite::SipRewriteState;
 
 // Use a low priority (high number) so these hooks run after application hooks
 const PROPAGATION_PRIORITY: i32 = 1000;
@@ -88,8 +97,24 @@ hook! {
             envp
         };
 
+        // On macOS, if we're propagating libraries (modified_envp is non-null),
+        // try to rewrite SIP-protected paths to sandbox-tools equivalents.
+        // This ensures DYLD_INSERT_LIBRARIES isn't stripped by SIP.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let sip_state = if !modified_envp.is_null() {
+            SipRewriteState::from_c_path(pathname)
+        } else {
+            SipRewriteState { rewritten_path: None }
+        };
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let final_pathname = sip_state.path_ptr().unwrap_or(pathname);
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let final_pathname = pathname;
+
         // Call the next hook in the chain
-        let result = call_next!(pathname, argv, final_envp);
+        let result = call_next!(final_pathname, argv, final_envp);
 
         // Clean up the modified environment
         if !modified_envp.is_null() {
@@ -239,7 +264,21 @@ hook! {
             envp
         };
 
-        let result = call_next!(pid, path, file_actions, attrp, argv, final_envp);
+        // On macOS, if we're propagating libraries, try SIP path rewriting
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let sip_state = if !modified_envp.is_null() {
+            SipRewriteState::from_c_path(path)
+        } else {
+            SipRewriteState { rewritten_path: None }
+        };
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let final_path = sip_state.path_ptr().unwrap_or(path);
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let final_path = path;
+
+        let result = call_next!(pid, final_path, file_actions, attrp, argv, final_envp);
 
         if !modified_envp.is_null() {
             free_modified_envp(modified_envp);
@@ -278,7 +317,22 @@ hook! {
             envp
         };
 
-        let result = call_next!(pid, file, file_actions, attrp, argv, final_envp);
+        // On macOS, if we're propagating libraries, try SIP path rewriting
+        // This only applies if file is an absolute path
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let sip_state = if !modified_envp.is_null() {
+            SipRewriteState::from_c_path(file)
+        } else {
+            SipRewriteState { rewritten_path: None }
+        };
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let final_file = sip_state.path_ptr().unwrap_or(file);
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let final_file = file;
+
+        let result = call_next!(pid, final_file, file_actions, attrp, argv, final_envp);
 
         if !modified_envp.is_null() {
             free_modified_envp(modified_envp);

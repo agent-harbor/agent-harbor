@@ -335,8 +335,108 @@ impl FsSnapshotProvider for AgentFsProvider {
                 other => return Self::unsupported_mode(other),
             };
 
-            let harness =
-                runtime::AgentFsHarness::start(repo).map_err(|e| Error::provider(e.to_string()))?;
+            // Try to connect to an existing AgentFS daemon instead of spawning a new one.
+            // The daemon is expected to be running via `just start-ah-fs-snapshots-daemon`.
+            // Check these locations in order:
+            // 1. AGENTFS_INTERPOSE_SOCKET env var (set by the daemon or test harness)
+            // 2. Default location: ~/Library/Caches/agent-harbor/run/agentfs-interpose/agentfs.sock
+            // 3. Fall back to spawning a new daemon only as a last resort
+            let harness = {
+                // First, check if AGENTFS_INTERPOSE_SOCKET is already set
+                if let Ok(socket_path) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                    let socket = PathBuf::from(&socket_path);
+                    if socket.exists() {
+                        tracing::info!(
+                            socket = %socket.display(),
+                            "Connecting to existing AgentFS daemon via AGENTFS_INTERPOSE_SOCKET"
+                        );
+                        match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
+                            Ok(h) => Some(h),
+                            Err(e) => {
+                                tracing::warn!(
+                                    socket = %socket.display(),
+                                    error = %e,
+                                    "Failed to connect to daemon at AGENTFS_INTERPOSE_SOCKET"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            socket = %socket.display(),
+                            "AGENTFS_INTERPOSE_SOCKET set but socket does not exist"
+                        );
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            // If no harness yet, try to query the ah-fs-snapshots-daemon for the interpose socket
+            let harness = harness.or_else(|| {
+                // First, determine the daemon socket path
+                let daemon_socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                    .ok()
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("HOME").ok().map(|home| {
+                            PathBuf::from(&home)
+                                .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon")
+                        })
+                    });
+
+                if let Some(daemon_socket) = daemon_socket {
+                    if daemon_socket.exists() {
+                        tracing::info!(
+                            daemon_socket = %daemon_socket.display(),
+                            "Querying ah-fs-snapshots-daemon for interpose status"
+                        );
+                        // Query the daemon for the interpose status to get the agentfs socket
+                        {
+                            let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&daemon_socket);
+                            if let Ok(status) = client.status_agentfs_interpose() {
+                                let socket_path = String::from_utf8_lossy(&status.socket_path);
+                                let socket = PathBuf::from(socket_path.as_ref());
+                                if socket.exists() {
+                                    tracing::info!(
+                                        socket = %socket.display(),
+                                        "Connecting to existing AgentFS daemon via daemon interpose status"
+                                    );
+                                    match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
+                                        Ok(h) => return Some(h),
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                socket = %socket.display(),
+                                                error = %e,
+                                                "Failed to connect to daemon from interpose status"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    tracing::debug!(
+                                        socket = %socket.display(),
+                                        "Interpose socket from daemon status does not exist"
+                                    );
+                                }
+                            } else {
+                                tracing::debug!("Daemon returned no interpose status (not mounted?)");
+                            }
+                        }
+                    }
+                }
+                None
+            });
+
+            // If still no harness, fall back to spawning a new daemon
+            let harness = match harness {
+                Some(h) => h,
+                None => {
+                    tracing::info!("No existing AgentFS daemon found, spawning new daemon");
+                    runtime::AgentFsHarness::start(repo)
+                        .map_err(|e| Error::provider(e.to_string()))?
+                }
+            };
 
             self.prepare_agentfs_workspace(harness, repo, requested_mode)
         }
@@ -911,6 +1011,11 @@ impl AgentFsProvider {
             branch_env = ?std::env::var("AGENTFS_BRANCH_ID"),
             "AgentFS workspace env after preparation"
         );
+
+        // Note: We no longer create a symlink from a workspace-local path to the actual socket.
+        // macOS has a 104-character limit on Unix domain socket paths, and workspace-local
+        // paths like `.agentfs-runtime/agentfs.sock` often exceed this limit. The actual
+        // daemon socket path (e.g., in /var/folders/...) is preserved directly.
 
         tracing::info!(
             provider = "AgentFS",

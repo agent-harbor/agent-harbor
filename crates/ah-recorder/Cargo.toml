@@ -25,6 +25,8 @@ ah-domain-types = { workspace = true }
 
 # Recording-specific dependencies
 portable-pty = "0.8"
+nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
+libc = { workspace = true }
 vt100 = { workspace = true }
 brotli = "7.0"
 byteorder = "1.5"

@@ -70,6 +70,13 @@ mod macos {
         deny_apple_events: bool,
         deny_mach_lookup: bool,
         allow_process_fork: bool,
+        /// Paths to explicitly deny reading (applied AFTER allows for precedence).
+        /// Use this to blacklist sensitive directories like ~/.ssh when allow_read("/") is set.
+        deny_read_subpaths: Vec<String>,
+        /// Allow reading sysctl values (kernel parameters). Required by GNU coreutils and many
+        /// other programs to determine buffer sizes, page sizes, and system capabilities.
+        /// Enabled by default since denying it causes "memory exhausted" errors in basic tools.
+        allow_sysctl_read: bool,
     }
 
     impl Default for SbplBuilder {
@@ -93,11 +100,22 @@ mod macos {
                 deny_apple_events: false,
                 deny_mach_lookup: false,
                 allow_process_fork: false,
+                deny_read_subpaths: Vec::new(),
+                // Enabled by default - GNU coreutils and many tools need this for basic operation
+                allow_sysctl_read: true,
             }
         }
 
         pub fn allow_read_subpath(mut self, path: impl Into<String>) -> Self {
             self.allow_read_subpaths.push(path.into());
+            self
+        }
+
+        /// Explicitly deny reading from a subpath. Deny rules are applied AFTER allow rules
+        /// in SBPL, so this can be used to blacklist sensitive directories (e.g., ~/.ssh)
+        /// even when a broader allow_read rule (e.g., "/") is in place.
+        pub fn deny_read_subpath(mut self, path: impl Into<String>) -> Self {
+            self.deny_read_subpaths.push(path.into());
             self
         }
 
@@ -117,8 +135,19 @@ mod macos {
             self
         }
 
-        /// Allow non-executable file mappings globally (data mmaps).
+        /// Allow non-executable file mappings globally (data mmaps with PROT_READ).
+        ///
+        /// Note: In macOS Seatbelt SBPL, non-executable file mappings are implicitly
+        /// allowed by `file-read*`. There is no separate `file-map` operation in SBPL.
+        /// This method exists for API compatibility and documentation purposes.
+        ///
+        /// Development tools that use mmap for file I/O (GNU coreutils, compilers,
+        /// interpreters) work correctly as long as `file-read*` is allowed for their
+        /// file paths.
+        ///
+        /// Executable mappings (PROT_EXEC) require `allow_file_map_executable()`.
         pub fn allow_file_map(self) -> Self {
+            // No-op: data mmap is covered by file-read* in SBPL
             self
         }
 
@@ -172,6 +201,16 @@ mod macos {
             self
         }
 
+        /// Allow reading sysctl kernel parameters. Enabled by default.
+        ///
+        /// This is required by many programs including GNU coreutils to determine
+        /// buffer sizes and system capabilities. Without this, commands like `cat`
+        /// fail with "memory exhausted" errors.
+        pub fn allow_sysctl_read(mut self, allow: bool) -> Self {
+            self.allow_sysctl_read = allow;
+            self
+        }
+
         pub fn build(self) -> String {
             let mut lines = vec![
                 "(version 1)".to_string(),
@@ -216,6 +255,12 @@ mod macos {
                 lines.push(format!("(allow file-write* (literal \"{}\"))", sock));
             }
 
+            // Explicit deny rules for sensitive paths (applied AFTER allows for precedence).
+            // In SBPL, the last matching rule wins, so these deny rules override broader allows.
+            for p in self.deny_read_subpaths {
+                lines.push(format!("(deny file-read* (subpath \"{}\"))", p));
+            }
+
             // Networking: deny by default
             if self.deny_network {
                 lines.push("(deny network*)".to_string());
@@ -246,6 +291,12 @@ mod macos {
                 lines.push("(allow process-fork)".to_string());
             }
 
+            // sysctl-read is needed by GNU coreutils and many other programs to query
+            // kernel parameters like page size and available memory for buffer sizing.
+            if self.allow_sysctl_read {
+                lines.push("(allow sysctl-read)".to_string());
+            }
+
             lines.join("\n")
         }
     }
@@ -274,6 +325,9 @@ mod macos {
         pub fn allow_read_subpath(self, _p: impl Into<String>) -> Self {
             self
         }
+        pub fn deny_read_subpath(self, _p: impl Into<String>) -> Self {
+            self
+        }
         pub fn allow_write_subpath(self, _p: impl Into<String>) -> Self {
             self
         }
@@ -281,6 +335,9 @@ mod macos {
             self
         }
         pub fn allow_file_map_executable(self) -> Self {
+            self
+        }
+        pub fn allow_file_map(self) -> Self {
             self
         }
         pub fn allow_file_map_executable_subpath(self, _p: impl Into<String>) -> Self {
@@ -305,6 +362,12 @@ mod macos {
             self
         }
         pub fn allow_process_fork(self) -> Self {
+            self
+        }
+        pub fn allow_sysctl_read(self, _allow: bool) -> Self {
+            self
+        }
+        pub fn allow_unix_socket(self, _path: impl Into<String>) -> Self {
             self
         }
         pub fn build(self) -> String {
