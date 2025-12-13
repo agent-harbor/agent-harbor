@@ -1,0 +1,18 @@
+# source: bench/terminalbench/subsets/codex-bothfail-overlap-iter2-180m.txt
+# seed: 20251213
+kv-store-grpc
+gpt2-codegolf
+largest-eigenval
+model-extraction-relu-logits
+feal-differential-cryptanalysis
+make-mips-interpreter
+break-filter-js-from-html
+dna-assembly
+make-doom-for-mips
+dna-insert
+overfull-hbox
+mteb-retrieve
+cancel-async-tasks
+filter-js-from-html
+extract-moves-from-video
+install-windows-3.11
