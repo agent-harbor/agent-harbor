@@ -17,6 +17,8 @@ tests/logs/
 manual-tests/
 tmp/
 .ci-skipped-tests/
+jobs/
+competitors/
 
 # Proof-of-concept experiments (not part of main codebase)
 PoC/
