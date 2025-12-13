@@ -384,6 +384,8 @@ impl DaemonState {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
+                    // Silence unused variable warnings on non-macOS platforms
+                    let _ = (req, fds);
                     Response::error("macOS launcher not available on this platform".to_string())
                 }
             }
@@ -1152,6 +1154,7 @@ impl DaemonState {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
     async fn handle_launch_agentfs_sandbox(
         &self,
         _request: crate::types::MacosLaunchRequest,
@@ -1198,7 +1201,7 @@ pub fn get_log_directory() -> std::path::PathBuf {
     log_dir
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::types::MacosLaunchRequest;

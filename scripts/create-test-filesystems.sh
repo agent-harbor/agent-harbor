@@ -57,8 +57,24 @@ if command -v zfs >/dev/null 2>&1; then
     echo "ZFS pool created and permissions delegated to $USER."
   else
     echo "ZFS pool $ZFS_POOL already exists."
+
+    # Create dataset if it doesn't exist
+    if ! zfs list "$ZFS_POOL"/test_dataset >/dev/null 2>&1; then
+      echo "Creating missing ZFS dataset..."
+      sudo zfs create "$ZFS_POOL"/test_dataset
+      sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_POOL"/test_dataset
+
+      # Set ownership on the mounted dataset (different paths on macOS vs Linux)
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        MOUNTPOINT="/Volumes/$ZFS_POOL/test_dataset"
+        echo "Setting ownership on macOS mount point $MOUNTPOINT..."
+        sudo chown -R "$USER:$GID" "$MOUNTPOINT"
+      else
+        sudo chown -R "$USER:$GID" "/$ZFS_POOL/test_dataset"
+      fi
+      echo "ZFS dataset created and permissions delegated to $USER."
     # Update permissions if needed
-    if ! zfs allow "$ZFS_POOL"/test_dataset | grep -q "user $USER mount"; then
+    elif ! zfs allow "$ZFS_POOL"/test_dataset | grep -q "user $USER mount"; then
       echo "Updating ZFS permissions..."
       sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_POOL"/test_dataset
 
