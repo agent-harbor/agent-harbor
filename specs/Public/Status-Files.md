@@ -1,0 +1,489 @@
+---
+title: Status Files Specification
+status: Draft
+last_updated: 2025-12-13
+---
+
+# Status Files Specification
+
+## Overview
+
+Status files track the implementation progress of Agent Harbor initiatives. They serve as the primary coordination mechanism between AI agents, the supervisor agent, and human reviewers. This specification defines the structure, mandatory properties, update patterns, and linting requirements for status files.
+
+Status files use **Emacs Org-mode format** (`.status.org`) instead of Markdown to enforce stricter structure and enable richer property-based metadata.
+
+## Goals
+
+- Provide a machine-parseable format for tracking implementation progress
+- Enable automated verification of cited test names and file paths
+- Establish clear patterns for agent session workflows
+- Support the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor orchestration
+- Eliminate superfluous sections through strict linting
+
+## File Naming and Location
+
+- Status files use the extension `.status.org`
+- They are placed in `specs/Public/` or subdirectories alongside related specification files
+- Naming convention: `<InitiativeName>.status.org` (e.g., `MVP.status.org`, `TUI.status.org`)
+
+## Document Structure
+
+Status files have a strict structure with **exactly these sections** in order:
+
+```
+#+TITLE: <Initiative Name> Status
+#+PROPERTY: next_steps <current next steps - MANDATORY>
+#+PROPERTY: last_updated <date>
+#+PROPERTY: current_milestone <milestone ID>
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: <broad goals>
+  :related_specs: <links to related specification files>
+  :END:
+
+  Brief context and scope of the initiative.
+
+* Milestones
+
+** M0: <Milestone Name>
+   :PROPERTIES:
+   :status: planned|in_progress|completed|blocked
+   :END:
+
+*** Deliverables
+    - [ ] Deliverable 1
+    - [ ] Deliverable 2
+
+*** Verification
+    - test_name: <greppable_test_name>
+      description: <what the test verifies>
+      status: pending|passing|failing
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - path/to/file.rs - Description of what this file does
+
+*** Outstanding Tasks
+    - [ ] Task 1
+    - [ ] Task 2
+
+** M1: <Next Milestone>
+   ...
+```
+
+## Mandatory Properties
+
+### Document-Level Properties
+
+| Property                        | Required | Description                                          |
+| ------------------------------- | -------- | ---------------------------------------------------- |
+| `#+TITLE`                       | Yes      | Initiative name followed by "Status"                 |
+| `#+PROPERTY: next_steps`        | Yes      | Current actionable next steps (updated each session) |
+| `#+PROPERTY: last_updated`      | Yes      | Date of last update (YYYY-MM-DD)                     |
+| `#+PROPERTY: current_milestone` | Yes      | ID of milestone currently being worked on            |
+
+### Introduction Section Properties
+
+| Property             | Required | Description                          |
+| -------------------- | -------- | ------------------------------------ |
+| `:initiative_goals:` | Yes      | Broad goals of the initiative        |
+| `:related_specs:`    | Yes      | Links to related specification files |
+
+### Milestone Properties
+
+| Property   | Required | Description                                              |
+| ---------- | -------- | -------------------------------------------------------- |
+| `:status:` | Yes      | One of: `planned`, `in_progress`, `completed`, `blocked` |
+
+### Verification Entry Properties
+
+Each verification entry MUST have:
+
+| Property      | Required    | Description                                                                                                                                           |
+| ------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_name`   | Yes         | Test function name (must exist in `file` when status is not `pending`)                                                                                |
+| `file`        | Conditional | Path to file containing the test. **Required** when `status` is `passing` or `failing`. Optional when `status` is `pending` (test may not exist yet). |
+| `description` | Yes         | Human-readable description of what is verified                                                                                                        |
+| `status`      | Yes         | One of: `pending`, `passing`, `failing`                                                                                                               |
+
+## Test Name Requirements
+
+Test names must be:
+
+1. **Exist in specified file**: When `file` is provided, the linter verifies the test name exists in that file
+2. **Unique**: No two tests should have the same name within a status file
+3. **Descriptive**: Indicate what is being tested
+4. **Prefixed**: Use consistent prefixes by category:
+   - `test_` for Rust unit tests
+   - `e2e_` for end-to-end integration tests
+   - `smoke_` for smoke tests
+   - `verify_` for verification scripts
+   - `just` for Justfile targets (e.g., `just test-fuse-basic-ops`)
+
+**Examples:**
+
+```org
+*** Verification
+    ;; Passing test - file is REQUIRED
+    - test_name: test_zfs_snapshot_creation
+      file: crates/ah-fs-snapshots-zfs/src/lib.rs
+      description: Verifies ZFS snapshots are created with correct naming
+      status: passing
+
+    ;; Pending test - file is OPTIONAL (test may not exist yet)
+    - test_name: e2e_session_branching_workflow
+      description: End-to-end test of session branching from timeline
+      status: pending
+
+    ;; Failing test - file is REQUIRED
+    - test_name: just test-fuse-basic-ops
+      file: Justfile
+      description: Runs FUSE basic filesystem operations test harness
+      status: failing
+```
+
+## Section Lifecycle
+
+### Initial State (Planning Phase)
+
+When a status file is first created, it contains:
+
+1. **Introduction**: Context, goals, and links to specs
+2. **Milestones**: Each with:
+   - Deliverables (checkbox items)
+   - Verification (test specifications with `pending` status)
+   - Empty Implementation Details, Key Source Files, and Outstanding Tasks
+
+### Active Development Phase
+
+As work progresses on a milestone:
+
+1. **Deliverables**: Checkboxes are marked as completed `[x]`
+2. **Verification**: Test statuses are updated to `passing` or `failing`
+3. **Implementation Details**: Populated with architectural decisions and technical insights
+4. **Key Source Files**: Populated with paths and descriptions of key files
+5. **Outstanding Tasks**: Populated with remaining work items
+
+### Completion Phase
+
+When a milestone is completed:
+
+1. All deliverable checkboxes are marked `[x]`
+2. All verification tests have status `passing`
+3. Implementation Details are comprehensive
+4. Key Source Files are fully documented
+5. Outstanding Tasks are either completed or moved to a new milestone
+6. Milestone `:status:` property is set to `completed`
+
+## Session Update Pattern
+
+Every agent session working on a status file MUST follow this pattern:
+
+### 1. Session Start
+
+1. Read the current `next_steps` property
+2. Identify the `current_milestone`
+3. Review the milestone's deliverables and outstanding tasks
+4. Begin work on the immediate next task
+
+### 2. During Session
+
+1. Update deliverable checkboxes as items are completed
+2. Run verification tests and update their status
+3. Add implementation details as decisions are made
+4. Add key source files as code is written
+
+### 3. Session End (MANDATORY)
+
+Every session MUST end with a status file update that includes:
+
+1. **Update `next_steps`**: What should be done next
+2. **Update `last_updated`**: Current date
+3. **Update verification statuses**: Run tests and record results
+4. **Add any new outstanding tasks**: Issues discovered during session
+5. **Update milestone status**: If blocked or completed
+
+**Example session-end commit:**
+
+```org
+#+PROPERTY: next_steps Implement CommandChunk IPC message handling; fix flaky e2e_spawn_tree test
+#+PROPERTY: last_updated 2025-12-13
+#+PROPERTY: current_milestone M2
+
+** M2: Stdout/Stderr Chunk Capture
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Helper program with mixed output patterns
+    - [x] FD tracker for dup/dup2/dup3
+    - [ ] CommandChunk IPC message implementation
+    - [ ] Integration with recorder pipeline
+
+*** Verification
+    - test_name: test_fd_tracker_dup_chain
+      description: Verifies FD tracking across dup/dup2/dup3 calls
+      status: passing
+
+    - test_name: e2e_mixed_output_capture
+      description: End-to-end capture of interleaved stdout/stderr
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Fix race condition in e2e_spawn_tree when process exits quickly
+    - [ ] Add timeout handling for blocking write syscalls
+```
+
+## Allowed Sections
+
+The linter enforces that **only these sections** are present:
+
+### Top-Level Sections
+
+- `* Introduction` (required)
+- `* Milestones` (required)
+
+### Milestone Subsections (under each `** M<N>: <Name>`)
+
+- `*** Deliverables` (required)
+- `*** Verification` (required)
+- `*** Implementation Details` (optional, required when milestone started)
+- `*** Key Source Files` (optional, required when milestone has implementation)
+- `*** Outstanding Tasks` (optional)
+
+**Prohibited sections** (will cause linter failure):
+
+- `Overview` (use Introduction instead)
+- `Approach` (belongs in specification files, not status)
+- `Timeline` (we don't estimate timelines)
+- `Dependencies` (document in Introduction's related_specs)
+- `Future Work` (use Outstanding Tasks or new milestones)
+- Any custom/ad-hoc sections
+
+## Status File Linter
+
+The linter (`ah-status-lint`) validates status files and is run by the pre-commit hook.
+
+### Validation Rules
+
+#### Structure Validation
+
+1. Document has required top-level properties (`next_steps`, `last_updated`, `current_milestone`)
+2. Introduction section exists with required properties
+3. Milestones section exists
+4. Each milestone has required subsections (Deliverables, Verification)
+5. No superfluous sections exist
+
+#### Test Name Validation
+
+1. For tests with `status: passing` or `status: failing`:
+   - `file` property MUST be present
+   - `file` path MUST exist in the repository
+   - `test_name` MUST exist within the specified `file`
+2. For tests with `status: pending`:
+   - `file` property is optional
+   - If `file` is provided, it is validated (path exists, test name found)
+3. Test names follow naming conventions (prefixes)
+4. No duplicate test names within the document
+
+#### Path Validation
+
+1. Each path in Key Source Files exists in the repository
+2. Paths use correct relative format from repository root
+
+#### Property Validation
+
+1. `status` properties use valid values
+2. `test_name` entries have all required fields
+3. `last_updated` is a valid date
+
+### Linter Commands
+
+```bash
+# Lint all status files
+just lint-status-files
+
+# Lint a specific file
+ah-status-lint specs/Public/MVP.status.org
+
+# Lint with auto-fix (where possible)
+ah-status-lint --fix specs/Public/MVP.status.org
+
+# Check test existence only
+ah-status-lint --check-tests specs/Public/MVP.status.org
+```
+
+### Linter Output
+
+```
+$ ah-status-lint specs/Public/R9.status.org
+
+specs/Public/R9.status.org:
+  [ERROR] Line 45: Test 'test_nonexistent_function' not found in codebase
+  [ERROR] Line 67: Path 'crates/missing/src/lib.rs' does not exist
+  [WARN]  Line 23: Section 'Future Work' is not allowed; use Outstanding Tasks
+  [ERROR] Line 1: Missing required property 'next_steps'
+
+3 errors, 1 warning
+```
+
+## Migration from Markdown Status Files
+
+Existing `.status.md` files should be migrated to `.status.org` format:
+
+1. Convert markdown headers to org-mode headers
+2. Add required document properties
+3. Restructure sections to match allowed sections
+4. Convert verification lists to property-based format
+5. Run linter to validate
+6. Delete old `.status.md` file
+
+### Migration Script
+
+```bash
+# Convert a markdown status file to org format
+ah-status-migrate specs/Public/MVP.status.md
+
+# Batch migrate all status files
+ah-status-migrate --all
+```
+
+## Example Complete Status File
+
+```org
+#+TITLE: Command Tracing Status
+#+PROPERTY: next_steps Implement CommandChunk message handling in ah-recorder
+#+PROPERTY: last_updated 2025-12-13
+#+PROPERTY: current_milestone M2
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Surface shell/tool commands executed by recorded agent sessions
+  :related_specs: [[file:ah-agent-record.md][ah-agent-record.md]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+  :END:
+
+  Task R9 requires command output capture for debugging agent sessions.
+  The implementation uses a cross-platform interpose shim to observe
+  process launches and stdout/stderr writes.
+
+* Milestones
+
+** M0: Shim Bootstrap & Injection Smoke Tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Scaffold ah-command-trace-shim crate with platform modules
+    - [x] macOS DYLD_INSERT_LIBRARIES loader
+    - [x] Linux LD_PRELOAD loader
+    - [x] Integration test suite for injection
+
+*** Verification
+    - test_name: e2e_shim_injection_smoke
+      file: crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs
+      description: Verifies shim loads and performs handshake on both platforms
+      status: passing
+
+    - test_name: test_shim_disabled_dormant
+      file: crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs
+      description: Verifies shim stays dormant when AH_CMDTRACE_ENABLED=0
+      status: passing
+
+*** Implementation Details
+    The shim uses a layered architecture with platform-agnostic core logic
+    and platform-specific adapters. Communication uses SSZ over Unix sockets.
+
+*** Key Source Files
+    - crates/ah-command-trace-shim/src/lib.rs - Core initialization
+    - crates/ah-command-trace-shim/src/platform/linux.rs - Linux LD_PRELOAD
+    - crates/ah-command-trace-shim/src/platform/macos.rs - macOS DYLD hooks
+    - crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs - E2E tests
+
+** M1: Sub-Process Detection Harness
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] spawn_tree test helper binary
+    - [x] Intercept fork/vfork/clone/posix_spawn/exec*
+    - [x] CommandStart IPC frames
+
+*** Verification
+    - test_name: e2e_shim_records_spawn_tree
+      file: crates/ah-command-trace-e2e-tests/tests/subprocess_detection.rs
+      description: Verifies subprocess detection and CommandStart IPC
+      status: passing
+
+    - test_name: e2e_shim_stress_burst
+      file: crates/ah-command-trace-e2e-tests/tests/stress.rs
+      description: Stress test with 200 rapid subprocess creations
+      status: passing
+
+*** Implementation Details
+    Extended shim to intercept all process creation syscalls. Added
+    deterministic CommandStart IPC frames with PID, PPID, argv, env hash.
+
+*** Key Source Files
+    - crates/ah-command-trace-e2e-tests/src/bin/spawn_tree.rs - Test helper
+    - crates/ah-command-trace-shim/src/posix.rs - POSIX hook implementations
+
+** M2: Stdout/Stderr Chunk Capture
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] mixed_output test helper binary
+    - [x] FD tracker for dup/dup2/dup3/fcntl
+    - [ ] CommandChunk IPC message implementation
+    - [ ] Recorder pipeline integration
+
+*** Verification
+    - test_name: test_fd_tracker_dup_chain
+      file: crates/ah-command-trace-shim/src/fd_tracker.rs
+      description: Verifies FD tracking across dup operations
+      status: passing
+
+    - test_name: e2e_mixed_output_capture
+      description: End-to-end capture of interleaved stdout/stderr
+      status: pending
+
+    - test_name: e2e_large_burst_chunks
+      description: Verifies chunking behavior for large output bursts
+      status: pending
+
+*** Implementation Details
+    FD tracker observes dup/dup2/dup3/fcntl(F_DUPFD*) to maintain mapping
+    of which FDs correspond to stdout/stderr.
+
+*** Key Source Files
+    - crates/ah-command-trace-shim/src/fd_tracker.rs - FD tracking logic
+    - crates/ah-command-trace-e2e-tests/src/bin/mixed_output.rs - Test helper
+
+*** Outstanding Tasks
+    - [ ] Implement CommandChunk message in ah-command-trace-proto
+    - [ ] Add chunk sequence numbering for ordering
+    - [ ] Handle non-blocking writes without busy loops
+    - [ ] Integrate with ah-recorder pipeline
+```
+
+## Integration with Long-Horizon Task Execution
+
+Status files are the primary artifact consumed by the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent:
+
+1. **Supervisor reads status file** to understand current milestone and next steps
+2. **Implementation agent works** on tasks from current milestone
+3. **Session ends with mandatory status update** including next_steps
+4. **Supervisor reviews update** and decides whether to:
+   - Continue on current milestone
+   - Launch code review agents
+   - Request revisions
+   - Advance to next milestone
+
+See [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) for full workflow details.

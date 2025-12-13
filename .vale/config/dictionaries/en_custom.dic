@@ -1,4 +1,4 @@
-1405
+1479
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -6,8 +6,10 @@ ACPI
 ACPs
 ADDFD
 AHRC
+AKIA
 ALPN
 AMFI
+ANTIPATTERNS
 APFS
 APFSX
 APIs
@@ -25,6 +27,7 @@ AppleScript
 Apriorit
 Archied
 Architecting
+Arize
 Authenticode
 Automations
 Ayron
@@ -39,6 +42,7 @@ Bootability
 Breakpoint
 Btrfs
 Buildroot
+Busyloop
 CBOR
 CLOEXEC
 CLOUDHV
@@ -63,6 +67,7 @@ DACL
 DATAGRAM
 DEBUGTEST
 DEVNULL
+DGRAM
 DNAT
 DUPFD
 DWORD
@@ -84,6 +89,7 @@ EBADF
 EBUSY
 EDQUOT
 EEXIST
+EINTR
 EINVAL
 EISDIR
 EMFILE
@@ -100,13 +106,16 @@ EOPNOTSUPP
 EPERM
 ERANGE
 EROFS
+ESRCH
 EVFILT
 EVTONLY
+EWMA
 EXTSN
 Elisp
 Envsubst
 Esc
 FDCWD
+FDTYPE
 FFAND
 FFCOPY
 FFLAGSMASK
@@ -124,6 +133,7 @@ François
 FreeBSD
 Frontmatter
 Futhermore
+GETINFO
 GETLK
 GETPATH
 GOARCH
@@ -138,6 +148,7 @@ Getattr
 Ghostty
 Groq
 HKCU
+HWCT
 Harfang
 Headful
 Headscale
@@ -146,11 +157,13 @@ Hgxtdr
 IFCHR
 INVAL
 IPBT
+IPPROTO
 Ilib
 Ioctls
 Isearch
 Iseconds
 Itest
+JOBOBJECT
 Justfile
 KAUTH
 KEXT
@@ -222,7 +235,10 @@ OpenHands
 PASSCRED
 PEERCRED
 PGID
+PIDFDSOCKETINFO
+PIDLISTFDS
 PRIVS
+PRNGs
 PSMODULEPATH
 PTRACER
 Palo
@@ -241,6 +257,7 @@ QUIC
 QXFE
 Qwen
 RAII
+RCVTIMEO
 RDONLY
 RDWR
 RFILES
@@ -273,15 +290,19 @@ SETLK
 SHOWNORMAL
 SIGCHLD
 SIGCONT
+SIGKILL
 SIGPIPE
 SIGSTOP
+SIGTERM
 SIGTSTP
+SIGUSR
 SIGWINCH
 SIGXCPU
 SPIFFE
 SPKI
 SPSC
 SSHFS
+STARTUPINFO
 SVID
 SVIDs
 Sandboxed
@@ -346,9 +367,12 @@ Userspace
 VFORK
 Valgrind
 Valkhof
+Veracode
 Vimscript
 Volkalex
+WAITCHAIN
 WCAG
+WCTP
 WDAG
 WRONLY
 WWDC
@@ -444,12 +468,14 @@ bubblewrap
 buckconfig
 bufnr
 bursty
+busyloop
 bwrap
 byteorder
 bytestreams
 cacache
 cachix
 calcsize
+callchain
 callsites
 capsh
 carveouts
@@ -491,6 +517,8 @@ cmsghdr
 cntlm
 coalescer
 codegen
+codepoint
+codepoints
 codesign
 codexpolicy
 compadd
@@ -538,6 +566,7 @@ defscrollback
 defun
 dentry
 deserialize
+destructured
 desynchronization
 devbox
 devcontainers
@@ -595,6 +624,7 @@ envgen
 envp
 envrc
 envsubst
+epoll
 eprint
 eprintln
 erase
@@ -604,6 +634,7 @@ esac
 euid
 eventlist
 eventsource
+ewma
 exampleagentrules
 execing
 execpolicy
@@ -622,6 +653,7 @@ faccessat
 fallocate
 fanotify
 fanout
+faulthandler
 façade
 fchdir
 fchflags
@@ -633,7 +665,9 @@ fclonefileat
 fcntl
 fcopyfile
 fdatasync
+fdinfo
 fdopendir
+fdtype
 fflags
 fgcolor
 fgetxattr
@@ -679,6 +713,7 @@ ftruncate
 fullchain
 fuser
 fusermount
+futex
 futimens
 futimes
 gbac
@@ -693,6 +728,7 @@ getgid
 getpeereid
 getpeerucred
 getpid
+getrandom
 getsockopt
 gettime
 getuid
@@ -708,6 +744,7 @@ goldens
 googlecode
 grantpt
 grcov
+greppable
 groq
 gsettings
 guestfwd
@@ -743,6 +780,7 @@ imagekey
 implemetning
 impls
 incovenient
+infallible
 init
 initialprompt
 inlining
@@ -759,6 +797,7 @@ intptr
 intr
 ints
 invokable
+ioctl
 ioctls
 iovec
 iovlen
@@ -768,6 +807,7 @@ isinstance
 isort
 isysroot
 iterm
+jcmd
 joshka
 journaling
 json
@@ -786,6 +826,7 @@ keypresses
 keyrings
 keyutils
 killall
+killpg
 kprobe
 kqueue
 kqueues
@@ -808,6 +849,7 @@ libc
 libfuse
 libiconv
 libmyfs
+libproc
 librust
 libsandbox
 libseccomp
@@ -911,6 +953,7 @@ netdev
 netem
 netfilter
 netinet
+netlink
 netns
 netrc
 networkextension
@@ -932,17 +975,20 @@ nixpkgs
 nlink
 nmap
 noauto
+nocancel
 nocapture
 nodev
 noexec
 nohup
 nomount
 nonblocking
+noninteractive
 nosandbox
 nosuid
 notarytool
 notif
 nout
+npmjs
 nprocessors
 nsec
 nsjail
@@ -980,6 +1026,7 @@ overlayfs
 pacman
 parallelizable
 paravirtual
+parseability
 parseable
 passwordless
 pasteable
@@ -987,7 +1034,10 @@ patchset
 pathlib
 permalinked
 pexpect
+pgroup
 pico
+pidfd
+pidfdinfo
 pidinfo
 pids
 pidstats
@@ -1024,8 +1074,10 @@ prioritisation
 prioritise
 privkey
 privs
+procs
 productbuild
 progname
+promptingguide
 proptest
 prost
 proxyport
@@ -1036,6 +1088,7 @@ pthread
 ptmx
 ptmxmode
 pton
+ptrace
 ptys
 pushd
 pwrite
@@ -1045,6 +1098,7 @@ pycache
 pydantic
 pyenv
 pylint
+pypi
 pyproject
 pyte
 pytest
@@ -1062,6 +1116,8 @@ readlink
 readlinkat
 readyz
 realpath
+reanchor
+reanchored
 rebornix
 recentering
 recompiles
@@ -1077,18 +1133,21 @@ reflog
 reimplementation
 releasedir
 remarshals
+remediations
 removexattr
 renameat
 renameatx
 reparenting
 replayable
 repr
+reqeusts
 reqwest
 rescan
 resolv
 respawn
 respawns
 retarget
+retrans
 returncode
 reventsp
 revid
@@ -1101,6 +1160,7 @@ rlimit
 rlimits
 rmcdongit
 rmcp
+rngs
 rollouts
 rootfs
 rpath
@@ -1161,6 +1221,7 @@ shellapi
 shellwords
 shlex
 signtool
+sigterm
 silgen
 simonwillison
 simulable
@@ -1171,6 +1232,7 @@ smoketests
 snapshotting
 socat
 sockaddr
+sockdiag
 socketpair
 socketserver
 sockfd
@@ -1183,6 +1245,8 @@ spack
 sparseimage
 spawnp
 spiffe
+spindump
+spinners
 spki
 sqlx
 squashfs
@@ -1206,6 +1270,7 @@ stdinpass
 stdint
 stdlib
 stdout
+strace
 strdup
 streamable
 stringly
@@ -1242,6 +1307,7 @@ tailscaled
 taplo
 targetter
 tarpc
+taskq
 tcgetattr
 tcsetattr
 tcsetpgrp
@@ -1262,10 +1328,14 @@ textwrap
 theevilbit
 thinked
 thiserror
+threadgroup
 threading
 threadpool
 tilix
+timeouts
+timerfd
 timespec
+timeval
 tini
 tlsv
 tmpfs
@@ -1302,6 +1372,8 @@ unlimiteds
 unlinkat
 unmapping
 unotify
+unparameterized
+unsanitized
 unshares
 updateable
 uppercased
@@ -1313,6 +1385,7 @@ upperized
 urandom
 ureq
 urllib
+usec
 userclient
 userland
 usermod
@@ -1348,6 +1421,7 @@ vterm
 vterms
 wakeup
 wakeups
+wchan
 wchmod
 wcifs
 webdriver
