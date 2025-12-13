@@ -15,6 +15,8 @@ logs/
 test-runs/
 tests/logs/
 manual-tests/
+jobs/
+competitors/
 
 # Debugger temp files
 .rdbgrc.breakpoints

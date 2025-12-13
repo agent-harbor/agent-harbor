@@ -262,6 +262,25 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
     - Subset rerun started with v6 prompt:
       - Job: `jobs/tbench-codex-ah-v6-bothfail-iter5-20251213-083135`
       - Config: `bench/terminalbench/configs/tbench-codex-ah-v6-bothfail-iter5-20251213-083135.json`
+    - New prompt snapshots (continued iteration; Codex focus):
+      - `bench/terminalbench/prompts/codex-ah/v7-terminalbench-addendum-autorescue-session-retry.md.j2`
+      - `bench/terminalbench/prompts/codex-ah/v8-terminalbench-addendum-autorescue-session-retry-verifier.md.j2`
+      - `bench/terminalbench/prompts/codex-ah/v9-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity.md.j2`
+      - `bench/terminalbench/prompts/codex-ah/v10-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity-context-engineering.md.j2`
+    - New addendum prompt snapshots for Codex-specific harness behavior:
+      - `bench/terminalbench/prompts/codex-ah/addendums/v4-reasoning-traces-continuity.md`
+      - `bench/terminalbench/prompts/codex-ah/addendums/v5-context-engineering-manus.md`
+    - Task shuffling & ordering:
+      - Discovered Harbor’s dataset filtering does not preserve `datasets[].task_names` order.
+      - Use a top-level ordered `tasks` list for true shuffling; keep a dataset entry excluded via `exclude_task_names=["*"]` to preserve TerminalBench metrics wiring.
+    - Active (in-progress) Codex run using v10 prompt + explicit ordered tasks:
+      - Job: `jobs/tbench-codex-ah-v10-shuf-iter10-explicit-metricsfix-20251213-193351`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v10-shuf-iter10-explicit-metricsfix-20251213-193351.json`
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v10-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity-context-engineering.md.j2`
+    - Timeout tuning (to avoid `AgentTimeoutError` on 30m tasks):
+      - Added `scripts/termbench.py make-config --timeout-sec` (+ guards) to set `agents[0].override_timeout_sec` and `verifier.override_timeout_sec` without lowering tasks that already have higher timeouts.
+      - Generated a v10 config that bumps agent+verifier timeouts to 3600s for the 16-task fast-iteration subset:
+        - `bench/terminalbench/configs/tbench-codex-ah-v10-shuf-iter11-explicit-metricsfix-timeout3600-20251213-213609.json`
 
 ---
 
@@ -299,6 +318,14 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
 - **v6 (Codex autorescue with explicit nested consult command):**
   - TerminalBench prompt snapshot: `bench/terminalbench/prompts/codex-ah/v6-terminalbench-addendum-autorescue.md.j2`
   - Changes: same as v5 plus an explicit `codex exec --model gpt-5.2 --config model_reasoning_effort="xhigh"` template to make “consult a smarter model” actionable in TerminalBench environments.
+- **v7–v10 (Codex iteration: verifier discipline + continuity + context engineering):**
+  - `bench/terminalbench/prompts/codex-ah/v7-terminalbench-addendum-autorescue-session-retry.md.j2`
+  - `bench/terminalbench/prompts/codex-ah/v8-terminalbench-addendum-autorescue-session-retry-verifier.md.j2`
+  - `bench/terminalbench/prompts/codex-ah/v9-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity.md.j2`
+  - `bench/terminalbench/prompts/codex-ah/v10-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity-context-engineering.md.j2`
+  - Addendums:
+    - `bench/terminalbench/prompts/codex-ah/addendums/v4-reasoning-traces-continuity.md`
+    - `bench/terminalbench/prompts/codex-ah/addendums/v5-context-engineering-manus.md`
 
 ## Known confounds / blockers
 
@@ -307,3 +334,4 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
 - **Job artifacts owned by root** inside `jobs/` can cause local analysis tools (e.g., ripgrep) to emit permission errors unless excluded or handled.
 - **Prompt-path ambiguity in older runs**: historical job configs may point at prompt paths whose contents have since changed; we mitigate by versioning prompts under `bench/terminalbench/prompts/` going forward.
 - **`/tests` visibility differs between agent and verifier**: in some runs, the agent container does not have `/tests` mounted even though the verifier does; prompts that require “read `/tests/test_outputs.py` first” can waste time or derail.
+- **Per-task timeout limits**: tasks define `[agent].timeout_sec` and `[verifier].timeout_sec` in `task.toml`; long-running tasks can fail with `AgentTimeoutError`/`VerifierTimeoutError` unless timeouts are raised in the job config.

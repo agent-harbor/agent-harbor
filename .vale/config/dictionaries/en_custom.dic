@@ -1,4 +1,4 @@
-1390
+1417
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -16,6 +16,7 @@ ASKPASS
 AUMID
 AUTOCONFIRM
 AUTOINCREMENT
+Addendums
 Akihiro
 Alcoholless
 Anysphere
@@ -366,6 +367,7 @@ abuf
 achristmascarl
 acks
 adddup
+addendums
 addopts
 addrlen
 adduser
@@ -380,6 +382,7 @@ aiohttp
 aiohttps
 aligninig
 alives
+allclose
 altkey
 altool
 amfi
@@ -403,6 +406,7 @@ automations
 autopep
 autopush
 autoreleasepool
+autorescue
 autorun
 autosync
 backend
@@ -434,6 +438,7 @@ bookmarkable
 bool
 bootable
 borderless
+bothfail
 branchable
 btrfs
 bubblewrap
@@ -444,6 +449,7 @@ bwrap
 byteorder
 bytestreams
 cachix
+caffe
 calcsize
 callsites
 capsh
@@ -473,6 +479,7 @@ chrono
 chrooted
 chrooting
 chroots
+cifar
 classmethod
 clippy
 clonable
@@ -561,6 +568,7 @@ doctested
 doctests
 dogpile
 dogtail
+domcontentloaded
 dpkg
 drah
 driverkit
@@ -614,6 +622,8 @@ faccessat
 fallocate
 fanotify
 fanout
+fasta
+fastloop
 façade
 fchdir
 fchflags
@@ -673,6 +683,7 @@ fusermount
 futimens
 futimes
 gbac
+gcode
 gdbus
 getattr
 getattrlist
@@ -688,6 +699,7 @@ getsockopt
 gettime
 getuid
 getxattr
+giacomodebidda
 gitattributes
 gitlink
 gitmodules
@@ -824,6 +836,7 @@ lowerdir
 lremovexattr
 lseek
 lsetxattr
+ltnp
 lynchpin
 macfuse
 magick
@@ -834,13 +847,16 @@ manylinux
 maxevents
 mbeta
 mbolin
+mcmc
 memcpy
 merkle
+metricsfix
 mgmt
 microbenchmark
 microvm
 middleboxes
 millicores
+mjcf
 mkcp
 mkdirat
 mkfifo
@@ -869,6 +885,8 @@ msghdr
 msgpack
 msvc
 mswin
+mteb
+multibranch
 multimodal
 multiplexer
 multiprocessing
@@ -988,6 +1006,7 @@ pjdfstests
 pkgs
 plists
 pluginkit
+pmars
 pointd
 pointsize
 popd
@@ -1147,8 +1166,10 @@ setxattr
 shellapi
 shellwords
 shlex
+shuf
 signtool
 silgen
+simonwillison
 simulable
 sixel
 slirp
@@ -1199,6 +1220,7 @@ struct
 stty
 subcrate
 subcrates
+subgoals
 subparameters
 subprocess
 subrange
@@ -1228,12 +1250,15 @@ tailscaled
 taplo
 targetter
 tarpc
+tbench
 tcgetattr
 tcsetattr
 tcsetpgrp
 teardown
 tempfile
 tengu
+termbench
+terminalbench
 termio
 termion
 termios
@@ -1258,6 +1283,7 @@ tmpfs
 tmuxinator
 toml
 toolu
+toomanyrequests
 topk
 touchpoints
 tracee
@@ -1375,6 +1401,7 @@ xcodeenv
 xcodeproj
 xcrun
 xfail
+xhigh
 xprop
 yaml
 ydotool
