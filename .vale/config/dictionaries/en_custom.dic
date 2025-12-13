@@ -1,4 +1,4 @@
-1401
+1405
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -447,6 +447,7 @@ bursty
 bwrap
 byteorder
 bytestreams
+cacache
 cachix
 calcsize
 callsites
@@ -643,6 +644,7 @@ filehandles
 fileno
 fileset
 findstr
+findutils
 firejail
 fleetctl
 flexbox
@@ -963,6 +965,7 @@ openat
 openat2
 opencode
 opendir
+opengraph
 openhands
 openpt
 openpty
@@ -1306,6 +1309,7 @@ upperdir
 upperdirs
 upperization
 upperize
+upperized
 urandom
 ureq
 urllib
