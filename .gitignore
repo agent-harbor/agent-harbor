@@ -20,6 +20,8 @@ tmp/
 
 # Proof-of-concept experiments (not part of main codebase)
 PoC/
+jobs/
+competitors/
 
 # Debugger temp files
 .rdbgrc.breakpoints

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
+import tomllib
 
 
 def _parse_iso8601(value: str | None) -> datetime | None:
@@ -698,6 +699,27 @@ def _read_task_names_file(path: Path) -> list[str]:
     return tasks
 
 
+def _cached_task_toml_paths(task_name: str) -> list[Path]:
+    cache_root = Path.home() / ".cache" / "harbor" / "tasks"
+    return sorted(cache_root.glob(f"*/{task_name}/task.toml"))
+
+
+def _max_cached_timeouts_sec(task_name: str) -> tuple[float, float]:
+    matches = _cached_task_toml_paths(task_name)
+    if not matches:
+        raise FileNotFoundError(
+            f"No cached task.toml found for {task_name!r} under ~/.cache/harbor/tasks"
+        )
+
+    max_agent = 0.0
+    max_verifier = 0.0
+    for path in matches:
+        data = tomllib.loads(path.read_text())
+        max_agent = max(max_agent, float(data["agent"]["timeout_sec"]))
+        max_verifier = max(max_verifier, float(data["verifier"]["timeout_sec"]))
+    return max_agent, max_verifier
+
+
 def _find_latest_job_config(jobs_dir: Path, agent_name: str) -> Path:
     summaries: list[JobSummary] = []
     for job_dir in iter_job_dirs(jobs_dir):
@@ -738,6 +760,58 @@ def cmd_make_config(args: argparse.Namespace) -> int:
     if not task_names:
         raise SystemExit(f"No tasks found in: {tasks_file}")
 
+    override_timeout_sec = args.timeout_sec
+    override_agent_timeout_sec = args.agent_timeout_sec
+    override_verifier_timeout_sec = args.verifier_timeout_sec
+
+    if override_timeout_sec is not None:
+        if override_agent_timeout_sec is None:
+            override_agent_timeout_sec = override_timeout_sec
+        if override_verifier_timeout_sec is None:
+            override_verifier_timeout_sec = override_timeout_sec
+
+    if (override_agent_timeout_sec is not None or override_verifier_timeout_sec is not None) and not args.allow_lower_higher_timeouts:
+        agent_violations: list[tuple[str, float]] = []
+        verifier_violations: list[tuple[str, float]] = []
+        missing: list[str] = []
+
+        for task_name in task_names:
+            try:
+                task_agent_timeout, task_verifier_timeout = _max_cached_timeouts_sec(task_name)
+            except FileNotFoundError:
+                missing.append(task_name)
+                continue
+
+            if override_agent_timeout_sec is not None and task_agent_timeout > override_agent_timeout_sec:
+                agent_violations.append((task_name, task_agent_timeout))
+            if override_verifier_timeout_sec is not None and task_verifier_timeout > override_verifier_timeout_sec:
+                verifier_violations.append((task_name, task_verifier_timeout))
+
+        if missing:
+            raise SystemExit(
+                "Refusing to set timeout overrides because some tasks are not cached under ~/.cache/harbor/tasks "
+                f"(first missing: {missing[0]!r}, count={len(missing)}). "
+                "Re-run once to populate the cache, or pass --allow-lower-higher-timeouts to skip this guard."
+            )
+
+        if agent_violations or verifier_violations:
+            parts: list[str] = []
+            if agent_violations:
+                parts.append(
+                    "agent override would LOWER existing task timeouts (example: "
+                    f"{agent_violations[0][0]} has {agent_violations[0][1]}s)"
+                )
+            if verifier_violations:
+                parts.append(
+                    "verifier override would LOWER existing task timeouts (example: "
+                    f"{verifier_violations[0][0]} has {verifier_violations[0][1]}s)"
+                )
+            raise SystemExit(
+                "Refusing to lower higher task timeouts: "
+                + "; ".join(parts)
+                + ". Use --allow-lower-higher-timeouts if you really want to force it."
+            )
+
     cfg = dict(template)
     cfg["job_name"] = job_name
 
@@ -754,6 +828,8 @@ def cmd_make_config(args: argparse.Namespace) -> int:
     agent_cfg["name"] = agent_name
     if args.model_name is not None:
         agent_cfg["model_name"] = args.model_name
+    if override_agent_timeout_sec is not None:
+        agent_cfg["override_timeout_sec"] = float(override_agent_timeout_sec)
 
     kwargs = agent_cfg.get("kwargs")
     if not isinstance(kwargs, dict):
@@ -775,6 +851,13 @@ def cmd_make_config(args: argparse.Namespace) -> int:
         if not isinstance(model, str) or not model.strip():
             raise SystemExit("codex runs require a non-empty agents[0].model_name (use --model-name)")
 
+    verifier_cfg = cfg.get("verifier")
+    if not isinstance(verifier_cfg, dict):
+        verifier_cfg = {}
+        cfg["verifier"] = verifier_cfg
+    if override_verifier_timeout_sec is not None:
+        verifier_cfg["override_timeout_sec"] = float(override_verifier_timeout_sec)
+
     datasets = cfg.get("datasets")
     if not isinstance(datasets, list) or not datasets:
         datasets = [{}]
@@ -787,8 +870,33 @@ def cmd_make_config(args: argparse.Namespace) -> int:
 
     dataset_cfg["name"] = args.dataset
     dataset_cfg["version"] = args.dataset_version
-    dataset_cfg["task_names"] = task_names
-    dataset_cfg["exclude_task_names"] = None
+    if args.explicit_tasks:
+        template_tasks = cfg.get("tasks")
+        if not isinstance(template_tasks, list) or not template_tasks:
+            raise SystemExit("--explicit-tasks requires --template to contain a non-empty top-level tasks list")
+
+        task_by_name: dict[str, dict[str, Any]] = {}
+        for task in template_tasks:
+            if not isinstance(task, dict):
+                continue
+            name = task.get("path")
+            if isinstance(name, str) and name.strip():
+                task_by_name[name] = task
+
+        ordered: list[dict[str, Any]] = []
+        for name in task_names:
+            task = task_by_name.get(name)
+            if task is None:
+                raise SystemExit(f"--explicit-tasks: task {name!r} not found in template tasks list")
+            ordered.append(task)
+        cfg["tasks"] = ordered
+
+        dataset_cfg["task_names"] = None
+        dataset_cfg["exclude_task_names"] = ["*"]
+    else:
+        cfg["tasks"] = []
+        dataset_cfg["task_names"] = task_names
+        dataset_cfg["exclude_task_names"] = None
 
     out_path = Path(args.out) if args.out else Path("bench/terminalbench/configs") / f"{job_name}.json"
     if out_path.exists() and not args.overwrite:
@@ -1256,6 +1364,33 @@ def main(argv: list[str]) -> int:
     p_cfg.add_argument(
         "--prompt-template",
         help="Prompt template path to inject (omit for pure baseline runs)",
+    )
+    p_cfg.add_argument(
+        "--explicit-tasks",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Populate top-level tasks[] in the exact order from --tasks-file (requires a template with tasks[]); keeps dataset entry only for metrics (default: false)",
+    )
+    p_cfg.add_argument(
+        "--timeout-sec",
+        type=float,
+        help="Override both agent+verifier timeout_sec (seconds). Refuses to lower tasks with higher defaults unless --allow-lower-higher-timeouts.",
+    )
+    p_cfg.add_argument(
+        "--agent-timeout-sec",
+        type=float,
+        help="Override agent timeout_sec (seconds). Refuses to lower tasks with higher defaults unless --allow-lower-higher-timeouts.",
+    )
+    p_cfg.add_argument(
+        "--verifier-timeout-sec",
+        type=float,
+        help="Override verifier timeout_sec (seconds). Refuses to lower tasks with higher defaults unless --allow-lower-higher-timeouts.",
+    )
+    p_cfg.add_argument(
+        "--allow-lower-higher-timeouts",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow timeout overrides that would lower tasks with higher default timeout_sec (default: false)",
     )
     p_cfg.add_argument(
         "--tasks-file",

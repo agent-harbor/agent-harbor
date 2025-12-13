@@ -1,4 +1,4 @@
-1981
+2005
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -10,6 +10,8 @@ acks
 ACPI
 ACPs
 adddup
+addendums
+Addendums
 ADDFD
 addopts
 addrlen
@@ -35,6 +37,7 @@ Alertmanager
 alertname
 aligninig
 alives
+allclose
 almalinux
 Alpc
 ALPC
@@ -89,6 +92,7 @@ Automations
 autopep
 autopush
 autoreleasepool
+autorescue
 autorun
 autosync
 autotools
@@ -143,6 +147,7 @@ bootable
 bootia
 bootx
 borderless
+bothfail
 boto
 branchable
 Breakpoint
@@ -163,6 +168,7 @@ byteorder
 bytestreams
 cacache
 cachix
+caffe
 calcsize
 callchain
 callsites
@@ -216,6 +222,7 @@ chrooting
 chroots
 chrtpm
 Chuniversiteit
+cifar
 clangarm
 classmethod
 clickjacking
@@ -494,7 +501,9 @@ faccessat
 fallocate
 fanotify
 fanout
+fasta
 fastcore
+fastloop
 faulthandler
 façade
 fchdir
@@ -591,6 +600,7 @@ futimes
 gbac
 Gbps
 GBRP
+gcode
 gdbus
 Genspark
 geoip
@@ -868,6 +878,7 @@ lremovexattr
 lseek
 lsetxattr
 lsign
+ltnp
 lume
 Lume
 Lume's
@@ -894,6 +905,7 @@ mbeta
 mbolin
 Mbps
 mbwgwf
+mcmc
 Mcpjson
 memcpy
 memdev
@@ -901,6 +913,7 @@ memfd
 merkle
 Merkleization
 metacraft
+metricsfix
 mgmt
 mgyj
 microbenchmark
@@ -916,6 +929,7 @@ Mindo
 Mintlify
 Miri
 missingok
+mjcf
 mkcp
 mkdirat
 mkfifo
@@ -958,6 +972,8 @@ msvc
 msvcrtd
 mswin
 MSYS
+mteb
+multibranch
 multimodal
 Multimodal
 multiplexer
@@ -1213,6 +1229,7 @@ plists
 plpgsql
 pluginkit
 plutil
+pmars
 pname
 pointd
 pointsize
@@ -1511,6 +1528,7 @@ shlex
 shortuuid
 Shouty
 SHOWNORMAL
+shuf
 Sidechain
 SIGCHLD
 SIGCONT
@@ -1612,6 +1630,7 @@ stty
 subcrate
 subcrates
 subgid
+subgoals
 subparameters
 subprocess
 subprojects
@@ -1662,6 +1681,7 @@ targetter
 tarpc
 taskq
 Tauri
+tbench
 tcgetattr
 TCGETS
 TCPROW
@@ -1672,7 +1692,9 @@ teardown
 teardowns
 tempfile
 tengu
+termbench
 TERMCAP
+terminalbench
 termio
 termion
 termios
@@ -1719,6 +1741,7 @@ toml
 tonumber
 Toolhelp
 toolu
+toomanyrequests
 topk
 topnav
 touchpoints
@@ -1946,6 +1969,7 @@ xdpyinfo
 xfail
 XFAIL
 xhci
+xhigh
 Xlinker
 xmglsl
 xoffset
