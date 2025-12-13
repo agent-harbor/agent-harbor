@@ -1402,6 +1402,24 @@
     "zeroization",
     "zeroize",
     "zfsutils",
-    "zram"
+    "zram",
+    "allclose",
+    "autorescue",
+    "bothfail",
+    "caffe",
+    "cifar",
+    "fastloop",
+    "fasta",
+    "gcode",
+    "mcmc",
+    "mjcf",
+    "multibranch",
+    "mteb",
+    "pmars",
+    "termbench",
+    "terminalbench",
+    "tbench",
+    "toomanyrequests",
+    "xhigh"
   ]
 }
