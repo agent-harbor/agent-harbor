@@ -442,6 +442,7 @@
     "EEXIST",
     "EFGH",
     "egid",
+    "eigenval",
     "EINTR",
     "EINVAL",
     "EISDIR",
