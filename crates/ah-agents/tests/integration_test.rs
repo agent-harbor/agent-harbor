@@ -130,6 +130,7 @@ async fn test_launch_config_builder() {
         env: None,
         headers: None,
         timeout: Some(30000),
+        tools: None,
     };
 
     let config = AgentLaunchConfig::new("/tmp/home")
