@@ -1463,3 +1463,131 @@ poc-show-usage-limits:
 # Launch minimal raw ACP console client (uses @agentclientprotocol/sdk)
 run-raw-acp-client:
     yarn tsx scripts/raw-acp-client.ts
+
+# =============================================================================
+# AI Agent Benchmark Evaluation Targets
+# =============================================================================
+#
+# These targets support running AI coding agent benchmarks (SWE-bench,
+# Terminal-Bench, Commit0, etc.) using Agent Harbor's sandboxed execution.
+#
+# Benchmark repositories are vendored as git submodules in vendor/evals/
+# Submodules are auto-initialized by .envrc via `git submodule update --init --recursive`
+
+# Base directory for eval virtual environments (one per benchmark to avoid conflicts)
+EVALS_VENV_DIR := justfile_directory() / ".venv-evals"
+
+# Benchmark repository paths (vendored as submodules)
+EVALS_VENDOR_DIR := justfile_directory() / "vendor" / "evals"
+SWE_BENCH_DIR := EVALS_VENDOR_DIR / "swe-bench"
+TERMINAL_BENCH_DIR := EVALS_VENDOR_DIR / "terminal-bench"
+COMMIT0_DIR := EVALS_VENDOR_DIR / "commit0"
+SWE_BENCH_PRO_DIR := EVALS_VENDOR_DIR / "swe-bench-pro"
+HARBOR_DIR := EVALS_VENDOR_DIR / "harbor"
+
+# Per-benchmark venv paths
+VENV_SWE_BENCH := EVALS_VENV_DIR / "swe-bench"
+VENV_TERMINAL_BENCH := EVALS_VENV_DIR / "terminal-bench"
+VENV_COMMIT0 := EVALS_VENV_DIR / "commit0"
+VENV_HARBOR := EVALS_VENV_DIR / "harbor"
+
+# LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
+# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
+EVALS_LD_LIBRARY_PATH := `gcc --print-file-name=libstdc++.so.6 | xargs dirname`
+
+# Helper to run Python with proper LD_LIBRARY_PATH for native extensions
+[private]
+evals-python venv *args:
+    LD_LIBRARY_PATH="{{EVALS_LD_LIBRARY_PATH}}:${LD_LIBRARY_PATH:-}" {{venv}}/bin/python {{args}}
+
+# Helper to create a venv if it doesn't exist
+[private]
+evals-venv-create-at path:
+    @if [ ! -f "{{path}}/bin/pip" ]; then \
+        echo "Creating virtual environment at {{path}}..."; \
+        rm -rf {{path}}; \
+        python3 -m venv {{path}}; \
+        echo "✅ Virtual environment created"; \
+    else \
+        echo "Virtual environment already exists at {{path}}"; \
+    fi
+
+# Install all benchmark dependencies (each in its own venv to avoid conflicts)
+evals-install-deps: evals-install-swe-bench evals-install-terminal-bench evals-install-commit0 evals-install-harbor
+    @echo ""
+    @echo "✅ All benchmark packages installed to separate venvs in {{EVALS_VENV_DIR}}/"
+    @echo "   SWE-bench:       {{VENV_SWE_BENCH}}"
+    @echo "   Terminal-Bench:  {{VENV_TERMINAL_BENCH}}"
+    @echo "   Commit0:         {{VENV_COMMIT0}}"
+    @echo "   Harbor:          {{VENV_HARBOR}}"
+    @echo ""
+    @echo "Note: SWE-bench Pro uses scripts directly (no pip package)"
+
+# Install SWE-bench in its own venv
+evals-install-swe-bench: (evals-venv-create-at VENV_SWE_BENCH)
+    @echo "Installing SWE-bench..."
+    {{VENV_SWE_BENCH}}/bin/pip install -e {{SWE_BENCH_DIR}}
+
+# Install Terminal-Bench in its own venv (from PyPI - editable mode fails on NixOS due to uv_build backend)
+evals-install-terminal-bench: (evals-venv-create-at VENV_TERMINAL_BENCH)
+    @echo "Installing Terminal-Bench from PyPI..."
+    {{VENV_TERMINAL_BENCH}}/bin/pip install terminal-bench
+
+# Install Commit0 in its own venv
+evals-install-commit0: (evals-venv-create-at VENV_COMMIT0)
+    @echo "Installing Commit0..."
+    {{VENV_COMMIT0}}/bin/pip install -e {{COMMIT0_DIR}}
+
+# Install Harbor framework in its own venv (from PyPI - editable mode fails on NixOS due to uv_build backend)
+evals-install-harbor: (evals-venv-create-at VENV_HARBOR)
+    @echo "Installing Harbor from PyPI..."
+    {{VENV_HARBOR}}/bin/pip install harbor
+
+# List available benchmarks (uses SWE-bench venv which has all common deps)
+evals-list:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --list-benchmarks
+
+# List available tests for a benchmark
+# Usage: just evals-list-tests swe-bench [--filter django] [--limit 100]
+evals-list-tests benchmark *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --benchmark {{benchmark}} --list-tests {{args}}
+
+# Run benchmark evaluation (main entry point)
+# Usage: just evals-run --benchmark swe-bench --test sympy__sympy-20590 --agent claude
+evals-run *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py {{args}}
+
+# Run SWE-bench evaluation with specific test
+# Usage: just evals-swe-bench sympy__sympy-20590 [--agent claude] [--model sonnet]
+evals-swe-bench test *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --benchmark swe-bench --test {{test}} {{args}}
+
+# Run SWE-bench Verified evaluation
+# Usage: just evals-swe-bench-verified django__django-16379 [--agent claude]
+evals-swe-bench-verified test *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --benchmark swe-bench-verified --test {{test}} {{args}}
+
+# Run Terminal-Bench evaluation
+# Usage: just evals-terminal-bench [--test task_name] [--agent claude]
+evals-terminal-bench *args:
+    just evals-python {{VENV_TERMINAL_BENCH}} ./scripts/run-evals.py --benchmark terminal-bench {{args}}
+
+# Run Commit0 evaluation
+# Usage: just evals-commit0 [--test library_name] [--agent claude]
+evals-commit0 *args:
+    just evals-python {{VENV_COMMIT0}} ./scripts/run-evals.py --benchmark commit0 {{args}}
+
+# Run SWE-bench Pro evaluation (uses SWE-bench venv - similar dependencies)
+# Usage: just evals-swe-bench-pro test_id [--agent claude]
+evals-swe-bench-pro test *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --benchmark swe-bench-pro --test {{test}} {{args}}
+
+# Dry-run: Show what commands would be executed
+# Usage: just evals-dry-run --benchmark swe-bench --test sympy__sympy-20590 --agent claude
+evals-dry-run *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --dry-run {{args}}
+
+# Run evaluation using ah task (creates branch, tracks progress)
+# Usage: just evals-task --benchmark swe-bench --test sympy__sympy-20590 --agent claude
+evals-task *args:
+    just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --use-ah-task {{args}}

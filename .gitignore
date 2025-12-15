@@ -186,3 +186,6 @@ out/
 
 # AgentFS runtime state (created during sandbox execution)
 **/.agentfs-runtime/
+
+# Packages for third-party agent evals
+.venv-evals

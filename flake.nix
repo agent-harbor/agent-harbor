@@ -432,6 +432,9 @@
 
                   # CodeTracer Python recorder
                   codetracerPythonRecorder
+
+                  # Python package manager for benchmark harnesses
+                  pkgs.uv # Fast Python package installer (used by Terminal-Bench, Harbor)
                 ];
 
                 ah-mux-test-tools = [
@@ -541,6 +544,11 @@
 
                   shellHook = ''
                     export PATH="$PATH:$PWD/target/debug"
+
+                    # Make GCC runtime libraries available for pip-installed packages with native extensions
+                    # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
+                    # to be available in standard FHS paths, but NixOS doesn't use FHS.
+                    export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
                     # Install git pre-commit hook invoking our Nix-defined hooks
                     ${config.allSystems.${system}.pre-commit.settings.installationScript}
 
@@ -591,6 +599,7 @@
                     }
                     echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
                     echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
+                    echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
                   '';
                 };
               }
