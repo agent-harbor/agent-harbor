@@ -182,6 +182,25 @@ pub fn render_advanced_launch_options_modal(
         Paragraph::new(hint_text).alignment(Alignment::Left),
         hint_area,
     );
+
+    // Render "Advanced Settings" button on the bottom right
+    let settings_text = "⚙ Advanced Settings";
+    let settings_width = settings_text.width() as u16;
+    let settings_area = Rect {
+        x: hint_area.x + hint_area.width - settings_width,
+        y: hint_area.y,
+        width: settings_width,
+        height: 1,
+    };
+
+    let settings_span = Span::styled(
+        settings_text,
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+    );
+    frame.render_widget(Paragraph::new(Line::from(settings_span)), settings_area);
+
+    // Register mouse action for Settings button (using action index 10 for consistency)
+    hit_registry.register(settings_area, MouseAction::LaunchOptionsSelectAction(10));
 }
 
 struct RenderableOption<'a> {
@@ -540,7 +559,7 @@ fn render_actions_column(
     model: &LaunchOptionsViewModel,
     area: Rect,
     theme: &Theme,
-    hit_registry: &mut HitTestRegistry<MouseAction>,
+    _hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
     // Render title
     let title_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
@@ -599,13 +618,6 @@ fn render_actions_column(
             text: "Launch in vertical split and focus (V)".to_string(),
             selected: false,
             original_index: None,
-        },
-        FilteredOption::Separator {
-            label: Some("Other".to_string()),
-        },
-        FilteredOption::Option {
-            text: "Open Settings (⚙)".to_string(),
-            selected: false,
         },
     ];
 
@@ -675,16 +687,6 @@ fn render_actions_column(
                 };
 
                 frame.render_widget(Paragraph::new(line), row_area);
-
-                // Only register mouse action for "Open Settings" (index 10)
-                // Other actions should only be triggered via keyboard shortcuts
-                let action_index = i + scroll_offset;
-                if action_index == 10 {
-                    hit_registry.register(
-                        row_area,
-                        MouseAction::LaunchOptionsSelectAction(action_index),
-                    );
-                }
             }
             FilteredOption::Separator { label } => {
                 if let Some(label) = label {

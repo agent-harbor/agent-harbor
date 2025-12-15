@@ -3200,43 +3200,6 @@ impl ViewModel {
                                     6 => "Launch in split view and focus (S)",
                                     7 => "Launch in horizontal split and focus (H)",
                                     8 => "Launch in vertical split and focus (V)",
-                                    9 => return true, // Separator - do nothing
-                                    10 => {
-                                        // Open Settings (⚙)
-                                        // Transition from launch options modal to settings modal
-                                        // We restore the original launch options config since the user didn't explicitly save
-                                        tracing::debug!("⚙️  Opening Settings from Launch Options");
-
-                                        // Restore original launch options config without closing the modal state
-                                        if let Some(modal) = &self.active_modal {
-                                            if let ModalType::LaunchOptions { view_model } =
-                                                &modal.modal_type
-                                            {
-                                                if let Some(card) = self
-                                                    .draft_cards
-                                                    .iter_mut()
-                                                    .find(|card| card.id == view_model.draft_id)
-                                                {
-                                                    card.advanced_options =
-                                                        Some(view_model.original_config.clone());
-                                                    tracing::debug!(
-                                                        "🔄 Restored original advanced options for draft card: {} (transitioning to settings)",
-                                                        view_model.draft_id
-                                                    );
-                                                }
-                                            }
-                                        }
-
-                                        // Now open the Settings modal (this will properly initialize settings_dialog)
-                                        self.open_modal(ModalState::Settings);
-                                        self.needs_redraw = true; // Force redraw to show settings modal
-                                        tracing::debug!(
-                                            "⚙️  Settings modal state: {:?}, settings_dialog present: {}",
-                                            self.modal_state,
-                                            self.settings_dialog.is_some()
-                                        );
-                                        return true;
-                                    }
                                     _ => "",
                                 };
                                 let modal_type = modal.modal_type.clone();
@@ -3379,43 +3342,6 @@ impl ViewModel {
                                     6 => "Launch in split view and focus (S)",
                                     7 => "Launch in horizontal split and focus (H)",
                                     8 => "Launch in vertical split and focus (V)",
-                                    9 => return true, // Separator - do nothing
-                                    10 => {
-                                        // Open Settings (⚙)
-                                        // Transition from launch options modal to settings modal
-                                        // We restore the original launch options config since the user didn't explicitly save
-                                        tracing::debug!("⚙️  Opening Settings from Launch Options");
-
-                                        // Restore original launch options config without closing the modal state
-                                        if let Some(modal) = &self.active_modal {
-                                            if let ModalType::LaunchOptions { view_model } =
-                                                &modal.modal_type
-                                            {
-                                                if let Some(card) = self
-                                                    .draft_cards
-                                                    .iter_mut()
-                                                    .find(|card| card.id == view_model.draft_id)
-                                                {
-                                                    card.advanced_options =
-                                                        Some(view_model.original_config.clone());
-                                                    tracing::debug!(
-                                                        "🔄 Restored original advanced options for draft card: {} (transitioning to settings)",
-                                                        view_model.draft_id
-                                                    );
-                                                }
-                                            }
-                                        }
-
-                                        // Now open the Settings modal (this will properly initialize settings_dialog)
-                                        self.open_modal(ModalState::Settings);
-                                        self.needs_redraw = true; // Force redraw to show settings modal
-                                        tracing::debug!(
-                                            "⚙️  Settings modal state: {:?}, settings_dialog present: {}",
-                                            self.modal_state,
-                                            self.settings_dialog.is_some()
-                                        );
-                                        return true;
-                                    }
                                     _ => return false,
                                 };
                                 let modal_type = modal.modal_type.clone();
@@ -3597,22 +3523,6 @@ impl ViewModel {
                         if view_model.inline_enum_popup.is_some() {
                             // Inside enum popup: Enter selects the enum value
                             trace!("handle_key_event: Enter in enum popup → ActivateCurrentItem");
-                            let handled = self.handle_modal_operation(
-                                KeyboardOperation::ActivateCurrentItem,
-                                &key,
-                            );
-                            if handled {
-                                self.clear_exit_confirmation();
-                            }
-                            return handled;
-                        } else if view_model.active_column == LaunchOptionsColumn::Actions
-                            && view_model.selected_action_index == 10
-                        {
-                            // Special case: "Open Settings" action - delegate to handle_modal_operation
-                            // This will handle the transition from Launch Options to Settings modal
-                            trace!(
-                                "handle_key_event: Enter on Open Settings → delegate to handle_modal_operation"
-                            );
                             let handled = self.handle_modal_operation(
                                 KeyboardOperation::ActivateCurrentItem,
                                 &key,
