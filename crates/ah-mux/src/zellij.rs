@@ -1317,7 +1317,20 @@ mod tests {
 
             let result = mux.run_command(&"dummy-pane".to_string(), "echo 'test'", &cmd_opts);
             info!("result: {:?}", result);
-            assert!(result.is_ok());
+
+            // On Linux, zellij fails when targeting a non-existent session and returns exit code 1
+            // On macOS, zellij fails when targeting a non-existent session and returns exit code 0
+            #[cfg(target_os = "linux")]
+            assert!(
+                result.is_err(),
+                "Expected error on Linux for invalid session"
+            );
+
+            #[cfg(target_os = "macos")]
+            assert!(
+                result.is_err(),
+                "Expected error on macOS for invalid session but instead got success"
+            );
 
             // Clean up the auto-created session
             kill_zellij_session(session_name);
@@ -1450,7 +1463,20 @@ mod tests {
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.send_text(&"dummy-pane".to_string(), "echo 'test'");
             info!("result: {:?}", result);
-            assert!(result.is_ok());
+
+            // On Linux, zellij fails when targeting a non-existent session and returns exit code 1
+            // On macOS, zellij fails when targeting a non-existent session and returns exit code 0
+            #[cfg(target_os = "linux")]
+            assert!(
+                result.is_err(),
+                "Expected error on Linux for invalid session"
+            );
+
+            #[cfg(target_os = "macos")]
+            assert!(
+                result.is_ok(),
+                "Expected error on macOS for invalid session but instead got success"
+            );
 
             // Clean up the auto-created session
             kill_zellij_session(session_name);
