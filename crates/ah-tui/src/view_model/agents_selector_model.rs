@@ -5931,6 +5931,11 @@ impl ViewModel {
                     trace!("perform_mouse_action: no draft card found at index 0");
                 }
             }
+            MouseAction::OpenSettings => {
+                // Open Settings modal without changing focus
+                self.open_modal(ModalState::Settings);
+                self.needs_redraw = true;
+            }
             MouseAction::FocusDraftTextarea(_idx) => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));
