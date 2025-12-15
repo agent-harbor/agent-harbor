@@ -42,9 +42,14 @@ fn get_terminal_version(env: &ah_mux::detection::TerminalEnvironment) -> Option<
         TerminalEnvironment::Ghostty => ah_mux::GhosttyMultiplexer::new()
             .ok()
             .and_then(|mux| Multiplexer::version(&mux)),
+
+        #[cfg(target_os = "linux")]
         TerminalEnvironment::Tilix => {
             ah_mux::TilixMultiplexer::new().ok().and_then(|mux| Multiplexer::version(&mux))
         }
+        #[cfg(not(target_os = "linux"))]
+        TerminalEnvironment::Tilix => None,
+
         TerminalEnvironment::WezTerm => ah_mux::WezTermMultiplexer::new()
             .ok()
             .and_then(|mux| Multiplexer::version(&mux)),
