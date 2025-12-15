@@ -1,0 +1,6 @@
+# V21 Test Subset - 4 tasks
+# 2 proven (overfull-hbox, kv-store-grpc) + 1 domain (dna-assembly) + 1 async (cancel-async-tasks)
+overfull-hbox
+kv-store-grpc
+dna-assembly
+cancel-async-tasks

@@ -74,12 +74,23 @@ We maintain multiple prompt variants because different agent front-ends accept p
 
 ## Benchmark adaptation: TerminalBench
 
-TerminalBench tasks are defined by a verifier under `/tests` and typically require exact artifacts/services under `/app`. To align the SDD methodology with this style of evaluation, we added a “TerminalBench addendum” to the benchmark prompts:
+TerminalBench tasks are defined by a verifier under `/tests` and typically require exact artifacts/services under `/app`. In many setups, the **verifier can see `/tests` but the agent cannot** (hidden tests). To align the SDD methodology with this style of evaluation, we added a “TerminalBench addendum” to the benchmark prompts:
 
-- Start from `/tests/test_outputs.py` and mirror its exact artifact paths and ports.
+- If `/tests/test_outputs.py` is visible to the agent, start from it and mirror exact artifact paths and ports.
+- If `/tests` is **not** visible to the agent, treat the **task instruction text** as the spec surface:
+  - extract a “contract checklist” (paths, ports, identifiers) and implement it verbatim,
+  - write a small local check script under `/app` that validates only what you can infer from the instruction.
 - Treat missing files, missing imports, and missing services as first-class failures to fix immediately.
 - Install deps and generate code explicitly (avoid “module not found” and missing build steps).
-- Validate by running the same commands as the verifier (or `pytest -q /tests/test_outputs.py`).
+- Validate by running the same commands as the verifier when possible (e.g., `pytest -q /tests/test_outputs.py`), otherwise validate against your local check.
+
+Observed pitfalls from live TerminalBench runs:
+
+- **Hidden tests are strict about identifiers** (field names, socket paths, flags, etc). Do not “normalize” or abbreviate names from the instruction.
+- **Case sensitivity matters** for token-level constraints (e.g., “replace only with synonyms” tasks compare words case-sensitively).
+- **Do not create `/tests`** in the agent container; it can interfere with verifier test uploads. Use the patched runner `bin/harbor-patched` when running Harbor locally.
+- **Tooling varies by task image**: some images lack `python`, `rg`, or `ps`. Install missing utilities or use available alternatives.
+- “Consult a smarter model” runs in a more restrictive sandbox (often read-only); treat it as advice, not as a place to run networked checks.
 
 These directives live in the versioned TerminalBench prompt templates:
 
