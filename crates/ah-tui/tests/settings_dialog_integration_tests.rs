@@ -159,3 +159,203 @@ fn test_settings_dialog_escape_not_handled_by_dialog() {
         "Settings dialog should not handle Escape key directly - dashboard handles it (log: {log_hint})"
     );
 }
+
+// ============================================================================
+// Mouse Interaction Tests
+//
+// These tests verify that settings modal can be opened and interacted with
+// via mouse clicks on the ViewModel level (not just the SettingsDialogState)
+// ============================================================================
+
+use ah_tui::view_model::{ModalState, MouseAction, ViewModel};
+use ratatui::layout::Rect;
+
+/// Helper to create a view model for testing
+fn build_test_view_model() -> ViewModel {
+    common::build_view_model()
+}
+
+/// Helper to simulate a mouse click
+fn click_mouse(vm: &mut ViewModel, action: MouseAction, bounds: Rect, column: u16, row: u16) {
+    vm.handle_mouse_click(action, column, row, &bounds);
+}
+
+fn sample_bounds() -> Rect {
+    Rect {
+        x: 1,
+        y: 1,
+        width: 10,
+        height: 2,
+    }
+}
+
+#[test]
+fn test_mouse_click_opens_settings_modal() {
+    let (mut log, log_path) = common::create_test_log("mouse_click_settings");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    writeln!(log, "Initial modal state: {:?}", vm.modal_state).expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Should start with no modal (log: {log_hint})"
+    );
+
+    // Click to open settings
+    click_mouse(&mut vm, MouseAction::OpenSettings, sample_bounds(), 2, 1);
+
+    writeln!(log, "After click modal state: {:?}", vm.modal_state).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Should open Settings modal (log: {log_hint})"
+    );
+
+    assert!(
+        vm.settings_dialog.is_some(),
+        "Settings dialog should be initialized (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mouse_select_settings_tab() {
+    let (mut log, log_path) = common::create_test_log("mouse_select_tab");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    // Open settings first
+    click_mouse(&mut vm, MouseAction::OpenSettings, sample_bounds(), 2, 1);
+
+    let initial_tab = vm.settings_dialog.as_ref().map(|s| s.active_tab);
+    writeln!(log, "Initial tab: {:?}", initial_tab).expect("write log");
+
+    // Click on tab index 2 (Agent Settings)
+    click_mouse(
+        &mut vm,
+        MouseAction::SettingsSelectTab(2),
+        sample_bounds(),
+        2,
+        1,
+    );
+
+    let after_tab = vm.settings_dialog.as_ref().map(|s| s.active_tab);
+    writeln!(log, "After clicking tab 2: {:?}", after_tab).expect("write log");
+
+    assert_eq!(
+        after_tab,
+        Some(SettingsTab::AgentSettings),
+        "Tab should change to AgentSettings (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mouse_select_settings_field() {
+    let (mut log, log_path) = common::create_test_log("mouse_select_field");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    // Open settings
+    click_mouse(&mut vm, MouseAction::OpenSettings, sample_bounds(), 2, 1);
+
+    let initial_field = vm.settings_dialog.as_ref().map(|s| s.general.selected_field);
+    writeln!(log, "Initial field: {:?}", initial_field).expect("write log");
+
+    // Click on field index 3
+    click_mouse(
+        &mut vm,
+        MouseAction::SettingsSelectField(3),
+        sample_bounds(),
+        2,
+        1,
+    );
+
+    let after_field = vm.settings_dialog.as_ref().map(|s| s.general.selected_field);
+    writeln!(log, "After clicking field 3: {:?}", after_field).expect("write log");
+
+    assert_eq!(
+        after_field,
+        Some(3),
+        "Field should change to 3 (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mouse_cancel_closes_settings_modal() {
+    let (mut log, log_path) = common::create_test_log("mouse_cancel_settings");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    // Open settings
+    click_mouse(&mut vm, MouseAction::OpenSettings, sample_bounds(), 2, 1);
+
+    writeln!(log, "Opened settings modal").expect("write log");
+    assert_eq!(vm.modal_state, ModalState::Settings);
+
+    // Click cancel
+    click_mouse(&mut vm, MouseAction::SettingsCancel, sample_bounds(), 2, 1);
+
+    writeln!(log, "After cancel modal state: {:?}", vm.modal_state).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Modal should close after cancel (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mouse_open_settings_from_launch_options() {
+    let (mut log, log_path) = common::create_test_log("mouse_settings_from_launch");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    // Set up a draft card
+    if let Some(card) = vm.draft_cards.first_mut() {
+        card.description.insert_str("Test task");
+        card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+    }
+
+    writeln!(log, "Set up draft card").expect("write log");
+
+    // Open launch options modal first
+    click_mouse(
+        &mut vm,
+        MouseAction::ActivateAdvancedOptionsModal,
+        sample_bounds(),
+        2,
+        1,
+    );
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+    assert!(matches!(vm.modal_state, ModalState::LaunchOptions));
+
+    // Click "Open Settings" action (index 10)
+    click_mouse(
+        &mut vm,
+        MouseAction::LaunchOptionsSelectAction(10),
+        sample_bounds(),
+        2,
+        1,
+    );
+
+    writeln!(log, "Clicked Open Settings action").expect("write log");
+    writeln!(log, "Modal state: {:?}", vm.modal_state).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Should transition to Settings modal (log: {log_hint})"
+    );
+
+    assert!(
+        vm.settings_dialog.is_some(),
+        "Settings dialog should be initialized (log: {log_hint})"
+    );
+}
