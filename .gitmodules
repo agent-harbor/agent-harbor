@@ -10,3 +10,18 @@
 [submodule "resources/acp-specs"]
 	path = resources/acp-specs
 	url = https://github.com/agentclientprotocol/agent-client-protocol
+[submodule "vendor/evals/swe-bench"]
+	path = vendor/evals/swe-bench
+	url = https://github.com/SWE-bench/SWE-bench.git
+[submodule "vendor/evals/terminal-bench"]
+	path = vendor/evals/terminal-bench
+	url = https://github.com/laude-institute/terminal-bench.git
+[submodule "vendor/evals/commit0"]
+	path = vendor/evals/commit0
+	url = https://github.com/commit-0/commit0.git
+[submodule "vendor/evals/swe-bench-pro"]
+	path = vendor/evals/swe-bench-pro
+	url = https://github.com/scaleapi/SWE-bench_Pro-os.git
+[submodule "vendor/evals/harbor"]
+	path = vendor/evals/harbor
+	url = https://github.com/laude-institute/harbor.git

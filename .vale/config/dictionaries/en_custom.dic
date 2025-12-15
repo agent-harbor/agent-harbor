@@ -1,4 +1,4 @@
-1479
+1537
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -50,6 +50,7 @@ CMDTRACE
 CMSG
 COMPREPLY
 CONSOLAS
+CUDA
 CWORD
 Carveout
 Carveouts
@@ -62,6 +63,7 @@ ConPTY
 Conformances
 Crossterm
 Crossterm's
+Crowdsourced
 Csaba
 DACL
 DATAGRAM
@@ -69,16 +71,20 @@ DEBUGTEST
 DEVNULL
 DGRAM
 DNAT
+DPAI
+DPAIA
 DUPFD
 DWORD
 DYLD
 Darchetype
 Dartifact
+Daytona
 Deliverables
 Deque
 Deserialize
 Dgroup
 Dinteractive
+Dockerfiles
 Docopt
 Docson
 Dskip
@@ -114,6 +120,7 @@ EXTSN
 Elisp
 Envsubst
 Esc
+Evals
 FDCWD
 FDTYPE
 FFAND
@@ -246,6 +253,7 @@ Parnham
 Passthrough
 Pavel
 Petar
+Petclinic
 Phind
 Phind’s
 Playwright
@@ -255,6 +263,7 @@ Proxyman
 QCOW
 QUIC
 QXFE
+Quarkus
 Qwen
 RAII
 RCVTIMEO
@@ -327,6 +336,7 @@ Subshell
 Subshells
 Subvolume
 Suda
+Supabase
 TCGETS
 TEAMID
 TERMCAP
@@ -422,6 +432,7 @@ argparse
 args
 asar
 asciinema
+astropy
 asyncio
 auditd
 autocompletions
@@ -445,6 +456,7 @@ basenames
 bashdefault
 bazel
 bazelrc
+beautifulsoup
 behaviour
 behavioural
 benjajaja
@@ -462,6 +474,7 @@ bookmarkable
 bool
 bootable
 borderless
+boto
 branchable
 btrfs
 bubblewrap
@@ -490,6 +503,7 @@ cgroupfs
 cgroups
 chans
 chansend
+chardet
 charmbracelet
 charmland
 chatcmpl
@@ -556,6 +570,7 @@ dataclass
 dataclasses
 datagram
 datetime
+daytona
 deamon
 debootstrap
 debugfs
@@ -571,6 +586,7 @@ desynchronization
 devbox
 devcontainers
 devenv
+deveval
 devfs
 devpi
 devpts
@@ -579,6 +595,7 @@ devshells
 direnv
 dirfd
 dirfds
+dirhash
 diskimage
 diskutil
 dispay
@@ -589,6 +606,8 @@ dladdr
 dlopen
 dlsym
 dnsmasq
+dockerfiles
+dockerhub
 docson
 docstrings
 doctest
@@ -597,6 +616,7 @@ doctests
 dogpile
 dogtail
 domcontentloaded
+dpai
 dpkg
 drah
 driverkit
@@ -631,7 +651,9 @@ erase
 errhandlingapi
 errno
 esac
+eshop
 euid
+evals
 eventlist
 eventsource
 ewma
@@ -653,6 +675,7 @@ faccessat
 fallocate
 fanotify
 fanout
+fastcore
 faulthandler
 façade
 fchdir
@@ -733,10 +756,12 @@ getsockopt
 gettime
 getuid
 getxattr
+ghapi
 giacomodebidda
 gitattributes
 gitlink
 gitmodules
+gitpython
 glitchier
 glpat
 gofmt
@@ -808,6 +833,7 @@ isort
 isysroot
 iterm
 jcmd
+jefzda
 joshka
 journaling
 json
@@ -853,6 +879,7 @@ libproc
 librust
 libsandbox
 libseccomp
+libstdc
 libsystem
 libvterm
 lifecycles
@@ -865,6 +892,7 @@ lipo
 listfattr
 listpids
 listxattr
+litellm
 lldb
 llistxattr
 lmstudio
@@ -883,6 +911,7 @@ malloc
 mangen
 manpages
 manylinux
+matplotlib
 maxevents
 mbeta
 mbolin
@@ -890,6 +919,7 @@ memcpy
 merkle
 mgmt
 microbenchmark
+microshop
 microvm
 middleboxes
 millicores
@@ -998,6 +1028,7 @@ ntop
 nttlabs
 nucleo
 nullable
+numpy
 nums
 numtide
 nvim
@@ -1032,7 +1063,9 @@ passwordless
 pasteable
 patchset
 pathlib
+peft
 permalinked
+petclinic
 pexpect
 pgroup
 pico
@@ -1041,6 +1074,7 @@ pidfdinfo
 pidinfo
 pids
 pidstats
+piggymetrics
 pijul
 pipefail
 pipx
@@ -1050,6 +1084,7 @@ pjdfstests
 pkgs
 plists
 pluginkit
+pname
 pointd
 pointsize
 popd
@@ -1084,6 +1119,7 @@ proxyport
 proxytunnel
 pseudoterminal
 pslurp
+psycopg
 pthread
 ptmx
 ptmxmode
@@ -1094,15 +1130,20 @@ pushd
 pwrite
 pwritev
 pwsh
+pyarrow
 pycache
 pydantic
+pydata
 pyenv
 pylint
+pymupdf
 pypi
 pyproject
 pyte
 pytest
+pyyaml
 qgroup
+quarkus
 quic
 quickcheck
 quiescing
@@ -1166,6 +1207,7 @@ rootfs
 rpath
 rprivate
 rstest
+ruamel
 rubocop
 runbook
 runbooks
@@ -1185,6 +1227,7 @@ scandir
 sccache
 sched
 schemars
+scikit
 screenrc
 scriptable
 scrollback
@@ -1199,6 +1242,7 @@ sendfile
 sendkeys
 sendline
 sendmsg
+sentencepiece
 seqno
 serde
 serialize
@@ -1220,6 +1264,7 @@ setxattr
 shellapi
 shellwords
 shlex
+shortuuid
 signtool
 sigterm
 silgen
@@ -1248,6 +1293,7 @@ spiffe
 spindump
 spinners
 spki
+sqlalchemy
 sqlx
 squashfs
 srwxr
@@ -1273,6 +1319,8 @@ stdout
 strace
 strdup
 streamable
+streamlit
+strenum
 stringly
 struct
 stty
@@ -1288,9 +1336,12 @@ subtest
 subvol
 subvolume
 subvolumes
+supabase
 superproject
 swaymsg
+sweap
 symlinkat
+sympy
 sysadminctl
 syscall
 syscalls
@@ -1331,6 +1382,7 @@ thiserror
 threadgroup
 threading
 threadpool
+tiktoken
 tilix
 timeouts
 timerfd
@@ -1344,6 +1396,7 @@ toml
 toolu
 topk
 touchpoints
+tqdm
 tracee
 tracepoint
 triager
@@ -1353,6 +1406,7 @@ tunables
 tungstenite
 typecheck
 typenum
+typer
 typoo
 ucred
 udata
@@ -1364,6 +1418,7 @@ unalias
 unallowed
 unasserted
 unentitled
+unidiff
 uniffi
 unikernels
 uninit
@@ -1427,6 +1482,7 @@ wcifs
 webdriver
 websocat
 webui
+wenting
 wezterm
 wfile
 wfopen
@@ -1456,6 +1512,7 @@ wrmdir
 wstat
 wunlink
 wutime
+xarray
 xattr
 xattrs
 xcassets
@@ -1477,4 +1534,5 @@ zellij
 zeroization
 zeroize
 zfsutils
+zhao
 zram
