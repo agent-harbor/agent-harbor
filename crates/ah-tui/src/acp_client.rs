@@ -1039,6 +1039,32 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             ts.timestamp_millis() as u64,
         )),
         TaskEvent::UserInput { .. } => None,
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ts,
+            ..
+        } => Some(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!("[sandbox] Starting {}: {}", execution_id, command),
+            Some(execution_id.clone()),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            ts,
+            ..
+        } => Some(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!(
+                "[sandbox] Completed {}: exit code {:?}",
+                execution_id, exit_code
+            ),
+            Some(execution_id.clone()),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::RawAcpMessage { .. } => None,
     }
 }
 

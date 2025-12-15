@@ -54,10 +54,15 @@
 //! ```
 
 // Public re-exports
+pub mod acp_pool;
+pub mod acp_session;
 pub mod credential_acquisition;
 pub mod credentials;
+pub mod message_rewriter;
 pub mod oauth_key_exchange;
 pub mod session;
+pub mod task_manager_sink;
+pub mod terminal_executor;
 pub mod traits;
 
 // Shared utilities
@@ -89,6 +94,11 @@ pub mod common;
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+
+// Re-export ACP session types
+pub use acp_pool::AcpAgentPool;
+pub use acp_session::{AcpAgentSession, AcpSessionConfig};
+pub use task_manager_sink::TaskManagerSink;
 
 // Re-export common types
 pub use common::AgentStatus;

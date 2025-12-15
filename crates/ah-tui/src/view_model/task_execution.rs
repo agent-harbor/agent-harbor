@@ -420,6 +420,53 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ..
+        } => {
+            // Add sandbox command as a tool use entry
+            let activity_entry = AgentActivityRow::ToolUse {
+                tool_name: "sandbox".to_string(),
+                tool_execution_id: execution_id.clone(),
+                last_line: Some(command.clone()),
+                completed: false,
+                status: ah_domain_types::ToolStatus::Started,
+                pipeline: None,
+            };
+            activity_entries.push(activity_entry);
+            modified = true;
+        }
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            ..
+        } => {
+            // Update existing sandbox command entry to mark as completed
+            if let Some(AgentActivityRow::ToolUse {
+                ref mut completed,
+                ref mut status,
+                ref mut last_line,
+                ..
+            }) = activity_entries.iter_mut().rev().find(|entry| {
+                matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == execution_id)
+            }) {
+                *completed = true;
+                *status = if exit_code == &Some(0) {
+                    ah_domain_types::ToolStatus::Completed
+                } else {
+                    ah_domain_types::ToolStatus::Failed
+                };
+                if last_line.is_none() {
+                    *last_line = Some(format!("exit code: {:?}", exit_code));
+                }
+                modified = true;
+            }
+        }
+        TaskEvent::RawAcpMessage { .. } => {
+            // Raw ACP messages are infrastructure events not displayed in the activity log
+            // They are used for passthrough in access point mode
+        }
     };
 
     // Keep only the most recent N events

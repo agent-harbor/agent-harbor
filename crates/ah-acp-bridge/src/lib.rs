@@ -190,6 +190,74 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            cwd,
+            session_socket_path,
+            ts,
+        } => (
+            agent_chunk(&format!("[sandbox] Starting: {command}")),
+            json!({
+                "type": "sandbox_command_started",
+                "executionId": execution_id,
+                "command": command,
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "sessionSocketPath": session_socket_path.as_ref().map(|p| p.display().to_string()),
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            signal,
+            stats,
+            pipeline_status,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[sandbox] Completed: {} (exit: {:?})",
+                execution_id, exit_code
+            )),
+            json!({
+                "type": "sandbox_command_completed",
+                "executionId": execution_id,
+                "exitCode": exit_code,
+                "signal": signal,
+                "stats": {
+                    "stdoutBytes": stats.stdout_bytes,
+                    "stderrBytes": stats.stderr_bytes,
+                    "totalLines": stats.total_lines,
+                    "estimatedTokens": stats.estimated_tokens,
+                },
+                "pipelineStatus": pipeline_status.as_ref().map(|segments| {
+                    segments.iter().map(|seg| json!({
+                        "command": seg.command,
+                        "exitCode": seg.exit_code,
+                        "outputBytes": seg.output_bytes,
+                    })).collect::<Vec<_>>()
+                }),
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        TaskEvent::RawAcpMessage {
+            raw_json,
+            method,
+            session_id: msg_session_id,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[raw_acp] {}",
+                method.as_deref().unwrap_or("unknown")
+            )),
+            json!({
+                "type": "raw_acp_message",
+                "rawJson": raw_json,
+                "method": method,
+                "sessionId": msg_session_id,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {

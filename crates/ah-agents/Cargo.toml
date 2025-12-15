@@ -13,12 +13,14 @@ license = "MIT OR Apache-2.0"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "fs", "sync"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "codec"] }
+futures = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 async-trait = "0.1"
 ah-domain-types = { workspace = true }
+uuid = { workspace = true }
 
 # Additional dependencies for agent management
 tar = "0.4"
@@ -71,6 +73,12 @@ rust-proxy-tests = []
 
 [dependencies.ah-core]
 path = "../ah-core"
+
+[dependencies.ah-recorder]
+path = "../ah-recorder"
+
+[dependencies.ah-config-types]
+path = "../ah-config-types"
 
 [dependencies.agent-client-protocol]
 workspace = true

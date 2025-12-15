@@ -25,6 +25,7 @@ ssz_derive = { package = "ethereum_ssz_derive", version = "0.8", optional = true
 
 [dev-dependencies]
 jsonschema = "0.29"
+tokio = { workspace = true, features = ["full"] }
 
 [features]
 default = []

@@ -23,6 +23,8 @@ export default defineConfig(
     'vendor',
     '.obsidian',
     'electron-app',
+    // Standalone scripts using external SDKs that aren't resolved by the project's tsconfig
+    'scripts',
   ]),
   {
     files: ['**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
@@ -32,7 +34,6 @@ export default defineConfig(
         // Suppress noisy multi-project warnings when multiple tsconfig files are present.
         projectService: {
           noWarnOnMultipleProjects: true,
-          allowDefaultProject: ['scripts/*.ts'],
           defaultProject: 'tsconfig.eslint.json',
         },
       },

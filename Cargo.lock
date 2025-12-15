@@ -404,14 +404,17 @@ name = "ah-agents"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-recorder",
  "ah-repo",
  "anyhow",
  "async-trait",
  "chrono",
  "dirs",
  "flate2",
+ "futures",
  "llm-api-proxy",
  "regex",
  "reqwest 0.12.24",
@@ -428,6 +431,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ureq",
+ "uuid",
  "which 6.0.3",
  "windows 0.52.0",
 ]
@@ -742,6 +746,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "strum",
+ "tokio",
  "tracing",
  "utoipa",
  "validator 0.18.1",

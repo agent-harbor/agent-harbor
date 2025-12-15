@@ -15,6 +15,7 @@ pub mod cli;
 pub mod experimental_features;
 pub mod multi_os;
 pub mod repository;
+pub mod session;
 pub mod task;
 
 // Re-export commonly used types
@@ -25,6 +26,7 @@ pub use agent::{
 pub use experimental_features::ExperimentalFeature;
 pub use multi_os::*;
 pub use repository::*;
+pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
 pub use task::*;
 
 // Re-export shared enums
