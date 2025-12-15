@@ -1,0 +1,20 @@
+# V26 Test Subset - 15 tasks
+# Includes all tasks that have already passed within the v24 10-task pool:
+# - kv-store-grpc, overfull-hbox, configure-git-webserver, db-wal-recovery, cancel-async-tasks
+# Plus additional historically hard tasks for prompt iteration signal.
+kv-store-grpc
+overfull-hbox
+count-dataset-tokens
+gcode-to-text
+mteb-retrieve
+mteb-leaderboard
+configure-git-webserver
+db-wal-recovery
+fix-code-vulnerability
+cancel-async-tasks
+break-filter-js-from-html
+filter-js-from-html
+largest-eigenval
+model-extraction-relu-logits
+dna-assembly
+
