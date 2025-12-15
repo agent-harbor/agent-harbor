@@ -1,0 +1,33 @@
+# V28 Test Subset - 25 tasks (broader coverage)
+#
+# Source: bench/terminalbench/subsets/codex-ah-fails-iter1-all.txt (27 tasks)
+# Excluded (2): caffe-cifar-10, mcmc-sampling-stan
+#
+# Intent:
+# - Keep the v26/v27 15-task overlap for comparability.
+# - Add 10 extra tasks to measure generalization beyond the “prompt-fixable” core.
+bn-fit-modify
+break-filter-js-from-html
+cancel-async-tasks
+configure-git-webserver
+count-dataset-tokens
+db-wal-recovery
+dna-assembly
+dna-insert
+extract-moves-from-video
+feal-differential-cryptanalysis
+filter-js-from-html
+fix-code-vulnerability
+fix-ocaml-gc
+gcode-to-text
+gpt2-codegolf
+install-windows-3.11
+kv-store-grpc
+largest-eigenval
+mailman
+make-doom-for-mips
+make-mips-interpreter
+model-extraction-relu-logits
+mteb-leaderboard
+mteb-retrieve
+overfull-hbox
