@@ -354,6 +354,7 @@
     "EDQUOT",
     "EEXIST",
     "egid",
+    "eigenval",
     "EINTR",
     "EINVAL",
     "EISDIR",
