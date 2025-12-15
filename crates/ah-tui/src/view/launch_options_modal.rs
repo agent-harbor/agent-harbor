@@ -110,7 +110,7 @@ pub fn render_advanced_launch_options_modal(
         }
     }
 
-    render_actions_column(frame, model, right_area, theme);
+    render_actions_column(frame, model, right_area, theme, hit_registry);
 
     // Render all hints in a single line at the bottom with clickable areas
     // Format: ENTER Apply • Esc Cancel • SPACE Edit Value
@@ -540,6 +540,7 @@ fn render_actions_column(
     model: &LaunchOptionsViewModel,
     area: Rect,
     theme: &Theme,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
     // Render title
     let title_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
@@ -674,6 +675,16 @@ fn render_actions_column(
                 };
 
                 frame.render_widget(Paragraph::new(line), row_area);
+
+                // Only register mouse action for "Open Settings" (index 10)
+                // Other actions should only be triggered via keyboard shortcuts
+                let action_index = i + scroll_offset;
+                if action_index == 10 {
+                    hit_registry.register(
+                        row_area,
+                        MouseAction::LaunchOptionsSelectAction(action_index),
+                    );
+                }
             }
             FilteredOption::Separator { label } => {
                 if let Some(label) = label {

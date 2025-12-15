@@ -1969,6 +1969,7 @@ pub enum MouseAction {
     ModalSelectOption(usize),
     ModalApplyChanges,
     ModalCancelChanges,
+    LaunchOptionsSelectAction(usize),
     // Settings Dialog actions
     SettingsSelectTab(usize),
     SettingsSelectField(usize),
@@ -6150,6 +6151,43 @@ impl ViewModel {
             MouseAction::ModalCancelChanges => {
                 // Discard changes and close modal (same logic as 'Esc' key)
                 self.handle_dismiss_overlay();
+            }
+            MouseAction::LaunchOptionsSelectAction(action_index) => {
+                // Handle clicking on "Open Settings" action only (index 10)
+                // Other actions should only be triggered via keyboard shortcuts
+                if action_index == 10 {
+                    if let Some(modal) = &self.active_modal {
+                        if let ModalType::LaunchOptions { view_model } = &modal.modal_type {
+                            // Transition from launch options modal to settings modal
+                            tracing::debug!(
+                                "⚙️  Opening Settings from Launch Options (mouse click)"
+                            );
+
+                            // Restore original launch options config without closing the modal state
+                            if let Some(card) = self
+                                .draft_cards
+                                .iter_mut()
+                                .find(|card| card.id == view_model.draft_id)
+                            {
+                                card.advanced_options = Some(view_model.original_config.clone());
+                                tracing::debug!(
+                                    "🔄 Restored original advanced options for draft card: {} (transitioning to settings)",
+                                    view_model.draft_id
+                                );
+                            }
+
+                            // Now open the Settings modal
+                            self.open_modal(ModalState::Settings);
+                            self.needs_redraw = true;
+                            tracing::debug!(
+                                "⚙️  Settings modal state: {:?}, settings_dialog present: {}",
+                                self.modal_state,
+                                self.settings_dialog.is_some()
+                            );
+                        }
+                    }
+                }
+                // For other action indices (0-9), do nothing - they should only be triggered via keyboard
             }
             MouseAction::SettingsSelectTab(tab_index) => {
                 if let Some(settings_dialog) = &mut self.settings_dialog {
