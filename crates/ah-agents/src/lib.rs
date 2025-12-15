@@ -58,6 +58,7 @@ pub mod acp_pool;
 pub mod acp_session;
 pub mod credential_acquisition;
 pub mod credentials;
+pub mod mcp_config;
 pub mod message_rewriter;
 pub mod oauth_key_exchange;
 pub mod session;
