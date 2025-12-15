@@ -50,6 +50,7 @@ export default {
     // If present, body should explain why and what the change does
     // Footer must be parseable by git interpret-trailers
     'body-leading-blank': [2, 'always'],
+    'body-max-line-length': [2, 'always', 500],
     'footer-leading-blank': [2, 'always'],
   },
 };
