@@ -484,8 +484,39 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
     - `fail:missing-artifact`: 2 (`dna-assembly` missing `/app/primers.fasta`; `db-wal-recovery` missing `/app/recovered.json`)
     - `fail:missing-service`: 1 (`filter-js-from-html`)
   - Notable root causes (evidence pointers):
-    - `configure-git-webserver`: agent cleared `/srv/git-www/*` and removed `/git/server/refs/heads/master` as a “reset” after validating, causing the verifier’s final curl to return HTTP 404 (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/configure-git-webserver__35ts3vi/agent/codex.txt`).
-    - `db-wal-recovery`: agent opened the DB before copying/inspecting the encrypted WAL; the `main.db-wal` file disappeared early in the run, and the task ended without writing `/app/recovered.json` (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/db-wal-recovery__hWkcCXU/agent/codex.txt`).
+    - `configure-git-webserver`: agent cleared `/srv/git-www/*` and removed `/git/server/refs/heads/master` as a “reset” after validating, causing the verifier’s final curl to return HTTP 404 (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/configure-git-webserver__*/agent/codex.txt`).
+    - `db-wal-recovery`: agent opened the DB before copying/inspecting the encrypted WAL; the `main.db-wal` file disappeared early in the run, and the task ended without writing `/app/recovered.json` (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/db-wal-recovery__*/agent/codex.txt`).
+
+- **v27 (Mission brief + tokens + no cleanup + copy-first):**
+  - Prompt: `bench/terminalbench/prompts/codex-ah/v27-terminalbench-mission-brief-tokens-nocleanup-copyfirst.md.j2`
+  - Subset: `bench/terminalbench/subsets/v26-test-15tasks-20251215.txt` (same as v26)
+  - Config: `bench/terminalbench/configs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421.json`
+  - Job: `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421`
+  - Finished: `2025-12-16T00:29:07.697984` (`jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/result.json`)
+  - Result on 15-task subset: **7/15 passed**, mean **0.467**.
+  - Passes: `break-filter-js-from-html`, `configure-git-webserver`, `db-wal-recovery`, `fix-code-vulnerability`, `kv-store-grpc`, `mteb-leaderboard`, `overfull-hbox`
+  - Fails: `cancel-async-tasks`, `count-dataset-tokens`, `dna-assembly`, `filter-js-from-html`, `gcode-to-text`, `largest-eigenval`, `model-extraction-relu-logits`, `mteb-retrieve`
+  - Delta vs v26 on same 15-task overlap: **4 improvements, 2 regressions (net +2)**.
+    - Improvements: `configure-git-webserver`, `db-wal-recovery`, `mteb-leaderboard`, `overfull-hbox`
+    - Regressions: `cancel-async-tasks`, `mteb-retrieve`
+  - Failure breakdown (`python scripts/termbench.py failures --max-examples 50 jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421`):
+    - `fail:wrong-output`: 6 (`cancel-async-tasks`, `count-dataset-tokens`, `gcode-to-text`, `largest-eigenval`, `model-extraction-relu-logits`, `mteb-retrieve`)
+    - `fail:missing-artifact`: 1 (`dna-assembly` missing `/app/primers.fasta`)
+    - `fail:missing-service`: 1 (`filter-js-from-html`)
+  - Notable win/loss notes (evidence pointers):
+    - `configure-git-webserver`: fixed the v26 “cleanup after pass” regression; v27 run leaves the working state intact (see `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/configure-git-webserver__*/agent/codex.txt`).
+    - `db-wal-recovery`: copied WAL early and recovered all 11 records (see `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/db-wal-recovery__*/agent/codex.txt`).
+    - `cancel-async-tasks`: regression; missing expected “Cleaned up.” lines under SIGINT when `n_tasks > max_concurrent` (see `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/cancel-async-tasks__*/verifier/test-stdout.txt`).
+    - `mteb-retrieve`: regression; wrote the wrong line to `/app/result.txt` (see `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/mteb-retrieve__*/verifier/test-stdout.txt`).
+      - Likely root cause: agent unwrapped the MTEB wrapper and called the raw SentenceTransformer `encode()` without applying the model’s built-in `prompt_name` (e.g., query vs passage prompts), changing similarity rankings (see `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/mteb-retrieve__*/agent/codex.txt`).
+
+- **v28 (Mission brief + tokens + no cleanup + copy-first + targeted playbooks):**
+  - Prompt: `bench/terminalbench/prompts/codex-ah/v28-terminalbench-mission-brief-tokens-nocleanup-copyfirst-playbooks.md.j2`
+  - Subset: `bench/terminalbench/subsets/v28-test-25tasks-20251216.txt`
+  - Config: `bench/terminalbench/configs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.json`
+  - Job: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`
+  - Status: RUNNING (monitor `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log` and `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid`)
+  - Intent: address v27 regressions on `cancel-async-tasks` (SIGINT/async cancellation) and `mteb-retrieve` (SentenceTransformer prompts / `prompt_name`).
 
 ## Known confounds / blockers
 
