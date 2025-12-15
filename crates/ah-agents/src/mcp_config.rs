@@ -53,6 +53,7 @@ pub fn load_mcp_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String>
             env: entry.env,
             headers: entry.headers,
             timeout: entry.timeout,
+            tools: entry.tools,
         };
         server
             .validate()
@@ -106,6 +107,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         };
         assert!(server.validate().is_err());
         assert!(server.validate().unwrap_err().contains("requires 'command' field"));
@@ -122,6 +124,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         };
         assert!(server.validate().is_err());
         assert!(server.validate().unwrap_err().contains("requires 'url' field"));
@@ -138,6 +141,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         };
         assert!(server.validate().is_err());
         assert!(server.validate().unwrap_err().contains("should not have 'url' field"));
@@ -154,6 +158,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         };
         assert!(server.validate().is_err());
         assert!(server.validate().unwrap_err().contains("should not have 'command' field"));
@@ -229,6 +234,7 @@ mod tests {
                         .collect(),
                 ),
                 timeout: Some(60000),
+                tools: None,
             },
             McpServerConfig {
                 name: "test2".to_string(),
@@ -239,6 +245,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: Some(30000),
+                tools: None,
             },
         ];
 
@@ -257,5 +264,76 @@ mod tests {
         let test2 = loaded.iter().find(|s| s.name == "test2").unwrap();
         assert_eq!(test2.command, Some("python".to_string()));
         assert_eq!(test2.args, Some(vec!["server.py".to_string()]));
+    }
+
+    #[test]
+    fn test_local_transport_type() {
+        // Test that "local" transport type (Copilot CLI naming) works like "stdio"
+        let server = McpServerConfig {
+            name: "test".to_string(),
+            transport_type: McpTransportType::Local,
+            command: Some("node".to_string()),
+            args: Some(vec!["server.js".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: Some(30000),
+            tools: Some(vec!["*".to_string()]),
+        };
+
+        // Should validate successfully
+        assert!(server.validate().is_ok());
+
+        // Should serialize with "local" type
+        let entry = server.to_entry();
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains(r#""type":"local"#));
+    }
+
+    #[test]
+    fn test_tools_field_preserved() {
+        // Test that the tools field (GitHub Copilot CLI extension) is preserved
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let config_json = r#"{
+            "mcpServers": {
+                "github": {
+                    "type": "stdio",
+                    "command": "docker",
+                    "args": ["run", "--rm", "-i"],
+                    "tools": ["*"]
+                }
+            }
+        }"#;
+        temp_file.write_all(config_json.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+
+        // Load the config
+        let servers = load_mcp_config_file(temp_file.path()).unwrap();
+        assert_eq!(servers.len(), 1);
+
+        let github = &servers[0];
+        assert_eq!(github.name, "github");
+        assert_eq!(github.tools, Some(vec!["*".to_string()]));
+
+        // Write it back to a new file
+        let temp_out = NamedTempFile::new().unwrap();
+        write_mcp_config_file(&servers, temp_out.path()).unwrap();
+
+        // Load again to verify tools field was preserved
+        let reloaded = load_mcp_config_file(temp_out.path()).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].tools, Some(vec!["*".to_string()]));
+
+        // Also verify JSON contains the tools field
+        let content = std::fs::read_to_string(temp_out.path()).unwrap();
+        assert!(
+            content.contains("\"tools\""),
+            "JSON should contain 'tools' field"
+        );
+        // The tools field should be an array with "*"
+        assert!(
+            content.contains("*"),
+            "JSON should contain '*' in tools array"
+        );
     }
 }

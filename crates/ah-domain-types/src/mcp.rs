@@ -15,7 +15,11 @@ use std::collections::HashMap;
 #[serde(rename_all = "lowercase")]
 pub enum McpTransportType {
     /// Standard I/O transport (spawns a local process)
+    /// Standard format name
     Stdio,
+    /// Local process transport (GitHub Copilot CLI naming)
+    /// This is equivalent to Stdio but uses Copilot's terminology
+    Local,
     /// HTTP transport
     Http,
     /// Server-Sent Events transport
@@ -55,6 +59,11 @@ pub struct McpServerConfig {
     /// Timeout in milliseconds (default: 30000)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+
+    /// Tool allowlist (GitHub Copilot CLI extension)
+    /// ["*"] means all tools are allowed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 /// Container for multiple MCP servers (top-level config file structure)
@@ -95,22 +104,27 @@ pub struct McpServerConfigEntry {
     /// Timeout in milliseconds (default: 30000)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+
+    /// Tool allowlist (GitHub Copilot CLI extension)
+    /// ["*"] means all tools are allowed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 impl McpServerConfig {
     /// Validate the configuration based on transport type
     pub fn validate(&self) -> Result<(), String> {
         match self.transport_type {
-            McpTransportType::Stdio => {
+            McpTransportType::Stdio | McpTransportType::Local => {
                 if self.command.is_none() {
                     return Err(format!(
-                        "MCP server '{}': stdio transport requires 'command' field",
+                        "MCP server '{}': stdio/local transport requires 'command' field",
                         self.name
                     ));
                 }
                 if self.url.is_some() {
                     return Err(format!(
-                        "MCP server '{}': stdio transport should not have 'url' field",
+                        "MCP server '{}': stdio/local transport should not have 'url' field",
                         self.name
                     ));
                 }
@@ -143,6 +157,7 @@ impl McpServerConfig {
             env: self.env.clone(),
             headers: self.headers.clone(),
             timeout: self.timeout,
+            tools: self.tools.clone(),
         }
     }
 }

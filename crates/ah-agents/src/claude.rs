@@ -1666,6 +1666,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: Some(30000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig {
@@ -1733,6 +1734,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: Some(30000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig {
@@ -1789,6 +1791,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: Some(30000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig {
@@ -1854,6 +1857,7 @@ mod tests {
             env: Some(env),
             headers: None,
             timeout: Some(30000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig {
@@ -1913,6 +1917,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: Some(30000),
+                tools: None,
             },
             McpServerConfig {
                 name: "filesystem".to_string(),
@@ -1923,6 +1928,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: Some(30000),
+                tools: None,
             },
             McpServerConfig {
                 name: "events".to_string(),
@@ -1933,6 +1939,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: Some(30000),
+                tools: None,
             },
         ];
 

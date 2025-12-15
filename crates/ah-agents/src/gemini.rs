@@ -300,14 +300,15 @@ impl GeminiAgent {
             let mut server_config = serde_json::Map::new();
 
             match server.transport_type {
-                crate::mcp_config::McpTransportType::Stdio => {
+                crate::mcp_config::McpTransportType::Stdio
+                | crate::mcp_config::McpTransportType::Local => {
                     if let Some(cmd) = &server.command {
                         server_config.insert("command".to_string(), serde_json::json!(cmd));
                     }
                     if let Some(args) = &server.args {
                         server_config.insert("args".to_string(), serde_json::json!(args));
                     }
-                    // Add working directory for stdio transport
+                    // Add working directory for stdio/local transport
                     server_config.insert(
                         "cwd".to_string(),
                         serde_json::json!(config.working_dir.to_string_lossy()),
@@ -1499,6 +1500,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: Some(30000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig::new(home_dir)
@@ -1544,6 +1546,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: Some(45000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig::new(home_dir)
@@ -1594,6 +1597,7 @@ mod tests {
             ),
             headers: None,
             timeout: Some(60000),
+            tools: None,
         }];
 
         let config = AgentLaunchConfig::new(home_dir)
@@ -1667,6 +1671,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         }];
 
         let config = AgentLaunchConfig::new(home_dir)
@@ -1733,6 +1738,7 @@ mod tests {
             env: None,
             headers: None,
             timeout: None,
+            tools: None,
         }];
 
         let config = AgentLaunchConfig::new(home_dir)
@@ -1771,6 +1777,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: None, // Should default to 600,000ms
+                tools: None,
             },
             crate::mcp_config::McpServerConfig {
                 name: "server2".to_string(),
@@ -1781,6 +1788,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: None, // Should default to 600,000ms
+                tools: None,
             },
             crate::mcp_config::McpServerConfig {
                 name: "server3".to_string(),
@@ -1791,6 +1799,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: None, // Should default to 600,000ms
+                tools: None,
             },
         ];
 
@@ -1848,6 +1857,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: Some(30000),
+                tools: None,
             },
             crate::mcp_config::McpServerConfig {
                 name: "test-stdio".to_string(),
@@ -1858,6 +1868,7 @@ mod tests {
                 env: None,
                 headers: None,
                 timeout: None,
+                tools: None,
             },
         ];
 
