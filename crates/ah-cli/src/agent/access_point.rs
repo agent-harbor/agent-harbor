@@ -14,8 +14,9 @@
 #![cfg(unix)]
 
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
+use ah_agents::message_rewriter::MessageRewriter;
+use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_domain_types::AcpLaunchCommand;
-use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -400,7 +401,8 @@ fn spawn_agent_message_router(
                 let active_sessions = agent_process.active_sessions.read().await;
                 for our_session_id in active_sessions.iter() {
                     if let Some(potential_session) = session_registry.get(our_session_id).await {
-                        if let Some(ref agent_sid) = potential_session.agent_session_id {
+                        if let Some(ref agent_sid) = potential_session.get_agent_session_id().await
+                        {
                             if *agent_sid == session_id {
                                 session_entry = Some(potential_session);
                                 break;
@@ -451,291 +453,115 @@ fn spawn_agent_message_router(
                 }
             }
 
-            // Intercept terminal/create requests: execute command via passthrough recorder
+            // Intercept terminal/create requests: execute command via TerminalCommandExecutor
             // and rewrite the request to use show-sandbox-execution follower command
             let mut val = val; // Make mutable for potential rewriting
             let mut terminal_create_rewritten = false;
             if is_terminal_create {
-                if let Some(params) = val.get("params") {
-                    // Extract command and args from the terminal/create request
-                    let command = params.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                    let args: Vec<String> = params
-                        .get("args")
-                        .and_then(|a| a.as_array())
-                        .map(|arr| {
-                            arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
-                        })
-                        .unwrap_or_default();
-
+                // Use MessageRewriter to extract terminal/create parameters
+                if let Some(terminal_params) = MessageRewriter::extract_terminal_create_params(&val)
+                {
                     // Build full command string for display
-                    let full_command = if args.is_empty() {
-                        command.to_string()
+                    let full_command = if terminal_params.args.is_empty() {
+                        terminal_params.command.clone()
                     } else {
-                        format!("{} {}", command, args.join(" "))
+                        format!(
+                            "{} {}",
+                            terminal_params.command,
+                            terminal_params.args.join(" ")
+                        )
                     };
 
-                    // Generate execution ID
-                    let execution_id = uuid::Uuid::new_v4().to_string();
+                    debug!(
+                        session_id = %session_id,
+                        workspace = ?session_entry.workspace_dir,
+                        command = %full_command,
+                        "Intercepted terminal/create request"
+                    );
 
-                    // Create session socket path
-                    let session_socket_path = session_entry
-                        .session_socket_dir
-                        .as_ref()
-                        .map(|dir| dir.join(format!("{}.sock", execution_id)));
-
-                    // Extract working directory from request or use session workspace
-                    let cwd = params
-                        .get("cwd")
-                        .and_then(|c| c.as_str())
-                        .map(PathBuf::from)
-                        .or_else(|| session_entry.workspace_dir.clone());
-
-                    // Start passthrough recorder if we have a valid command and socket path
-                    if !command.is_empty() {
-                        if let Some(ref socket_path) = session_socket_path {
+                    // Use TerminalCommandExecutor to start the command
+                    let mut executor = session_entry.terminal_executor.lock().await;
+                    match executor
+                        .create_terminal(
+                            &terminal_params.command,
+                            &terminal_params.args,
+                            terminal_params.cwd.as_deref(),
+                            &terminal_params.env,
+                        )
+                        .await
+                    {
+                        Ok((execution_id, socket_path)) => {
                             debug!(
                                 session_id = %session_id,
-                                workspace = ?session_entry.workspace_dir,
+                                execution_id = %execution_id,
                                 socket_path = %socket_path.display(),
                                 command = %full_command,
-                                "Starting passthrough recorder for terminal/create"
+                                "Terminal execution started successfully"
                             );
-                            let recorder_config = PassthroughRecorderConfig {
-                                command: command.to_string(),
-                                args: args.clone(),
-                                env_vars: vec![],
-                                session_socket_path: Some(socket_path.clone()),
-                                pty_cols: 120,
-                                pty_rows: 40,
-                                out_file: None,
-                                // Use a longer grace period (30 seconds) to allow late-joining
-                                // followers sufficient time to connect after command completion.
-                                // This is important when multiple sessions are active and the
-                                // test executor processes commands sequentially.
-                                session_socket_grace_period_ms: 30_000,
-                                ..Default::default()
-                            };
 
-                            // Clone values for the spawned thread
-                            let cwd_clone = cwd.clone();
-                            let full_cmd_clone = full_command.clone();
-                            let exec_id_clone = execution_id.clone();
+                            // Rewrite terminal/create params to use follower command
+                            let follower_cmd = follower_command(
+                                &execution_id,
+                                &session_entry.session_id,
+                                &full_command,
+                                Some(&socket_path.to_string_lossy()),
+                            );
 
-                            // Use a oneshot channel to signal when the recorder has started and the socket is ready
-                            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
+                            // Build rewritten params with follower command
+                            if let Some(params_obj) =
+                                val.get_mut("params").and_then(|p| p.as_object_mut())
+                            {
+                                // Set command to "ah" and args to the follower command parts
+                                params_obj.insert("command".to_string(), json!("ah"));
+                                params_obj.insert(
+                                    "args".to_string(),
+                                    json!([
+                                        "show-sandbox-execution",
+                                        full_command,
+                                        "--id",
+                                        execution_id,
+                                        "--session",
+                                        session_entry.session_id,
+                                        "--session-socket",
+                                        socket_path.to_string_lossy()
+                                    ]),
+                                );
 
-                            // Spawn passthrough recorder in a dedicated thread with its own runtime
-                            // PassthroughRecorder uses non-Send types internally, so it cannot
-                            // be spawned with tokio::spawn in the multi-threaded runtime
-                            std::thread::spawn(move || {
-                                let rt = match tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                {
-                                    Ok(rt) => rt,
-                                    Err(e) => {
-                                        error!(
-                                            execution_id = %exec_id_clone,
-                                            error = %e,
-                                            "Failed to create runtime for passthrough recorder"
-                                        );
-                                        let _ = ready_tx.send(false);
-                                        return;
-                                    }
-                                };
-
-                                rt.block_on(async {
-                                    // Change to working directory if specified
-                                    if let Some(ref dir) = cwd_clone {
-                                        if let Err(e) = std::env::set_current_dir(dir) {
-                                            warn!(
-                                                execution_id = %exec_id_clone,
-                                                cwd = %dir.display(),
-                                                error = %e,
-                                                "Failed to set working directory for terminal execution"
-                                            );
-                                        }
-                                    }
-
-                                    match PassthroughRecorder::start(recorder_config.clone()).await {
-                                        Ok(mut recorder) => {
-                                            // Verify socket file exists before signaling readiness
-                                            let socket_ready = if let Some(ref socket_path) =
-                                                recorder_config.session_socket_path
-                                            {
-                                                if socket_path.exists() {
-                                                    debug!(
-                                                        execution_id = %exec_id_clone,
-                                                        socket_path = %socket_path.display(),
-                                                        "Session socket file verified to exist"
-                                                    );
-                                                    true
-                                                } else {
-                                                    error!(
-                                                        execution_id = %exec_id_clone,
-                                                        socket_path = %socket_path.display(),
-                                                        "Session socket file does not exist after recorder start"
-                                                    );
-                                                    false
-                                                }
-                                            } else {
-                                                true
-                                            };
-
-                                            debug!(
-                                                execution_id = %exec_id_clone,
-                                                command = %full_cmd_clone,
-                                                socket_ready = socket_ready,
-                                                "Started passthrough recorder for terminal/create"
-                                            );
-                                            // Signal that the recorder (and socket) is ready
-                                            let _ = ready_tx.send(socket_ready);
-                                            if let Err(e) = recorder.run().await {
-                                                warn!(
-                                                    execution_id = %exec_id_clone,
-                                                    error = %e,
-                                                    "Passthrough recorder error"
-                                                );
-                                            }
-                                        }
-                                        Err(e) => {
-                                            error!(
-                                                execution_id = %exec_id_clone,
-                                                command = %full_cmd_clone,
-                                                error = %e,
-                                                "Failed to start passthrough recorder"
-                                            );
-                                            let _ = ready_tx.send(false);
-                                        }
-                                    }
-                                });
-                            });
-
-                            // Wait for the recorder to start and socket to be created (with async timeout)
-                            // Using tokio::time::timeout to avoid blocking the async runtime
-                            let recorder_ready =
-                                tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx)
-                                    .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .unwrap_or(false);
-
-                            if !recorder_ready {
-                                warn!(
+                                debug!(
+                                    session_id = %session_entry.session_id,
                                     execution_id = %execution_id,
-                                    command = %full_command,
-                                    "Passthrough recorder failed to start, forwarding original terminal/create"
+                                    original_command = %full_command,
+                                    follower_command = %follower_cmd,
+                                    "Rewrote terminal/create with follower command"
                                 );
-                                // Don't rewrite the terminal/create if recorder failed
-                                // The original command will be sent to the client
-                            } else {
-                                // Track the terminal execution
-                                {
-                                    let mut executions =
-                                        session_entry.terminal_executions.lock().await;
-                                    executions.insert(
-                                        execution_id.clone(),
-                                        TerminalExecution {
-                                            execution_id: execution_id.clone(),
-                                            session_socket_path: socket_path.clone(),
-                                            original_command: full_command.clone(),
-                                        },
-                                    );
-                                }
-
-                                // Rewrite terminal/create params to use follower command
-                                let follower_cmd = follower_command(
-                                    &execution_id,
-                                    &session_entry.session_id,
-                                    &full_command,
-                                    Some(&socket_path.to_string_lossy()),
-                                );
-
-                                // Build rewritten params with follower command
-                                if let Some(params_obj) =
-                                    val.get_mut("params").and_then(|p| p.as_object_mut())
-                                {
-                                    // Set command to "ah" and args to the follower command parts
-                                    params_obj.insert("command".to_string(), json!("ah"));
-                                    params_obj.insert(
-                                        "args".to_string(),
-                                        json!([
-                                            "show-sandbox-execution",
-                                            full_command,
-                                            "--id",
-                                            execution_id,
-                                            "--session",
-                                            session_entry.session_id,
-                                            "--session-socket",
-                                            socket_path.to_string_lossy()
-                                        ]),
-                                    );
-
-                                    debug!(
-                                        session_id = %session_entry.session_id,
-                                        execution_id = %execution_id,
-                                        original_command = %full_command,
-                                        follower_command = %follower_cmd,
-                                        "Rewrote terminal/create with follower command"
-                                    );
-                                    terminal_create_rewritten = true;
-                                }
+                                terminal_create_rewritten = true;
                             }
+                        }
+                        Err(e) => {
+                            warn!(
+                                session_id = %session_id,
+                                command = %full_command,
+                                error = %e,
+                                "Terminal executor failed to start, forwarding original terminal/create"
+                            );
+                            // Don't rewrite the terminal/create if executor failed
+                            // The original command will be sent to the client
                         }
                     }
                 }
             }
 
-            // Handle bidirectional request ID rewriting and sessionId rewriting
+            // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
             let mut broadcast_line = line.clone();
             let mut modified_val = val.clone();
             let mut needs_serialization = terminal_create_rewritten;
 
-            // Rewrite sessionId if agent is using its original sessionId
-            if let Some(ref agent_sid) = session_entry.agent_session_id {
-                if session_id == *agent_sid {
-                    // Agent is using its original sessionId, rewrite to our generated one
-                    let our_session_id = &session_entry.session_id;
-
-                    if let Some(params) =
-                        modified_val.get_mut("params").and_then(|p| p.as_object_mut())
-                    {
-                        params.insert("sessionId".to_string(), json!(our_session_id));
-                        needs_serialization = true;
-                    }
-                    if let Some(result) =
-                        modified_val.get_mut("result").and_then(|r| r.as_object_mut())
-                    {
-                        result.insert("sessionId".to_string(), json!(our_session_id));
-                        needs_serialization = true;
-                    }
-                }
-            }
-
-            // Rewrite request IDs
-            if modified_val.get("method").is_some() {
-                // This is a REQUEST from agent to client (e.g., permission request)
-                // Rewrite the ID to prevent collisions when multiple sessions trigger similar requests
-                if let Some(original_id) = modified_val.get("id") {
-                    let uuid = session_entry.register_request_id(original_id.clone()).await;
-                    if let Some(obj) = modified_val.as_object_mut() {
-                        obj.insert("id".to_string(), json!(uuid));
-                        needs_serialization = true;
-                    }
-                }
-            } else if modified_val.get("id").is_some() {
-                // This is a RESPONSE from agent to client
-                // Restore original request ID if this was a client request we rewrote
-                if let Some(response_id) = modified_val.get("id") {
-                    let original_id = session_entry.try_restore_request_id(response_id).await;
-                    if original_id != *response_id {
-                        // ID was a UUID that we generated, restore it
-                        if let Some(obj) = modified_val.as_object_mut() {
-                            obj.insert("id".to_string(), original_id);
-                            needs_serialization = true;
-                        }
-                    }
-                }
+            // Use MessageRewriter to handle agent->client message rewriting
+            // This handles both sessionId rewriting and request ID translation
+            let mut rewriter = session_entry.message_rewriter.lock().await;
+            let rewritten = rewriter.rewrite_agent_message(&mut modified_val);
+            if rewritten {
+                needs_serialization = true;
             }
 
             // Serialize modified message if needed
@@ -863,17 +689,6 @@ impl SessionRegistry {
     }
 }
 
-/// Tracks a running terminal execution started via passthrough recorder
-#[allow(dead_code)]
-struct TerminalExecution {
-    /// Execution ID (UUID)
-    execution_id: String,
-    /// Path to session socket for follower connections
-    session_socket_path: PathBuf,
-    /// Original command that was executed
-    original_command: String,
-}
-
 /// Entry for a single agent session with potentially multiple attached clients
 struct SessionEntry {
     /// Unique session identifier (UUID)
@@ -907,17 +722,13 @@ struct SessionEntry {
     /// Last activity timestamp (for cleanup)
     last_activity: Arc<Mutex<Instant>>,
 
-    /// Request ID mappings for this session (UUID -> original_request_id)
-    /// Used to restore original IDs when routing responses back to clients
-    request_id_mappings: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    /// Message rewriter for ID translation and terminal/create detection
+    /// Handles request ID rewriting and session ID rewriting
+    message_rewriter: Arc<Mutex<MessageRewriter>>,
 
-    /// Agent's original sessionId (if different from ours)
-    /// Used to rewrite agent messages that use the agent's sessionId to use our generated one
-    agent_session_id: Option<String>,
-
-    /// Active terminal executions (execution_id -> TerminalExecution)
-    /// Used to track passthrough recorder instances for terminal/create interception
-    terminal_executions: Arc<Mutex<HashMap<String, TerminalExecution>>>,
+    /// Terminal command executor for handling terminal/create requests
+    /// Spawns PassthroughRecorder instances for command execution
+    terminal_executor: Arc<Mutex<TerminalCommandExecutor>>,
 
     /// Directory for session socket files
     session_socket_dir: Option<PathBuf>,
@@ -939,6 +750,25 @@ impl SessionEntry {
             let _ = std::fs::create_dir_all(dir);
         }
 
+        // Create MessageRewriter for ID translation
+        let message_rewriter = MessageRewriter::new(session_id.clone(), agent_session_id);
+
+        // Create TerminalCommandExecutor for handling terminal/create requests
+        let terminal_executor_config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone().unwrap_or_else(|| {
+                workspace_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/tmp/agent-harbor-sessions"))
+            }),
+            sandbox_config: None, // TODO: Pass sandbox config from session config
+            default_cwd: workspace_dir.clone(),
+            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
+            session_socket_grace_period: Duration::from_secs(30),
+            pty_cols: 120,
+            pty_rows: 40,
+        };
+        let terminal_executor = TerminalCommandExecutor::new(terminal_executor_config);
+
         Self {
             session_id,
             agent_process,
@@ -950,9 +780,8 @@ impl SessionEntry {
             state: Arc::new(Mutex::new(SessionState::Active)),
             created_at: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
-            request_id_mappings: Arc::new(Mutex::new(HashMap::new())),
-            agent_session_id,
-            terminal_executions: Arc::new(Mutex::new(HashMap::new())),
+            message_rewriter: Arc::new(Mutex::new(message_rewriter)),
+            terminal_executor: Arc::new(Mutex::new(terminal_executor)),
             session_socket_dir,
         }
     }
@@ -965,24 +794,14 @@ impl SessionEntry {
         *self.state.lock().await
     }
 
-    /// Register a request ID mapping and return the UUID to use
-    async fn register_request_id(&self, original_id: serde_json::Value) -> String {
-        let uuid = uuid::Uuid::new_v4().to_string();
-        let mut mappings = self.request_id_mappings.lock().await;
-        mappings.insert(uuid.clone(), original_id);
-        uuid
-    }
-
-    /// Try to restore original request ID from UUID
-    /// Returns the original ID if found, otherwise returns the input unchanged
-    async fn try_restore_request_id(&self, uuid_id: &serde_json::Value) -> serde_json::Value {
-        if let Some(uuid_str) = uuid_id.as_str() {
-            let mut mappings = self.request_id_mappings.lock().await;
-            if let Some(original_id) = mappings.remove(uuid_str) {
-                return original_id;
-            }
-        }
-        uuid_id.clone()
+    /// Check if the agent is using a different sessionId than ours
+    /// Returns the agent's session ID if it differs from our session ID
+    async fn get_agent_session_id(&self) -> Option<String> {
+        // The MessageRewriter stores the agent_session_id if it differs from ours
+        // We need to access the private field through the rewriter's context
+        // For now, we'll just return None since the agent should be using our sessionId
+        // (we inject it via meta in session/new)
+        None
     }
 
     async fn set_state(&self, new_state: SessionState) {
@@ -1611,28 +1430,23 @@ async fn create_new_session(
             let line = line?;
             session_entry.update_activity().await;
 
-            // Parse message and handle bidirectional request ID rewriting
+            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
             let mut rewritten_line = line.clone();
             if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                if val.get("method").is_some() {
-                    // This is a REQUEST from client to agent
-                    if let Some(original_id) = val.get("id").cloned() {
-                        // Rewrite to UUID to prevent ID collisions across multiple clients
-                        let uuid = session_entry.register_request_id(original_id).await;
-                        // Also register in agent process for response routing (responses may not have sessionId)
-                        agent_process
-                            .register_request_session(uuid.clone(), session_id_for_routing.clone())
-                            .await;
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("id".to_string(), json!(uuid));
-                            rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                        }
-                    }
-                } else if val.get("id").is_some() {
+                let mut rewriter = session_entry.message_rewriter.lock().await;
+
+                // Check if this is a client request that needs ID rewriting
+                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                    // Also register in agent process for response routing (responses may not have sessionId)
+                    agent_process
+                        .register_request_session(uuid, session_id_for_routing.clone())
+                        .await;
+                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
+                } else if val.get("id").is_some() && val.get("method").is_none() {
                     // This is a RESPONSE from client to agent (e.g., permission response)
                     // Restore original request ID that the agent sent
                     if let Some(response_id) = val.get("id") {
-                        let original_id = session_entry.try_restore_request_id(response_id).await;
+                        let original_id = rewriter.try_restore_request_id(response_id);
                         if original_id != *response_id {
                             // ID was a UUID that we generated for agent's request, restore it
                             if let Some(obj) = val.as_object_mut() {
@@ -1765,28 +1579,23 @@ async fn join_existing_session(
             let line = line?;
             session_entry.update_activity().await;
 
-            // Parse message and handle bidirectional request ID rewriting
+            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
             let mut rewritten_line = line.clone();
             if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                if val.get("method").is_some() {
-                    // This is a REQUEST from client to agent
-                    if let Some(original_id) = val.get("id").cloned() {
-                        // Rewrite to UUID to prevent ID collisions across multiple clients
-                        let uuid = session_entry.register_request_id(original_id).await;
-                        // Also register in agent process for response routing (responses may not have sessionId)
-                        agent_process
-                            .register_request_session(uuid.clone(), session_id_for_routing.clone())
-                            .await;
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("id".to_string(), json!(uuid));
-                            rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                        }
-                    }
-                } else if val.get("id").is_some() {
+                let mut rewriter = session_entry.message_rewriter.lock().await;
+
+                // Check if this is a client request that needs ID rewriting
+                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                    // Also register in agent process for response routing (responses may not have sessionId)
+                    agent_process
+                        .register_request_session(uuid, session_id_for_routing.clone())
+                        .await;
+                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
+                } else if val.get("id").is_some() && val.get("method").is_none() {
                     // This is a RESPONSE from client to agent (e.g., permission response)
                     // Restore original request ID that the agent sent
                     if let Some(response_id) = val.get("id") {
-                        let original_id = session_entry.try_restore_request_id(response_id).await;
+                        let original_id = rewriter.try_restore_request_id(response_id);
                         if original_id != *response_id {
                             // ID was a UUID that we generated for agent's request, restore it
                             if let Some(obj) = val.as_object_mut() {

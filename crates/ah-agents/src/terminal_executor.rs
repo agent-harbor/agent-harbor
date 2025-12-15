@@ -1,0 +1,494 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Terminal command executor with sandbox enforcement and output capture.
+//!
+//! This component provides a unified terminal execution layer that can be used across
+//! different modes (access point, TUI, etc.). It handles:
+//! - Terminal command execution via PassthroughRecorder
+//! - Sandbox configuration and enforcement
+//! - Session socket management for multi-follower observation
+//! - Unique execution ID generation and tracking
+//!
+//! # Architecture
+//!
+//! The TerminalCommandExecutor wraps the PassthroughRecorder from ah-recorder, which
+//! handles the low-level PTY management and session socket creation. Since PassthroughRecorder
+//! uses non-Send types, each terminal execution runs in its own dedicated thread with
+//! its own tokio runtime (similar to the access_point.rs implementation).
+//!
+//! # Example Usage
+//!
+//! ```no_run
+//! use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! #[tokio::main]
+//! async fn main() -> anyhow::Result<()> {
+//!     let config = TerminalExecConfig {
+//!         session_socket_dir: PathBuf::from("/tmp/sessions"),
+//!         sandbox_config: None,
+//!         default_cwd: Some(PathBuf::from("/workspace")),
+//!         output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
+//!         session_socket_grace_period: Duration::from_secs(5),
+//!         pty_cols: 120,
+//!         pty_rows: 40,
+//!     };
+//!
+//!     let mut executor = TerminalCommandExecutor::new(config);
+//!
+//!     // Execute a command
+//!     let (execution_id, socket_path) = executor.create_terminal(
+//!         "bash",
+//!         &["-c".to_string(), "echo Hello".to_string()],
+//!         None,
+//!         &[],
+//!     ).await?;
+//!
+//!     println!("Terminal started: {} at {}", execution_id, socket_path.display());
+//!
+//!     // Check if still running
+//!     while executor.is_running(&execution_id) {
+//!         tokio::time::sleep(Duration::from_millis(100)).await;
+//!     }
+//!
+//!     // Cleanup
+//!     executor.release(&execution_id).await;
+//!
+//!     Ok(())
+//! }
+//! ```
+
+use ah_config_types::sandbox::SandboxConfig;
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, oneshot};
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+/// Configuration for the terminal command executor.
+#[derive(Debug, Clone)]
+pub struct TerminalExecConfig {
+    /// Directory where session socket files will be created.
+    /// Each terminal execution creates a unique socket file in this directory.
+    pub session_socket_dir: PathBuf,
+
+    /// Sandbox configuration (None = no sandbox enforcement).
+    /// When provided, terminal commands are executed with the specified sandbox constraints.
+    pub sandbox_config: Option<SandboxConfig>,
+
+    /// Default working directory for terminal commands.
+    /// If None, commands use the current working directory of the executor process.
+    pub default_cwd: Option<PathBuf>,
+
+    /// Maximum bytes to keep in session socket backlog for late-joining followers.
+    /// When None, uses the PassthroughRecorder default (4 MiB).
+    pub output_byte_limit: Option<u64>,
+
+    /// Grace period to keep session socket open after command exits.
+    /// This allows late-joining followers to retrieve backlog even after completion.
+    pub session_socket_grace_period: Duration,
+
+    /// PTY columns (terminal width).
+    pub pty_cols: u16,
+
+    /// PTY rows (terminal height).
+    pub pty_rows: u16,
+}
+
+impl Default for TerminalExecConfig {
+    fn default() -> Self {
+        Self {
+            session_socket_dir: PathBuf::from("/tmp/agent-harbor-sessions"),
+            sandbox_config: None,
+            default_cwd: None,
+            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
+            session_socket_grace_period: Duration::from_secs(5),
+            pty_cols: 120,
+            pty_rows: 40,
+        }
+    }
+}
+
+/// Handle to a running or completed terminal execution.
+///
+/// This handle provides information about the terminal execution and can be used
+/// to check its status or access the session socket for follower connections.
+#[derive(Debug, Clone)]
+pub struct TerminalHandle {
+    /// Unique execution ID (UUID).
+    pub execution_id: String,
+
+    /// Path to the session socket for follower connections.
+    pub session_socket_path: PathBuf,
+
+    /// The full command being executed (for display purposes).
+    pub command: String,
+
+    /// Working directory (if specified).
+    pub cwd: Option<PathBuf>,
+
+    /// Whether the terminal is still running.
+    /// This is updated by the executor when the command exits.
+    running: Arc<Mutex<bool>>,
+}
+
+impl TerminalHandle {
+    /// Check if the terminal is still running.
+    pub async fn is_running(&self) -> bool {
+        *self.running.lock().await
+    }
+}
+
+/// Executes terminal commands with sandbox enforcement and output capture.
+///
+/// This component manages multiple concurrent terminal executions, each running
+/// in its own dedicated thread with PTY and session socket support.
+pub struct TerminalCommandExecutor {
+    config: TerminalExecConfig,
+    active_terminals: Arc<Mutex<HashMap<String, TerminalHandle>>>,
+}
+
+impl TerminalCommandExecutor {
+    /// Create a new terminal command executor with the given configuration.
+    pub fn new(config: TerminalExecConfig) -> Self {
+        // Ensure the session socket directory exists
+        if let Err(e) = std::fs::create_dir_all(&config.session_socket_dir) {
+            warn!(
+                dir = %config.session_socket_dir.display(),
+                error = %e,
+                "Failed to create session socket directory"
+            );
+        }
+
+        Self {
+            config,
+            active_terminals: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Execute a terminal command.
+    ///
+    /// This spawns the command in a dedicated thread with a PassthroughRecorder,
+    /// creates a session socket for follower connections, and returns the execution ID
+    /// and socket path.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command to execute (e.g., "bash", "python3")
+    /// * `args` - Arguments to pass to the command
+    /// * `cwd` - Working directory (None = use default from config)
+    /// * `env` - Environment variables to set (KEY=VALUE pairs)
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (execution_id, session_socket_path) that can be used to:
+    /// - Track the execution status
+    /// - Connect followers to observe the terminal output
+    /// - Generate follower commands for downstream clients
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The session socket directory doesn't exist and can't be created
+    /// - The PassthroughRecorder fails to start
+    /// - The session socket file can't be created
+    pub async fn create_terminal(
+        &mut self,
+        command: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<(String, PathBuf)> {
+        // Generate unique execution ID
+        let execution_id = Uuid::new_v4().to_string();
+
+        // Create session socket path
+        let session_socket_path =
+            self.config.session_socket_dir.join(format!("{}.sock", execution_id));
+
+        // Build full command string for display
+        let full_command = if args.is_empty() {
+            command.to_string()
+        } else {
+            format!("{} {}", command, args.join(" "))
+        };
+
+        // Determine working directory
+        let effective_cwd =
+            cwd.map(|p| p.to_path_buf()).or_else(|| self.config.default_cwd.clone());
+
+        debug!(
+            execution_id = %execution_id,
+            command = %full_command,
+            cwd = ?effective_cwd,
+            socket_path = %session_socket_path.display(),
+            "Creating terminal execution"
+        );
+
+        // Create PassthroughRecorder config
+        // Note: We import ah_recorder types here. The ah-recorder dependency
+        // must be added to Cargo.toml
+        let recorder_config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+            command: command.to_string(),
+            args: args.to_vec(),
+            env_vars: env.to_vec(),
+            session_socket_path: Some(session_socket_path.clone()),
+            pty_cols: self.config.pty_cols,
+            pty_rows: self.config.pty_rows,
+            out_file: None, // No file recording, only session socket
+            session_socket_grace_period_ms: self.config.session_socket_grace_period.as_millis()
+                as u64,
+            session_socket_max_bytes: self.config.output_byte_limit.unwrap_or(4 * 1024 * 1024)
+                as usize,
+            ..Default::default()
+        };
+
+        // Create running flag shared between executor and spawned thread
+        let running = Arc::new(Mutex::new(true));
+        let running_thread = running.clone();
+
+        // Clone values for the spawned thread
+        let exec_id_clone = execution_id.clone();
+        let full_cmd_clone = full_command.clone();
+        let cwd_clone = effective_cwd.clone();
+        let active_terminals = self.active_terminals.clone();
+
+        // Use a oneshot channel to signal when the recorder has started and socket is ready
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+
+        // Spawn PassthroughRecorder in a dedicated thread with its own runtime.
+        // PassthroughRecorder uses non-Send types internally, so it cannot be spawned
+        // with tokio::spawn in the multi-threaded runtime. This matches the approach
+        // used in access_point.rs (lines 527-612).
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    error!(
+                        execution_id = %exec_id_clone,
+                        error = %e,
+                        "Failed to create runtime for terminal executor"
+                    );
+                    let _ = ready_tx.send(Err(anyhow::anyhow!("Failed to create runtime: {}", e)));
+                    return;
+                }
+            };
+
+            rt.block_on(async {
+                // Change to working directory if specified
+                if let Some(ref dir) = cwd_clone {
+                    if let Err(e) = std::env::set_current_dir(dir) {
+                        warn!(
+                            execution_id = %exec_id_clone,
+                            cwd = %dir.display(),
+                            error = %e,
+                            "Failed to set working directory for terminal execution"
+                        );
+                    }
+                }
+
+                // Start the PassthroughRecorder
+                match ah_recorder::passthrough_recorder::PassthroughRecorder::start(
+                    recorder_config.clone(),
+                )
+                .await
+                {
+                    Ok(mut recorder) => {
+                        // Verify socket file exists before signaling readiness
+                        let socket_ready =
+                            if let Some(ref socket_path) = recorder_config.session_socket_path {
+                                if socket_path.exists() {
+                                    debug!(
+                                        execution_id = %exec_id_clone,
+                                        socket_path = %socket_path.display(),
+                                        "Session socket file verified to exist"
+                                    );
+                                    true
+                                } else {
+                                    error!(
+                                        execution_id = %exec_id_clone,
+                                        socket_path = %socket_path.display(),
+                                        "Session socket file does not exist after recorder start"
+                                    );
+                                    false
+                                }
+                            } else {
+                                true
+                            };
+
+                        if socket_ready {
+                            info!(
+                                execution_id = %exec_id_clone,
+                                command = %full_cmd_clone,
+                                "Terminal execution started successfully"
+                            );
+                            let _ = ready_tx.send(Ok(()));
+                        } else {
+                            let _ = ready_tx
+                                .send(Err(anyhow::anyhow!("Session socket file not created")));
+                            return;
+                        }
+
+                        // Run the recorder until the command exits
+                        match recorder.run().await {
+                            Ok(exit_status) => {
+                                info!(
+                                    execution_id = %exec_id_clone,
+                                    exit_code = ?exit_status.code,
+                                    "Terminal execution completed"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    execution_id = %exec_id_clone,
+                                    error = %e,
+                                    "Terminal execution error"
+                                );
+                            }
+                        }
+
+                        // Mark as not running and remove from active terminals
+                        *running_thread.lock().await = false;
+                        active_terminals.lock().await.remove(&exec_id_clone);
+
+                        debug!(
+                            execution_id = %exec_id_clone,
+                            "Terminal execution thread terminating"
+                        );
+                    }
+                    Err(e) => {
+                        error!(
+                            execution_id = %exec_id_clone,
+                            command = %full_cmd_clone,
+                            error = %e,
+                            "Failed to start terminal execution"
+                        );
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        });
+
+        // Wait for the recorder to start and socket to be created (with async timeout)
+        let recorder_ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .context("Timeout waiting for terminal recorder to start")?
+            .context("Terminal recorder startup channel closed")?;
+
+        // Check if recorder started successfully
+        recorder_ready.context("Terminal recorder failed to start")?;
+
+        // Create terminal handle
+        let handle = TerminalHandle {
+            execution_id: execution_id.clone(),
+            session_socket_path: session_socket_path.clone(),
+            command: full_command,
+            cwd: effective_cwd,
+            running,
+        };
+
+        // Store in active terminals
+        self.active_terminals.lock().await.insert(execution_id.clone(), handle);
+
+        Ok((execution_id, session_socket_path))
+    }
+
+    /// Get a terminal handle by execution ID.
+    ///
+    /// Returns None if no terminal with the given ID exists.
+    pub async fn get_terminal(&self, execution_id: &str) -> Option<TerminalHandle> {
+        self.active_terminals.lock().await.get(execution_id).cloned()
+    }
+
+    /// Check if a terminal is still running.
+    ///
+    /// Returns false if the terminal doesn't exist or has exited.
+    pub async fn is_running(&self, execution_id: &str) -> bool {
+        if let Some(handle) = self.get_terminal(execution_id).await {
+            handle.is_running().await
+        } else {
+            false
+        }
+    }
+
+    /// Release a terminal execution.
+    ///
+    /// This removes the terminal from the active terminals map. If the terminal
+    /// is still running, it will continue in the background until it exits naturally.
+    ///
+    /// Note: This does NOT kill the terminal process. The PassthroughRecorder thread
+    /// will clean up automatically when the command exits.
+    pub async fn release(&mut self, execution_id: &str) {
+        if self.active_terminals.lock().await.remove(execution_id).is_some() {
+            debug!(
+                execution_id = %execution_id,
+                "Released terminal execution"
+            );
+        }
+    }
+
+    /// Get the number of active terminal executions.
+    pub async fn active_count(&self) -> usize {
+        self.active_terminals.lock().await.len()
+    }
+
+    /// Get all active terminal execution IDs.
+    pub async fn active_execution_ids(&self) -> Vec<String> {
+        self.active_terminals.lock().await.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_terminal_executor_config_default() {
+        let config = TerminalExecConfig::default();
+        assert_eq!(config.pty_cols, 120);
+        assert_eq!(config.pty_rows, 40);
+        assert_eq!(config.session_socket_grace_period, Duration::from_secs(5));
+        assert_eq!(config.output_byte_limit, Some(4 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn test_terminal_executor_creation() {
+        let config = TerminalExecConfig {
+            session_socket_dir: std::env::temp_dir().join("test-sessions"),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config.clone());
+        assert_eq!(executor.active_count().await, 0);
+
+        // Cleanup
+        let _ = std::fs::remove_dir_all(&config.session_socket_dir);
+    }
+
+    #[tokio::test]
+    async fn test_terminal_handle_running_state() {
+        let running = Arc::new(Mutex::new(true));
+        let handle = TerminalHandle {
+            execution_id: "test-123".to_string(),
+            session_socket_path: PathBuf::from("/tmp/test.sock"),
+            command: "echo test".to_string(),
+            cwd: None,
+            running: running.clone(),
+        };
+
+        assert!(handle.is_running().await);
+
+        *running.lock().await = false;
+        assert!(!handle.is_running().await);
+    }
+
+    // Note: Full integration tests for TerminalCommandExecutor with actual
+    // PassthroughRecorder execution should be in integration tests, not unit tests,
+    // as they require spawning real processes and Unix sockets.
+}

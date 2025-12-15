@@ -63,6 +63,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use tracing::debug;
 
 /// Result of a draft task save operation
@@ -776,6 +777,33 @@ impl fmt::Display for TaskLaunchResult {
     }
 }
 
+/// Statistics about command output for tracking context budget and resource usage
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OutputStats {
+    /// Total bytes written to stdout
+    pub stdout_bytes: usize,
+    /// Total bytes written to stderr
+    pub stderr_bytes: usize,
+    /// Total number of output lines
+    pub total_lines: usize,
+    /// Estimated token count for context budget tracking (optional)
+    pub estimated_tokens: Option<usize>,
+}
+
+/// Status information for a single segment in a command pipeline
+///
+/// When executing commands with pipes (e.g., `cmd1 | cmd2`), each segment
+/// has its own exit status and output statistics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PipelineSegmentStatus {
+    /// The command that was executed in this pipeline segment
+    pub command: String,
+    /// Exit code of this pipeline segment (None if killed by signal)
+    pub exit_code: Option<u32>,
+    /// Total bytes output by this segment
+    pub output_bytes: usize,
+}
+
 /// Task event types corresponding to SSE events from API.md
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -826,6 +854,54 @@ pub enum TaskEvent {
     UserInput {
         author: String,
         content: String,
+        ts: DateTime<Utc>,
+    },
+    /// A command or pipeline was started in the sandbox
+    ///
+    /// This is an abstract event emitted when the ACP client executes a command
+    /// via terminal/create. The underlying ACP protocol details are handled
+    /// internally - consumers see only the high-level command execution.
+    SandboxCommandStarted {
+        /// Unique execution ID for correlating output and completion events
+        execution_id: String,
+        /// The command being executed (for display purposes)
+        command: String,
+        /// Working directory where the command is executed
+        cwd: Option<PathBuf>,
+        /// Session socket path for followers to connect in access point mode
+        /// Only populated when the consumer needs to provide follower access
+        session_socket_path: Option<PathBuf>,
+        ts: DateTime<Utc>,
+    },
+    /// A sandbox command completed execution
+    ///
+    /// This event is emitted when a command started via SandboxCommandStarted
+    /// has finished executing. The execution_id correlates with the start event.
+    SandboxCommandCompleted {
+        /// Execution ID matching the SandboxCommandStarted event
+        execution_id: String,
+        /// Exit code (None if killed by signal)
+        exit_code: Option<u32>,
+        /// Signal number if the command was killed by a signal
+        signal: Option<i32>,
+        /// Final output statistics
+        stats: OutputStats,
+        /// Per-pipeline-segment status for commands with pipes (e.g., `cmd1 | cmd2`)
+        pipeline_status: Option<Vec<PipelineSegmentStatus>>,
+        ts: DateTime<Utc>,
+    },
+    /// Raw ACP message for passthrough in access point mode
+    ///
+    /// Preserves original JSON for zero-loss forwarding to downstream clients.
+    /// Note: terminal/create messages are NOT passed through - they are
+    /// intercepted and handled locally via SandboxCommandStarted events.
+    RawAcpMessage {
+        /// Original JSON-RPC message as received from the agent
+        raw_json: String,
+        /// Parsed method name for routing decisions (e.g., "session/update")
+        method: Option<String>,
+        /// Extracted session ID if present in the message
+        session_id: Option<String>,
         ts: DateTime<Utc>,
     },
 }

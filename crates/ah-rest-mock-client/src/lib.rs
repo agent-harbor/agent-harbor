@@ -468,6 +468,13 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::TaskEvent::ToolResult { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::FileEdit { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::UserInput { ts, .. } => ts.timestamp() as u64,
+                        ah_core::TaskEvent::SandboxCommandStarted { ts, .. } => {
+                            ts.timestamp() as u64
+                        }
+                        ah_core::TaskEvent::SandboxCommandCompleted { ts, .. } => {
+                            ts.timestamp() as u64
+                        }
+                        ah_core::TaskEvent::RawAcpMessage { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -624,6 +631,52 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
+                        ah_core::TaskEvent::SandboxCommandStarted {
+                            execution_id,
+                            command,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!(
+                                    "[sandbox] Starting {}: {}",
+                                    execution_id, command
+                                )
+                                .into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
+                        ah_core::TaskEvent::SandboxCommandCompleted {
+                            execution_id,
+                            exit_code,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::Log(
+                            ah_rest_api_contract::SessionLogEvent {
+                                message: format!(
+                                    "[sandbox] Completed {}: exit code {:?}",
+                                    execution_id, exit_code
+                                )
+                                .into_bytes(),
+                                level: ah_rest_api_contract::SessionLogLevel::Info,
+                                tool_execution_id: Some(execution_id.into_bytes()),
+                                timestamp,
+                            },
+                        ),
+                        ah_core::TaskEvent::RawAcpMessage { method, .. } => {
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: format!(
+                                        "[raw_acp] {}",
+                                        method.as_deref().unwrap_or("unknown")
+                                    )
+                                    .into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Debug,
+                                    tool_execution_id: None,
+                                    timestamp,
+                                },
+                            )
+                        }
                     };
 
                     Some((Ok(session_event), receiver))

@@ -425,6 +425,29 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
             level: "info".into(),
             message: format!("status: {}", status),
         }],
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!("[sandbox] Starting {}: {}", execution_id, command),
+        }],
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[sandbox] Completed {}: exit code {:?}",
+                execution_id, exit_code
+            ),
+        }],
+        TaskEvent::RawAcpMessage { method, .. } => vec![AgentEvent::Log {
+            level: "debug".into(),
+            message: format!("[raw_acp] {}", method.as_deref().unwrap_or("unknown")),
+        }],
     }
 }
 
