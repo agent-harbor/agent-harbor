@@ -20,7 +20,7 @@ Test results: not run (docs site build/search tests not yet wired into CI for th
 ### Plan
 
 - [ ] Brand assets & metadata: add favicon, logo, typography (font loading), HTML title/description/OG metadata, theme-color; wire `docsRepositoryBase` in `apps/docs.agent-harbor.dev/app/layout.tsx`.
-- [ ] Content & navigation: implement `_meta.json` ordering and section pages for Homepage, Quick Start, TUI, WebUI, AgentFS, Recorder, API, Contributing; add TOCs/breadcrumbs where supported and ensure cross-links to existing repo docs/specs; prefer Nextra defaults where they satisfy needs.
+- [ ] Content & navigation: implement `_meta.json` ordering and section pages per PRD content structure (Introduction, Quick Start, Core Features, TUI, WebUI, AgentFS, CLI Reference, API, Configuration, Guides, Development); add TOCs/breadcrumbs where supported and ensure cross-links to existing repo docs/specs; prefer Nextra defaults where they satisfy needs.
 - [x] Migrate the docs site to TypeScript (typed MDX where possible); keep compatibility with Nextra 4 App Router and search/index build.
 - [x] Linting (ESLint + Prettier): ESLint and Prettier are configured; pre-commit hooks enforce formatting and linting on all files including docs site. ESLint includes TypeScript resolver for `docs/*/tsconfig*.json`.
 - [ ] Add `just docs-site-{dev,build,lint,test}` targets: configure `just` targets to run docs site commands in the Nix shell: `docs-site-dev` (dev server), `docs-site-build` (build with Pagefind), `docs-site-lint` (linting and type-check), `docs-site-test` (tests with per-test logs per repo guidance).
@@ -44,6 +44,7 @@ Test results: not run (docs site build/search tests not yet wired into CI for th
 
 ### Additional Work Items
 
-- Add `_meta.json` files per section to enforce navigation order and labels.
+- Add `_meta.json` files per section to enforce navigation order and labels per PRD content structure.
 - Add linting rules for MDX/links (broken-link checker) and ensure Pagefind runs post-export (ESLint and Prettier configured, but MDX-specific rules may need enhancement).
-- Add a "Docs dev setup" doc page that links to repo README and AI development guide for style/quality expectations.
+- Add a "Contributing to Documentation" page that explains authoring workflow, Nextra components usage, and style guidelines per PRD authoring guide section.
+- Implement content pages following the PRD structure, starting with Phase 1 (MVP): Introduction, Quick Start, Core Features (Tasks, Agents, Sandboxes), TUI Getting Started, and CLI Reference main commands.
