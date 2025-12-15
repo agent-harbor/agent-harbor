@@ -28,7 +28,10 @@ Hard constraints:
 3. If a job is running and you need to stop it:
    - `kill "$(cat jobs/<job>.harbor.pid)"`
 
-Current state (at time of writing): no `harbor run` processes are running, but old `jobs/*.harbor.pid` files exist and may be stale. Always trust `ps`, not the pidfile alone.
+Current state (at time of writing):
+
+- RUNNING: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222` (see `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid` + `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log`)
+- Always trust `ps`, not the pidfile alone (PID files can be stale).
 
 ## Where the benchmark artifacts live
 
@@ -40,22 +43,33 @@ Current state (at time of writing): no `harbor run` processes are running, but o
 
 ## Latest concrete results (most important recent signal)
 
-v25 10-task subset run (finished):
+v27 15-task subset run (finished):
 
-- Prompt: `bench/terminalbench/prompts/codex-ah/v25-terminalbench-contract-playbooks.md.j2`
-- Subset: `bench/terminalbench/subsets/v24-test-10tasks-20251215.txt`
-- Config: `bench/terminalbench/configs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618.json`
-- Job: `jobs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618`
-- Result: mean reward `0.30` (`jobs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618/result.json`)
-- Passed: `kv-store-grpc`, `db-wal-recovery`, `configure-git-webserver`
-- Failed: `cancel-async-tasks`, `fix-code-vulnerability`, `count-dataset-tokens`, `gcode-to-text`, `mteb-leaderboard`, `mteb-retrieve`, `overfull-hbox`
+- Prompt: `bench/terminalbench/prompts/codex-ah/v27-terminalbench-mission-brief-tokens-nocleanup-copyfirst.md.j2`
+- Subset: `bench/terminalbench/subsets/v26-test-15tasks-20251215.txt`
+- Config: `bench/terminalbench/configs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421.json`
+- Job: `jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421`
+- Result: **7/15 passed**, mean **0.467** (`jobs/tbench-codex-ah-v27-15tasks-iter30-20251215-225421/result.json`)
+- Improvements vs v26: `configure-git-webserver`, `db-wal-recovery`, `mteb-leaderboard`, `overfull-hbox`
+- Regressions vs v26: `cancel-async-tasks`, `mteb-retrieve`
 
-v24 comparison on the same 10-task subset:
+v26 15-task subset run (baseline for v27 comparison):
 
-- Prompt: `bench/terminalbench/prompts/codex-ah/v24-terminalbench-tokenextract-antipatterns.md.j2`
-- Config: `bench/terminalbench/configs/tbench-codex-ah-v24-10tasks-iter27-20251215-022352.json`
-- Job: `jobs/tbench-codex-ah-v24-10tasks-iter27-20251215-022352`
-- Result: mean reward `0.10` (passed `kv-store-grpc` only)
+- Prompt: `bench/terminalbench/prompts/codex-ah/v26-terminalbench-tokens-spec-status-playbooks-consult.md.j2`
+- Config: `bench/terminalbench/configs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048.json`
+- Job: `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048`
+- Result: **5/15 passed**, mean **0.333** (`jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/result.json`)
+- Passes: `break-filter-js-from-html`, `cancel-async-tasks`, `fix-code-vulnerability`, `kv-store-grpc`, `mteb-retrieve`
+
+Current RUNNING run: v28 25-task subset (broader coverage):
+
+- Prompt: `bench/terminalbench/prompts/codex-ah/v28-terminalbench-mission-brief-tokens-nocleanup-copyfirst-playbooks.md.j2`
+- Subset: `bench/terminalbench/subsets/v28-test-25tasks-20251216.txt`
+- Config: `bench/terminalbench/configs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.json`
+- Job: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`
+- Monitor:
+  - `tail -n 60 jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log`
+  - `ps -p "$(cat jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid)" -o pid,etime,cmd`
 
 Older signal: v16 “prompt-fixable 3” subset run (finished, all failed):
 
@@ -93,11 +107,8 @@ Automation validation:
 python scripts/termbench.py make-config \
   --agent codex \
   --job-name-prefix <new_job_prefix> \
-  --model-name gpt-5.1-codex \
   --prompt-template <path_to_new_prompt_template> \
-  --tasks-file <path_to_new_subset_file> \
-  --explicit-tasks \
-  --timeout-sec 3600
+  --tasks-file <path_to_new_subset_file>
 ```
 
 4. Run it (patched runner):
@@ -107,3 +118,10 @@ bin/harbor-patched run --config bench/terminalbench/configs/<job_name>.json
 ```
 
 5. Summarize results in `TerminalBench-Prompt-Optimization.status.md` with exact file pointers.
+
+## tmux reminder
+
+- New session: `tmux new -s <name>`
+- Attach: `tmux a -t <name>`
+- List: `tmux ls`
+- Detach: `Ctrl-b d`
