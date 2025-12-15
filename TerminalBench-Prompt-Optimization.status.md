@@ -281,6 +281,100 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
       - Added `scripts/termbench.py make-config --timeout-sec` (+ guards) to set `agents[0].override_timeout_sec` and `verifier.override_timeout_sec` without lowering tasks that already have higher timeouts.
       - Generated a v10 config that bumps agent+verifier timeouts to 3600s for the 16-task fast-iteration subset:
         - `bench/terminalbench/configs/tbench-codex-ah-v10-shuf-iter11-explicit-metricsfix-timeout3600-20251213-213609.json`
+    - Started a v13 run that treats `/tests` as hidden by default and uses contract-extraction + short-loop reset:
+      - Job: `jobs/tbench-codex-ah-v13-shuf-iter12-explicit-timeout3600-20251213-231048`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v13-shuf-iter12-explicit-timeout3600-20251213-231048.json`
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v13-terminalbench-hidden-tests-shortloop-consult.md.j2`
+      - Tasks: `bench/terminalbench/subsets/codex-bothfail-overlap-iter2-180m-shuf-20251213-231035-seed1765660235.txt`
+    - Started a v14 run using a single combined prompt (v13 + addendums v1–v6 verbatim):
+      - Job: `jobs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728.json`
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v14-terminalbench-combined-v13-plus-addendums-v1-v6.md.j2`
+      - Tasks: `bench/terminalbench/subsets/codex-bothfail-overlap-iter2-180m-shuf-20251213-231035-seed1765660235.txt`
+      - Progress (as of 2025-12-13 23:47 local):
+        - 2/16 trials complete, 0 passed so far (failures: `break-filter-js-from-html`, `model-extraction-relu-logits`)
+        - Current trial directory present: `make-mips-interpreter__wqtRrLk` (in progress)
+      - Prompt adherence spot-checks (evidence pointers):
+        - Agents are executing the “Start-of-task automation”: writing `/app/notes/instruction.md` + creating `/app/.status.md` with a contract checklist (see `jobs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728/break-filter-js-from-html__F6t6iK2/agent/codex.txt` and `jobs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728/make-mips-interpreter__wqtRrLk/agent/codex.txt`).
+        - Verification discipline gap found: at least one agent ran `python /app/test_outputs.py` (which **does not execute pytest tests**) and treated exit 0 as success; verifier actually runs `pytest` and failed (see `jobs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728/break-filter-js-from-html__F6t6iK2/verifier/test-stdout.txt`).
+        - Hidden-tests / decoy-surface example: `model-extraction-relu-logits` verifier expects a hidden `(30,10)` matrix (seed 5) and fails if the solution relies on introspecting `/app/forward.py` (see `jobs/tbench-codex-ah-v14-shuf-iter13-explicit-timeout3600-20251213-233728/model-extraction-relu-logits__EfAxfNe/verifier/test-stdout.txt`).
+    - Stopped the v14 run (manual stop) after 4/16 trials (0 passed so far).
+    - Restarted the same 16-task subset with a new minimal prompt (v15):
+      - Job: `jobs/tbench-codex-ah-v15-minimal-iter14-explicit-timeout3600-20251214-003123`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v15-minimal-iter14-explicit-timeout3600-20251214-003123.json`
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v15-terminalbench-minimal-verify-hidden-reset.md.j2`
+      - Tasks: `bench/terminalbench/subsets/codex-bothfail-overlap-iter2-180m-shuf-20251213-231035-seed1765660235.txt`
+      - Note: this run was manually stopped; early results showed a `RewardFileNotFoundError` on `break-filter-js-from-html` (verifier attempted `bash /tests/test.sh` but `/tests/test.sh` was missing).
+    - Root-cause found for the `RewardFileNotFoundError` (“missing `/tests/test.sh`”):
+      - If an agent creates `/tests/` inside the container (because `/tests` is hidden), Harbor’s verifier `upload_dir()` uses `docker compose cp <tests_dir> main:/tests`, which will copy into `/tests/tests/` when `/tests` already exists.
+      - That leaves the verifier looking for `/tests/test.sh` while the file is actually at `/tests/tests/test.sh`.
+      - Fix implemented as a local patch hook (no upstream changes yet):
+        - `scripts/harbor_patches/sitecustomize.py` — monkey-patches Harbor’s Docker `upload_dir()` to copy `tests_dir/.` into `/tests` so paths are stable whether `/tests` exists or not.
+        - `bin/harbor-patched` — wrapper that sets `PYTHONPATH` to load `sitecustomize` and also sets `LD_LIBRARY_PATH` so `tokenizers` can import (needed by `litellm` during Harbor startup).
+    - Restarted the same v15 prompt run using the patched Harbor wrapper:
+      - Job: `jobs/tbench-codex-ah-v15-minimal-iter15-patched-upload-20251214-011326`
+      - Launch log: `jobs/tbench-codex-ah-v15-minimal-iter15-patched-upload-20251214-011326.harbor.log`
+      - Progress (as of 2025-12-14 02:24 local):
+        - 11/16 trials complete, 1 passed (`break-filter-js-from-html`), 0 errors, mean reward `0.0909`
+        - In progress: `extract-moves-from-video`
+    - Created a stricter minimal prompt revision to target “prompt-fixable” failures (exact identifiers/paths/strings + baseline diff + consult×10):
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v16-terminalbench-minimal-contract-verify-hidden-consult10-reset.md.j2`
+      - Changes from v15:
+        - Contract must explicitly list exact identifiers/paths/strings (verbatim) and the verify command.
+        - For “only change X” tasks, take a `/app/.baseline/…` copy and require `check.py` to enforce allowed diffs.
+        - Consult is allowed up to 10 times and uses `date` (not `python`) for timestamps.
+        - If `/tests` is not readable and only self-checks exist, require at least one consult before declaring done.
+    - Started a fast-iteration v16 subset run (3 tasks; all failed in both baselines on the last overlap):
+      - Subset: `bench/terminalbench/subsets/codex-bothfail-promptfixable3-20251214.txt`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626.json`
+      - Job: `jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626`
+      - Model: `gpt-5.1-codex` (agent); consult uses nested `codex exec` (`gpt-5.2`, xhigh reasoning)
+      - Timeout: 3600s agent + verifier per task
+      - Runner: `bin/harbor-patched` (to avoid `/tests` upload nesting)
+      - Result: **0/3 passed**, mean reward **0.0** (`jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626/result.json`)
+      - Failure details:
+        - `overfull-hbox`: violated the “synonyms-only” constraint due to **case-sensitive** mismatch (e.g., changed `Middle` → `Core` but `Middle` is not in `synonyms.txt`); see `jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626/overfull-hbox__7qF9Mem/verifier/test-stdout.txt`.
+        - `kv-store-grpc`: violated the instruction’s exact proto field name: SetValRequest must include `value`, but agent used `val`; hidden verifier calls `SetValRequest(..., value=...)`; see `jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626/kv-store-grpc__cX42ztD/verifier/test-stdout.txt`.
+        - `install-windows-3.11`: hidden verifier expects a QEMU monitor UNIX socket at **`/tmp/qemu-monitor.sock`** and sends `sendkey ...` through it; agent used a telnet monitor + QMP socket, leaving `/tmp/qemu-monitor.sock` missing; see `jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626/install-windows-3.11__LgdWdcV/verifier/test-stdout.txt`.
+      - Automation verification:
+        - The nested consult mechanism executed successfully inside the task (`codex exec` on `gpt-5.2` with `model_reasoning_effort="xhigh"`), captured in `jobs/tbench-codex-ah-v16-promptfixable3-iter16-20251214-030626/install-windows-3.11__LgdWdcV/agent/codex.txt`.
+        - Note: consult runs in a **read-only** sandbox and may not be able to open sockets; treat it as “advice only”.
+      - Key takeaways from v16:
+        - Even with “copy identifiers verbatim” instructions, agents still sometimes **normalize/abbreviate** (e.g., `value` → `val`). A future prompt delta likely needs a more mechanical “extract literal tokens from the instruction and re-check them before writing code” loop.
+        - For “constrained edit” tasks, the verifier’s notion of “token” can be strict (case + punctuation). Local `check.py` should enforce the verifier’s matching semantics, not a loose “word-level” approximation.
+        - For service/daemon tasks, hidden tests may check _control plane_ details (e.g., required UNIX socket paths), not just “is the service up”.
+    - v17 introduced a “token extraction first” step (`/app/tokens.txt`) plus a mandatory consult:
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v17-terminalbench-token-extraction-first.md.j2`
+      - Subset: `bench/terminalbench/subsets/codex-v17-token-extraction-test-20251214.txt`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v17-tokenextract-iter17-20251214-034352.json`
+      - Job: `jobs/tbench-codex-ah-v17-tokenextract-iter17-20251214-034352`
+      - Outcome: stopped early after 1/3 trials (passed `overfull-hbox`).
+    - v18 relaxed token extraction to allow optional consult only when stuck (best small-sample signal so far):
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v18-terminalbench-token-extraction-optional-consult.md.j2`
+      - Subset: `bench/terminalbench/subsets/codex-bothfail-promptfixable3-20251214.txt`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v18-optconsult-iter18-20251214-044827.json`
+      - Job: `jobs/tbench-codex-ah-v18-optconsult-iter18-20251214-044827`
+      - Result: **2/3 passed**, mean **0.667** (`overfull-hbox`, `kv-store-grpc`).
+    - v19 attempted to scale token extraction to a 16-task subset, but performed poorly:
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v19-terminalbench-token-extraction-consult-10m-timeout.md.j2`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v19-16tasks-iter20-20251214-053350.json`
+      - Job: `jobs/tbench-codex-ah-v19-16tasks-iter20-20251214-053350`
+      - Result: **1/16 passed**, mean **0.0625** (passed `kv-store-grpc` only).
+    - v21–v23 iterated on prompt structure on a 10-task subset (low pass rate; inconsistent “single pass” task):
+      - v21 prompt: `bench/terminalbench/prompts/codex-ah/v21-terminalbench-research-first-antigrind.md.j2` (job `jobs/tbench-codex-ah-v21-10tasks-iter22-20251214-062217`, mean **0.1**, passed `cancel-async-tasks` only)
+      - v22 prompt: `bench/terminalbench/prompts/codex-ah/v22-terminalbench-status-files-context-engineering.md.j2` (job `jobs/tbench-codex-ah-v22-10tasks-iter24-20251214-083343`, mean **0.1**, passed `overfull-hbox` only)
+      - v23 prompt: `bench/terminalbench/prompts/codex-ah/v23-terminalbench-spec-first-iterate.md.j2` (job `jobs/tbench-codex-ah-v23-10tasks-iter25-20251214-193805`, mean **0.1**, passed `kv-store-grpc` only)
+    - v24 introduced “anti-pattern” constraints and switched to a new 10-task subset, but was too restrictive:
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v24-terminalbench-tokenextract-antipatterns.md.j2`
+      - Subset: `bench/terminalbench/subsets/v24-test-10tasks-20251215.txt`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v24-10tasks-iter27-20251215-022352.json`
+      - Job: `jobs/tbench-codex-ah-v24-10tasks-iter27-20251215-022352`
+      - Result: **1/10 passed**, mean **0.1** (passed `kv-store-grpc` only).
+    - v25 reframed token extraction as an external contract checklist (not an internal naming restriction) and added task-class playbooks:
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v25-terminalbench-contract-playbooks.md.j2`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618.json`
+      - Job: `jobs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618`
+      - Result: **3/10 passed**, mean **0.3** (passed `kv-store-grpc`, `db-wal-recovery`, `configure-git-webserver`).
 
 ---
 
@@ -326,6 +420,54 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
   - Addendums:
     - `bench/terminalbench/prompts/codex-ah/addendums/v4-reasoning-traces-continuity.md`
     - `bench/terminalbench/prompts/codex-ah/addendums/v5-context-engineering-manus.md`
+- **v11 (Codex consult triggers tightened):**
+  - `bench/terminalbench/prompts/codex-ah/v11-terminalbench-addendum-autorescue-session-retry-verifier-codex-consult-fast.md.j2`
+  - Note: 1-task validation run passed without triggering consult (so consult mechanism wasn’t exercised).
+- **v12 (Consult preflight / automation validation):**
+  - `bench/terminalbench/prompts/codex-ah/v12-terminalbench-addendum-autorescue-session-retry-verifier-codex-consult-preflight.md.j2`
+  - Purpose: force one nested `codex exec` to prove the consult mechanism works end-to-end.
+- **v13 (Hidden tests + contract extraction + short-loop reset):**
+  - `bench/terminalbench/prompts/codex-ah/v13-terminalbench-hidden-tests-shortloop-consult.md.j2`
+  - Addendum: `bench/terminalbench/prompts/codex-ah/addendums/v6-hidden-tests-contract-extraction.md`
+- **v14 (Single combined prompt artifact):**
+  - `bench/terminalbench/prompts/codex-ah/v14-terminalbench-combined-v13-plus-addendums-v1-v6.md.j2`
+  - Contains: addendums `v1`–`v6` + v13 (verbatim)
+- **v15 (Minimal: verify + hidden tests + reset):**
+  - `bench/terminalbench/prompts/codex-ah/v15-terminalbench-minimal-verify-hidden-reset.md.j2`
+  - Focus: exact pytest verification, hidden-tests/decoy-surface assumptions, and a concrete consult→reset stuck protocol.
+- **v16 (Minimal: stricter contract + consult×10 + baseline diff):**
+  - `bench/terminalbench/prompts/codex-ah/v16-terminalbench-minimal-contract-verify-hidden-consult10-reset.md.j2`
+  - Focus: force verbatim identifiers/paths/strings into the contract, enforce “allowed diffs” via `/app/.baseline/…`, and make consult retryable (up to 10) with a mandatory consult when `/tests` is hidden and only self-checks exist.
+
+- **v17 (Token Extraction First + Mandatory Consult):**
+  - `bench/terminalbench/prompts/codex-ah/v17-terminalbench-token-extraction-first.md.j2`
+  - Key change: STEP 0 extracts all verbatim tokens into `/app/tokens.txt` BEFORE any code. Agent must use ONLY extracted tokens.
+  - Problem: Mandatory consult before done + unreliable nested `codex exec` = stuck in retry loop.
+- **v18 (Token Extraction First + Optional Consult) — BEST SO FAR:**
+  - `bench/terminalbench/prompts/codex-ah/v18-terminalbench-token-extraction-optional-consult.md.j2`
+  - Key change from v17: Consult is now **optional** (only when stuck). When verifier passes, agent is done.
+  - Result on 3-task subset: **2/3 passed (67%)** vs v16 0/3 (0%). Fixed `overfull-hbox` and `kv-store-grpc`.
+
+- **v19 (Token Extraction + 10m consult timeout):**
+  - `bench/terminalbench/prompts/codex-ah/v19-terminalbench-token-extraction-consult-10m-timeout.md.j2`
+  - Result on 16-task subset: **1/16 passed**, mean **0.0625** (`jobs/tbench-codex-ah-v19-16tasks-iter20-20251214-053350/result.json`).
+- **v20 (Test-failure analysis variant):**
+  - `bench/terminalbench/prompts/codex-ah/v20-terminalbench-test-failure-analysis.md.j2`
+- **v21 (Research-first / anti-grind):**
+  - `bench/terminalbench/prompts/codex-ah/v21-terminalbench-research-first-antigrind.md.j2`
+  - Result on 10-task subset: **1/10 passed**, mean **0.1** (`jobs/tbench-codex-ah-v21-10tasks-iter22-20251214-062217/result.json`).
+- **v22 (Status-files + context engineering):**
+  - `bench/terminalbench/prompts/codex-ah/v22-terminalbench-status-files-context-engineering.md.j2`
+  - Result on 10-task subset: **1/10 passed**, mean **0.1** (`jobs/tbench-codex-ah-v22-10tasks-iter24-20251214-083343/result.json`).
+- **v23 (Spec-first iterate):**
+  - `bench/terminalbench/prompts/codex-ah/v23-terminalbench-spec-first-iterate.md.j2`
+  - Result on 10-task subset: **1/10 passed**, mean **0.1** (`jobs/tbench-codex-ah-v23-10tasks-iter25-20251214-193805/result.json`).
+- **v24 (Token extraction + anti-pattern constraints; new 10-task subset):**
+  - `bench/terminalbench/prompts/codex-ah/v24-terminalbench-tokenextract-antipatterns.md.j2`
+  - Result on 10-task subset: **1/10 passed**, mean **0.1** (`jobs/tbench-codex-ah-v24-10tasks-iter27-20251215-022352/result.json`).
+- **v25 (Contract tokens + task-class playbooks):**
+  - `bench/terminalbench/prompts/codex-ah/v25-terminalbench-contract-playbooks.md.j2`
+  - Result on 10-task subset: **3/10 passed**, mean **0.3** (`jobs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618/result.json`).
 
 ## Known confounds / blockers
 
@@ -334,4 +476,6 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
 - **Job artifacts owned by root** inside `jobs/` can cause local analysis tools (e.g., ripgrep) to emit permission errors unless excluded or handled.
 - **Prompt-path ambiguity in older runs**: historical job configs may point at prompt paths whose contents have since changed; we mitigate by versioning prompts under `bench/terminalbench/prompts/` going forward.
 - **`/tests` visibility differs between agent and verifier**: in some runs, the agent container does not have `/tests` mounted even though the verifier does; prompts that require “read `/tests/test_outputs.py` first” can waste time or derail.
+- **Tool availability varies per task image**: some images lack `python`, `rg`, `ps`, etc. Agents must be prepared to install missing utilities or use alternatives.
 - **Per-task timeout limits**: tasks define `[agent].timeout_sec` and `[verifier].timeout_sec` in `task.toml`; long-running tasks can fail with `AgentTimeoutError`/`VerifierTimeoutError` unless timeouts are raised in the job config.
+- **Verifier `/tests` upload edge-case (local Harbor bug)**: if the agent creates `/tests/`, the verifier’s `docker compose cp` can nest tests under `/tests/tests/` and break reward collection; the local workaround is `bin/harbor-patched` + `scripts/harbor_patches/sitecustomize.py`.

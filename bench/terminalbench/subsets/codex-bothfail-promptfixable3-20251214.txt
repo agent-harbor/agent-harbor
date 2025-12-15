@@ -1,0 +1,5 @@
+# 3-task fast-iteration subset (all failed in both pure-codex and codex-ah baselines on the last overlap).
+# Intended to be prompt-fixable via stricter “exact identifiers/paths/strings” contracts + consult automation.
+overfull-hbox
+kv-store-grpc
+install-windows-3.11

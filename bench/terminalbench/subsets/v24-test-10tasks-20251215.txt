@@ -1,0 +1,18 @@
+# New V24 Test Subset - 10 tasks
+# Proven (2): kv-store-grpc, overfull-hbox
+# Data processing (2): count-dataset-tokens, gcode-to-text
+# ML/Retrieval (2): mteb-retrieve, mteb-leaderboard
+# Server config (2): configure-git-webserver, db-wal-recovery
+# Security (1): fix-code-vulnerability
+# Almost-passed (1): cancel-async-tasks
+kv-store-grpc
+overfull-hbox
+count-dataset-tokens
+gcode-to-text
+mteb-retrieve
+mteb-leaderboard
+configure-git-webserver
+db-wal-recovery
+fix-code-vulnerability
+cancel-async-tasks
+
