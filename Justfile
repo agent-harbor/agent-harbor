@@ -169,6 +169,13 @@ reinstall-pre-commit-hooks:
     git config --unset-all core.hooksPath
     pre-commit install -f --hook-type pre-commit
 
+# Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
+# This enables automatic merging of dictionary files by unioning words from both branches
+setup-git:
+    git config merge.spell-dict.name "Spell dictionary merge driver"
+    git config merge.spell-dict.driver "python3 scripts/merge-spell-dicts.py %O %A %B %P"
+    @echo "✓ Configured spell-dict merge driver for .cspell.json and .dic files"
+
 # Check Rust code for compilation errors
 check:
     cargo check --workspace

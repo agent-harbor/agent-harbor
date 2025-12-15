@@ -2,3 +2,9 @@
 /.yarn/releases/*    binary
 /.yarn/plugins/**/*  binary
 /.pnp.*              binary linguist-generated
+
+# Spell-check dictionaries: use custom merge driver that unions words from both branches
+# The merge driver is auto-configured via .envrc (direnv). Manual setup if needed:
+#   just setup-spell-dict-merge-driver
+.cspell.json                       merge=spell-dict
+.vale/config/dictionaries/*.dic    merge=spell-dict
