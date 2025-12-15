@@ -469,6 +469,24 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
   - `bench/terminalbench/prompts/codex-ah/v25-terminalbench-contract-playbooks.md.j2`
   - Result on 10-task subset: **3/10 passed**, mean **0.3** (`jobs/tbench-codex-ah-v25-10tasks-iter28-20251215-044618/result.json`).
 
+- **v26 (Tokens + spec + status + playbooks + nested consult + deep research loop):**
+  - Prompt: `bench/terminalbench/prompts/codex-ah/v26-terminalbench-tokens-spec-status-playbooks-consult.md.j2`
+  - Subset: `bench/terminalbench/subsets/v26-test-15tasks-20251215.txt`
+  - Config: `bench/terminalbench/configs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048.json`
+  - Job: `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048`
+  - Result on 15-task subset: **5/15 passed**, mean **0.333** (`jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/result.json`).
+  - Passes: `break-filter-js-from-html`, `cancel-async-tasks`, `fix-code-vulnerability`, `kv-store-grpc`, `mteb-retrieve`
+  - Delta vs v25 on 10-task overlap: **+3 improvements, 2 regressions (net +1)**.
+    - Improvements: `cancel-async-tasks`, `fix-code-vulnerability`, `mteb-retrieve`
+    - Regressions: `configure-git-webserver`, `db-wal-recovery`
+  - Failure breakdown (`python scripts/termbench.py failures jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048`):
+    - `fail:wrong-output`: 7 (`configure-git-webserver`, `count-dataset-tokens`, `gcode-to-text`, `largest-eigenval`, `model-extraction-relu-logits`, `mteb-leaderboard`, `overfull-hbox`)
+    - `fail:missing-artifact`: 2 (`dna-assembly` missing `/app/primers.fasta`; `db-wal-recovery` missing `/app/recovered.json`)
+    - `fail:missing-service`: 1 (`filter-js-from-html`)
+  - Notable root causes (evidence pointers):
+    - `configure-git-webserver`: agent cleared `/srv/git-www/*` and removed `/git/server/refs/heads/master` as a “reset” after validating, causing the verifier’s final curl to return HTTP 404 (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/configure-git-webserver__35ts3vi/agent/codex.txt`).
+    - `db-wal-recovery`: agent opened the DB before copying/inspecting the encrypted WAL; the `main.db-wal` file disappeared early in the run, and the task ended without writing `/app/recovered.json` (see `jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/db-wal-recovery__hWkcCXU/agent/codex.txt`).
+
 ## Known confounds / blockers
 
 - **Docker Hub unauthenticated pull limits** caused trial failures (runtime errors), making some comparisons noisy.
