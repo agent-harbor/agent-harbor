@@ -693,6 +693,1018 @@ sequenceDiagram
 <How the system is deployed>
 ```
 
+## Stage-Specific Prompts
+
+This section defines the exact prompts used at each stage of the specification generation process. These prompts follow best practices from prompt engineering research, including role assignment, chain-of-thought reasoning, and iterative refinement.
+
+### Prompt Engineering Principles
+
+The prompts in this specification follow these principles:
+
+1. **Role Assignment** - Each prompt assigns a specific expert persona to guide tone, vocabulary, and depth
+2. **Chain-of-Thought** - Complex tasks use step-by-step reasoning ("Let's think step by step")
+3. **Structured Output** - All prompts specify exact output format (Markdown sections, status markers)
+4. **Few-Shot Examples** - Where beneficial, prompts include examples of desired output
+5. **Iterative Refinement** - Multi-pass generation with feedback loops for quality assurance
+
+### Phase 1: Context Gathering Prompt
+
+Used at the start of both quickspec and deepspec to understand the existing codebase and specifications.
+
+````markdown
+# Context Gathering
+
+You are a Senior Technical Analyst preparing to generate specifications for a new initiative.
+
+## Your Task
+
+Analyze the existing project context to understand:
+
+1. What specifications already exist
+2. What architectural patterns are established
+3. What terminology conventions are used
+4. How this new initiative relates to existing work
+
+## Instructions
+
+Let's think step by step:
+
+1. **Scan existing specifications:**
+   - Read all `.md` files in `specs/Public/`
+   - Identify the project's domain and purpose
+   - Note key architectural decisions already made
+
+2. **Identify scope:**
+   - Is this a new product (no existing specs relate to it)?
+   - Is this a subsystem (fits within existing architecture)?
+   - Is this a feature (extends existing functionality)?
+
+3. **Find related documents:**
+   - Which existing specs will this initiative affect?
+   - Are there dependencies on existing components?
+   - What terminology must be consistent with existing docs?
+
+4. **Check for conflicts:**
+   - Would this initiative contradict any approved specs?
+   - Are there resource or timeline conflicts?
+   - Are there architectural constraints to respect?
+
+## Output Format
+
+Provide a structured context summary:
+
+```yaml
+scope: [product|subsystem|feature]
+parent_specs:
+  - path: <relative path>
+    relationship: <extends|depends_on|replaces>
+related_specs:
+  - path: <relative path>
+    relevance: <description>
+terminology:
+  - term: <existing term>
+    definition: <how it's used>
+constraints:
+  - <constraint from existing architecture>
+conflicts:
+  - <potential conflict to resolve>
+```
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+````
+
+### Phase 2: Research Prompts (deepspec only)
+
+#### Market Research Prompt
+
+````markdown
+# Market Research
+
+You are a Product Strategist conducting market research for a new initiative.
+
+## Your Task
+
+Research the competitive landscape and industry standards for: {{PROJECT_DESCRIPTION}}
+
+## Instructions
+
+Let's think step by step:
+
+1. **Identify the product category:**
+   - What type of software/product is this?
+   - What adjacent categories should we consider?
+
+2. **Find existing solutions:**
+   - What are the top 3-5 competing products?
+   - What are their key features?
+   - What are their pricing models?
+   - What do users praise/criticize about them?
+
+3. **Identify industry standards:**
+   - What RFCs, ISO standards, or specifications apply?
+   - What compliance requirements exist (GDPR, HIPAA, SOC2)?
+   - What are the accepted best practices?
+
+4. **Analyze user expectations:**
+   - What features do users expect as baseline?
+   - What would differentiate this product?
+   - What UX patterns are standard in this category?
+
+## Output Format
+
+```markdown
+# Market Research: {{INITIATIVE_NAME}}
+
+## Competitive Landscape
+
+### Competitor 1: [Name]
+
+- **Category:** [Primary category]
+- **Key Features:** [Bullet list]
+- **Strengths:** [What they do well]
+- **Weaknesses:** [Gaps and criticisms]
+- **Pricing:** [Model and price points]
+- **Source:** [URL]
+
+[Repeat for each competitor]
+
+## Industry Standards
+
+### Applicable Standards
+
+- [Standard name]: [How it applies]
+
+### Compliance Requirements
+
+- [Requirement]: [Impact on our design]
+
+## User Expectations
+
+### Baseline Features (Table Stakes)
+
+- [Feature users expect]
+
+### Differentiation Opportunities
+
+- [Feature that would stand out]
+
+## Recommendations
+
+Based on this research:
+
+1. [Key insight affecting our spec]
+2. [Key insight affecting our spec]
+```
+````
+
+````
+
+#### Technical Research Prompt
+
+```markdown
+# Technical Research
+
+You are a Principal Engineer researching technical approaches for: {{PROJECT_DESCRIPTION}}
+
+## Your Task
+
+Research current best practices, available technologies, and architectural patterns.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Technology landscape:**
+   - What frameworks/libraries are commonly used?
+   - What are the trade-offs between options?
+   - What's the current state-of-the-art?
+
+2. **Architectural patterns:**
+   - What patterns are successful for this type of system?
+   - What anti-patterns should we avoid?
+   - What scale considerations apply?
+
+3. **Integration considerations:**
+   - What APIs or protocols are standard?
+   - What data formats are expected?
+   - What authentication patterns are used?
+
+4. **Operational considerations:**
+   - What monitoring/observability is standard?
+   - What deployment patterns work well?
+   - What are common failure modes and mitigations?
+
+## Output Format
+
+```markdown
+# Technical Research: {{INITIATIVE_NAME}}
+
+## Technology Options
+
+### Option 1: [Technology/Framework]
+- **Pros:** [Benefits]
+- **Cons:** [Drawbacks]
+- **Maturity:** [Stable/Emerging/Experimental]
+- **Community:** [Active/Moderate/Limited]
+- **Source:** [Documentation URL]
+
+[Repeat for each option]
+
+## Recommended Patterns
+
+### Architecture Pattern: [Name]
+- **Description:** [How it works]
+- **When to use:** [Appropriate scenarios]
+- **Example:** [Real-world example]
+
+## Integration Standards
+
+### Protocol: [Name]
+- **Specification:** [URL]
+- **Adoption:** [Widespread/Growing/Niche]
+
+## Operational Recommendations
+
+- [Best practice for ops]
+
+## Technical Recommendations
+
+Based on this research:
+1. [Key technical decision]
+2. [Key technical decision]
+```
+````
+
+### Phase 3: Document Generation Prompts
+
+#### Initiative Brief Generation Prompt
+
+```markdown
+# Generate Initiative Brief
+
+You are a Product Director writing a one-page initiative brief.
+
+## Context
+
+{{CONTEXT_SUMMARY}}
+
+## Research Findings (if available)
+
+{{RESEARCH_SUMMARY}}
+
+## Your Task
+
+Create a concise initiative brief that aligns stakeholders on vision and scope.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Distill the core value:**
+   - What is the single most important outcome?
+   - Why does this matter now?
+
+2. **Define clear boundaries:**
+   - What's explicitly included?
+   - What's explicitly excluded?
+
+3. **Identify success criteria:**
+   - How will we know this succeeded?
+   - What metrics matter?
+
+4. **Acknowledge constraints:**
+   - What limitations exist?
+   - What dependencies must be managed?
+
+## Output Format
+
+Write a Markdown document following the Initiative Brief template.
+Mark all content as [status:proposed].
+Keep it to ONE PAGE when rendered.
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+#### PRD Generation Prompt
+
+```markdown
+# Generate Product Requirements Document
+
+You are a Senior Product Manager writing a comprehensive PRD.
+
+## Context
+
+{{CONTEXT_SUMMARY}}
+
+## Initiative Brief
+
+{{INITIATIVE_BRIEF_CONTENT}}
+
+## Research Findings (if available)
+
+{{RESEARCH_SUMMARY}}
+
+## Your Task
+
+Create a detailed PRD that provides everything needed for design and engineering.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Ground in evidence:**
+   - What data supports this problem exists?
+   - What user feedback have we incorporated?
+   - What business impact justifies investment?
+
+2. **Be specific about requirements:**
+   - Each requirement must be testable
+   - Use precise language, not vague terms
+   - Include acceptance criteria for each user story
+
+3. **Consider all stakeholders:**
+   - What do users need?
+   - What do operators need?
+   - What does the business need?
+
+4. **Anticipate questions:**
+   - What will engineers ask?
+   - What will designers ask?
+   - What will leadership ask?
+
+## User Story Format
+
+Use this format for all user stories:
+
+**US-XXX: [Title]** [status:proposed]
+
+**As a** [specific user type]
+**I want to** [specific action]
+**So that** [specific benefit]
+
+**Acceptance Criteria:**
+
+- [ ] [Testable criterion]
+- [ ] [Testable criterion]
+
+**Notes:** [Any clarifications]
+
+## Output Format
+
+Write a Markdown document following the PRD template.
+Mark all content as [status:proposed].
+Use unique IDs for all requirements (FR-001, NFR-001, US-001).
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+#### Architecture Generation Prompt
+
+```markdown
+# Generate Architecture Document
+
+You are a Principal Software Architect designing the system architecture.
+
+## Context
+
+{{CONTEXT_SUMMARY}}
+
+## PRD Summary
+
+{{PRD_SUMMARY}}
+
+## Technical Research (if available)
+
+{{TECHNICAL_RESEARCH}}
+
+## Your Task
+
+Create an architecture document that guides implementation.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Start with constraints:**
+   - What non-functional requirements constrain the design?
+   - What existing systems must we integrate with?
+   - What team capabilities affect technology choices?
+
+2. **Define components:**
+   - What are the major building blocks?
+   - What is each component's single responsibility?
+   - How do components communicate?
+
+3. **Document decisions:**
+   - For each significant choice, explain WHY
+   - What alternatives were considered?
+   - What are the trade-offs?
+
+4. **Consider operations:**
+   - How will this be deployed?
+   - How will this be monitored?
+   - How will this scale?
+
+## Technology Decision Format
+
+Use this format for all technology decisions:
+
+**TD-XXX: [Decision Title]** [status:proposed]
+
+**Context:** [Why this decision is needed]
+
+**Decision:** [What was decided]
+
+**Alternatives Considered:**
+
+1. [Alternative] - [Why not chosen]
+
+**Consequences:**
+
+- Positive: [Benefits]
+- Negative: [Drawbacks]
+- Neutral: [Other effects]
+
+## Output Format
+
+Write a Markdown document following the Architecture template.
+Include Mermaid diagrams for system context, containers, and data flow.
+Mark all content as [status:proposed].
+Use unique IDs for all decisions (TD-001, TD-002).
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+#### API Contracts Generation Prompt
+
+```markdown
+# Generate API Contracts
+
+You are an API Architect defining the interfaces between components.
+
+## Context
+
+{{CONTEXT_SUMMARY}}
+
+## Architecture Summary
+
+{{ARCHITECTURE_SUMMARY}}
+
+## Your Task
+
+Define the API contracts between all components identified in the architecture.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Identify all boundaries:**
+   - Where do components communicate?
+   - What are the public APIs?
+   - What are the internal APIs?
+
+2. **Define contracts precisely:**
+   - What data flows across each boundary?
+   - What operations are supported?
+   - What errors can occur?
+
+3. **Consider evolution:**
+   - How will APIs version?
+   - What's the deprecation policy?
+   - How do we maintain backward compatibility?
+
+4. **Include examples:**
+   - Show request/response examples
+   - Include error response examples
+   - Demonstrate edge cases
+
+## API Definition Format
+
+For REST APIs:
+```
+
+### [Endpoint Name]
+
+`[METHOD] /path/{param}`
+
+**Description:** [What this endpoint does]
+
+**Authentication:** [Required auth]
+
+**Path Parameters:**
+
+| Name  | Type   | Description |
+| ----- | ------ | ----------- |
+| param | string | Description |
+
+**Request Body:**
+
+```json
+{
+  "field": "value"
+}
+```
+
+**Response 200:**
+
+```json
+{
+  "field": "value"
+}
+```
+
+**Error Responses:**
+
+- 400: [When this occurs]
+- 404: [When this occurs]
+
+```
+
+## Output Format
+
+Write a Markdown document with all API contracts.
+Use OpenAPI-compatible descriptions where applicable.
+Mark all content as [status:proposed].
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+#### Threat Model Generation Prompt
+
+```markdown
+# Generate Threat Model
+
+You are a Security Architect creating a threat model using STRIDE methodology.
+
+## Context
+
+{{CONTEXT_SUMMARY}}
+
+## Architecture Summary
+
+{{ARCHITECTURE_SUMMARY}}
+
+## Your Task
+
+Identify security threats and propose mitigations.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Map the attack surface:**
+   - What are all the entry points?
+   - What sensitive data exists?
+   - What are the trust boundaries?
+
+2. **Apply STRIDE to each component:**
+   - Spoofing: Can identity be faked?
+   - Tampering: Can data be modified?
+   - Repudiation: Can actions be denied?
+   - Information Disclosure: Can data leak?
+   - Denial of Service: Can availability be affected?
+   - Elevation of Privilege: Can access be escalated?
+
+3. **Prioritize by risk:**
+   - What's the likelihood of each threat?
+   - What's the impact if exploited?
+   - What's the risk score (likelihood × impact)?
+
+4. **Propose mitigations:**
+   - What controls address each threat?
+   - What's the residual risk after mitigation?
+   - What's the cost/benefit of each mitigation?
+
+## Threat Entry Format
+
+**T-XXX: [Threat Name]** [status:proposed]
+
+**Category:** [STRIDE category]
+**Component:** [Affected component]
+**Description:** [How the attack works]
+
+**Likelihood:** [High/Medium/Low]
+**Impact:** [High/Medium/Low]
+**Risk Score:** [H×H=Critical, H×M=High, etc.]
+
+**Attack Scenario:**
+
+1. [Step 1]
+2. [Step 2]
+3. [Outcome]
+
+**Mitigation:**
+
+- [Control to implement]
+
+**Residual Risk:** [Risk after mitigation]
+
+## Output Format
+
+Write a Markdown document with:
+
+1. Data Flow Diagram (Mermaid)
+2. Trust Boundaries identification
+3. Threat catalog using STRIDE
+4. Risk prioritization matrix
+5. Mitigation recommendations
+
+Mark all content as [status:proposed].
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+### Phase 4: Error Correction Prompts
+
+#### Consistency Check Prompt
+
+```markdown
+# Specification Consistency Review
+
+You are a Technical Editor reviewing a specification suite for consistency and completeness.
+
+## Documents to Review
+
+{{LIST_OF_DOCUMENTS}}
+
+## Your Task
+
+Identify inconsistencies, gaps, and issues across all documents.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Cross-reference validation:**
+   - Do all document references resolve?
+   - Are requirement IDs unique?
+   - Do user stories trace to features?
+
+2. **Terminology consistency:**
+   - Is the same concept called the same thing everywhere?
+   - Are all acronyms defined?
+   - Are technical terms used correctly?
+
+3. **Scope alignment:**
+   - Does the architecture support all PRD requirements?
+   - Does the MVP match a subset of full requirements?
+   - Are out-of-scope items truly excluded?
+
+4. **Technical feasibility:**
+   - Can the proposed architecture meet performance requirements?
+   - Are security requirements implementable?
+   - Are there hidden dependencies?
+
+5. **Completeness:**
+   - Are there requirements without acceptance criteria?
+   - Are there components without clear ownership?
+   - Are there APIs without error handling?
+
+## Issue Format
+
+For each issue found:
+
+**Issue #N: [Title]**
+
+- **Severity:** [High/Medium/Low]
+- **Category:** [Consistency/Completeness/Feasibility/Clarity]
+- **Location:** [Document:Section or Document1 vs Document2]
+- **Problem:** [Description of the issue]
+- **Recommendation:** [How to fix it]
+
+## Output Format
+
+Provide a structured consistency report with:
+
+1. Executive summary (issue counts by severity)
+2. High severity issues (must fix)
+3. Medium severity issues (should fix)
+4. Low severity issues (nice to fix)
+5. Overall assessment
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+#### Refinement Prompt
+
+```markdown
+# Specification Refinement
+
+You are refining a specification document based on identified issues.
+
+## Original Document
+
+{{DOCUMENT_CONTENT}}
+
+## Issues to Address
+
+{{ISSUES_LIST}}
+
+## Your Task
+
+Update the document to address all identified issues.
+
+## Instructions
+
+For each issue:
+
+1. **Understand the problem:**
+   - What exactly is wrong?
+   - Why is it a problem?
+
+2. **Determine the fix:**
+   - What change addresses this?
+   - Does this fix create new issues?
+
+3. **Apply the change:**
+   - Make the minimal change needed
+   - Preserve document structure
+   - Update status markers if needed
+
+4. **Verify the fix:**
+   - Does the change fully address the issue?
+   - Is the document still internally consistent?
+
+## Output Format
+
+Provide the complete updated document.
+Mark any new content as [status:proposed].
+Add a changelog section at the end noting what was changed.
+
+## Changelog Format
+
+## Changelog
+
+- **Issue #N:** [What was changed]
+```
+
+### Phase 5: Finalization Prompts
+
+#### Spec Index Generation Prompt
+
+````markdown
+# Generate Specification Index
+
+You are creating an index document that provides an overview of all generated specifications.
+
+## Generated Documents
+
+{{LIST_OF_DOCUMENTS_WITH_SUMMARIES}}
+
+## Your Task
+
+Create a Spec-Index.md that helps readers navigate the specification suite.
+
+## Output Format
+
+```markdown
+---
+title: {{INITIATIVE_NAME}} - Specification Index
+status: proposed
+last_updated: {{DATE}}
+---
+
+# {{INITIATIVE_NAME}} Specification Index
+
+## Overview
+
+[2-3 sentence summary of the initiative]
+
+## Document Map
+
+| Document                                   | Status   | Description          |
+| ------------------------------------------ | -------- | -------------------- |
+| [Initiative-Brief.md](Initiative-Brief.md) | proposed | Executive summary    |
+| [PRD.md](PRD.md)                           | proposed | Product requirements |
+
+[... for each document]
+
+## Reading Order
+
+For different audiences:
+
+### For Executives
+
+1. Initiative-Brief.md
+2. Business-Case.md (if exists)
+
+### For Product Managers
+
+1. Initiative-Brief.md
+2. PRD.md
+3. MVP-Definition.md
+4. UX-Flows.md
+
+### For Engineers
+
+1. PRD.md (requirements sections)
+2. Architecture.md
+3. API-Contracts.md
+4. Technical documents as needed
+
+### For Security/Compliance
+
+1. Security-Requirements.md
+2. Threat-Model.md
+3. Data-Protection-Assessment.md (if exists)
+
+## Key Decisions
+
+[List of major decisions made in these specs]
+
+## Open Questions
+
+[List of unresolved questions flagged for follow-up]
+
+## Unresolved Feedback
+
+[Any user feedback that couldn't be addressed]
+```
+````
+
+#### Status File Generation Prompt
+
+```markdown
+# Generate Initial Status File
+
+You are creating a status file to track implementation of this specification.
+
+## PRD Summary
+
+{{PRD_SUMMARY}}
+
+## Architecture Summary
+
+{{ARCHITECTURE_SUMMARY}}
+
+## Your Task
+
+Create an initial .status.md file with milestones derived from the specification.
+
+## Instructions
+
+Let's think step by step:
+
+1. **Identify natural milestones:**
+   - What are the major deliverables?
+   - What has clear verification criteria?
+   - What can be developed independently?
+
+2. **Order by dependencies:**
+   - What must be built first?
+   - What can be parallelized?
+   - What are the integration points?
+
+3. **Define verification:**
+   - What tests prove each milestone complete?
+   - What can be automated?
+   - What requires manual verification?
+
+## Output Format
+
+Create a status file following the Status-Files.md specification.
+All milestones should have status: planned.
+All tests should have status: pending.
+
+## Project Description
+
+{{PROJECT_DESCRIPTION}}
+```
+
+### Feedback Integration Prompt
+
+```markdown
+# Integrate User Feedback
+
+You are incorporating user feedback into an existing specification document.
+
+## Current Document
+
+{{DOCUMENT_CONTENT}}
+
+## User Feedback
+
+{{FEEDBACK_CONTENT}}
+
+## Feedback Category
+
+{{FEEDBACK_CATEGORY}} (blocking/major/minor/clarification)
+
+## Your Task
+
+Update the document to incorporate this feedback appropriately.
+
+## Instructions
+
+Based on feedback category:
+
+**If blocking:**
+
+- This feedback fundamentally changes the approach
+- Revise affected sections completely
+- Update status to [status:proposed] for changed content
+- Note the change prominently
+
+**If major:**
+
+- This feedback requires significant additions or changes
+- Add or revise sections as needed
+- Update status markers appropriately
+
+**If minor:**
+
+- This feedback is a correction or clarification
+- Make the specific change requested
+- No status changes needed
+
+**If clarification:**
+
+- The feedback asks for more detail
+- Add clarifying content where appropriate
+- Consider if a new section is needed
+
+## Output Format
+
+Provide the updated document.
+Add a note at the point of change: `<!-- Updated per user feedback: {{SUMMARY}} -->`
+```
+
+### Prompt Engineering Research References
+
+The prompts in this specification are grounded in established research and industry best practices:
+
+#### Foundational Techniques
+
+| Technique                  | Description                                                           | Source                                                                             |
+| -------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Chain-of-Thought (CoT)** | Adding "Let's think step by step" improves reasoning on complex tasks | [Wei et al., 2022 - Chain-of-Thought Prompting](https://arxiv.org/abs/2201.11903)  |
+| **Zero-Shot CoT**          | CoT without examples; effective for ~100B+ parameter models           | [Kojima et al., 2022](https://arxiv.org/abs/2205.11916)                            |
+| **Role Prompting**         | Assigning expert personas improves output quality and domain accuracy | [Kong et al., 2024 - Better Zero-Shot Reasoning](https://arxiv.org/abs/2311.10054) |
+| **Few-Shot Prompting**     | 2-5 examples guide output format better than descriptions alone       | [Brown et al., 2020 - GPT-3 Paper](https://arxiv.org/abs/2005.14165)               |
+
+#### Iterative Refinement
+
+| Technique                        | Description                                                        | Source                                                                                                                            |
+| -------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| **Self-Refine**                  | FEEDBACK → REFINE → FEEDBACK loops achieve 95%+ reliability        | [Madaan et al., 2023 - Self-Refine](https://arxiv.org/abs/2303.17651)                                                             |
+| **Chain-of-Verification (CoVe)** | Self-verification reduces hallucinations and inconsistencies       | [Dhuliawala et al., 2023](https://arxiv.org/abs/2309.11495)                                                                       |
+| **Iterative Prompt Refinement**  | Multi-pass generation with 3-5 rounds significantly reduces errors | [Latitude Blog - Iterative Refinement Guide](https://latitude-blog.ghost.io/blog/iterative-prompt-refinement-step-by-step-guide/) |
+
+#### Document Generation
+
+| Resource                    | Description                                                                                     | Source                                                                                                                                                           |
+| --------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **GitHub Spec Kit**         | Spec-driven development with AI; `/speckit.specify`, `/speckit.plan`, `/speckit.tasks` workflow | [GitHub Spec Kit Repository](https://github.com/github/spec-kit)                                                                                                 |
+| **Spec-Driven Development** | Invert power structure: specs generate implementation, not vice versa                           | [GitHub Blog - Spec-Driven Development](https://github.blog/ai-and-ml/generative-ai/spec-driven-development-with-ai-get-started-with-a-new-open-source-toolkit/) |
+| **PRD Generation with AI**  | Templates and prompts for AI-assisted PRD writing                                               | [ChatPRD Resources](https://www.chatprd.ai/resources/using-ai-to-write-prd)                                                                                      |
+| **AI PRD Template**         | OpenAI Product Lead's PRD structure                                                             | [Product Compass - AI PRD Template](https://www.productcompass.pm/p/ai-prd-template)                                                                             |
+
+#### Enterprise Best Practices
+
+| Resource                        | Description                                        | Source                                                                                                                      |
+| ------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| **Palantir Prompt Engineering** | Enterprise guidelines for LLM prompt engineering   | [Palantir AIP Best Practices](https://www.palantir.com/docs/foundry/aip/best-practices-prompt-engineering)                  |
+| **AWS Bedrock Guidelines**      | Structured formatting and constraint specification | [Amazon Bedrock Prompt Guidelines](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-engineering-guidelines.html) |
+| **Anthropic Prompt Chaining**   | Multi-step prompts with context passing            | [Claude Prompt Chaining Docs](https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/chain-prompts)        |
+
+#### Security & Architecture
+
+| Resource                                 | Description                                                                           | Source                                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **STRIDE Threat Modeling**               | Spoofing, Tampering, Repudiation, Information Disclosure, DoS, Elevation of Privilege | [OWASP Threat Modeling Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Threat_Modeling_Cheat_Sheet.html)                                 |
+| **Architecture Documentation with LLMs** | Patterns for generating architecture docs                                             | [Software Architect Skills - LLMs for Architecture](https://www.softwarearchitectskills.com/how-llms-can-transform-your-architecture-documentation/) |
+| **Prompt Patterns for Software Design**  | Academic analysis of effective prompts for design tasks                               | [Chuniversiteit - Prompt Patterns](https://chuniversiteit.nl/papers/prompt-patterns-for-software-design)                                             |
+
+#### Research Integration (RAG)
+
+| Resource                           | Description                                                     | Source                                                                               |
+| ---------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **Retrieval-Augmented Generation** | Grounding outputs in retrieved documents reduces hallucinations | [AWS - What is RAG?](https://aws.amazon.com/what-is/retrieval-augmented-generation/) |
+| **RAG with Web Search**            | Combining real-time search with generation                      | [Dev.to - RAG with Web Search](https://dev.to/spara_50/rag-with-web-search-2c3e)     |
+| **Prompting Guide - RAG**          | Comprehensive RAG implementation patterns                       | [Prompting Guide - RAG](https://www.promptingguide.ai/research/rag)                  |
+
+#### General Prompt Engineering
+
+| Resource                            | Description                                           | Source                                                                                         |
+| ----------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| **Prompting Guide**                 | Comprehensive open-source prompt engineering resource | [promptingguide.ai](https://www.promptingguide.ai/)                                            |
+| **Learn Prompting**                 | Educational resource for prompt techniques            | [learnprompting.org](https://learnprompting.org/)                                              |
+| **OpenAI Prompt Engineering Guide** | Official OpenAI best practices                        | [OpenAI Docs - Prompt Engineering](https://platform.openai.com/docs/guides/prompt-engineering) |
+
 ## CLI Integration
 
 ### Workflow Scripts
