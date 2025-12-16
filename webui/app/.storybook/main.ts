@@ -6,6 +6,8 @@
 import type { StorybookConfig } from 'storybook-solidjs-vite';
 import { dirname } from 'path';
 import { fileURLToPath } from 'url';
+import type { UserConfig } from 'vite';
+import solidSvg from 'vite-plugin-solid-svg';
 
 function getAbsolutePath(value: string): any {
   return dirname(fileURLToPath(import.meta.resolve(`${value}/package.json`)));
@@ -15,6 +17,12 @@ const config: StorybookConfig = {
   stories: ['../src/**/*.stories.@(js|jsx|mjs|ts|tsx)'],
   addons: [],
   framework: getAbsolutePath('storybook-solidjs-vite'),
+  async viteFinal(config: UserConfig) {
+    // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
+    config.plugins = config.plugins || [];
+    config.plugins.push(solidSvg({ defaultAsComponent: false }));
+    return config;
+  },
 };
 
 export default config;
