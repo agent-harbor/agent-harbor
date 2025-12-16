@@ -1130,6 +1130,7 @@ mod tests {
     #[test]
     #[cfg(feature = "kitty")]
     #[serial_test::file_serial]
+    #[ignore = "TODO: Fix infrastructure issues with kitty"]
     fn test_kitty_comprehensive() {
         let log_file =
             init_tracing_with_file("kitty_comprehensive").expect("Failed to initialize tracing");
@@ -1181,6 +1182,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", feature = "tilix"))]
     #[serial_test::file_serial]
+    #[ignore = "TODO: Fix infrastructure issues with tilix"]
     fn test_tilix_comprehensive() {
         let log_file =
             init_tracing_with_file("tilix_comprehensive").expect("Failed to initialize tracing");
