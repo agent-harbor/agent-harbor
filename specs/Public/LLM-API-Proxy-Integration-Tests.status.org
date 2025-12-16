@@ -1,7 +1,11 @@
 #+TITLE: LLM API Proxy Integration Tests Status
-#+PROPERTY: next_steps Create test crate in tests/e2e-tests/acp-client-runs-scenario/; implement TestAcpClient with scenario-to-ACP mapping; start with handshake test
-#+PROPERTY: last_updated 2025-12-16
-#+PROPERTY: current_milestone M0
+
+* Document
+  :PROPERTIES:
+  :next_steps: Create test crate in tests/e2e-tests/acp-client-runs-scenario/; implement TestAcpClient with scenario-to-ACP mapping; start with handshake test
+  :last_updated: 2025-12-16
+  :current_milestone: M0
+  :END:
 
 * Introduction
   :PROPERTIES:
