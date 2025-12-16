@@ -107,7 +107,6 @@ Thumbs.db
 *.swp
 *.swo
 *.log
-*.lock
 
 # Backup files
 *.bak

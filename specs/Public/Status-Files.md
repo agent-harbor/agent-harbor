@@ -26,15 +26,43 @@ Status files use **Emacs Org-mode format** (`.status.org`) instead of Markdown t
 - They are placed in `specs/Public/` or subdirectories alongside related specification files
 - Naming convention: `<InitiativeName>.status.org` (e.g., `MVP.status.org`, `TUI.status.org`)
 
+## Property Syntax
+
+**IMPORTANT:** All properties MUST use the `:PROPERTIES:` drawer block syntax, not the single-line `#+PROPERTY:` syntax. This ensures consistent, machine-parseable structure and improves readability.
+
+**Correct (required):**
+
+```org
+* Document
+  :PROPERTIES:
+  :next_steps: Implement feature X; fix test Y
+  :last_updated: 2025-12-15
+  :current_milestone: M1
+  :END:
+```
+
+**Incorrect (will fail linting):**
+
+```org
+#+PROPERTY: next_steps Implement feature X
+#+PROPERTY: last_updated 2025-12-15
+```
+
+The linter enforces this requirement and will reject files using the single-line property syntax.
+
 ## Document Structure
 
 Status files have a strict structure with **exactly these sections** in order:
 
-```
+```org
 #+TITLE: <Initiative Name> Status
-#+PROPERTY: next_steps <current next steps - MANDATORY>
-#+PROPERTY: last_updated <date>
-#+PROPERTY: current_milestone <milestone ID>
+
+* Document
+  :PROPERTIES:
+  :next_steps: <current next steps - MANDATORY>
+  :last_updated: <date YYYY-MM-DD>
+  :current_milestone: <milestone ID>
+  :END:
 
 * Introduction
   :PROPERTIES:
@@ -78,12 +106,14 @@ Status files have a strict structure with **exactly these sections** in order:
 
 ### Document-Level Properties
 
-| Property                        | Required | Description                                          |
-| ------------------------------- | -------- | ---------------------------------------------------- |
-| `#+TITLE`                       | Yes      | Initiative name followed by "Status"                 |
-| `#+PROPERTY: next_steps`        | Yes      | Current actionable next steps (updated each session) |
-| `#+PROPERTY: last_updated`      | Yes      | Date of last update (YYYY-MM-DD)                     |
-| `#+PROPERTY: current_milestone` | Yes      | ID of milestone currently being worked on            |
+Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
+
+| Property              | Required | Description                                          |
+| --------------------- | -------- | ---------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Status"                 |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session) |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                     |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on            |
 
 ### Introduction Section Properties
 
@@ -209,9 +239,12 @@ Every session MUST end with a status file update that includes:
 **Example session-end commit:**
 
 ```org
-#+PROPERTY: next_steps Implement CommandChunk IPC message handling; fix flaky e2e_spawn_tree test
-#+PROPERTY: last_updated 2025-12-13
-#+PROPERTY: current_milestone M2
+* Document
+  :PROPERTIES:
+  :next_steps: Implement CommandChunk IPC message handling; fix flaky e2e_spawn_tree test
+  :last_updated: 2025-12-13
+  :current_milestone: M2
+  :END:
 
 ** M2: Stdout/Stderr Chunk Capture
    :PROPERTIES:
@@ -244,8 +277,10 @@ The linter enforces that **only these sections** are present:
 
 ### Top-Level Sections
 
+- `* Document` (required) - Contains document-level properties
 - `* Introduction` (required)
 - `* Milestones` (required)
+- `* References` (optional) - Links to related documentation
 
 ### Milestone Subsections (under each `** M<N>: <Name>`)
 
@@ -270,11 +305,18 @@ The linter (`ah-status-lint`) validates status files and is run by the pre-commi
 
 ### Validation Rules
 
+#### Property Syntax Validation
+
+1. All properties MUST use `:PROPERTIES:` drawer blocks, not `#+PROPERTY:` syntax
+2. Document-level properties MUST be in a `* Document` section
+3. Section properties (e.g., milestone `:status:`) MUST be in property drawers
+4. No `#+PROPERTY:` lines are allowed anywhere in the file (except in code blocks)
+
 #### Structure Validation
 
-1. Document has required top-level properties (`next_steps`, `last_updated`, `current_milestone`)
-2. Introduction section exists with required properties
-3. Milestones section exists
+1. `* Document` section exists with required properties (`:next_steps:`, `:last_updated:`, `:current_milestone:`)
+2. `* Introduction` section exists with required properties (`:initiative_goals:`, `:related_specs:`)
+3. `* Milestones` section exists
 4. Each milestone has required subsections (Deliverables, Verification)
 5. No superfluous sections exist
 
@@ -361,9 +403,13 @@ scripts/migrate-status-file.sh specs/Public/MVP.status.md
 
 ```org
 #+TITLE: Command Tracing Status
-#+PROPERTY: next_steps Implement CommandChunk message handling in ah-recorder
-#+PROPERTY: last_updated 2025-12-13
-#+PROPERTY: current_milestone M2
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement CommandChunk message handling in ah-recorder
+  :last_updated: 2025-12-13
+  :current_milestone: M2
+  :END:
 
 * Introduction
   :PROPERTIES:

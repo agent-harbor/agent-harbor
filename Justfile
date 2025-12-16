@@ -422,6 +422,10 @@ test-fs-snapshots-unit:
 lint-specs:
     scripts/lint-specs.sh
 
+# Lint all status.org files (with full test and path verification)
+lint-status-files:
+    cargo run -p ah-status-lint -- --all specs/
+
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}}
