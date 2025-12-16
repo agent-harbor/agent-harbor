@@ -16,6 +16,7 @@ exclude = [
   "https://openai.com/blog/openai-codex/.*",
   "https://github.com/OpenAI/openai-codex-cli/.*",
   "https://github.com/google/gemini-cli/.*",
+  "https://openai.com/index/.*",
   # Also exclude exact repo URLs without trailing slash
   "https://github.com/OpenAI/openai-codex-cli",
   "https://github.com/google/gemini-cli",
@@ -51,6 +52,7 @@ exclude = [
   "https://unix.stackexchange.com/.*",
   "https://apple.stackexchange.com/.*",
   "https://medium.com/.*",
+  "https://venturebeat.com/ai/terminal-bench-2-0-launches-alongside-harbor-a-new-framework-for-testing",
   # Certificate/TLS issues on linuxcontainers.org
   "https://linuxcontainers.org/.*",
   "https://security.stackexchange.com/.*",
