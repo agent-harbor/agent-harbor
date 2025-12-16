@@ -1,4 +1,4 @@
-1537
+1543
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -34,6 +34,7 @@ Ayron
 BACKSTORE
 Backgrounded
 Backstore
+Battlecards
 Bdnvw
 Beaconfuzz
 Bitrise
@@ -73,6 +74,7 @@ DGRAM
 DNAT
 DPAI
 DPAIA
+DPIA
 DUPFD
 DWORD
 DYLD
@@ -244,6 +246,7 @@ PEERCRED
 PGID
 PIDFDSOCKETINFO
 PIDLISTFDS
+PKCE
 PRIVS
 PRNGs
 PSMODULEPATH
@@ -576,6 +579,7 @@ debootstrap
 debugfs
 debuginfo
 decrc
+deepspec
 defescape
 defscrollback
 defun
@@ -768,6 +772,7 @@ gofmt
 goldens
 googlecode
 grantpt
+granularities
 grcov
 greppable
 groq
@@ -1146,6 +1151,7 @@ qgroup
 quarkus
 quic
 quickcheck
+quickspec
 quiescing
 qwen
 ramdisk
