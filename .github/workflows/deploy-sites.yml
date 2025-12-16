@@ -40,6 +40,10 @@ jobs:
             cf_project: agent-harbor-webui
             build_command: just webui-build
             dist_path: webui/app/dist
+          - label: WebUI Storybook
+            cf_project: agent-harbor-webui-storybook
+            build_command: yarn workspace ah-webui-ssr-sidecar run build:storybook
+            dist_path: webui/app/storybook-static
           - label: Website
             cf_project: agent-harbor
             build_command: just website-build
