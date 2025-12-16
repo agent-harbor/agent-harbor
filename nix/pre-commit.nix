@@ -193,6 +193,21 @@
               files = "\\.(md|mdx)$";
             };
 
+            # Status file linting
+            status-lint = {
+              enable = true;
+              name = "Lint status.org files";
+              # Uses pre-built binary from nix/ah-status-lint.nix for fast execution.
+              # The derivation is isolated to only ah-status-lint sources, so it caches
+              # correctly across git worktrees.
+              # The --skip-test-check flag avoids slow test verification on every commit.
+              # Full test verification can be done via `just lint-status-files`
+              entry = "${self'.packages.ah-status-lint}/bin/ah-status-lint --skip-test-check --skip-path-check";
+              language = "system";
+              pass_filenames = true;
+              files = "\\.status\\.org$";
+            };
+
             # Commit message linting
             commitlint = {
               enable = true;

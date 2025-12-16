@@ -110,6 +110,7 @@ members = [
   "crates/ah-command-trace-e2e-tests",
   "crates/stackable-hooks",
   "crates/agent-browser-profiles",
+  "crates/ah-status-lint",
   "crates/cloud-automation-core",
   "crates/cloud-providers",
   "bins/cloud-worker",

@@ -510,9 +510,15 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Key Source Files
 
-- `crates/ah-agents/src/acp.rs`
-- `crates/ah-agents/src/lib.rs` (add ACP to agent lists)
+- `crates/ah-agents/src/acp.rs` (ACP agent executor)
+- `crates/ah-agents/src/acp_session.rs` (ACP session management, terminal interception)
+- `crates/ah-agents/src/acp_pool.rs` (multi-session pool management)
+- `crates/ah-agents/src/message_rewriter.rs` (ID rewriting for multi-tenant isolation)
+- `crates/ah-agents/src/terminal_executor.rs` (terminal command execution via PassthroughRecorder)
+- `crates/ah-agents/src/task_manager_sink.rs` (TaskEvent forwarding adapter)
+- `crates/ah-agents/src/lib.rs` (re-exports ACP types)
 - `crates/ah-agents/src/traits.rs` (extend `AgentLaunchConfig` if needed)
+- `crates/ah-domain-types/src/session.rs` (`AgentActivitySource`, `AgentActivitySink`, `SessionState` traits)
 - `crates/ah-cli/src/commands/agent/start.rs` (ACP launch command parsing)
 
 #### Verification
@@ -562,7 +568,10 @@ The verification strategy for this milestone relies on two complementary testing
 #### Key Source Files
 
 - `crates/ah-tui/src/acp_client.rs` (client-side SDK wiring).
-- `crates/ah-agents/src/acp.rs` (`attach_stdio_client` helper only).
+- `crates/ah-agents/src/acp.rs` (`attach_stdio_client` helper).
+- `crates/ah-agents/src/acp_session.rs` (ACP session management).
+- `crates/ah-agents/src/message_rewriter.rs` (ID rewriting for multi-tenant isolation).
+- `crates/ah-agents/src/terminal_executor.rs` (terminal command execution).
 
 #### Verification
 
@@ -598,6 +607,7 @@ The verification strategy for this milestone relies on two complementary testing
 #### Key Source Files
 
 - `crates/ah-tui/src/acp_client.rs` (`read_text_file` / `write_text_file`).
+- `crates/ah-agents/src/acp_session.rs` (ACP session filesystem handling).
 
 #### Verification
 
@@ -631,6 +641,8 @@ The verification strategy for this milestone relies on two complementary testing
 #### Key Source Files
 
 - `crates/ah-tui/src/acp_client.rs` (terminal implementations, command-trace passthrough helper).
+- `crates/ah-agents/src/terminal_executor.rs` (terminal command execution via PassthroughRecorder).
+- `crates/ah-agents/src/acp_session.rs` (terminal interception and event forwarding).
 
 #### Verification
 
@@ -665,6 +677,7 @@ The verification strategy for this milestone relies on two complementary testing
 #### Key Source Files
 
 - `crates/ah-tui/src/acp_client.rs` (`request_permission` auto-allow).
+- `crates/ah-agents/src/acp_session.rs` (permission request handling).
 
 #### Verification
 
@@ -698,9 +711,9 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Key Source Files
 
-- `crates/ah-agents/src/acp/extensions.rs`
-- `crates/ah-agents/src/acp/multimodal.rs`
-- `crates/ah-agents/tests/acp_extensions.rs`
+- `crates/ah-agents/src/acp.rs` (extension method handling)
+- `crates/ah-agents/src/acp_session.rs` (session mode switching, multimodal inputs)
+- `crates/ah-acp-bridge/src/lib.rs` (extension notification translation)
 
 #### Verification
 
@@ -734,8 +747,8 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Key Source Files
 
-- `crates/ah-agents/src/acp/performance.rs`
-- `crates/ah-agents/tests/acp_stress.rs`
+- `crates/ah-agents/src/acp_pool.rs` (connection management, session multiplexing)
+- `crates/ah-agents/src/acp_session.rs` (error handling, resource optimization)
 
 #### Verification
 

@@ -78,6 +78,7 @@
         imports = [
           ./nix/pre-commit.nix
           ./nix/rust-toolchain.nix
+          ./nix/ah-status-lint.nix
         ];
 
         flake =

@@ -49,7 +49,7 @@
 //!     println!("Terminal started: {} at {}", execution_id, socket_path.display());
 //!
 //!     // Check if still running
-//!     while executor.is_running(&execution_id) {
+//!     while executor.is_running(&execution_id).await {
 //!         tokio::time::sleep(Duration::from_millis(100)).await;
 //!     }
 //!

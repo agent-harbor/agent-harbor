@@ -1,0 +1,688 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Lint rules for status files.
+//!
+//! This module implements the validation rules specified in `specs/Public/Status-Files.md`.
+
+use crate::parser::{StatusFile, VerificationEntry};
+use regex::Regex;
+use std::collections::HashSet;
+use std::path::Path;
+
+/// Result of linting a status file.
+#[derive(Debug, Default)]
+pub struct LintResult {
+    pub errors: Vec<LintError>,
+    pub warnings: Vec<LintWarning>,
+}
+
+/// A lint error (causes non-zero exit code).
+#[derive(Debug)]
+pub struct LintError {
+    pub message: String,
+    pub line: Option<usize>,
+}
+
+/// A lint warning (informational, doesn't cause failure).
+#[derive(Debug)]
+pub struct LintWarning {
+    pub message: String,
+    pub line: Option<usize>,
+}
+
+impl LintResult {
+    fn error(&mut self, message: impl Into<String>, line: Option<usize>) {
+        self.errors.push(LintError {
+            message: message.into(),
+            line,
+        });
+    }
+
+    fn warning(&mut self, message: impl Into<String>, line: Option<usize>) {
+        self.warnings.push(LintWarning {
+            message: message.into(),
+            line,
+        });
+    }
+}
+
+/// Run all lint rules on a status file.
+pub fn lint(
+    file: &StatusFile,
+    file_path: &Path,
+    check_tests: bool,
+    check_paths: bool,
+) -> LintResult {
+    let mut result = LintResult::default();
+
+    // Get repository root (parent of the file's directory structure)
+    let repo_root = find_repo_root(file_path);
+
+    // Rule: Must have #+TITLE
+    check_title(file, &mut result);
+
+    // Rule: No #+PROPERTY: syntax allowed (must use :PROPERTIES: blocks)
+    check_no_inline_properties(file, &mut result);
+
+    // Rule: Required top-level sections
+    check_required_sections(file, &mut result);
+
+    // Rule: Document section has required properties
+    check_document_properties(file, &mut result);
+
+    // Rule: Introduction section has required properties
+    check_introduction_properties(file, &mut result);
+
+    // Rule: Milestone structure
+    check_milestones(file, &mut result);
+
+    // Rule: No prohibited sections
+    check_no_prohibited_sections(file, &mut result);
+
+    // Rule: Verification entries
+    check_verification_entries(file, &mut result, check_tests, repo_root.as_deref());
+
+    // Rule: File paths exist (if check enabled)
+    if check_paths {
+        check_file_paths(file, &mut result, repo_root.as_deref());
+    }
+
+    result
+}
+
+/// Find the repository root by looking for .git directory.
+fn find_repo_root(file_path: &Path) -> Option<std::path::PathBuf> {
+    let mut current = file_path.parent()?;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current.to_path_buf());
+        }
+        current = current.parent()?;
+    }
+}
+
+fn check_title(file: &StatusFile, result: &mut LintResult) {
+    if file.title.is_none() {
+        result.error("Missing #+TITLE", Some(1));
+    } else if let Some(ref title) = file.title {
+        if !title.ends_with("Status") {
+            result.warning(
+                format!("Title '{}' should end with 'Status'", title),
+                file.title_line,
+            );
+        }
+    }
+}
+
+fn check_no_inline_properties(file: &StatusFile, result: &mut LintResult) {
+    for prop in &file.inline_properties {
+        result.error(
+            format!(
+                "Found '#+PROPERTY: {}' - must use :PROPERTIES: block syntax instead",
+                prop.name
+            ),
+            Some(prop.line),
+        );
+    }
+}
+
+fn check_required_sections(file: &StatusFile, result: &mut LintResult) {
+    let required = ["Document", "Introduction", "Milestones"];
+
+    for section_name in required {
+        if file.find_section(section_name).is_none() {
+            result.error(
+                format!("Missing required section: * {}", section_name),
+                None,
+            );
+        }
+    }
+}
+
+fn check_document_properties(file: &StatusFile, result: &mut LintResult) {
+    if let Some(doc) = file.find_section("Document") {
+        let required_props = ["next_steps", "last_updated", "current_milestone"];
+
+        for prop in required_props {
+            if !doc.properties.contains_key(prop) {
+                result.error(
+                    format!("Document section missing required property: :{}: ", prop),
+                    Some(doc.line),
+                );
+            }
+        }
+
+        // Validate last_updated format
+        if let Some(prop) = doc.properties.get("last_updated") {
+            let date_re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+            if !date_re.is_match(&prop.value) {
+                result.error(
+                    format!("Invalid date format '{}', expected YYYY-MM-DD", prop.value),
+                    Some(prop.line),
+                );
+            }
+        }
+
+        // Validate current_milestone format
+        if let Some(prop) = doc.properties.get("current_milestone") {
+            let milestone_re = Regex::new(r"^M\d+$").unwrap();
+            if !milestone_re.is_match(&prop.value) {
+                result.error(
+                    format!(
+                        "Invalid milestone format '{}', expected M0, M1, M2, etc.",
+                        prop.value
+                    ),
+                    Some(prop.line),
+                );
+            }
+        }
+    }
+}
+
+fn check_introduction_properties(file: &StatusFile, result: &mut LintResult) {
+    if let Some(intro) = file.find_section("Introduction") {
+        let required_props = ["initiative_goals", "related_specs"];
+
+        for prop in required_props {
+            if !intro.properties.contains_key(prop) {
+                result.error(
+                    format!(
+                        "Introduction section missing required property: :{}: ",
+                        prop
+                    ),
+                    Some(intro.line),
+                );
+            }
+        }
+    }
+}
+
+fn check_milestones(file: &StatusFile, result: &mut LintResult) {
+    let milestones = match file.find_section("Milestones") {
+        Some(m) => m,
+        None => return,
+    };
+
+    let milestone_re = Regex::new(r"^M\d+:\s*.+$").unwrap();
+
+    for milestone in &milestones.subsections {
+        // Check milestone title format
+        if !milestone_re.is_match(&milestone.title) {
+            result.warning(
+                format!(
+                    "Milestone title '{}' should match 'M<N>: <Name>' format",
+                    milestone.title
+                ),
+                Some(milestone.line),
+            );
+        }
+
+        // Check required :status: property
+        if !milestone.properties.contains_key("status") {
+            result.error(
+                format!("Milestone '{}' missing :status: property", milestone.title),
+                Some(milestone.line),
+            );
+        } else if let Some(prop) = milestone.properties.get("status") {
+            let valid_statuses = ["planned", "in_progress", "completed", "blocked"];
+            if !valid_statuses.contains(&prop.value.as_str()) {
+                result.error(
+                    format!(
+                        "Invalid milestone status '{}', must be one of: {}",
+                        prop.value,
+                        valid_statuses.join(", ")
+                    ),
+                    Some(prop.line),
+                );
+            }
+        }
+
+        // Check required subsections
+        let subsection_titles: HashSet<_> =
+            milestone.subsections.iter().map(|s| s.title.as_str()).collect();
+
+        let required_subsections = ["Deliverables", "Verification"];
+        for subsection in required_subsections {
+            if !subsection_titles.contains(subsection) {
+                result.error(
+                    format!(
+                        "Milestone '{}' missing required subsection: *** {}",
+                        milestone.title, subsection
+                    ),
+                    Some(milestone.line),
+                );
+            }
+        }
+
+        // Check for disallowed subsections
+        let allowed_subsections = [
+            "Deliverables",
+            "Verification",
+            "Implementation Details",
+            "Key Source Files",
+            "Outstanding Tasks",
+        ];
+        for subsection in &milestone.subsections {
+            if !allowed_subsections.contains(&subsection.title.as_str()) {
+                result.warning(
+                    format!(
+                        "Unexpected subsection '{}' in milestone '{}'",
+                        subsection.title, milestone.title
+                    ),
+                    Some(subsection.line),
+                );
+            }
+        }
+    }
+}
+
+fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
+    let prohibited = [
+        "Overview",
+        "Approach",
+        "Timeline",
+        "Dependencies",
+        "Future Work",
+    ];
+
+    for section in &file.sections {
+        for prohibited_name in prohibited {
+            if section.title.starts_with(prohibited_name) {
+                result.error(
+                    format!(
+                        "Prohibited section '{}' found - see Status-Files.md for allowed sections",
+                        section.title
+                    ),
+                    Some(section.line),
+                );
+            }
+        }
+    }
+}
+
+fn check_verification_entries(
+    file: &StatusFile,
+    result: &mut LintResult,
+    check_tests: bool,
+    repo_root: Option<&Path>,
+) {
+    let milestones = match file.find_section("Milestones") {
+        Some(m) => m,
+        None => return,
+    };
+
+    let mut seen_test_names: HashSet<String> = HashSet::new();
+
+    for milestone in &milestones.subsections {
+        let verification = match milestone.subsections.iter().find(|s| s.title == "Verification") {
+            Some(v) => v,
+            None => continue,
+        };
+
+        for entry in &verification.verification_entries {
+            check_verification_entry(entry, result, check_tests, repo_root, &mut seen_test_names);
+        }
+    }
+}
+
+fn check_verification_entry(
+    entry: &VerificationEntry,
+    result: &mut LintResult,
+    check_tests: bool,
+    repo_root: Option<&Path>,
+    seen_test_names: &mut HashSet<String>,
+) {
+    // Must have test_name
+    let test_name = match &entry.test_name {
+        Some(name) => name,
+        None => {
+            result.error(
+                "Verification entry missing test_name",
+                Some(entry.start_line),
+            );
+            return;
+        }
+    };
+
+    // Check for duplicate test names
+    if !seen_test_names.insert(test_name.clone()) {
+        result.error(
+            format!("Duplicate test name: {}", test_name),
+            Some(entry.start_line),
+        );
+    }
+
+    // Must have description
+    if entry.description.is_none() {
+        result.error(
+            format!("Verification entry '{}' missing description", test_name),
+            Some(entry.start_line),
+        );
+    }
+
+    // Must have status
+    let status = match &entry.status {
+        Some(s) => s,
+        None => {
+            result.error(
+                format!("Verification entry '{}' missing status", test_name),
+                Some(entry.start_line),
+            );
+            return;
+        }
+    };
+
+    // Validate status value
+    let valid_statuses = ["pending", "passing", "failing"];
+    if !valid_statuses.contains(&status.as_str()) {
+        result.error(
+            format!(
+                "Invalid status '{}' for test '{}', must be one of: {}",
+                status,
+                test_name,
+                valid_statuses.join(", ")
+            ),
+            Some(entry.start_line),
+        );
+    }
+
+    // For passing/failing tests, file is required
+    if (status == "passing" || status == "failing") && entry.file.is_none() {
+        result.error(
+            format!(
+                "Test '{}' has status '{}' but no 'file' property - file is required for non-pending tests",
+                test_name, status
+            ),
+            Some(entry.start_line),
+        );
+    }
+
+    // If check_tests is enabled and file is provided, verify test exists
+    if check_tests {
+        if let (Some(file_path), Some(root)) = (&entry.file, repo_root) {
+            let full_path = root.join(file_path);
+            if !full_path.exists() {
+                result.error(
+                    format!("File '{}' does not exist", file_path),
+                    Some(entry.start_line),
+                );
+            } else if status != "pending" {
+                // Only check test existence for non-pending tests
+                // For pending tests, the test may not exist yet
+                if let Err(e) = verify_test_exists(&full_path, test_name) {
+                    result.error(e, Some(entry.start_line));
+                }
+            }
+        }
+    }
+}
+
+/// Verify that a test function exists in a file.
+fn verify_test_exists(file_path: &Path, test_name: &str) -> Result<(), String> {
+    let content = std::fs::read_to_string(file_path)
+        .map_err(|e| format!("Cannot read '{}': {}", file_path.display(), e))?;
+
+    // Handle Justfile targets specially
+    if file_path.file_name().is_some_and(|n| n == "Justfile") {
+        // Look for target definition like "test-name:" at start of line
+        let target_name = test_name.strip_prefix("just ").unwrap_or(test_name);
+        let pattern = format!("{}:", target_name);
+        if content.lines().any(|line| line.starts_with(&pattern)) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Justfile target '{}' not found in '{}'",
+            target_name,
+            file_path.display()
+        ));
+    }
+
+    // For Rust files, look for fn test_name or async fn test_name
+    let patterns = [
+        format!("fn {}(", test_name),
+        format!("fn {} (", test_name),
+        format!("async fn {}(", test_name),
+        format!("async fn {} (", test_name),
+    ];
+
+    for pattern in &patterns {
+        if content.contains(pattern) {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "Test '{}' not found in '{}'",
+        test_name,
+        file_path.display()
+    ))
+}
+
+fn check_file_paths(file: &StatusFile, result: &mut LintResult, repo_root: Option<&Path>) {
+    let repo_root = match repo_root {
+        Some(r) => r,
+        None => return,
+    };
+
+    let milestones = match file.find_section("Milestones") {
+        Some(m) => m,
+        None => return,
+    };
+
+    for milestone in &milestones.subsections {
+        let key_files = match milestone.subsections.iter().find(|s| s.title == "Key Source Files") {
+            Some(k) => k,
+            None => continue,
+        };
+
+        for file_entry in &key_files.file_paths {
+            let full_path = repo_root.join(&file_entry.path);
+            if !full_path.exists() {
+                result.error(
+                    format!("Path '{}' does not exist", file_entry.path),
+                    Some(file_entry.line),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::StatusFile;
+    use std::path::PathBuf;
+
+    fn lint_content(content: &str) -> LintResult {
+        let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
+        lint(&file, &PathBuf::from("test.status.org"), false, false)
+    }
+
+    #[test]
+    fn test_missing_title() {
+        let result = lint_content("* Document\n");
+        assert!(result.errors.iter().any(|e| e.message.contains("TITLE")));
+    }
+
+    #[test]
+    fn test_inline_property_error() {
+        let content = r#"#+TITLE: Test Status
+#+PROPERTY: next_steps Do something
+
+* Document
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("#+PROPERTY")));
+    }
+
+    #[test]
+    fn test_missing_document_section() {
+        let content = r#"#+TITLE: Test Status
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test goals
+  :related_specs: None
+  :END:
+
+* Milestones
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("* Document")));
+    }
+
+    #[test]
+    fn test_valid_minimal_file() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Test goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Initial
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Something
+
+*** Verification
+    - test_name: test_something
+      description: Tests something
+      status: pending
+"#;
+        let result = lint_content(content);
+        assert!(
+            result.errors.is_empty(),
+            "Expected no errors, got: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_invalid_date_format() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 12/15/2025
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("Invalid date format")));
+    }
+
+    #[test]
+    fn test_invalid_milestone_status() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: done
+   :END:
+
+*** Deliverables
+*** Verification
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("Invalid milestone status")));
+    }
+
+    #[test]
+    fn test_passing_test_requires_file() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: test_something
+      description: Tests something
+      status: passing
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("no 'file' property")));
+    }
+
+    #[test]
+    fn test_prohibited_section() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Timeline
+  This is prohibited!
+
+* Milestones
+"#;
+        let result = lint_content(content);
+        assert!(result.errors.iter().any(|e| e.message.contains("Prohibited section")));
+    }
+}

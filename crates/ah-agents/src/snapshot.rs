@@ -15,9 +15,14 @@ pub fn build_snapshot_command(base_command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Mutex to serialize tests that modify the environment variable
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_build_snapshot_command_without_socket() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("AH_RECORDER_IPC_SOCKET");
         assert_eq!(
             build_snapshot_command("ah agent fs snapshot"),
@@ -27,11 +32,13 @@ mod tests {
 
     #[test]
     fn test_build_snapshot_command_with_socket() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("AH_RECORDER_IPC_SOCKET", "/tmp/test.sock");
+        let result = build_snapshot_command("ah agent fs snapshot");
+        std::env::remove_var("AH_RECORDER_IPC_SOCKET");
         assert_eq!(
-            build_snapshot_command("ah agent fs snapshot"),
+            result,
             "ah agent fs snapshot --recorder-socket /tmp/test.sock"
         );
-        std::env::remove_var("AH_RECORDER_IPC_SOCKET");
     }
 }

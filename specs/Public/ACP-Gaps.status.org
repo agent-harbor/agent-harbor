@@ -1,0 +1,639 @@
+#+TITLE: ACP Implementation Gaps Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement acp_notification_to_task_event() in ah-acp-bridge for full ACP→TaskEvent translation; propagate exit_code from PassthroughRecorder through TerminalCommandExecutor
+  :last_updated: 2025-12-15
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Complete the AcpAgentSession unified implementation so both access point and TUI use a single ACP client implementation
+  :related_specs: [[file:Session-Events.md][Session-Events.md]], [[file:../../specs/ACP.client.status.md][ACP.client.status.md]]
+  :END:
+
+  This status file tracks implementation gaps identified during the refactoring of ACP
+  client infrastructure (commit 825ef947). The goal is to have ~AcpAgentSession~ as the
+  *single ACP client implementation* that handles:
+
+  1. ACP stdio transport to the agent process
+  2. Terminal command execution via ~TerminalCommandExecutor~ within the sandbox
+  3. Event production via ~AgentActivitySource~ trait (supports both pull and push consumption)
+
+  The access point should use the pull API (~poll_event()~) to forward events to IDE clients,
+  while the Agent Activity TUI should use the push API (via ~TaskManagerSink~) to feed into UI.
+
+  *Current state:* Core components (~AcpAgentSession~, ~AcpAgentPool~, ~MessageRewriter~,
+  ~TerminalCommandExecutor~, ~TaskManagerSink~) are implemented in ~ah-agents~ crate, but:
+
+  - Neither access point nor TUI currently uses ~AcpAgentSession~
+  - ACP message → TaskEvent translation is incomplete
+  - Exit codes and output stats are hardcoded
+
+* Milestones
+
+** M0: Core Component Extraction
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Extract ~MessageRewriter~ to ~ah-agents/src/message_rewriter.rs~
+    - [x] Implement ~TerminalCommandExecutor~ in ~ah-agents/src/terminal_executor.rs~
+    - [x] Implement ~AcpAgentSession~ in ~ah-agents/src/acp_session.rs~
+    - [x] Implement ~AcpAgentPool~ in ~ah-agents/src/acp_pool.rs~
+    - [x] Implement ~TaskManagerSink~ in ~ah-agents/src/task_manager_sink.rs~
+    - [x] Add new ~TaskEvent~ variants: ~SandboxCommandStarted~, ~SandboxCommandCompleted~, ~RawAcpMessage~
+    - [x] Define ~AgentActivitySource~ and ~AgentActivitySink~ traits in ~ah-domain-types~
+
+*** Verification
+    - test_name: test_terminal_executor_config_default
+      file: crates/ah-agents/src/terminal_executor.rs
+      description: Verifies TerminalExecConfig defaults are sensible (120 cols, 40 rows, 5s grace period)
+      status: passing
+
+    - test_name: test_terminal_executor_creation
+      file: crates/ah-agents/src/terminal_executor.rs
+      description: Verifies TerminalCommandExecutor can be created with custom config
+      status: passing
+
+    - test_name: test_terminal_handle_running_state
+      file: crates/ah-agents/src/terminal_executor.rs
+      description: Verifies TerminalHandle correctly tracks running state
+      status: passing
+
+    - test_name: test_task_manager_sink_creation
+      file: crates/ah-agents/src/task_manager_sink.rs
+      description: Verifies TaskManagerSink can be created with task ID
+      status: passing
+
+    - test_name: test_task_manager_sink_forwards_events
+      file: crates/ah-agents/src/task_manager_sink.rs
+      description: Verifies events are forwarded via broadcast channel
+      status: passing
+
+    - test_name: test_build_snapshot_command_without_socket
+      file: crates/ah-agents/src/snapshot.rs
+      description: Verifies snapshot command builds correctly without recorder socket
+      status: passing
+
+    - test_name: test_build_snapshot_command_with_socket
+      file: crates/ah-agents/src/snapshot.rs
+      description: Verifies snapshot command includes recorder socket when env var is set
+      status: passing
+
+*** Implementation Details
+    The refactoring extracted shared ACP handling code from access_point.rs into
+    reusable modules in the ah-agents crate. Key architectural decisions:
+
+    1. *ID Rewriting Consolidation*: ~MessageRewriter~ handles all 4 types of ID rewriting:
+       - Request ID rewriting (UUID generation for collision prevention)
+       - Session ID rewriting (internal vs external session IDs)
+       - Terminal/create detection and extraction
+       - Request-to-session mapping for routing responses
+
+    2. *Terminal Execution Abstraction*: ~TerminalCommandExecutor~ wraps ~PassthroughRecorder~
+       with thread-spawning pattern (required because PassthroughRecorder uses non-Send types).
+       Each terminal runs in a dedicated thread with its own tokio runtime.
+
+    3. *Unified Event Interface*: ~AgentActivitySource~/~AgentActivitySink~ traits provide
+       both pull mode (~wait_for_events()~ + ~poll_event()~) and push mode (~attach_sink()~)
+       for event consumption.
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_session.rs - Main AcpAgentSession implementation (939 lines)
+    - crates/ah-agents/src/acp_pool.rs - Multi-session pool management
+    - crates/ah-agents/src/message_rewriter.rs - ID rewriting logic
+    - crates/ah-agents/src/terminal_executor.rs - Terminal command execution
+    - crates/ah-agents/src/task_manager_sink.rs - Adapter to TaskManager broadcast channels
+    - crates/ah-domain-types/src/session.rs - AgentActivitySource/Sink traits, SessionState enum
+    - crates/ah-core/src/task_manager.rs - TaskEvent enum with new variants
+
+** M1: ACP Message Translation (CURRENT)
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+   *Gap Summary*: The ~AcpAgentSession~ currently emits ~RawAcpMessage~ for most ACP messages,
+   with only partial translation (extracts ~thought~ from ~session/update~). Full translation
+   to semantic ~TaskEvent~ variants is needed.
+
+*** Deliverables
+    - [ ] Implement ~acp_notification_to_task_event()~ function in ~ah-acp-bridge~
+    - [ ] Update ~AcpAgentSession::process_agent_line()~ to use translation function
+    - [ ] Parse ~session/update~ notifications for tool calls, results, status changes
+    - [ ] Parse error responses and emit appropriate events
+    - [ ] Handle all ~SessionUpdate~ variants from ACP protocol
+
+*** Verification
+    - test_name: test_acp_session_update_tool_call_translation
+      description: Verifies session/update with ToolCall produces TaskEvent::ToolUse
+      status: pending
+
+    - test_name: test_acp_session_update_tool_result_translation
+      description: Verifies session/update with ToolCallUpdate produces TaskEvent::ToolResult
+      status: pending
+
+    - test_name: test_acp_session_update_thought_translation
+      description: Verifies session/update with AgentThoughtChunk produces TaskEvent::Thought
+      status: pending
+
+    - test_name: test_acp_session_update_message_translation
+      description: Verifies session/update with AgentMessageChunk produces TaskEvent::Log
+      status: pending
+
+    - test_name: test_acp_error_response_translation
+      description: Verifies ACP error responses emit TaskEvent::Log with Error level
+      status: pending
+
+    - test_name: test_acp_raw_passthrough_preserved
+      description: Verifies RawAcpMessage still emitted for passthrough mode
+      status: pending
+
+*** Implementation Details
+    *Current state (acp_session.rs:775-792)*:
+
+    #+begin_src rust
+    // TODO: Translate ACP message to TaskEvent using ah-acp-bridge
+    // For now, we emit basic events based on message type
+    if let Some("session/update") = val.get("method").and_then(|m| m.as_str()) {
+        if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+            if let Some(thought) = update.get("thought").and_then(|t| t.as_str()) {
+                let event = TaskEvent::Thought {
+                    thought: thought.to_string(),
+                    reasoning: None,
+                    ts: Utc::now(),
+                };
+                // ... emit event
+            }
+        }
+    }
+    #+end_src
+
+    *Required translation mapping* (based on ACP protocol ~SessionUpdate~ enum):
+
+    | SessionUpdate Variant      | Target TaskEvent               | Notes                                    |
+    |----------------------------+--------------------------------+------------------------------------------|
+    | AgentThoughtChunk          | TaskEvent::Thought             | Extract thought text from content        |
+    | AgentMessageChunk          | TaskEvent::Log (Info level)    | General agent output                     |
+    | ToolCall                   | TaskEvent::ToolUse             | New tool invocation started              |
+    | ToolCallUpdate             | TaskEvent::ToolResult          | Tool completed/failed with output        |
+    | Plan                       | TaskEvent::Log (Info level)    | Format as plan description               |
+    | SessionState (if exists)   | TaskEvent::Status              | Map to TaskState                         |
+
+    *Reference implementation* (~ah-acp-bridge/src/lib.rs~):
+
+    The bridge crate already has ~task_event_to_notification()~ (lines 58-268) which does
+    the *reverse* translation (TaskEvent → SessionNotification). The new function should
+    mirror this logic in reverse, parsing ACP ~SessionNotification~ and producing ~TaskEvent~.
+
+    The existing ~value_to_session_notification()~ (lines 303-404) provides parsing logic
+    that can be adapted for this purpose.
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_session.rs:775-792 - Current incomplete translation
+    - crates/ah-acp-bridge/src/lib.rs:58-268 - task_event_to_notification() (reverse direction)
+    - crates/ah-acp-bridge/src/lib.rs:303-404 - value_to_session_notification() parsing logic
+    - resources/acp-specs/rust/acp.rs - SessionUpdate enum definition (ACP types from external spec)
+
+*** Outstanding Tasks
+    - [ ] Add ~acp_notification_to_task_event()~ function to ~ah-acp-bridge~
+    - [ ] Parse ~SessionNotification~ struct from ACP params
+    - [ ] Match on ~SessionUpdate~ variants and produce appropriate ~TaskEvent~
+    - [ ] Preserve raw JSON in ~RawAcpMessage~ for passthrough mode
+    - [ ] Add unit tests for each translation path
+
+** M2: Exit Code and Output Stats Propagation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   *Gap Summary*: ~SandboxCommandCompleted~ events hardcode ~exit_code: Some(0)~ and zero output stats.
+   The ~PassthroughRecorder~ returns an ~ExitStatus~ with the actual exit code, but this isn't
+   propagated through ~TerminalCommandExecutor~ to ~AcpAgentSession~.
+
+*** Deliverables
+    - [ ] Modify ~TerminalCommandExecutor~ to capture and expose exit status from ~PassthroughRecorder~
+    - [ ] Add output statistics tracking (bytes written to stdout/stderr)
+    - [ ] Update ~AcpAgentSession~ terminal completion handler to use actual values
+    - [ ] Consider exposing estimated token count for context budget display
+
+*** Verification
+    - test_name: test_terminal_executor_exit_code_success
+      description: Verifies exit code 0 is properly reported for successful commands
+      status: pending
+
+    - test_name: test_terminal_executor_exit_code_failure
+      description: Verifies non-zero exit codes are properly reported
+      status: pending
+
+    - test_name: test_terminal_executor_exit_signal
+      description: Verifies signal termination is properly reported (exit_code=None, signal=Some)
+      status: pending
+
+    - test_name: test_terminal_executor_output_stats
+      description: Verifies output byte counts are accurate
+      status: pending
+
+    - test_name: test_sandbox_completed_event_real_exit_code
+      description: Integration test verifying SandboxCommandCompleted has actual exit code
+      status: pending
+
+*** Implementation Details
+    *Current hardcoded values (acp_session.rs:706-718)*:
+
+    #+begin_src rust
+    let event = TaskEvent::SandboxCommandCompleted {
+        execution_id: execution_id.clone(),
+        exit_code: Some(0), // TODO: Get actual exit code from terminal executor
+        signal: None,
+        stats: OutputStats {
+            stdout_bytes: 0, // TODO: Get from terminal executor
+            stderr_bytes: 0,
+            total_lines: 0,
+            estimated_tokens: None,
+        },
+        pipeline_status: None,
+        ts: Utc::now(),
+    };
+    #+end_src
+
+    *Available data from PassthroughRecorder*:
+
+    ~PassthroughRecorder::run()~ returns ~ExitStatus~ (passthrough_recorder.rs:419-428):
+
+    #+begin_src rust
+    pub struct ExitStatus {
+        pub code: Option<u32>,
+    }
+
+    impl ExitStatus {
+        pub fn success(&self) -> bool {
+            self.code == Some(0)
+        }
+    }
+    #+end_src
+
+    The recorder spawns the command and captures exit code from ~PtyEvent::Exit { code }~
+    (passthrough_recorder.rs:696-698).
+
+    *Required changes*:
+
+    1. ~TerminalCommandExecutor::create_terminal()~ currently spawns a thread that waits
+       for terminal completion but discards the exit status. Need to add a oneshot channel
+       or shared state to capture and expose the ~ExitStatus~.
+
+    2. The thread completion handler in ~AcpAgentSession~ (acp_session.rs:694-732) polls
+       ~executor.is_running()~ but doesn't retrieve exit status. Need to add
+       ~executor.get_exit_status()~ or similar API.
+
+    3. Output statistics require intercepting bytes written. Options:
+       - Count bytes in ~PassthroughRecorder~ event loop
+       - Add byte counters to ~SessionSocket~ backlog
+       - Post-hoc calculation from backlog size
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_session.rs:706-718 - Hardcoded completion event
+    - crates/ah-agents/src/terminal_executor.rs:200-399 - create_terminal() implementation
+    - crates/ah-recorder/src/passthrough_recorder.rs:419-428 - ExitStatus struct
+    - crates/ah-recorder/src/passthrough_recorder.rs:631-653 - run() returning ExitStatus
+    - crates/ah-recorder/src/passthrough_recorder.rs:695-698 - Exit code capture
+
+*** Outstanding Tasks
+    - [ ] Add ~exit_status~ field to ~TerminalHandle~ struct
+    - [ ] Modify spawned thread in ~create_terminal()~ to capture ~PassthroughRecorder::run()~ result
+    - [ ] Add ~get_exit_status()~ method to ~TerminalCommandExecutor~
+    - [ ] Add output byte counters to recorder or session socket
+    - [ ] Update ~AcpAgentSession~ to retrieve and emit actual exit code and stats
+
+** M3: Access Point Migration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   *Gap Summary*: The access point (~access_point.rs~) still manages sessions inline with its own
+   ~SessionEntry~/~AgentProcess~/~AgentProcessPool~ structs instead of using ~AcpAgentSession~
+   and ~AcpAgentPool~ from ~ah-agents~.
+
+*** Deliverables
+    - [ ] Replace inline ~AgentProcess~ struct with ~AcpAgentSession~
+    - [ ] Replace inline ~AgentProcessPool~ struct with ~AcpAgentPool~
+    - [ ] Replace inline ~SessionEntry~ struct with pool-managed sessions
+    - [ ] Maintain backward compatibility with existing tests
+    - [ ] Preserve multi-follower broadcast functionality
+
+*** Verification
+    - test_name: basic_session_join_early
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      description: Verifies client 2 can join a session immediately after creation
+      status: passing
+
+    - test_name: late_session_join_after_work
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      description: Verifies late joiner receives backlog after work completion
+      status: passing
+
+    - test_name: multi_follower_session_observation
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      description: Verifies both clients receive tool call updates (live and backlog)
+      status: passing
+
+    - test_name: session_load_after_completion
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      description: Verifies session/load works after agent completion
+      status: passing
+
+    - test_name: session_state_consistency
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      description: Verifies session state is consistent across multiple clients
+      status: passing
+
+    - test_name: test_access_point_uses_acp_agent_session
+      description: New test verifying AcpAgentSession is used for session management
+      status: pending
+
+*** Implementation Details
+    *Current inline implementation (access_point.rs:67-694)*:
+
+    The access point defines three main structs:
+
+    1. ~AgentProcess~ (lines 67-94): Wraps a spawned agent process with:
+       - stdin writer
+       - active sessions set
+       - pending requests map
+       - request-to-session mapping
+
+    2. ~AgentProcessPool~ (lines 212-...): Manages multiple agent processes with:
+       - Agent discovery and spawning
+       - Process reuse across sessions (not yet in AcpAgentPool)
+       - Idle timeout management
+
+    3. ~SessionEntry~ (lines 694-...): Per-session state with:
+       - Backlog for late-joining clients
+       - Client broadcast channels
+       - Terminal execution tracking
+
+    *Migration approach*:
+
+    1. Replace ~AgentProcess~ with ~AcpAgentSession~
+       - The session handles its own stdin/stdout management
+       - ID rewriting is already extracted to ~MessageRewriter~
+       - Terminal interception already works via ~TerminalCommandExecutor~
+
+    2. Replace ~AgentProcessPool~ with ~AcpAgentPool~
+       - Process sharing needs to be added to ~AcpAgentPool~ (see M4)
+       - Event polling API matches (~wait_for_events()~ + ~poll_all_events()~)
+
+    3. Replace ~SessionEntry~ with pool-managed sessions
+       - Backlog management is handled by ~AcpAgentSession~ event buffer
+       - Broadcast to clients uses ~AgentActivitySink~ pattern
+
+    *Key consideration*: The access point requires *passthrough* mode where raw ACP JSON is
+    forwarded to IDE clients with minimal modification (just ID rewriting). The ~RawAcpMessage~
+    TaskEvent preserves the original JSON for this use case.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/access_point.rs:67-94 - AgentProcess struct (to replace)
+    - crates/ah-cli/src/agent/access_point.rs:212-... - AgentProcessPool struct (to replace)
+    - crates/ah-cli/src/agent/access_point.rs:694-... - SessionEntry struct (to replace)
+    - crates/ah-agents/src/acp_session.rs - AcpAgentSession (replacement)
+    - crates/ah-agents/src/acp_pool.rs - AcpAgentPool (replacement)
+    - crates/ah-cli/tests/acp_session_joining.rs - Key integration test to preserve
+
+*** Outstanding Tasks
+    - [ ] Map ~AgentProcess~ functionality to ~AcpAgentSession~ API
+    - [ ] Implement client broadcast using ~AgentActivitySink~
+    - [ ] Port backlog management from ~SessionEntry~ to session/pool
+    - [ ] Preserve all existing test behaviors
+    - [ ] Ensure passthrough mode works correctly with ~RawAcpMessage~
+
+** M4: AcpAgentPool Process Sharing
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   *Gap Summary*: The current ~AcpAgentPool~ spawns one process per session. The access point's
+   ~AgentProcessPool~ supports process reuse across sessions (ACP agents like opencode/goose
+   handle multiple sessions per process). This capability needs to be added to ~AcpAgentPool~.
+
+*** Deliverables
+    - [ ] Add process sharing to ~AcpAgentPool~
+    - [ ] Implement session-to-process multiplexing
+    - [ ] Handle process capacity limits
+    - [ ] Implement idle timeout for shared processes
+
+*** Verification
+    - test_name: test_acp_pool_process_reuse
+      description: Verifies multiple sessions can share the same agent process
+      status: pending
+
+    - test_name: test_acp_pool_session_isolation
+      description: Verifies sessions are isolated despite sharing a process
+      status: pending
+
+    - test_name: test_acp_pool_process_idle_timeout
+      description: Verifies idle processes are cleaned up after timeout
+      status: pending
+
+    - test_name: test_acp_pool_capacity_limits
+      description: Verifies process capacity limits are enforced
+      status: pending
+
+*** Implementation Details
+    *Current implementation (acp_pool.rs:61-73)*:
+
+    #+begin_src rust
+    pub struct AcpAgentPool {
+        /// Map of session ID to session instance
+        sessions: HashMap<String, AcpAgentSession>,
+        /// Notifier for wait_for_events across all sessions
+        notify: Arc<Notify>,
+    }
+    #+end_src
+
+    Currently each session gets its own ~AcpAgentSession~ which spawns its own process.
+
+    *Reference implementation (access_point.rs:212-...)*:
+
+    The ~AgentProcessPool~ maintains:
+    - Multiple ~AgentProcess~ instances
+    - Tracking of which sessions are handled by which process
+    - Process selection logic for new sessions
+    - Idle timeout cleanup
+
+    *Required changes*:
+
+    1. Add process abstraction layer between pool and sessions
+    2. Route session messages to appropriate shared process
+    3. Handle session-to-process mapping
+    4. Implement process lifecycle (spawn, reuse, cleanup)
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_pool.rs:61-73 - Current simple implementation
+    - crates/ah-cli/src/agent/access_point.rs:212-... - Reference AgentProcessPool
+
+*** Outstanding Tasks
+    - [ ] Design process sharing API
+    - [ ] Implement process-level state separate from session state
+    - [ ] Add session routing within shared processes
+    - [ ] Port idle timeout logic from access_point
+
+** M5: TUI ACP Client Migration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   *Gap Summary*: The TUI's ~acp_client.rs~ implements ~acp::Client~ trait directly with inline
+   handlers for terminal execution, file I/O, etc. It should use ~AcpAgentSession~ with push API.
+
+*** Deliverables
+    - [ ] Refactor ~acp_client.rs~ to use ~AcpAgentSession~
+    - [ ] Use ~TaskManagerSink~ for event forwarding to TUI
+    - [ ] Remove inline terminal execution logic
+    - [ ] Remove inline file I/O handlers (delegate to session)
+    - [ ] Maintain backward compatibility with TUI tests
+
+*** Verification
+    - test_name: renders_interleaved_events_and_user_input
+      file: crates/ah-tui/tests/agent_session_event_driven.rs
+      description: Verifies event-driven rendering works with interleaved agent events
+      status: passing
+
+    - test_name: test_auto_follow_toggle
+      file: crates/ah-tui/tests/agent_session_view_model.rs
+      description: Verifies auto-follow toggle behavior in session viewer
+      status: passing
+
+    - test_name: test_scroll_behavior
+      file: crates/ah-tui/tests/agent_session_view_model.rs
+      description: Verifies scroll behavior in agent session view
+      status: passing
+
+    - test_name: test_tui_uses_acp_agent_session
+      description: New test verifying AcpAgentSession is used for ACP communication
+      status: pending
+
+    - test_name: test_tui_event_forwarding_via_sink
+      description: Verifies events are forwarded via TaskManagerSink
+      status: pending
+
+*** Implementation Details
+    *Current implementation (acp_client.rs)*:
+
+    The file implements:
+
+    1. ~UiClient~ struct (lines 186-197): Collects updates into activity rows
+    2. ~impl acp::Client for UiClient~ (lines 321-...): Handles ACP requests:
+       - ~request_permission()~ - Auto-allows permissions
+       - ~write_text_file()~ / ~read_text_file()~ - File I/O
+       - ~create_terminal()~ - Inline terminal execution (lines 385-509)
+    3. ~LocalTerminalState~ (lines 200-206): Per-terminal tracking
+
+    The TUI-specific behavior that should remain:
+    - ~AgentActivityRow~ generation for TUI rendering
+    - Auto-permission responses (configurable)
+    - Local file system access
+
+    *Migration approach*:
+
+    1. Replace ~UiClient~ + ~impl acp::Client~ with ~AcpAgentSession~
+    2. Attach ~TaskManagerSink~ for event forwarding
+    3. Convert received ~TaskEvent~ to ~AgentActivityRow~ (existing conversion code)
+    4. Handle terminal/create differently (session handles execution, TUI observes events)
+
+    *Key difference from access point*:
+
+    The TUI doesn't need ID rewriting (single-tenant) and doesn't need raw ACP passthrough.
+    It only needs the semantic ~TaskEvent~ translations for display purposes.
+
+*** Key Source Files
+    - crates/ah-tui/src/acp_client.rs - Current inline implementation
+    - crates/ah-tui/src/view_model/task_execution.rs - AgentActivityRow conversion
+    - crates/ah-agents/src/task_manager_sink.rs - Event forwarding adapter
+    - crates/ah-agents/src/acp_session.rs - Replacement ACP client
+
+*** Outstanding Tasks
+    - [ ] Create adapter layer between ~AcpAgentSession~ events and TUI
+    - [ ] Preserve ~AgentActivityRow~ generation logic
+    - [ ] Handle permission requests (forward to TUI for user decision)
+    - [ ] Remove inline terminal execution code
+    - [ ] Update TUI tests for new architecture
+
+** M6: REST Server SSE Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   *Gap Summary*: REST server SSE endpoints need updating to stream the new
+   ~SandboxCommandStarted~/~SandboxCommandCompleted~ TaskEvent variants.
+
+*** Deliverables
+    - [ ] Update SSE serialization for ~SandboxCommandStarted~ events
+    - [ ] Update SSE serialization for ~SandboxCommandCompleted~ events
+    - [ ] Ensure consistent event format with existing event types
+    - [ ] Add tests for new event streaming
+
+*** Verification
+    - test_name: acp_terminal_fanout::test_terminal_events_in_sse_stream
+      file: crates/ah-rest-server/tests/acp_terminal_fanout.rs
+      description: Verifies terminal events are streamed via SSE
+      status: pending
+
+    - test_name: acp_terminal_parity::test_sandbox_command_events_match
+      file: crates/ah-rest-server/tests/acp_terminal_parity.rs
+      description: Verifies SSE sandbox command events match expected format
+      status: pending
+
+    - test_name: test_sse_sandbox_command_started_serialization
+      description: Unit test for SandboxCommandStarted SSE serialization
+      status: pending
+
+    - test_name: test_sse_sandbox_command_completed_serialization
+      description: Unit test for SandboxCommandCompleted SSE serialization
+      status: pending
+
+*** Implementation Details
+    *Current SSE handling*:
+
+    The REST server uses ~ah-acp-bridge~ for event translation. The bridge already has
+    ~task_event_to_notification()~ which handles the new variants (ah-acp-bridge/src/lib.rs:193-260):
+
+    #+begin_src rust
+    TaskEvent::SandboxCommandStarted { execution_id, command, cwd, session_socket_path, ts } => (
+        agent_chunk(&format!("[sandbox] Starting: {command}")),
+        json!({ "type": "sandbox_command_started", "executionId": execution_id, ... }),
+    ),
+    TaskEvent::SandboxCommandCompleted { execution_id, exit_code, signal, stats, pipeline_status, ts } => (
+        agent_chunk(&format!("[sandbox] Completed: {} (exit: {:?})", execution_id, exit_code)),
+        json!({ "type": "sandbox_command_completed", "executionId": execution_id, ... }),
+    ),
+    #+end_src
+
+    *Verification needed*:
+
+    The translation exists but needs end-to-end testing to verify:
+    1. SSE endpoints correctly serialize these events
+    2. Browser clients can parse the events
+    3. Event ordering is preserved
+    4. Backlog includes these events for late joiners
+
+*** Key Source Files
+    - crates/ah-acp-bridge/src/lib.rs:193-260 - TaskEvent→ACP translation for new variants
+    - crates/ah-rest-server/src/handlers/sessions.rs - SSE endpoint implementation
+    - crates/ah-rest-server/tests/acp_terminal_fanout.rs - Terminal event tests
+    - crates/ah-rest-server/tests/acp_terminal_parity.rs - Parity tests
+
+*** Outstanding Tasks
+    - [ ] Verify SSE serialization produces correct JSON format
+    - [ ] Add integration tests for full SSE flow
+    - [ ] Test browser client compatibility
+    - [ ] Verify backlog includes sandbox events
+
+* References
+  - [[file:Session-Events.md][Session-Events.md]] - Main architecture document for unified event model
+  - [[file:../../specs/ACP.client.status.md][ACP.client.status.md]] - ACP client implementation status
+  - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - TUI requirements
+  - crates/ah-agents/README.md - ah-agents crate documentation
+  - crates/ah-acp-bridge/src/lib.rs - Event translation utilities
+  - crates/ah-recorder/src/passthrough_recorder.rs - PassthroughRecorder documentation
