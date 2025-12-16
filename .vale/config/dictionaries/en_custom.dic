@@ -1,4 +1,4 @@
-1543
+1564
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -7,6 +7,7 @@ ACPs
 ADDFD
 AHRC
 AKIA
+ALPC
 ALPN
 AMFI
 ANTIPATTERNS
@@ -20,6 +21,7 @@ AUTOCONFIRM
 AUTOINCREMENT
 Akihiro
 Alcoholless
+Alpc
 Anysphere
 AppImage
 AppRole
@@ -243,9 +245,13 @@ Ollama
 OpenHands
 PASSCRED
 PEERCRED
+PERFMON
 PGID
+PGRP
 PIDFDSOCKETINFO
 PIDLISTFDS
+PIDLISTTHREADS
+PIDTASKINFO
 PKCE
 PRIVS
 PRNGs
@@ -260,6 +266,7 @@ Petclinic
 Phind
 Phind’s
 Playwright
+Pollable
 Powerline
 Prodisup
 Proxyman
@@ -310,10 +317,12 @@ SIGTSTP
 SIGUSR
 SIGWINCH
 SIGXCPU
+SNAPPROCESS
 SPIFFE
 SPKI
 SPSC
 SSHFS
+STACKFRAME
 STARTUPINFO
 SVID
 SVIDs
@@ -341,6 +350,7 @@ Subvolume
 Suda
 Supabase
 TCGETS
+TCPROW
 TEAMID
 TERMCAP
 TIOCFLUSH
@@ -357,6 +367,7 @@ Tauri
 Tilix
 Timestamping
 Tmuxinator
+Toolhelp
 Truecolor
 Turbopack
 UCRT
@@ -404,6 +415,7 @@ ZDOTDIR
 Zameer
 abuf
 achristmascarl
+acked
 acks
 adddup
 addopts
@@ -955,6 +967,7 @@ mprotect
 mpsc
 msghdr
 msgpack
+msgrcv
 msvc
 mswin
 multimodal
@@ -1027,6 +1040,7 @@ npmjs
 nprocessors
 nsec
 nsjail
+ntapi
 ntdll
 ntohs
 ntop
@@ -1132,6 +1146,7 @@ pton
 ptrace
 ptys
 pushd
+pwait
 pwrite
 pwritev
 pwsh
@@ -1169,6 +1184,7 @@ rebornix
 recentering
 recompiles
 rects
+recvfrom
 recvmsg
 redcanaryco
 redhook
@@ -1222,6 +1238,7 @@ rusqlite
 russh
 rustc
 rustdoc
+rustix
 rustls
 rustup
 sandboxed
@@ -1242,12 +1259,15 @@ seccomp
 secu
 securebits
 seedable
+semop
+semtimedop
 sendcontrol
 sendeof
 sendfile
 sendkeys
 sendline
 sendmsg
+sendto
 sentencepiece
 seqno
 serde
@@ -1308,6 +1328,7 @@ sshconfig
 sshfs
 ssize
 stackable
+stackwalk
 starlark
 startswith
 statfs
