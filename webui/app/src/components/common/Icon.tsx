@@ -3,10 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { JSX, ComponentProps } from 'solid-js';
+import type { JSX } from 'solid-js';
 import { splitProps, Switch, Match, mergeProps } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
-import { A } from '@solidjs/router';
 
 import { iconsSources, type IconVariant } from './iconsSources';
 
@@ -54,7 +53,7 @@ type IconWrapperBase<TTag extends keyof JSX.IntrinsicElements, TProps> = IconBas
 
 type IconDivWrapperProps = IconWrapperBase<'div', JSX.IntrinsicElements['div']>;
 type IconButtonWrapperProps = IconWrapperBase<'button', JSX.IntrinsicElements['button']>;
-type IconLinkWrapperProps = IconWrapperBase<'a', ComponentProps<typeof A>>;
+type IconLinkWrapperProps = IconWrapperBase<'a', JSX.IntrinsicElements['a']>;
 
 type IconProps =
   | IconStandaloneProps
@@ -109,7 +108,7 @@ export const Icon = (props: IconProps) => {
       </Match>
 
       <Match when={local.as === 'a'}>
-        <A
+        <a
           class={wrapperClass()}
           classList={local.wrapperClassList}
           {...(others as IconLinkWrapperProps)}
@@ -120,7 +119,7 @@ export const Icon = (props: IconProps) => {
             classList={local.classList}
             {...local.iconProps}
           />
-        </A>
+        </a>
       </Match>
 
       <Match when={local.as === 'div'}>
