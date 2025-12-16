@@ -21,7 +21,9 @@
     "type-coverage": "type-coverage",
     "test": "vitest",
     "test:run": "vitest run",
-    "test:coverage": "vitest --coverage"
+    "test:coverage": "vitest --coverage",
+    "storybook": "storybook dev -p 6006",
+    "build-storybook": "storybook build"
   },
   "typeCoverage": {
     "atLeast": 95,
@@ -75,11 +77,14 @@
     "eslint-plugin-jsx-a11y": "^6.10.2",
     "eslint-plugin-prettier": "^5.2.1",
     "eslint-plugin-solid": "^0.14.5",
+    "eslint-plugin-storybook": "^10.1.9",
     "eslint-plugin-tailwindcss": "^4.0.0-beta.0",
     "jsdom": "^27.0.0",
     "knip": "^5.64.1",
     "prettier": "3.6.2",
     "solid-devtools": "^0.34.4",
+    "storybook": "^10.1.9",
+    "storybook-solidjs-vite": "^10.0.9",
     "tailwindcss": "^4.0.7",
     "type-coverage": "^2.29.7",
     "typescript": "5.9.3",
