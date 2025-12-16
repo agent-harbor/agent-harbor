@@ -4,32 +4,33 @@ This document tracks the implementation status of the [TUI-PRD.md](TUI-PRD.md) f
 
 Goal: deliver a production-ready terminal-based dashboard for creating, monitoring, and managing agent coding sessions with seamless multiplexer integration, keyboard-driven workflows, and REST service connectivity.
 
-**Current Status**: All 11 multiplexer backends implemented and tested. Next: T3.4 Static Dashboard Rendering (Style Development)
-**Test Results**: 67 tests passing (18 tmux + 20 kitty + 18 zellij + 7 screen + 7 wezterm + 2 tilix + 2 windows-terminal + 2 ghostty + 2 vim + 2 neovim + 2 emacs multiplexer tests + 11 TUI tests)
-**Last Updated**: January 2026
+**Current Status**: Settings Dialog UI ~70% implemented. Navigation/rendering complete, persistence code implemented but not integrated. Critical gap: save button UI exists but doesn't call save methods. Next: T2.6 Wire Save Integration & Complete apply_changes()
+**Test Results**: 75 tests passing (67 previous + 8 new Settings Dialog integration tests) - all navigation/modal tests, zero persistence verification
+**Last Updated**: December 16, 2025
 
 Total estimated timeline: 12-16 weeks (broken into major phases with parallel development tracks)
 
 ### PRD Compliance — Snapshot (as of 2025-10-18)
 
-| PRD Requirement                                                       | Status             | Notes                                                                                        |
-| --------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------- |
-| Dashboard with Project/Branch/Agent selectors + multiline task editor | ✅ Met (T2)        | Implemented with MVVM and golden snapshots for 80x24 & 120x40; keyboard navigation verified. |
-| Contextual single-line footer shortcuts                               | ✅ Met (T2)        | Footer shows dynamic hints (e.g., "↑↓ Navigate • Ctrl+C x2 Quit") and varies by focus.       |
-| Keyboard-only operation & predictable focus                           | ✅ Met (T2)        | Navigation (Tab/Shift+Tab, arrows, Enter/Esc) covered by tests; add a11y checks later.       |
-| Multiplexer abstraction layer                                         | ✅ Met (T3.1-T3.3) | `ah-mux-core` trait + `ah-mux` impls; tmux + kitty done, zellij/screen in T3.8.              |
-| Auto-attach/launch in multiplexer with standard split layout          | ⏳ Pending (T3.6)  | AH-specific adapter creates editor/agent panes; needs task creation workflow integration.    |
-| Real-time session monitoring via SSE                                  | ⏳ Pending (T3.7)  | Infrastructure planned; needs end-to-end SSE tests and activity display.                     |
-| Remote mode (REST service, cross-host attach)                         | ⏳ Pending (T3.7)  | Milestone drafted; needs automated verification.                                             |
-| Inline validation & non-intrusive errors                              | ⏳ Pending (T3.9)  | Baseline error handling exists; expand coverage & snapshots.                                 |
-| Status bar (backend, last op)                                         | ⏳ Pending (T3.9)  | Add assertions/goldens for backend indicator & last action.                                  |
-| Persistence (last selections, theme)                                  | ⏳ Pending (T3.10) | Implement local-db-backed persistence & tests.                                               |
-| Autocomplete in editor (/@ menus)                                     | ⏳ Pending (T4.2+) | Implement tui-textarea autocomplete & tests.                                                 |
-| Theming & accessibility (high-contrast)                               | ⏳ Pending (T4.3)  | Themes described in PRD; add implementation & a11y tests.                                    |
-| Task-centric dashboard UI                                             | ⏳ Pending (T3.5)  | Complete dashboard implementation with task cards and branding.                              |
-| Task creation → multiplexer launch workflow                           | ⏳ Pending (T3.6)  | Integrate task creation with `ah agent start` in multiplexer panes.                          |
+| PRD Requirement                                                       | Status             | Notes                                                                                                             |
+| --------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| Dashboard with Project/Branch/Agent selectors + multiline task editor | ✅ Met (T2)        | Implemented with MVVM and golden snapshots for 80x24 & 120x40; keyboard navigation verified.                      |
+| Contextual single-line footer shortcuts                               | ✅ Met (T2)        | Footer shows dynamic hints (e.g., "↑↓ Navigate • Ctrl+C x2 Quit") and varies by focus.                            |
+| Keyboard-only operation & predictable focus                           | ✅ Met (T2)        | Navigation (Tab/Shift+Tab, arrows, Enter/Esc) covered by tests; add a11y checks later.                            |
+| Settings Dialog with configuration management                         | 🟡 Partial (T2.6)  | UI complete, persistence coded but not wired to save button. apply_changes() stub only handles agents. ~70% done. |
+| Multiplexer abstraction layer                                         | ✅ Met (T3.1-T3.3) | `ah-mux-core` trait + `ah-mux` impls; tmux + kitty done, zellij/screen in T3.8.                                   |
+| Auto-attach/launch in multiplexer with standard split layout          | ⏳ Pending (T3.6)  | AH-specific adapter creates editor/agent panes; needs task creation workflow integration.                         |
+| Real-time session monitoring via SSE                                  | ⏳ Pending (T3.7)  | Infrastructure planned; needs end-to-end SSE tests and activity display.                                          |
+| Remote mode (REST service, cross-host attach)                         | ⏳ Pending (T3.7)  | Milestone drafted; needs automated verification.                                                                  |
+| Inline validation & non-intrusive errors                              | ⏳ Pending (T3.9)  | Baseline error handling exists; expand coverage & snapshots.                                                      |
+| Status bar (backend, last op)                                         | ⏳ Pending (T3.9)  | Add assertions/goldens for backend indicator & last action.                                                       |
+| Persistence (last selections, theme)                                  | ⏳ Pending (T3.10) | Implement local-db-backed persistence & tests.                                                                    |
+| Autocomplete in editor (/@ menus)                                     | ⏳ Pending (T4.2+) | Implement tui-textarea autocomplete & tests.                                                                      |
+| Theming & accessibility (high-contrast)                               | ⏳ Pending (T4.3)  | Themes described in PRD; add implementation & a11y tests.                                                         |
+| Task-centric dashboard UI                                             | ⏳ Pending (T3.5)  | Complete dashboard implementation with task cards and branding.                                                   |
+| Task creation → multiplexer launch workflow                           | ⏳ Pending (T3.6)  | Integrate task creation with `ah agent start` in multiplexer panes.                                               |
 
-**Interpretation:** Core infrastructure complete (MVVM, comprehensive multiplexer abstraction with all 11 backends, extensive testing framework). Next priorities: T3.4 Static dashboard rendering, then T3.5 Dashboard UI implementation. Full PRD compliance requires completing T3.5-T3.10 core functionality before advanced features.
+**Interpretation:** Core infrastructure complete (MVVM, comprehensive multiplexer abstraction with all 11 backends, extensive testing framework). Settings Dialog ~70% implemented: UI/navigation complete, persistence layer coded (~200 lines save_to_scope/TOML generation) but not wired to save button, apply_changes() stub only handles agents. Critical integration gap prevents actual saving. Next priorities: T2.6 Wire save integration + expand apply_changes(), then T3.4 Static dashboard rendering, T3.5 Dashboard UI implementation. Full PRD compliance requires completing T2.6, T3.5-T3.10 core functionality before advanced features.
 
 ### Milestone Completion & Outstanding Tasks
 
@@ -274,6 +275,171 @@ The TUI implementation provides these core capabilities:
   - Consistent with Launch Options modal behavior documented in T2.5
   - Aligns with TUI-PRD.md "Modal Focus Restoration" specification
   - Provides predictable keyboard navigation workflow across all modal interactions
+
+**T2.6. Settings Dialog Implementation** 🟡 **IN PROGRESS** (December 16, 2025)
+
+- **Deliverables**:
+  - ✅ Full Settings Dialog UI with tabbed interface (General, Keyboard Shortcuts, Agent Settings, Active Agents)
+  - ✅ Settings button in header with keyboard/mouse access
+  - ✅ Configuration scope selection (User, Project, Repo-User, System)
+  - ✅ Tab navigation and field navigation with visual selection
+  - ✅ Modal activation from dashboard and focus restoration
+  - ✅ Field value cycling implementation - cycle_current_field() handles 7+ field types (FontStyle, booleans, DialogStyle, agent toggles)
+  - ✅ TOML persistence code - save_to_scope() and build_toml_content() fully implemented
+  - ⚠️ **Save integration** - Save button UI exists but not wired to save_to_scope() - CRITICAL GAP
+  - ⚠️ **apply_changes() incomplete** - Only handles agents, ignores all other settings (has TODO comment)
+  - ❌ **Keyboard shortcut editing** - start_shortcut_capture() uses placeholder operation
+  - ⏳ **Testing** - Zero tests verify save/apply actually work, no persistence verification
+
+- **Test Coverage** (20 tests total - ~40% coverage, critical integration gaps):
+  - **Unit Tests (12 tests)** ✅ **COMPLETED** - Basic state/navigation:
+    - ✅ Dialog initialization with default state
+    - ✅ Tab navigation (forward/backward with wraparound)
+    - ✅ Field navigation within tabs
+    - ✅ Scope writability checks (User/Project writable, System read-only)
+    - ✅ Scope display names
+    - ✅ Config path resolution for User/Project/Repo-User scopes
+    - ✅ Tab enum helper methods
+    - ✅ Loading settings from Settings struct
+    - ✅ Project root detection
+  - **Integration Tests (8 tests)** ✅ **COMPLETED** - Modal lifecycle:
+    - ✅ Keyboard tab navigation (Ctrl+Tab)
+    - ✅ Keyboard field navigation (arrows, vim keys)
+    - ✅ Escape key delegation
+    - ✅ Mouse click to open settings
+    - ✅ Mouse tab selection
+    - ✅ Mouse field selection
+    - ✅ Mouse cancel button
+    - ✅ Opening settings from launch options modal
+  - **Implementation Status vs Tests** - Major Discrepancy:
+    - ✅ **IMPLEMENTED but UNTESTED**: save_to_scope() - atomic writes, backups, directory creation
+    - ✅ **IMPLEMENTED but UNTESTED**: build_toml_content() - generates [general], [agent], [default-agents], [keyboard]
+    - ✅ **IMPLEMENTED but UNTESTED**: cycle_current_field() - handles FontStyle, booleans, DialogStyle, agent toggles
+    - ❌ **NOT INTEGRATED**: Dashboard close_modal() doesn't call save methods - save button does nothing
+    - ⚠️ **INCOMPLETE**: apply_changes() only saves default_agents, has TODO for other settings
+    - ❌ **PLACEHOLDER**: start_shortcut_capture() has no actual capture logic
+  - **Missing Critical Tests** ❌ **REQUIRED** (~60% remaining):
+    - ❌ Save integration (0 tests) - HIGHEST PRIORITY:
+      - Dashboard calls save_to_scope() when Enter pressed
+      - save_to_scope() actually writes TOML files to disk
+      - Atomic file writes with .tmp + rename work
+      - Backup creation (.toml.backup) works
+      - TOML generation produces valid output
+      - Directory creation for missing paths works
+      - Error handling for write failures
+    - ❌ apply_changes() expansion (0 tests) - HIGH PRIORITY:
+      - Handles general settings (not just agents)
+      - Handles agent settings
+      - Handles keyboard shortcuts
+      - Settings object properly updated
+    - ❌ Field value persistence verification (0 tests):
+      - cycle_current_field() changes actually saved
+      - Boolean toggles persist across sessions
+      - Enum changes persist
+      - Agent enable/disable persists
+    - ❌ Keyboard shortcut editing (0 tests):
+      - Implement actual key capture (currently placeholder)
+      - Test capture workflow
+      - Conflict detection
+    - ❌ Configuration scope changes (0 tests):
+      - cycle_scope() preserves/resets correctly
+      - System scope read-only enforced
+    - ❌ Unsaved changes tracking (0 tests):
+      - has_unsaved_changes flag management
+      - Save/Discard button behavior
+    - ❌ Edge cases (0 tests):
+      - Invalid paths, permission errors
+      - Corrupted TOML, missing directories
+
+- **Verification** (Partial - UI/Navigation Working, Save Integration Broken):
+  - ✅ Settings button accessible from header and dashboard navigation
+  - ✅ Tab navigation works with keyboard (Ctrl+Tab) and mouse clicks
+  - ✅ Field navigation within tabs using arrow keys and vim keys
+  - ✅ Modal dismiss returns focus to task description consistently
+  - ✅ All modal activation paths tested (header button, launch options transition)
+  - ✅ Configuration scope selection UI renders correctly
+  - ✅ cycle_current_field() implementation works for 7+ field types (code review verified)
+  - ✅ save_to_scope() implementation complete with atomic writes (code review verified)
+  - ✅ build_toml_content() generates complete TOML for all sections (code review verified)
+  - ❌ **CRITICAL: Save button not wired** - UI shows "[Enter: Save]" but Enter doesn't call save_to_scope()
+  - ❌ **CRITICAL: Dashboard integration missing** - close_modal() just sets dialog to None, no save logic
+  - ⚠️ **apply_changes() incomplete** - Only processes default_agents, ignores general/agent/keyboard settings
+  - ❌ **Keyboard shortcut capture** - start_shortcut_capture() is placeholder, no actual capture
+  - ❌ **Zero persistence tests** - No tests verify save actually writes files or apply updates Settings struct
+  - ❌ **Zero integration tests** - No tests verify Enter key triggers save or values persist
+
+- **Implementation Details**:
+  - **Architecture**: MVVM pattern with `SettingsDialogState` managing all dialog state
+  - **UI Components**: Full tabbed interface with 4 tabs, configuration scope selector, Save/Discard buttons
+  - **Rendering**: Complete view layer in `dialogs.rs` with tab bar, field rendering, scope indicator, "(unsaved)" indicator
+  - **State Management**:
+    - `ConfigurationScope` enum (User/Project/RepoUser/System) with path resolution
+    - `SettingsTab` enum (General/KeyboardShortcuts/AgentSettings/ActiveAgents)
+    - Tab-specific state structures for each settings category
+    - 25+ public methods for navigation, editing, persistence
+  - **Navigation**: Full keyboard navigation (Ctrl+Tab, arrows, vim keys) and mouse support - ALL WORKING
+  - **Field Value Changes**: cycle_current_field() handles:
+    - FontStyle cycling (Unicode/NerdFont/Ascii)
+    - Boolean toggles (high_contrast, word_wrap, allow_network, record_sessions)
+    - DialogStyle cycling (Modal/Inline/Default)
+    - Agent enable/disable in Active Agents tab
+  - **Persistence Layer** (IMPLEMENTED but NOT INTEGRATED):
+    - save_to_scope(): Atomic writes, backups (.toml.backup), directory creation, error handling
+    - build_toml_content(): Generates [general], [agent], [default-agents], [keyboard] sections
+    - atomic_write(): Write-to-temp + rename pattern
+  - **Integration Gaps** (CRITICAL BLOCKERS):
+    - Dashboard close_modal() (line 5204) just sets settings_dialog = None - NO save call
+    - Enter key handling (line 826) only toggles field values - DOESN'T trigger save
+    - UI shows "[Enter: Save]" (line 632) but not connected to save_to_scope()
+  - **Incomplete Methods**:
+    - apply_changes(): Only saves default_agents, has TODO comment for other settings
+    - start_shortcut_capture(): Placeholder operation, no actual key capture
+
+- **Key Source Files**:
+  - `crates/ah-tui/src/view_model/settings_dialog.rs` - Core state machine and business logic
+  - `crates/ah-tui/src/view/dialogs.rs` - Settings dialog rendering
+  - `crates/ah-tui/src/view/dashboard_view.rs` - Header integration
+  - `crates/ah-tui/src/view_model/dashboard_model.rs` - Modal lifecycle
+  - `crates/ah-tui/tests/settings_dialog_tests.rs` - Unit tests
+  - `crates/ah-tui/tests/settings_dialog_integration_tests.rs` - Integration tests
+- **Integration Points**:
+  - Settings button in header accessible via keyboard navigation from dashboard
+  - Modal activation/dismissal integrated with existing modal infrastructure
+  - Focus restoration follows T2.5 patterns (returns to task description)
+  - Configuration management ready for Settings struct integration
+  - TOML persistence layer ready for file I/O (needs testing)
+
+- **Remaining Work** (Priority Order - Based on Code Examination):
+  - **Priority 1 - CRITICAL BLOCKERS (Must-Have Before Merge)**:
+    1. **Wire Save Integration** - Connect Enter key / save button to save_to_scope():
+       - Modify dashboard_model.rs close_modal() to call save methods when dialog has unsaved changes
+       - Ensure Enter key in settings_dialog triggers save when not editing a field
+       - Add key binding for explicit save action (currently only shows UI text)
+       - Estimated: 2-4 hours coding + 5-8 integration tests
+    2. **Expand apply_changes()** - Handle all settings, not just agents:
+       - Process general settings (theme, font_style, high_contrast, etc.)
+       - Process agent settings (sandbox_profile, working_copy_mode, etc.)
+       - Process keyboard shortcuts
+       - Remove TODO comment after full implementation
+       - Estimated: 3-5 hours coding + 5-8 tests
+    3. **Add Persistence Verification Tests** - Verify save actually works:
+       - Test save_to_scope() writes TOML files to disk (10-15 tests)
+       - Test atomic writes and backups work correctly (5-8 tests)
+       - Test apply_changes() updates Settings struct (5-8 tests after expansion)
+       - Test end-to-end: change value → save → reload → verify persisted (8-10 tests)
+       - Estimated: 6-8 hours + 30-40 tests
+  - **Priority 2 - HIGH PRIORITY (Should-Have)**: 4. **Implement Keyboard Shortcut Capture** - Replace placeholder:
+    - Implement actual key event capture in start_shortcut_capture()
+    - Add conflict detection
+    - Test capture/save/cancel workflow (5-8 tests)
+    - Estimated: 4-6 hours + 5-8 tests
+    5. **Test Field Value Changes** - Verify cycle_current_field() actually persists:
+       - Test boolean toggles persist (3-5 tests)
+       - Test enum cycling persists (3-5 tests)
+       - Test agent enable/disable persists (2-3 tests)
+       - Estimated: 2-3 hours + 8-10 tests
+  - **Priority 3 - MEDIUM PRIORITY (Should-Have)**: 6. Test cycle_scope() - Verify scope switching (3-5 tests, 1-2 hours) 7. Test unsaved changes tracking - Flag management (3-5 tests, 1-2 hours) 8. Test error handling - Permission errors, invalid paths (5-10 tests, 2-3 hours) 9. Test TOML generation - Snapshot tests for output format (3-5 tests, 1-2 hours)
+  - **Priority 4 - NICE-TO-HAVE**: 10. Property-based tests for navigation edge cases 11. Rendering/view integration tests 12. Performance tests with large agent lists
 
 **Testing Framework Implementation** ✅ **COMPLETED** (September 26, 2025)
 
