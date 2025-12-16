@@ -186,6 +186,8 @@ When a user selects multiple agents with instance counts in the draft task card,
 
 ### Settings Dialog
 
+**Implementation Status**: 🟡 **PARTIAL** (December 2025) - UI and navigation complete, persistence/editing tests needed. See [TUI.status.md](TUI.status.md) T2.6 for details.
+
 The settings dialog provides comprehensive configuration management through a tabbed interface, allowing users to modify all Agent Harbor preferences. Changes are written to the user-home configuration file and take effect immediately.
 
 #### Settings Dialog Activation
