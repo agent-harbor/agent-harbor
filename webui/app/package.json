@@ -8,6 +8,7 @@
     "build": "yarn vinxi build",
     "build:client": "yarn vinxi build --mode client",
     "build:server": "yarn vinxi build --mode server",
+    "build:storybook": "storybook build",
     "dev": "yarn icons:generate && yarn vinxi dev",
     "start": "yarn vinxi start",
     "icons:generate": "node scripts/generate-icon-manifest.ts",
@@ -22,8 +23,7 @@
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest --coverage",
-    "storybook": "storybook dev -p 6006",
-    "build-storybook": "storybook build"
+    "storybook": "storybook dev -p 6006"
   },
   "typeCoverage": {
     "atLeast": 95,
