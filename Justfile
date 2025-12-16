@@ -332,6 +332,19 @@ md-lint:
 md-links:
     lychee --config .lychee.toml --accept "200..=299,403" --no-progress --require-https --max-concurrency 8 "specs/**/*.md"
 
+# Seed the lychee cache with known-good URLs (run once after cloning)
+# This adds manually verified URLs that may fail automated checks (bot detection, etc.)
+lychee-seed-cache:
+    ./scripts/lychee-seed-cache.sh
+
+# Clean lychee cache of failed entries (network errors get cached with empty status)
+lychee-clean-cache:
+    ./scripts/lychee-clean-cache.sh
+
+# Add URLs to the known-good list (for URLs that fail automated checks)
+allow-urls *urls:
+    ./scripts/lychee-allow-urls.sh {{urls}}
+
 # Spell-check Markdown with cspell (uses default dictionaries unless configured)
 md-spell:
     cspell "specs/**/*.md"
