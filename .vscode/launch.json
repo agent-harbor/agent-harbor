@@ -125,7 +125,7 @@
         "${workspaceFolder}/tests/tools/mock-agent/src/cli.py",
         "run",
         "--scenario",
-        "${workspaceFolder}/tests/tools/mock-agent/scenarios/interactive_development_scenario.yaml",
+        "${workspaceFolder}/tests/scenarios/mock-agent/interactive_development_scenario.yaml",
         "--workspace",
         "/Volumes/AH_test_zfs/test_dataset/test-default/repo",
         "--format",

@@ -68,7 +68,7 @@ proptest! {
 #[tokio::test]
 async fn acp_initialize_and_auth_scenario_succeeds() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/acp_bridge/scenarios/initialize_and_auth.yaml");
+        .join("../../tests/scenarios/auth/initialize_and_auth.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
     let acp_url = format!("{}?api_key=secret", acp_url);
 

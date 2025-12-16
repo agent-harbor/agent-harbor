@@ -156,7 +156,7 @@ export class ScenarioRunner {
           const possiblePaths = [
             path.join(process.cwd(), scenarioFile),
             path.join(process.cwd(), 'specs', 'Public', scenarioFile),
-            path.join(process.cwd(), 'test_scenarios', scenarioFile),
+            path.join(process.cwd(), 'tests/scenarios/webui', scenarioFile),
             path.join(process.cwd(), 'tests', 'tools', 'mock-agent', 'scenarios', scenarioFile),
             path.join(process.cwd(), 'tests', 'tools', 'mock-agent', 'examples', scenarioFile),
           ];

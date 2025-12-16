@@ -1,25 +1,25 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-name: timing_test_scenario
-initialPrompt: Test timing functionality
+name: basic_file_write
+initialPrompt: Create a basic file
 repo:
   init: true
 timeline:
   - llmResponse:
       - think:
-          - content: Processing request for timing_test_scenario
+          - content: Processing request for basic file creation
             relativeTime: 500
   - agentToolUse:
       toolName: writeFile
       args:
         path: test.txt
-        text: Test content for timing_test_scenario
+        text: Test content for basic file write scenario
       result: File created
       status: ok
   - llmResponse:
       - assistant:
-          - content: Completed timing_test_scenario scenario
+          - content: Completed basic file write scenario
             relativeTime: 300
 expect:
   exitCode: 0

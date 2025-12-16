@@ -150,7 +150,7 @@ async fn acp_full_relay_integration() -> Result<()> {
         return Result::Ok(());
     }
     let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/tools/mock-agent-acp/scenarios/acp_round_trip.yaml");
+        .join("../../tests/scenarios/session/acp_round_trip.yaml");
     let mock_agent_bin = cargo_bin_fallback("mock-agent");
     let ah_bin = cargo_bin_fallback("ah");
     LOG_INIT.call_once(|| {

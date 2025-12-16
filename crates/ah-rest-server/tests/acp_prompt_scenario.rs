@@ -15,7 +15,7 @@ mod common;
 #[tokio::test]
 async fn acp_prompt_scenario_streams_events() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/acp_bridge/scenarios/prompt_turn_basic.yaml");
+        .join("../../tests/scenarios/session/prompt_turn_basic.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
     let acp_url = format!("{}?api_key=secret", acp_url);
 
@@ -121,7 +121,7 @@ async fn acp_prompt_scenario_streams_events() {
 #[ignore = "scenario playback closes socket early until timeline linger support is extended"]
 async fn acp_terminal_only_scenario() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/acp_bridge/scenarios/terminal_only.yaml");
+        .join("../../tests/scenarios/terminal/terminal_only.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
     let acp_url = format!("{}?api_key=secret", acp_url);
 

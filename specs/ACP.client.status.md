@@ -120,7 +120,8 @@ The Agent Activity TUI (detailed in [`Public/Agent-Activity-TUI-PRD.md`](Public/
 - `crates/mock-agent/src/lib.rs`, `crates/mock-agent/src/executor.rs` (core mock-agent playback)
 - `crates/mock-agent/src/main.rs` (thin executable wrapper)
 - `crates/mock-agent/examples/acp_client.rs` (SDK example client; auto-approves permissions/terminal callbacks, supports image/audio blocks, interactive stdin prompts)
-- `tests/tools/mock-agent-acp/run.sh`, `tests/tools/mock-agent-acp/scenarios/*` (utility wrapper + demo scenarios: echo, permission/read, terminal, loadSession+\_meta, multimodal)
+- `tests/tools/mock-agent-acp/run.sh` (utility wrapper for ACP client tests)
+- `tests/scenarios/basic/acp_echo.yaml`, `tests/scenarios/terminal/acp_terminal.yaml`, `tests/scenarios/permissions/acp_permission_and_read.yaml`, `tests/scenarios/session/acp_loadsession_meta.yaml`, `tests/scenarios/multimodal/acp_meta_multimodal.yaml` (ACP demo scenarios)
 - `crates/mock-agent/tests/acp_integration.rs` (integration tests; PTY follower test now enabled and streaming real output)
 - `crates/mock-agent/tests/acp_smoke_cli.rs` (invokes `just run-mock-agent-acp-smoke` for quick ACP smoke)
 - `crates/ah-scenario-format/` (scenario parsing/validation)
@@ -519,7 +520,7 @@ The verification strategy for this milestone relies on two complementary testing
 - [x] `acp_client` — version detection for direct/subcommand binaries and SDK attach/dispatch smoke.
 - [x] `parse_acp_agent_cmd_flag` — CLI parses `--acp-agent-cmd` and wires into config.
 - [x] Harbor smoke — `ah agent start --agent acp ...` recorded `.ahr` includes traced terminal/file/permission events (validated via `crates/ah-cli/tests/acp_record_smoke.rs`, which parses the scenario with `ah-scenario-format`, replays the recorded PTY for terminal bytes, and checks the json-normalized TaskEvent stream for the scenario’s user input, tool use, and assistant text).
-- [x] End-to-end ACP client ⇄ mock-agent (json-normalized) — launch `mock-agent --scenario tests/tools/mock-agent-acp/scenarios/acp_round_trip.yaml` (ACP server mode), connect via `ah tui acp-client --acp-agent-cmd "mock-agent --scenario ..." --prompt "ping" --output json-normalized`, and assert stdout emits the scenario-defined native events (thought, tool_call, diff, terminal, plan) with correct order/fields; verify `.ahr` records terminal/file/permission traces.
+- [x] End-to-end ACP client ⇄ mock-agent (json-normalized) — launch `mock-agent --scenario tests/scenarios/session/acp_round_trip.yaml` (ACP server mode), connect via `ah tui acp-client --acp-agent-cmd "mock-agent --scenario ..." --prompt "ping" --output json-normalized`, and assert stdout emits the scenario-defined native events (thought, tool_call, diff, terminal, plan) with correct order/fields; verify `.ahr` records terminal/file/permission traces.
 - [x] End-to-end ACP client ⇄ mock-agent (text-normalized/TUI) — same setup without `--output json-normalized`; assert Agent Activity TUI renders the scenario-defined events and `.ahr` contains matching terminal/file/permission traces.
 
 #### Outstanding Tasks (Milestone 1 scope)

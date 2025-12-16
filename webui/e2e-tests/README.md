@@ -150,7 +150,7 @@ Scenario tests require the mock server to be started with specific scenario file
 ```bash
 # Terminal 1: Start mock server with scenarios
 cd ../mock-server
-node dist/index.js --scenario ../../test_scenarios/test_scenario.yaml --scenario ../../test_scenarios/timing_test_scenario.yaml --merge-completed
+node dist/index.js --scenario ../../tests/scenarios/webui/test_scenario.yaml --scenario ../../tests/scenarios/webui/sse_timing_verification.yaml --merge-completed
 
 # Terminal 2: Start SSR sidecar (if testing WebUI integration)
 yarn workspace ah-webui-ssr-sidecar run start
@@ -169,8 +169,8 @@ yarn workspace ah-webui-e2e-tests run test -- --grep "Scenario Testing"
 
 #### Test Scenarios
 
-- `test_scenarios/test_scenario.yaml`: Basic scenario with merge event
-- `test_scenarios/timing_test_scenario.yaml`: Timing verification scenario with specific delays
+- `tests/scenarios/webui/test_scenario.yaml`: Basic scenario with merge event
+- `tests/scenarios/webui/sse_timing_verification.yaml`: SSE timing verification scenario with specific delays
 
 ### Test Configuration
 

@@ -13,9 +13,7 @@ use tracing::warn;
 
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(format!(
-            "../../tests/tools/mock-agent-acp/scenarios/{name}.yaml"
-        ))
+        .join(format!("../../tests/scenarios/session/{name}.yaml"))
         .canonicalize()
         .unwrap_or_else(|e| panic!("canonicalize scenario {name}: {e}"))
 }

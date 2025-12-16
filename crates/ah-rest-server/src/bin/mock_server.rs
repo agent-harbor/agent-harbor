@@ -30,7 +30,7 @@ struct Args {
     log_level: LogLevel,
 
     /// Scenario files or directories to load (repeat for multiple). If omitted,
-    /// the server will try to load ./test_scenarios when present.
+    /// the server will try to load ./tests/scenarios/webui when present.
     #[arg(long = "scenario", value_name = "PATH", action = clap::ArgAction::Append)]
     scenarios: Vec<PathBuf>,
 
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if let Ok(env_path) = std::env::var("AH_SCENARIO_DIR") {
         playback.scenario_files.push(PathBuf::from(env_path));
     } else if let Ok(cwd) = std::env::current_dir() {
-        let default_dir = cwd.join("test_scenarios");
+        let default_dir = cwd.join("tests/scenarios/webui");
         if default_dir.exists() {
             playback.scenario_files.push(default_dir);
         }

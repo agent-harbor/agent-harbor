@@ -63,7 +63,7 @@ class ScenarioReplayer {
   private loadScenarios() {
     const scenarioDirs = [
       path.join(__dirname, '../../../tests/tools/mock-agent/examples'),
-      path.join(__dirname, '../../../tests/tools/mock-agent/scenarios'),
+      path.join(__dirname, '../../../tests/scenarios/mock-agent'),
     ];
 
     for (const scenarioDir of scenarioDirs) {

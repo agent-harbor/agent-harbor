@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Minimal ACP scenario driver that replays client/server frames described in a YAML file.
 ///
-/// The scenario format mirrors the existing `tests/acp_bridge/scenarios/*.yaml` fixtures:
+/// The scenario format mirrors the existing `tests/scenarios/{auth,session,terminal}/*.yaml` fixtures:
 /// ```
 /// timeline:
 ///   - client: { id: 1, method: initialize, params: {} }

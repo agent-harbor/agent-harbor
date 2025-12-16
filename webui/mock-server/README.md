@@ -48,13 +48,13 @@ The mock server supports running predefined scenarios for deterministic testing:
 
 ```bash
 # Run with a single scenario
-node webui/mock-server/dist/index.js --scenario test_scenarios/my_scenario.yaml
+node webui/mock-server/dist/index.js --scenario tests/scenarios/webui/my_scenario.yaml
 
 # Run multiple scenarios
 node webui/mock-server/dist/index.js --scenario scenario1.yaml --scenario scenario2.yaml
 
 # Run scenarios and merge completed ones into session listings
-node webui/mock-server/dist/index.js --scenario test_scenarios/my_scenario.yaml --merge-completed
+node webui/mock-server/dist/index.js --scenario tests/scenarios/webui/my_scenario.yaml --merge-completed
 ```
 
 **CLI Flags:**
@@ -177,7 +177,7 @@ timeline:
   - merge: true # Keep this session in listings after completion
 ```
 
-See the `test_scenarios/` directory for examples and the [Scenario Format](../../specs/Public/Scenario-Format.md) specification for complete documentation.
+See the `tests/scenarios/webui/` directory for examples and the [Scenario Format](../../specs/Public/Scenario-Format.md) specification for complete documentation.
 
 ## Mock Data
 

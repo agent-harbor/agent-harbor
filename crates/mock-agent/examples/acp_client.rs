@@ -12,7 +12,7 @@
 //! ```bash
 //! cargo run -p mock-agent --example acp_client -- \\
 //!   --agent target/debug/mock-agent \\
-//!   --scenario tests/tools/mock-agent-acp/scenarios/acp_echo.yaml
+//!   --scenario tests/scenarios/basic/acp_echo.yaml
 //! ```
 
 use agent_client_protocol as acp;
