@@ -121,10 +121,8 @@ impl TestExecutionContext {
         let recording_path = repo_dir.join("test-recording.ahr");
 
         // Run ah agent record to capture ah agent start with mock agent and checkpoint-cmd
-        let scenario_path = get_workspace_root().join(format!(
-            "tests/tools/mock-agent/scenarios/{}.yaml",
-            scenario_name
-        ));
+        let scenario_path =
+            get_workspace_root().join(format!("tests/scenarios/mock-agent/{}.yaml", scenario_name));
 
         // Get the binary path
         let ah_binary_path = get_ah_binary_path();
@@ -3749,7 +3747,7 @@ exit {}
                 .expect("Codex binary not found in PATH");
         let scenario_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/tools/mock-agent/scenarios/basic_timeline_scenario.yaml"
+            "/../../tests/scenarios/mock-agent/basic_timeline_scenario.yaml"
         );
         let child = start_mock_llm_api_server(server_port, &agent_binary, scenario_path)?;
         std::thread::sleep(std::time::Duration::from_secs(3)); // Wait for server to start

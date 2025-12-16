@@ -8,9 +8,9 @@ mod common;
 
 #[tokio::test]
 async fn scenario_terminal_follow_detach_replays_updates() {
-    // Uses Scenario Format timeline in tests/acp_bridge/scenarios/terminal_follow_detach.yaml
+    // Uses Scenario Format timeline in tests/scenarios/terminal/terminal_follow_detach.yaml
     let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/acp_bridge/scenarios/terminal_follow_detach.yaml");
+        .join("../../tests/scenarios/terminal/terminal_follow_detach.yaml");
 
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture.clone()).await;
     let acp_url = format!("{}?api_key=secret", acp_url);

@@ -155,9 +155,8 @@ fn run_task_scenario(name: &str) -> Result<()> {
         .join("..")
         .join("..")
         .join("tests")
-        .join("tools")
-        .join("mock-agent")
         .join("scenarios")
+        .join("task-workflows")
         .join(format!("{name}.yaml"));
 
     let scenario: Scenario = serde_yaml::from_str(

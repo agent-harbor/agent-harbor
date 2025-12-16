@@ -134,7 +134,7 @@ Target crate: `crates/ah-rest-server`. We will add an `acp` module and reuse `ag
 #### Verification
 
 - [x] Integration test `cargo test -p ah-rest-server --test acp_transport_smoke` spawns the gateway, dials it via tokio-tungstenite, and validates JSON-RPC frames echo back with proper ids.
-- [x] Scenario fixture `tests/acp_bridge/scenarios/auth_failure.yaml` drives an `llmResponse`/`agentActions` timeline where authentication fails, asserting the gateway returns the ACP-standard error code.
+- [x] Scenario fixture `tests/scenarios/auth/auth_failure.yaml` drives an `llmResponse`/`agentActions` timeline where authentication fails, asserting the gateway returns the ACP-standard error code.
 - [x] `cargo test -p ah-rest-server acp_rate_limit` fakes rapid connection attempts and ensures the limiter responds with Problem+JSON converted into ACP errors.
 
 ---
@@ -156,7 +156,7 @@ Target crate: `crates/ah-rest-server`. We will add an `acp` module and reuse `ag
 
 #### Verification
 
-- [x] Scenario `tests/acp_bridge/scenarios/initialize_and_auth.yaml` + `cargo test -p ah-rest-server --test acp_initialize` now asserts the `initialize` response advertises `_meta.agent.harbor` capabilities and websocket transport before driving the status playback.
+- [x] Scenario `tests/scenarios/auth/initialize_and_auth.yaml` + `cargo test -p ah-rest-server --test acp_initialize` now asserts the `initialize` response advertises `_meta.agent.harbor` capabilities and websocket transport before driving the status playback.
 - [x] Unit test `cargo test -p ah-rest-server acp_initialize_caps_roundtrip` validates we correctly convert between SDK structs and internal enums (including path normalization to absolute paths per ACP requirements).
 - [x] Property + log test ensures unknown capability flags are safely ignored yet surfaced as warnings (`JsonRpcTranslator::ignore_unknown_caps`).
 - [x] Unit test `cargo test -p ah-rest-server acp_authenticate_rpc_uses_payload_tokens` exercises the new `authenticate` RPC and checks capability advertisement includes `_meta.agent.harbor`.
@@ -201,7 +201,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - Introduced per-connection session subscriptions: after creation or load the gateway subscribes to `SessionStore::subscribe_session_events`, re-broadcasting status/log/tool/file events as `session/update` notifications over WebSocket with idle-aware flushing.
 - In-memory session store now broadcasts lifecycle/log events (with initial queued status) so ACP clients receive immediate updates; log levels map to ACP log events.
 - Session list filtering now infers `tenantId` **and** `projectId` from JWT claims when omitted by the client, aligning ACP behavior with REST scoping expectations.
-- Added scenario fixture `tests/acp_bridge/scenarios/session_new_and_load.yaml` to drive the mock playback store and keep Scenario Format coverage aligned with the new RPCs.
+- Added scenario fixture `tests/scenarios/session/session_new_and_load.yaml` to drive the mock playback store and keep Scenario Format coverage aligned with the new RPCs.
 - Session RPCs are gated on prior `initialize`, reusing the negotiated capabilities captured in `AcpSessionContext`.
 
 #### Outstanding Tasks
@@ -217,7 +217,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [x] Integration test `cargo test -p ah-rest-server --test acp_sessions acp_session_catalog_end_to_end` dials the ACP gateway, runs `initialize → session/new → session/list → session/load`, and asserts both the response payloads and the streamed `session/update` notification include the created session.
 - [x] Integration test `cargo test -p ah-rest-server --test acp_sessions acp_session_load_paused_marks_workspace_read_only` pauses a session, reloads it via ACP, and validates the response flags the workspace as read-only with snapshot metadata.
 - [x] Integration test `cargo test -p ah-rest-server --test acp_session_list_pagination` checks `session/list` respects offset/limit and returns total counts.
-- [ ] Scenario `tests/acp_bridge/scenarios/session_new_and_load.yaml` creates a session, pauses it, and reloads it through ACP; assertions check that the workspace mount path inside the scenario matches the TOT snapshot provider while the new pause/resume timeline events drive both REST and ACP clients appropriately.
+- [ ] Scenario `tests/scenarios/session/session_new_and_load.yaml` creates a session, pauses it, and reloads it through ACP; assertions check that the workspace mount path inside the scenario matches the TOT snapshot provider while the new pause/resume timeline events drive both REST and ACP clients appropriately.
 - [ ] Integration test `cargo test -p ah-rest-server --test acp_session_catalog` uses the mock TaskManager backend to create sessions via REST and ensure ACP `session/list` mirrors them (including pagination).
 - [ ] Database migration test ensures the cross-reference table enforces foreign keys and cleans up orphaned rows when sessions are deleted.
 
@@ -243,14 +243,14 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [x] Scenario `tests/acp_bridge/scenarios/prompt_turn_basic.yaml` + integration test `cargo test -p ah-rest-server --test acp_prompt_scenario_streams_events` replay the timeline and assert running/log updates arrive.
+- [x] Scenario `tests/scenarios/session/prompt_turn_basic.yaml` + integration test `cargo test -p ah-rest-server --test acp_prompt_scenario_streams_events` replay the timeline and assert running/log updates arrive.
 - [x] `cargo test -p ah-rest-server --test acp_prompt_backpressure` simulates a slow ACP client and ensures the gateway applies bounded channels so the REST event bus never blocks.
 - [x] Integration test `cargo test -p ah-rest-server --test acp_prompt acp_prompt_round_trip` sends `session/prompt` and asserts the gateway streams the user log back via `session/update`.
 - [x] Integration test `cargo test -p ah-rest-server --test acp_cancel acp_session_cancel_streams_update` verifies `session/cancel` emits a cancelled status and acknowledges the request.
 - [x] `cargo test -p ah-rest-server --test acp_prompt acp_prompt_rejects_on_context_limit` rejects over-budget prompts with `stopReason: context_limit` and avoids echoing them into session logs.
 - [x] `cargo test -p ah-rest-server --test acp_sessions acp_session_new_respects_context_limit` rejects oversized initial prompts with `stopReason: context_limit` and suppresses `session/update` fanout.
-- [x] Scenario `tests/acp_bridge/scenarios/initialize_and_auth.yaml` + integration test `cargo test -p ah-rest-server --test acp_initialize_and_auth_scenario_succeeds` validate the initialize/auth handshake and streamed status transitions using legacy `events`/`assertions`.
-- [x] Scenario `tests/acp_bridge/scenarios/pause_resume.yaml` + integration tests `cargo test -p ah-rest-server --test acp_pause_resume acp_pause_resume_status_streams` and `cargo test -p ah-rest-server --test acp_pause_resume acp_pause_and_resume_rpcs_emit_status` validate paused → resumed → completed status streaming and the new pause/resume RPCs.
+- [x] Scenario `tests/scenarios/auth/initialize_and_auth.yaml` + integration test `cargo test -p ah-rest-server --test acp_initialize_and_auth_scenario_succeeds` validate the initialize/auth handshake and streamed status transitions using legacy `events`/`assertions`.
+- [x] Scenario `tests/scenarios/session/pause_resume.yaml` + integration tests `cargo test -p ah-rest-server --test acp_pause_resume acp_pause_resume_status_streams` and `cargo test -p ah-rest-server --test acp_pause_resume acp_pause_and_resume_rpcs_emit_status` validate paused → resumed → completed status streaming and the new pause/resume RPCs.
 - [x] Unit test `cargo test -p ah-rest-server inject_message_forwards_to_recorder_socket` spins up the task-manager socket, simulates a recorder client, and asserts injected bytes reach the PTY channel.
 - [x] Scenario playback assertions are exercised automatically in CI now that ACP fixtures include `assertions:` blocks (mock store evaluates them).
 
@@ -260,7 +260,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - Event fanout now de-duplicates subscriptions per connection, seeds historical events on subscription (for fast scenario playback), and continues to flush broadcast events on idle ticks; lagged/closed channels are pruned defensively.
 - `session/cancel` best-effort calls `TaskController::stop_task` when available to mirror REST cancellation.
 - Backpressure coverage added via `acp_prompt_backpressure` which blasts prompts while delaying reads to ensure the gateway keeps streaming and does not deadlock.
-- Scenario fixture `tests/acp_bridge/scenarios/prompt_turn_basic.yaml` added to mirror the prompt turn timeline; harness assertions now execute via the mock playback store’s legacy `events`/`assertions` support.
+- Scenario fixture `tests/scenarios/session/prompt_turn_basic.yaml` added to mirror the prompt turn timeline; harness assertions now execute via the mock playback store’s legacy `events`/`assertions` support.
 - Prompt injection now targets the live PTY via the task-manager socket: the socket protocol is a bidirectional SSZ envelope, `ah agent record` listens for `InjectInput` frames and writes them to the PTY, and the REST `TaskExecutor::inject_message` forwards ACP prompts over that channel (with newline termination) in addition to logging. The socket now also carries `PtyData`/`PtyResize` envelopes from the recorder to seed the follower/backlog channel for Milestone 6.3. Recorder-side PTY bytes are now buffered inside `TaskSocketHub` (backlog + broadcast) but no consumer is wired yet; follower hookup remains outstanding.
 - Task executor now exposes PTY backlog/live subscription through `TaskController::subscribe_pty`, backed by `TaskSocketHub`; recorder PTY bytes and resizes flow into the hub and tests cover backlog + live delivery. ACP gateway now subscribes to the PTY stream per session, seeds backlog immediately, and emits `session/update` notifications with `terminal`/`terminal_resize` events (base64 payloads) so IDEs can begin rendering live output. IDE follower attachment/command channel remains TODO.
 - Added `_ah/terminal/write` ACP extension to inject raw PTY bytes (base64) through the task manager socket without newline. Follower attach uses standard `terminal/create` with the recorder-derived command (`ah show-sandbox-execution ...`); full IDE follower lifecycle (attach/detach surfacing in UI) is still pending.
@@ -270,7 +270,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - Added a notifier scaffold (SDK `AgentSideConnection` holder) so future session/update pushes can switch from the ad-hoc dispatcher to `notify`; dispatcher path remains active until typed session/update payload wiring is complete.
 - Vendored SDK now publicly re-exports `MessageHandler`/`RpcConnection`, unblocking a proper notify-based gateway wiring without touching upstream crates.
 - Notify migration blocker: `AgentSideConnection::new` spawns `LocalBoxFuture<'static, ()>` tasks that are not `Send`; on our multi-thread tokio runtime we need a `LocalSet` (or a Send-capable shim) to host the agent IO. Until that is in place, we continue to emit `session/update` via the dispatcher path.
-- Added REST SSE endpoint `/api/v1/sessions/{id}/pty` streaming PTY backlog + live output (`event: pty`, base64 payloads and resizes) to mirror ACP terminal updates for non-ACP clients. `_ah/terminal/detach` ACP notification emits a `terminal_detach` event on the update stream. Scenario stub `tests/acp_bridge/scenarios/terminal_follow_detach.yaml` documents the happy path for follow/write/detach; UI wiring remains.
+- Added REST SSE endpoint `/api/v1/sessions/{id}/pty` streaming PTY backlog + live output (`event: pty`, base64 payloads and resizes) to mirror ACP terminal updates for non-ACP clients. `_ah/terminal/detach` ACP notification emits a `terminal_detach` event on the update stream. Scenario stub `tests/scenarios/terminal/terminal_follow_detach.yaml` documents the happy path for follow/write/detach; UI wiring remains.
 - Added REST SSE endpoint `/api/v1/sessions/{id}/pty` streaming PTY backlog + live output (`event: pty`, base64 payloads and resizes) to mirror ACP terminal updates for non-ACP clients. `_ah/terminal/detach` ACP notification emits a `terminal_detach` event on the update stream.
 
 #### Outstanding Tasks
@@ -284,7 +284,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - `crates/ah-rest-server/src/acp/transport.rs` — prompt/cancel handlers, event flush tweaks.
 - `crates/ah-rest-server/tests/acp_prompt.rs` — round-trip prompt coverage.
 - `crates/ah-rest-server/tests/acp_prompt_backpressure.rs` — slow-consumer safety.
-- `tests/acp_bridge/scenarios/prompt_turn_basic.yaml` — prompt timeline fixture (assertions pending).
+- `tests/scenarios/session/prompt_turn_basic.yaml` — prompt timeline fixture (assertions pending).
 - `crates/ah-rest-server/tests/acp_prompt_scenario.rs` — scenario-driven prompt flow validation.
 - `crates/ah-rest-server/tests/acp_cancel.rs` — cancel RPC streaming check.
 
@@ -423,7 +423,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - CommandChunk output is also persisted as `SessionEvent::Log` (stdout→info, stderr→error) with `executionId`, so ACP/REST subscribers receive piped output via `session/update` without needing a follower attachment.
 - On tool start (`SessionEvent::ToolUse` Started), the ACP gateway proactively sends that `terminal/create` request so clients can launch follower terminals immediately without extra RPCs.
 - Scenario playback now honors a `linger_after_timeline_secs` option (exposed in `MockServerDependencies` and the `ah-rest-server-mock` CLI via `--scenario-linger-secs`) to keep connections open after scripted timelines, preventing premature teardown while follower terminals drain trailing PTY bytes.
-- Added an ACP scenario-driven follower test (`acp_prompt_followers`) that replays `tests/acp_bridge/scenarios/terminal_follow_detach.yaml` against the live gateway, asserting the standard `terminal/create` + detach flow surfaces over `session/update` and carries backlog + live PTY bytes. The fixture now uses placeholders so session IDs returned by the server are applied at runtime; the test harness consumes the scenario timeline to drive the WebSocket while letting the server execute normally.
+- Added an ACP scenario-driven follower test (`acp_prompt_followers`) that replays `tests/scenarios/terminal/terminal_follow_detach.yaml` against the live gateway, asserting the standard `terminal/create` + detach flow surfaces over `session/update` and carries backlog + live PTY bytes. The fixture now uses placeholders so session IDs returned by the server are applied at runtime; the test harness consumes the scenario timeline to drive the WebSocket while letting the server execute normally.
 - ACP gateway now streams PTY backlog + live data/resizes from the TaskManager socket to ACP clients after the `terminal/create` follower request completes, using the recorder task socket hub (`TaskManagerMessage::PtyData`/`PtyResize`). This wires prompt-injection-followers to the live TTY instead of log-only.
 - Terminal follow now fans backlog + live PTY/CommandChunk frames to both the requesting transport and the shared notifier, so late joiners immediately receive the buffered stream while concurrent followers stay in sync without relying on a single broadcast path.
 - Recorder socket session events now hydrate the session store: `TaskManagerMessage::SessionEvent` (and legacy SSZ `SessionEvent`) are persisted and fanned out to SSE/ACP subscribers, completing the recorder→ACP bridge for status/log/tool/file events.
@@ -475,18 +475,18 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [x] Passthrough follower integration `cargo test -p ah-command-trace-e2e-tests passthrough_follow_mode` covering shim/follower input echo via session socket.
 - [x] Full relay integration `cargo test -p ah-cli acp_full_relay` exercises mock-agent → access-point → proxy fanout with SDK stdin transport.
 - [x] Forked-descendant output regression `cargo test -p ah-command-trace-e2e-tests shim_forwards_indirect_child_output` ensures stdout/stderr from forked grandchildren are forwarded after shim reconnects.
-- [x] **Full relay integration (access-point + upstream ACP server + multi-client fanout):** Launch `mock-agent` in ACP mode with a Scenario Format fixture (`tests/tools/mock-agent-acp/scenarios/*`). Start the `ah acp` access-point (see `crates/ah-cli/src/acp.rs` `forward_uds`/`run_rest_bridge`) pointed upstream at that mock-agent over its UDS. Then spawn multiple `ah acp` processes in server/proxy mode; the test executor uses the ACP Rust SDK to connect to each via **stdin transport**, letting those proxies relay bi-directional traffic to the access point. The scenario driver (built on `ah-scenario-format` + `crates/ah-rest-server/tests/common/acp_scenario.rs`) reads the same scenario file used to launch the mock-agent and asserts that every expected ACP frame (status/log/tool/terminal/diff/content blocks) is observed with correct session/execution IDs, terminal follow/detach ordering, and model/mode metadata. Tool steps in the scenario run custom helper binaries; the executor verifies their stdout/stderr and also validates filesystem side-effects inside the sandbox branch by calling the REST workspace/diff APIs for that session. Flow validated: mock-agent → access-point relay → `ah acp` proxies → SDK clients, with deterministic cross-check against the scenario transcript for multi-client isolation. Key code: `crates/ah-cli/src/acp.rs` (access point/proxy), `crates/ah-rest-server/src/acp/transport.rs` (gateway), `tests/tools/mock-agent-acp` fixtures, `crates/ah-rest-server/tests/common/acp_scenario.rs` (driver).
-- [ ] Scenario `tests/acp_bridge/scenarios/terminal_only.yaml` covering attach/detach mid-stream with PTY-only output (fixture added; test currently ignored pending stable linger support).
-- [ ] Scenario `tests/acp_bridge/scenarios/auto_snapshot_diff.yaml` verifying snapshot + diff emission on file writes.
+- [x] **Full relay integration (access-point + upstream ACP server + multi-client fanout):** Launch `mock-agent` in ACP mode with a Scenario Format fixture (`tests/scenarios/mock-agent-acp/*`). Start the `ah acp` access-point (see `crates/ah-cli/src/acp.rs` `forward_uds`/`run_rest_bridge`) pointed upstream at that mock-agent over its UDS. Then spawn multiple `ah acp` processes in server/proxy mode; the test executor uses the ACP Rust SDK to connect to each via **stdin transport**, letting those proxies relay bi-directional traffic to the access point. The scenario driver (built on `ah-scenario-format` + `crates/ah-rest-server/tests/common/acp_scenario.rs`) reads the same scenario file used to launch the mock-agent and asserts that every expected ACP frame (status/log/tool/terminal/diff/content blocks) is observed with correct session/execution IDs, terminal follow/detach ordering, and model/mode metadata. Tool steps in the scenario run custom helper binaries; the executor verifies their stdout/stderr and also validates filesystem side-effects inside the sandbox branch by calling the REST workspace/diff APIs for that session. Flow validated: mock-agent → access-point relay → `ah acp` proxies → SDK clients, with deterministic cross-check against the scenario transcript for multi-client isolation. Key code: `crates/ah-cli/src/acp.rs` (access point/proxy), `crates/ah-rest-server/src/acp/transport.rs` (gateway), `tests/tools/mock-agent-acp` fixtures, `crates/ah-rest-server/tests/common/acp_scenario.rs` (driver).
+- [ ] Scenario `tests/scenarios/terminal/terminal_only.yaml` covering attach/detach mid-stream with PTY-only output (fixture added; test currently ignored pending stable linger support).
+- [ ] Scenario `tests/scenarios/acp-bridge/auto_snapshot_diff.yaml` verifying snapshot + diff emission on file writes.
 - [ ] Integration `passthrough_follow_mode` covering shim + follower input (sudo prompt) end-to-end.
 - [x] CLI tests for `ah show-sandbox-execution` backlog/live/resize/ctrl-c cases (`show_execution_replays_backlog_and_exits_on_close`).
 - [x] Shim rewrite matrix fail-open coverage (skip guard, missing env) in `passthrough.rs` tests.
 - [ ] Multi-tenant isolation scenario ensuring capabilities/diffs/events don’t leak across tenants.
 - [ ] Promote slow-follower and SIGKILL cases into CI gating once recorder socket handshakes/backpressure are hardened.
-- [ ] Scenario `tests/acp_bridge/scenarios/passthrough_recorder.yaml` launches a tool via the shim, verifies the rewritten command, and asserts that SSE/`.ahr` output matches the original PTY stream.
+- [ ] Scenario `tests/scenarios/acp-bridge/passthrough_recorder.yaml` launches a tool via the shim, verifies the rewritten command, and asserts that SSE/`.ahr` output matches the original PTY stream.
 - [ ] Unit tests cover shim rewrite logic on Linux/macOS, socket negotiation, environment injection from `ah agent start`, and failure modes (recorder unavailable → fail open).
 - [ ] Integration test `cargo test -p ah-command-trace-e2e-tests passthrough_follow_mode` spawns the shim, records a command, attaches a follower, injects input (e.g., sudo prompt), and checks that both the running process and `.ahr` capture the interaction faithfully.
-- [ ] Scenario `tests/acp_bridge/scenarios/auto_snapshot_diff.yaml` runs multiple file edits, confirms that each write triggers a snapshot + diff, and verifies the diff is delivered to ACP clients (`type: "diff"` content) and REST diff endpoints. **Pending: scenario fixture/tests; core diff plumbing shipped.**
+- [ ] Scenario `tests/scenarios/acp-bridge/auto_snapshot_diff.yaml` runs multiple file edits, confirms that each write triggers a snapshot + diff, and verifies the diff is delivered to ACP clients (`type: "diff"` content) and REST diff endpoints. **Pending: scenario fixture/tests; core diff plumbing shipped.**
 - [ ] Scenario-driven integration test (using the LLM API Proxy + Scenario Format harness) launches a real third-party agent, performs writes to agent session files, and validates that the snapshot/session-file mapping stays consistent when branches/time-travel are exercised. This ensures the feature works end-to-end with an actual agent stack instead of a synthetic shim-only test.
 
 ---
@@ -498,7 +498,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 #### Deliverables
 
 - [ ] Build deterministic integration fixtures for `ah show-sandbox-execution` covering: backlog replay, live streaming, concurrent followers, and input injection (including prompts that require user input such as sudo passwords).
-- [ ] Add Scenario Format coverage (`tests/acp_bridge/scenarios/show_sandbox_execution.yaml`) that drives a tool command, attaches a follower mid-flight, injects keystrokes, and verifies recorder + ACP output stay consistent.
+- [ ] Add Scenario Format coverage (`tests/scenarios/acp-bridge/show_sandbox_execution.yaml`) that drives a tool command, attaches a follower mid-flight, injects keystrokes, and verifies recorder + ACP output stay consistent.
 - [ ] Create CLI-level tests under `tests/tools/show-sandbox-execution/` that run the follower program against a mocked session socket; verify tty resizing, ctrl-c handling, and graceful shutdown when the recorder exits first.
 - [ ] Ensure SessionViewer shortcut/modal integration is exercised via an automated UI test (e.g., Ratatui harness) so status-bar indicators map to follower sessions correctly.
 
@@ -512,7 +512,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 - [ ] `cargo test -p ah-agent-record --test show_sandbox_execution_backlog` asserts that the follower receives historical bytes plus live updates and terminates cleanly when the PTY closes.
 - [ ] `cargo test -p ah-agent-record --test show_sandbox_execution_input` proves injected keystrokes routed through the follower reach the underlying PTY (recorded in `.ahr`) and unblock a scripted sudo prompt.
-- [ ] Scenario `tests/acp_bridge/scenarios/show_sandbox_execution.yaml` runs end-to-end (Harbor agent → passthrough recorder → ACP follower) and diff-checks the IDE transcript vs. the `.ahr` output.
+- [ ] Scenario `tests/scenarios/acp-bridge/show_sandbox_execution.yaml` runs end-to-end (Harbor agent → passthrough recorder → ACP follower) and diff-checks the IDE transcript vs. the `.ahr` output.
 
 ---
 
@@ -539,7 +539,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/terminal_only.yaml` records a deterministic tool run, streams live updates to the IDE, issues the `ah show-sandbox-execution` command, and asserts the IDE output matches the `.ahr` playback while the SessionViewer modal reflects the same TTY.
+- [ ] Scenario `tests/scenarios/terminal/terminal_only.yaml` records a deterministic tool run, streams live updates to the IDE, issues the `ah show-sandbox-execution` command, and asserts the IDE output matches the `.ahr` playback while the SessionViewer modal reflects the same TTY.
 - [ ] Unit tests cover tracer policy enforcement (workspace confinement), recorder-to-ACP translation, replay command construction, and SessionViewer shortcut/modal + input-injection plumbing.
 - [ ] Integration test `cargo test -p ah-rest-server --test acp_recorder_follow_mode` launches a mock agent, records an `.ahr`, triggers IDE replay via ACP, and compares the IDE’s rendered output to the original PTY stream (including injected keystrokes routed through `inject_message`).
 - [ ] Integration test `cargo test -p ah-task-manager --test last_lines_stream` feeds synthetic passthrough output into the parent recorder socket and asserts the local task manager publishes capped “last line” summaries over both the dashboard channel and the REST SSE endpoint; a companion ACP test validates the same data arrives via `session/update`.
@@ -567,7 +567,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/pipeline_explorer.yaml` records a multi-step pipeline, exercises the REST + ACP endpoints, and asserts that IDE telemetry matches the `.ahr` metadata (including per-step byte counts).
+- [ ] Scenario `tests/scenarios/acp-bridge/pipeline_explorer.yaml` records a multi-step pipeline, exercises the REST + ACP endpoints, and asserts that IDE telemetry matches the `.ahr` metadata (including per-step byte counts).
 - [ ] `cargo test -p ah-agent-record --test pipeline_metadata_roundtrip` ensures recorder-generated pipeline records survive replay and match the REST responses.
 - [ ] UI test `tests/ui/session_viewer_pipeline.rs` drives the SessionViewer shortcut/modal, navigates between steps, and confirms streamed bytes match the selected pipeline step.
 - [ ] CLI test `tests/tools/show-sandbox-execution/pipeline.rs` verifies that `ah show-sandbox-execution --step ...` streams only the requested step and handles follow/unfollow correctly.
@@ -595,7 +595,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/workspace_browse.yaml` exercises both REST and ACP workspace endpoints side-by-side and asserts identical results (order, pagination, metadata).
+- [ ] Scenario `tests/scenarios/acp-bridge/workspace_browse.yaml` exercises both REST and ACP workspace endpoints side-by-side and asserts identical results (order, pagination, metadata).
 - [ ] Unit tests cover the shared workspace layer (filtering, pagination, diff truncation) and RBAC enforcement.
 - [ ] Integration test `cargo test -p ah-rest-server --test workspace_extensions_rest_vs_acp` invokes the REST endpoints and ACP methods in the same run to ensure parity (including error cases).
 
@@ -621,7 +621,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/plan_and_permissions.yaml` models a flow where the agent publishes a plan, switches modes, and requests permission for a filesystem write; harness assertions verify each stage.
+- [ ] Scenario `tests/scenarios/acp-bridge/plan_and_permissions.yaml` models a flow where the agent publishes a plan, switches modes, and requests permission for a filesystem write; harness assertions verify each stage.
 - [ ] Unit test `cargo test -p ah-rest-server acp_mode_translation` ensures internal mode enums stay in sync with ACP definitions.
 - [ ] Automation test using the SDK sample client triggers slash commands and validates they appear with correct metadata in the ACP stream.
 
@@ -647,7 +647,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Benchmark test `cargo test -p ah-rest-server --test acp_load_balancer` spawns 50 simulated ACP clients, each replaying `tests/acp_bridge/scenarios/prompt_turn_basic.yaml`, and asserts no dropped events.
+- [ ] Benchmark test `cargo test -p ah-rest-server --test acp_load_balancer` spawns 50 simulated ACP clients, each replaying `tests/scenarios/session/prompt_turn_basic.yaml`, and asserts no dropped events.
 - [ ] Metrics snapshot test scrapes the `/metrics` endpoint after a scenario run and checks for the new gauges/counters with non-zero values.
 - [ ] Chaos test (feature-gated) randomly terminates ACP connections mid-turn and ensures reconnection logic replays missed events without duplications (validated via scenario assertions).
 
@@ -676,7 +676,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/in_place_fs.yaml` runs a session with in-place mode enabled, exercises read/write operations, and confirms the editor receives the expected diffs.
+- [ ] Scenario `tests/scenarios/acp-bridge/in_place_fs.yaml` runs a session with in-place mode enabled, exercises read/write operations, and confirms the editor receives the expected diffs.
 - [ ] Integration test `cargo test -p ah-rest-server --test acp_fs_passthrough` uses a temporary on-disk workspace mounted via the client harness to ensure edits round-trip correctly.
 - [ ] Policy test ensures sessions without the opt-in continue to advertise `fs.* = false` even if workloads request it.
 - [ ] Shim-level integration test `cargo test -p ah-command-trace-e2e-tests fs_redirect` verifies that `open`/`read`/`write` syscalls inside the third-party agent result in mocked `fs/*` JSON-RPC calls when the capability is enabled, and fall back to local disk when disabled.
@@ -705,7 +705,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 
 #### Verification
 
-- [ ] Scenario `tests/acp_bridge/scenarios/multimodal_input.yaml` drives an ACP client that uploads images/audio, ensures the media is staged, and verifies the third-party agent receives and consumes the files.
+- [ ] Scenario `tests/scenarios/acp-bridge/multimodal_input.yaml` drives an ACP client that uploads images/audio, ensures the media is staged, and verifies the third-party agent receives and consumes the files.
 - [ ] Agent-specific integration tests (one per supported agent) cover media handling (e.g., Claude Code image input, OpenHands audio) and confirm outputs are recorded/replayed correctly.
 - [ ] Snapshot restoration test ensures media files referenced by snapshots are restored alongside session files, preserving agent state when branching/time-traveling.
 
@@ -733,7 +733,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - [ ] UI test `tests/ui/session_viewer_followers.rs` verifies shortcuts open the follower modal, multiple executions render correctly, and input injection matches `.ahr` output.
 - [ ] UI test `tests/ui/session_viewer_pipeline.rs` drives the pipeline sidebar, ensures streamed bytes align with the selected step, and confirms truncation hints render.
 - [ ] UI test `tests/ui/session_viewer_workspace.rs` exercises workspace/diff panes, snapshot jump controls, and last-line panels using mocked `_ah/workspace/*` data.
-- [ ] Scenario `tests/acp_bridge/scenarios/session_viewer_ui.yaml` replays a full session (followers + pipelines + multimodal inputs) and diff-checks golden screenshots/logs.
+- [ ] Scenario `tests/scenarios/acp-bridge/session_viewer_ui.yaml` replays a full session (followers + pipelines + multimodal inputs) and diff-checks golden screenshots/logs.
 
 ### Milestone 16: Shim-Only ACP Server Mode (Non-ACP Agents)
 
@@ -772,7 +772,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - Integration:
   - `cargo test -p ah-command-trace-e2e-tests shim_acp_server_mode` runs a faux agent under the shim, asserts ACP client receives status/log/tool/terminal/diff updates.
   - `cargo test -p ah-rest-server --test acp_shim_auto_snapshot` validates snapshot + diff emission on shim-detected writes.
-  - Scenario `tests/acp_bridge/scenarios/shim_only_agent.yaml` golden-checks ACP frames produced without any upstream ACP agent.
+  - Scenario `tests/scenarios/acp-bridge/shim_only_agent.yaml` golden-checks ACP frames produced without any upstream ACP agent.
 - Docs: update `specs/Public/Command-Execution-Tracing.md` and `specs/ACP.extensions.md` to describe shim-only ACP mode, text-normalized capability, and the new config toggle.
 
 ## Outstanding Tasks After Milestones

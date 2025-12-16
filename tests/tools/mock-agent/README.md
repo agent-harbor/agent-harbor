@@ -160,11 +160,11 @@ python -m src.cli demo --workspace /tmp/mock-ws --fast-mode
 python -m src.cli demo --workspace /tmp/mock-ws --checkpoint-cmd "echo 'Tool executed'"
 
 # Run a custom scenario
-python -m src.cli run --scenario examples/hello_scenario.yaml --workspace /tmp/mock-ws
+python -m src.cli run --scenario basic/hello_scenario.yaml --workspace /tmp/mock-ws
 
 # Run with different formats
-python -m src.cli run --scenario examples/hello_scenario.yaml --workspace /tmp/mock-ws --format codex
-python -m src.cli run --scenario examples/hello_scenario.yaml --workspace /tmp/mock-ws --format claude
+python -m src.cli run --scenario basic/hello_scenario.yaml --workspace /tmp/mock-ws --format codex
+python -m src.cli run --scenario basic/hello_scenario.yaml --workspace /tmp/mock-ws --format claude
 ```
 
 ### Command Line Options
@@ -619,7 +619,7 @@ The integration tests create the following files (automatically cleaned up after
 - `.ah/snapshots/evidence.log` - JSONL file containing snapshot evidence entries
 - Each entry proves a hook was executed with tool details and timestamps
 
-**Interactive Scenarios** (in `tests/tools/mock-agent/scenarios/`):
+**Interactive Scenarios** (in `tests/scenarios/mock-agent/`):
 
 - `claude_file_creation.json` - Scenario for Claude Code file creation with API key confirmation
 - `codex_file_creation.json` - Scenario for Codex file creation workflow

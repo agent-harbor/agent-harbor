@@ -1108,7 +1108,7 @@ crates/ah-mux/**
 crates/ah-test-scenarios/**
 crates/ah-rest-client-mock/**
 crates/ah-client-api/**
-test_scenarios/**
+tests/scenarios/webui/**
 """, "\n", ",")
 
 # Create repomix bundle of all TUI-related files (specs + implementation)
@@ -1294,17 +1294,17 @@ clear-mock-agent-recordings:
     rm -rf tests/tools/mock-agent/recordings/*.json
 
 # Run ACP mock-agent demo (scenario overridable)
-run-mock-agent-acp scenario="tests/tools/mock-agent-acp/scenarios/acp_echo.yaml":
+run-mock-agent-acp scenario="tests/scenarios/basic/acp_echo.yaml":
     ./tests/tools/mock-agent-acp/run.sh {{scenario}}
 
 # Run Agent Activity TUI mock mode (driven by mock-agent transcript)
-run-mock-agent-session scenario="tests/tools/mock-agent-acp/scenarios/acp_realistic_session.yaml":
+run-mock-agent-session scenario="tests/scenarios/realistic/acp_realistic_session.yaml":
     cargo run -p ah-tui --bin mock_agent_session -- --scenario {{scenario}}
 
 # Quick ACP client+agent smoke (non-interactive; feeds EOF to stdin)
 run-mock-agent-acp-smoke:
-    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/tools/mock-agent-acp/scenarios/acp_echo.yaml --prompt "smoke echo"
-    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/tools/mock-agent-acp/scenarios/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
+    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/scenarios/basic/acp_echo.yaml --prompt "smoke echo"
+    printf '' | cargo run -p mock-agent --example acp_client -- --scenario tests/scenarios/session/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
 
 # Run network tests with E2E enforcement verification
 test-networks:
@@ -1441,7 +1441,7 @@ run-raw-acp-client-goose:
     RAW_ACP_UPSTREAM_CMD="goose acp" yarn tsx scripts/raw-acp-client.ts
 
 run-raw-acp-client-mock:
-    RAW_ACP_UPSTREAM_CMD="mock-agent --scenario tests/tools/mock-agent-acp/scenarios/acp_round_trip.yaml" yarn tsx scripts/raw-acp-client.ts
+    RAW_ACP_UPSTREAM_CMD="mock-agent --scenario tests/scenarios/session/acp_round_trip.yaml" yarn tsx scripts/raw-acp-client.ts
 
 run-raw-acp-client-opencode-cwd:
     RAW_ACP_UPSTREAM_CMD="opencode acp" RAW_ACP_CWD="../acp" yarn tsx scripts/raw-acp-client.ts

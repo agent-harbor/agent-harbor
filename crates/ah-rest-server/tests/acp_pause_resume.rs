@@ -16,7 +16,7 @@ mod common;
 async fn acp_pause_resume_status_streams() {
     let _socket_dir = set_unique_socket_dir();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/acp_bridge/scenarios/pause_resume.yaml");
+        .join("../../tests/scenarios/session/pause_resume.yaml");
     let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
     let acp_url = format!("{}?api_key=secret", acp_url);
 
@@ -95,7 +95,7 @@ async fn acp_pause_and_resume_rpcs_emit_status() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_with_scenario(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/acp_bridge/scenarios/prompt_turn_basic.yaml"),
+            .join("../../tests/scenarios/session/prompt_turn_basic.yaml"),
     )
     .await;
 

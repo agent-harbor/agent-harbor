@@ -490,7 +490,7 @@
 
 **Verification (automated):**
 
-- [ ] Scenario-driven integration tests (see [Scenario-Format.md](Scenario-Format.md)) under `tests/tools/mock-agent/scenarios/` that run `ah task` end-to-end for new tasks, follow-ups, multi-agent launches, delivery flows, and error cases; executed via `just test-rust`.
+- [ ] Scenario-driven integration tests (see [Scenario-Format.md](Scenario-Format.md)) under `tests/scenarios/mock-agent/` that run `ah task` end-to-end for new tasks, follow-ups, multi-agent launches, delivery flows, and error cases; executed via `just test-rust`.
 - [ ] Unit tests covering configuration merging, branch validation, metadata commit generation, and prompt processing.
 - [ ] Integration tests asserting `ah task --follow` launches the correct monitoring UI (TUI/WebUI) and that session metadata propagates.
 - [ ] Regression test ensuring cloud-agent paths remain guarded (browser automation intentionally disabled) with clear messaging.

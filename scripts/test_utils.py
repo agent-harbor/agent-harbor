@@ -200,7 +200,7 @@ def resolve_scenario_path(project_root: Path, name: str) -> Path:
         project_root / "tests" / "tools" / "mock-agent" / "scenarios",
         project_root / "tests" / "tools" / "mock-agent" / "examples",
         project_root / "specs" / "Public",
-        project_root / "test_scenarios",
+        project_root / "tests/scenarios/webui",
     ]
     for root in search_roots:
         candidate = root / name

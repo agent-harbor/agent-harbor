@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-SCENARIO=${1:-tests/tools/mock-agent-acp/scenarios/acp_echo.yaml}
+SCENARIO=${1:-tests/scenarios/basic/acp_echo.yaml}
 shift || true
 
 cargo run -p mock-agent -- --scenario "${SCENARIO}" "$@"

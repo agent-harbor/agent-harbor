@@ -1,0 +1,901 @@
+#+TITLE: LLM API Proxy Integration Tests Status
+#+PROPERTY: next_steps Create test crate in tests/e2e-tests/acp-client-runs-scenario/; implement TestAcpClient with scenario-to-ACP mapping; start with handshake test
+#+PROPERTY: last_updated 2025-12-16
+#+PROPERTY: current_milestone M0
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Develop comprehensive integration tests for the LLM API Proxy using ACP-driven scenarios with real third-party agents, starting with OpenCode. Tests operate at the Rust level by directly instantiating ACP client types, reading scenarios via ah-scenario-format, and verifying that received ACP events match scenario prescriptions. Terminal/filesystem commands are executed using existing code from the ACP client module.
+  :related_specs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]], [[file:First.Release.status.md][First.Release.status.md (R21)]]
+  :END:
+
+  This initiative extends the work specified in R21 of First.Release.status.md by introducing
+  an ACP-based testing approach that operates entirely at the Rust level.
+
+  Architecture overview:
+  1. Test driver uses =ah-scenario-format= to load and parse scenario files
+  2. LLM API Proxy runs in test-server mode, configured with the same scenario
+  3. Agent (OpenCode initially) is spawned and connected via ACP over stdio
+  4. Test driver implements ACP =Client= trait, receiving =SessionUpdate= notifications
+  5. Each notification is matched against expected scenario events using universal mapping
+  6. Terminal/filesystem commands are executed by reusing code from =acp_client.rs=
+
+  Key insight: The test executor maintains a universal mapping from scenario format entries
+  to expected ACP events. This mapping is not per-scenario - the same principles apply to
+  every scenario. The mapping covers:
+
+  | Scenario Format Entry          | Expected ACP Event(s)                                    |
+  |--------------------------------|----------------------------------------------------------|
+  | llmResponse.assistant          | SessionUpdate::AgentMessageChunk                         |
+  | llmResponse.think              | SessionUpdate::AgentThoughtChunk                         |
+  | llmResponse.agentToolUse       | SessionUpdate::ToolCall → SessionUpdate::ToolCallUpdate  |
+  | agentToolUse (standalone)      | SessionUpdate::ToolCall → ToolCallUpdate (status flow)   |
+  | agentEdits                     | SessionUpdate::ToolCallUpdate with ToolCallContent::Diff |
+  | agentPlan                      | SessionUpdate::Plan                                      |
+  | agentPermissionRequest         | Client receives session/request_permission               |
+  | agentFileReads                 | Client receives fs/read_text_file request(s)             |
+  | agentToolUse.tool_execution    | Client receives terminal/* requests                      |
+  | setMode                        | SessionUpdate::CurrentModeUpdate                         |
+  | userCancelSession              | Client sends session/cancel → StopReason::Cancelled      |
+  | initialize                     | initialize request/response with capabilities            |
+  | sessionStart                   | session/new or session/load                              |
+
+  OpenCode is chosen as the initial test subject because it:
+  - Is open-source (source inspection when debugging issues)
+  - Supports ACP for agent-client communication
+  - Can use both OpenAI and Anthropic API styles
+  - Is actively maintained
+
+  Scenario file locations (centralized under =tests/scenarios/=, organized by content type):
+  - =tests/scenarios/auth/= - Authentication/handshake scenarios
+  - =tests/scenarios/basic/= - Simple prompt/response scenarios
+  - =tests/scenarios/terminal/= - Terminal operation scenarios
+  - =tests/scenarios/session/= - Session lifecycle scenarios
+  - =tests/scenarios/permissions/= - Permission request scenarios
+  - =tests/scenarios/multimodal/= - Rich content scenarios (images, audio)
+  - =tests/scenarios/realistic/= - Complex multi-feature scenarios
+  - =tests/scenarios/task-workflows/= - Task CLI workflow scenarios
+  - =tests/scenarios/recorder/= - Recorder-specific test scenarios
+  - =tests/scenarios/mock-agent/= - Legacy test fixture scenarios
+  - =tests/scenarios/webui/= - WebUI-specific scenarios
+  - =tests/scenarios/screenshots/= - Screenshot test scenarios
+  - =tests/scenarios/examples/= - Demo scenarios
+
+  Existing scenarios to reuse:
+  | Scenario File                    | Location                         | Covers                              |
+  |----------------------------------|----------------------------------|-------------------------------------|
+  | acp_echo.yaml                    | basic/                           | Simple text response (M1)           |
+  | acp_realistic_session.yaml       | realistic/                       | Thinking (M2), tools (M3), plans    |
+  | acp_terminal.yaml                | terminal/                        | Terminal operations (M5)            |
+  | acp_permission_and_read.yaml     | permissions/                     | Permissions (M8), file reads (M6)   |
+  | acp_loadsession_meta.yaml        | session/                         | Initialize (M0), session loading    |
+  | acp_meta_multimodal.yaml         | multimodal/                      | Rich content - images, audio (M12)  |
+  | initialize_and_auth.yaml         | auth/                            | Handshake sequence (M0)             |
+  | prompt_turn_basic.yaml           | session/                         | Basic prompt/response               |
+  | session_new_and_load.yaml        | session/                         | Session management (M14)            |
+
+  New scenarios should be added to the appropriate content-based directory. Always consider
+  whether an existing scenario can be extended or reused before creating new ones.
+
+* Milestones
+
+** M0: Test Harness Infrastructure & Basic Handshake
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   This milestone establishes the test harness infrastructure and verifies the most basic
+   ACP interaction: the initialization handshake. No LLM responses yet - just proving
+   the client-agent connection works.
+
+*** Deliverables
+    - [ ] Create test crate at =tests/e2e-tests/acp-client-runs-scenario/=
+    - [ ] Implement =TestAcpClient= struct that implements =agent_client_protocol::Client= trait
+    - [ ] Implement =ScenarioAcpMatcher= that:
+      - Loads scenario via =ScenarioLoader=
+      - Maintains current position in scenario timeline
+      - Maps scenario entries to expected ACP events
+      - Reports mismatches with detailed diagnostics
+    - [ ] Extract/reuse terminal execution helpers from =crates/ah-tui/src/acp_client.rs=
+    - [ ] Extract/reuse filesystem operation helpers
+    - [ ] Create =just test-llm-proxy-acp= target for running the test suite
+    - [ ] Document OpenCode's ACP launch command and required environment variables
+
+*** Verification
+    - test_name: e2e_acp_handshake_initialize
+      description: Verifies initialize request/response completes with capability exchange
+      status: pending
+
+    - test_name: e2e_acp_handshake_new_session
+      description: Verifies session/new creates session and returns session_id
+      status: pending
+
+    - test_name: e2e_acp_handshake_full_sequence
+      description: Verifies full handshake: initialize → authenticate (if needed) → session/new
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/lib.rs - Test harness core
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - TestAcpClient implementation
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - ScenarioAcpMatcher
+    - crates/ah-tui/src/acp_client.rs - Terminal/fs execution code to reuse
+    - crates/ah-scenario-format/src/lib.rs - Scenario loading
+    - tests/scenarios/auth/initialize_and_auth.yaml - Existing handshake scenario
+    - tests/scenarios/session/acp_loadsession_meta.yaml - Initialize with capabilities
+
+*** Outstanding Tasks
+    - [ ] Decide whether to extract terminal helpers into ah-acp-client-helpers crate
+    - [ ] Determine OpenCode's exact ACP binary invocation
+    - [ ] Verify OpenCode version compatibility with our ACP SDK version
+
+** M1: Simple Text Response
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify that simple LLM responses (text only, no tool calls) are correctly delivered
+   via ACP. This tests the =AgentMessageChunk= streaming.
+
+*** Deliverables
+    - [ ] Create simple prompt/response scenario (text only)
+    - [ ] Implement =AgentMessageChunk= matching in =ScenarioAcpMatcher=
+    - [ ] Verify chunk streaming reassembles to expected response
+    - [ ] Handle =PromptResponse= with =StopReason::EndTurn=
+    - [ ] Create 2-3 test scenarios with varying response lengths
+
+*** Verification
+    - test_name: e2e_simple_text_response_short
+      description: Single short assistant response (~50 chars) streamed correctly
+      status: pending
+
+    - test_name: e2e_simple_text_response_long
+      description: Long assistant response (~2000 chars) streamed in multiple chunks
+      status: pending
+
+    - test_name: e2e_simple_text_response_unicode
+      description: Response with unicode characters (emoji, CJK) handled correctly
+      status: pending
+
+    - test_name: e2e_prompt_response_stop_reason_end_turn
+      description: PromptResponse contains StopReason::EndTurn after completion
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/simple_text.rs
+    - tests/scenarios/basic/acp_echo.yaml - Existing simple response scenario
+    - tests/scenarios/session/prompt_turn_basic.yaml - Existing basic prompt scenario
+
+** M2: Thinking Blocks
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify that thinking/reasoning blocks (=llmResponse.think=) are correctly delivered
+   via =AgentThoughtChunk= events.
+
+*** Deliverables
+    - [ ] Create scenarios with thinking blocks
+    - [ ] Implement =AgentThoughtChunk= matching in =ScenarioAcpMatcher=
+    - [ ] Test thinking followed by assistant response
+    - [ ] Test interleaved thinking and response (if supported)
+    - [ ] Verify coalesceThinkingWithToolUse behavior (Anthropic-specific)
+
+*** Verification
+    - test_name: e2e_thinking_block_simple
+      description: Single thinking block delivered via AgentThoughtChunk
+      status: pending
+
+    - test_name: e2e_thinking_then_response
+      description: Thinking block followed by assistant response in correct order
+      status: pending
+
+    - test_name: e2e_thinking_multiple_steps
+      description: Multiple thinking steps with relative_time ordering
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Has thinking blocks
+
+** M3: Single Tool Call
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify the basic tool call lifecycle: =ToolCall= event followed by =ToolCallUpdate=
+   events showing status progression (Pending → InProgress → Completed/Failed).
+
+*** Deliverables
+    - [ ] Create scenario with single tool call
+    - [ ] Implement =ToolCall= matching (tool_call_id, title, kind, content)
+    - [ ] Implement =ToolCallUpdate= matching (status transitions)
+    - [ ] Verify =ToolCallStatus= progression: Pending → InProgress → Completed
+    - [ ] Verify =ToolCallStatus= progression for failures: Pending → InProgress → Failed
+    - [ ] Match =ToolKind= values (Read, Edit, Execute, etc.)
+
+*** Verification
+    - test_name: e2e_tool_call_read_file
+      description: Tool call with ToolKind::Read, status progresses to Completed
+      status: pending
+
+    - test_name: e2e_tool_call_status_progression
+      description: Verifies Pending → InProgress → Completed status flow
+      status: pending
+
+    - test_name: e2e_tool_call_with_raw_input_output
+      description: Tool call includes raw_input and raw_output fields
+      status: pending
+
+    - test_name: e2e_tool_call_failure
+      description: Tool call that fails shows Pending → InProgress → Failed
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Has tool calls with status flow
+    - tests/scenarios/mock-agent/ - Many tool call examples available
+
+** M4: Tool Call Content Types
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify the various =ToolCallContent= types that can appear in tool call updates.
+
+*** Deliverables
+    - [ ] Test =ToolCallContent::Content= (standard text/image content)
+    - [ ] Test =ToolCallContent::Diff= (file modifications)
+    - [ ] Test =ToolCallContent::Terminal= (embedded terminal reference)
+    - [ ] Verify =ToolCallLocation= fields (path, line number)
+    - [ ] Match =agentEdits= scenario entries to Diff content
+
+*** Verification
+    - test_name: e2e_tool_content_text
+      description: Tool call update with ToolCallContent::Content containing text
+      status: pending
+
+    - test_name: e2e_tool_content_diff
+      description: Tool call update with ToolCallContent::Diff showing file changes
+      status: pending
+
+    - test_name: e2e_tool_content_terminal
+      description: Tool call update with ToolCallContent::Terminal reference
+      status: pending
+
+    - test_name: e2e_tool_location_file_line
+      description: Tool call includes ToolCallLocation with path and line number
+      status: pending
+
+    - test_name: e2e_agent_edits_to_diff
+      description: agentEdits scenario entry produces Diff with correct lines_added/removed
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Has agentEdits (diff)
+
+** M5: Terminal Operations
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify terminal lifecycle: create → output polling → wait_for_exit → release.
+   These are Client trait methods the test harness must implement.
+
+*** Deliverables
+    - [ ] Implement =terminal/create= handler in TestAcpClient
+    - [ ] Implement =terminal/output= handler (non-blocking poll)
+    - [ ] Implement =terminal/wait_for_exit= handler
+    - [ ] Implement =terminal/release= handler
+    - [ ] Implement =terminal/kill= handler
+    - [ ] Match =tool_execution= events to terminal operations
+    - [ ] Verify =TerminalExitStatus= (exit_code, signal)
+
+*** Verification
+    - test_name: e2e_terminal_create_and_release
+      description: Terminal created and released successfully
+      status: pending
+
+    - test_name: e2e_terminal_output_polling
+      description: Terminal output retrieved via polling
+      status: pending
+
+    - test_name: e2e_terminal_wait_for_exit
+      description: Wait for terminal exit returns correct exit code
+      status: pending
+
+    - test_name: e2e_terminal_output_truncation
+      description: Large output respects output_byte_limit and sets truncated flag
+      status: pending
+
+    - test_name: e2e_terminal_kill
+      description: Running terminal can be killed, returns signal info
+      status: pending
+
+    - test_name: e2e_tool_execution_events
+      description: tool_execution.events (stdout, stderr, completion) map to terminal ops
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/terminal.rs
+    - tests/scenarios/terminal/acp_terminal.yaml - Terminal operations
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Terminal with toolExecution
+    - tests/scenarios/terminal/terminal_follow_detach.yaml - Terminal follow/detach
+    - tests/scenarios/terminal/terminal_only.yaml - Terminal-only scenario
+
+** M6: File System Operations
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify filesystem Client trait methods: read_text_file and write_text_file.
+
+*** Deliverables
+    - [ ] Implement =fs/read_text_file= handler in TestAcpClient
+    - [ ] Implement =fs/write_text_file= handler in TestAcpClient
+    - [ ] Match =agentFileReads= scenario entries to read requests
+    - [ ] Verify line/limit parameters for partial reads
+    - [ ] Verify file content assertions after writes
+
+*** Verification
+    - test_name: e2e_fs_read_text_file
+      description: Agent reads file via fs/read_text_file request
+      status: pending
+
+    - test_name: e2e_fs_read_partial
+      description: Partial file read with line offset and limit
+      status: pending
+
+    - test_name: e2e_fs_write_text_file
+      description: Agent writes file via fs/write_text_file request
+      status: pending
+
+    - test_name: e2e_agent_file_reads_matching
+      description: agentFileReads scenario entries produce correct read requests
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/filesystem.rs
+    - tests/scenarios/permissions/acp_permission_and_read.yaml - Has agentFileReads
+
+** M7: Plans
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify =SessionUpdate::Plan= events from =agentPlan= scenario entries.
+
+*** Deliverables
+    - [ ] Implement =Plan= matching in =ScenarioAcpMatcher=
+    - [ ] Verify =PlanEntry= fields: content, priority, status
+    - [ ] Test plan creation (new plan)
+    - [ ] Test plan updates (existing plan modified)
+    - [ ] Verify =PlanEntryPriority= values (High, Medium, Low)
+    - [ ] Verify =PlanEntryStatus= values (Pending, InProgress, Completed)
+
+*** Verification
+    - test_name: e2e_plan_creation
+      description: agentPlan creates Plan with correct entries
+      status: pending
+
+    - test_name: e2e_plan_entry_fields
+      description: PlanEntry has correct content, priority, status
+      status: pending
+
+    - test_name: e2e_plan_update
+      description: Subsequent agentPlan updates existing plan
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Has agentPlan with entries
+
+** M8: Permission Requests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify =session/request_permission= flow from =agentPermissionRequest= entries.
+
+*** Deliverables
+    - [ ] Implement =session/request_permission= handler in TestAcpClient
+    - [ ] Parse =PermissionOption= entries (AllowOnce, AllowAlways, RejectOnce, RejectAlways)
+    - [ ] Return =RequestPermissionOutcome= based on scenario =decision=
+    - [ ] Test allowed permission flow
+    - [ ] Test rejected permission flow
+    - [ ] Test cancelled permission flow
+
+*** Verification
+    - test_name: e2e_permission_request_allow
+      description: Permission request with decision=allow_once returns Selected
+      status: pending
+
+    - test_name: e2e_permission_request_reject
+      description: Permission request with decision=reject_once, tool fails gracefully
+      status: pending
+
+    - test_name: e2e_permission_request_cancelled
+      description: Permission request returns Cancelled when session cancelled
+      status: pending
+
+    - test_name: e2e_permission_options_parsing
+      description: PermissionOption kinds correctly parsed from scenario
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
+    - tests/scenarios/permissions/acp_permission_and_read.yaml - Permission request flow
+
+** M9: Mode Changes
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify =setMode= scenarios produce =CurrentModeUpdate= events.
+
+*** Deliverables
+    - [ ] Implement =CurrentModeUpdate= matching
+    - [ ] Test mode switch via =session/set_mode=
+    - [ ] Verify =SessionModeState= (current_mode_id, available_modes)
+    - [ ] Test common modes: "ask", "architect", "code"
+
+*** Verification
+    - test_name: e2e_mode_change_to_code
+      description: setMode to "code" produces CurrentModeUpdate
+      status: pending
+
+    - test_name: e2e_mode_available_modes
+      description: SessionModeState includes available_modes list
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/modes.rs
+    - (May need new scenario for setMode - not in existing ACP scenarios)
+
+** M10: Session Cancellation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify =userCancelSession= triggers cancellation flow.
+
+*** Deliverables
+    - [ ] Implement =session/cancel= notification sending
+    - [ ] Verify =PromptResponse= returns =StopReason::Cancelled=
+    - [ ] Verify pending permission requests return =Cancelled=
+    - [ ] Test cancellation during tool execution
+
+*** Verification
+    - test_name: e2e_cancel_during_response
+      description: Cancel during streaming returns StopReason::Cancelled
+      status: pending
+
+    - test_name: e2e_cancel_during_tool
+      description: Cancel during tool execution stops cleanly
+      status: pending
+
+    - test_name: e2e_cancel_permission_request
+      description: Pending permission request returns Cancelled on session cancel
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs
+    - (May need new scenario for userCancelSession - not in existing ACP scenarios)
+
+** M11: Multiple Tool Calls
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify scenarios with multiple tool calls, both sequential and parallel.
+
+*** Deliverables
+    - [ ] Test sequential tool calls (one after another)
+    - [ ] Test parallel tool calls (multiple in single response)
+    - [ ] Verify tool_call_id uniqueness
+    - [ ] Match tool call order to scenario timeline
+    - [ ] Handle interleaved ToolCall and ToolCallUpdate events
+
+*** Verification
+    - test_name: e2e_sequential_tool_calls
+      description: Multiple tools called sequentially, each completes before next
+      status: pending
+
+    - test_name: e2e_parallel_tool_calls
+      description: Multiple tools in single response, may execute concurrently
+      status: pending
+
+    - test_name: e2e_tool_call_id_uniqueness
+      description: Each tool call has unique tool_call_id
+      status: pending
+
+    - test_name: e2e_interleaved_tool_updates
+      description: ToolCallUpdate events for different tools interleave correctly
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
+    - tests/scenarios/mock-agent/ - Contains scenarios with multiple tool calls
+
+** M12: Rich Content Types
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify rich content in messages: images, audio, resources, resource links.
+
+*** Deliverables
+    - [ ] Test =RichContentBlock::Image= in prompts
+    - [ ] Test =RichContentBlock::Audio= in prompts (if agent supports)
+    - [ ] Test =RichContentBlock::Resource= (embedded context)
+    - [ ] Test =RichContentBlock::ResourceLink= references
+    - [ ] Verify content annotations (audience, priority)
+    - [ ] Test =ContentBlock::Diff= in tool results
+
+*** Verification
+    - test_name: e2e_prompt_with_image
+      description: User prompt includes image content block
+      status: pending
+
+    - test_name: e2e_embedded_resource
+      description: Prompt includes EmbeddedResource with URI and content
+      status: pending
+
+    - test_name: e2e_resource_link
+      description: Prompt includes ResourceLink reference
+      status: pending
+
+    - test_name: e2e_content_annotations
+      description: Content blocks include annotations (audience, priority)
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
+    - tests/scenarios/multimodal/acp_meta_multimodal.yaml - Image and audio content
+
+** M13: Stop Reasons
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify all =StopReason= variants in =PromptResponse=.
+
+*** Deliverables
+    - [ ] Test =StopReason::EndTurn= (normal completion)
+    - [ ] Test =StopReason::MaxTokens= (token limit reached)
+    - [ ] Test =StopReason::MaxTurnRequests= (request limit)
+    - [ ] Test =StopReason::Refusal= (content policy)
+    - [ ] Test =StopReason::Cancelled= (user cancellation)
+
+*** Verification
+    - test_name: e2e_stop_reason_end_turn
+      description: Normal completion returns EndTurn
+      status: pending
+
+    - test_name: e2e_stop_reason_max_tokens
+      description: Token limit produces MaxTokens stop reason
+      status: pending
+
+    - test_name: e2e_stop_reason_refusal
+      description: Policy refusal produces Refusal stop reason
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/stop_reasons.rs
+    - (May need new scenarios for MaxTokens, Refusal - extend existing or add to basic/ or session/)
+
+** M14: Session Loading (loadSession)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify =session/load= for resuming existing sessions with history.
+
+*** Deliverables
+    - [ ] Test =sessionStart= with =loadSession= capability
+    - [ ] Verify =partition_by_session_start()= splits timeline correctly
+    - [ ] Test historical events vs live events handling
+    - [ ] Verify session_id persistence across loads
+
+*** Verification
+    - test_name: e2e_session_load
+      description: session/load resumes existing session
+      status: pending
+
+    - test_name: e2e_session_load_with_history
+      description: Loaded session has access to prior conversation
+      status: pending
+
+    - test_name: e2e_timeline_partition
+      description: Timeline correctly splits at sessionStart boundary
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/session_load.rs
+    - tests/scenarios/session/acp_loadsession_meta.yaml - LoadSession with metadata
+    - tests/scenarios/realistic/acp_realistic_session.yaml - Has sessionStart
+    - tests/scenarios/session/session_new_and_load.yaml - Session management
+
+** M15: OpenAI API Style Verification
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Configure agent to use OpenAI API format and verify format-specific behaviors.
+
+*** Deliverables
+    - [ ] Configure OpenCode to use OpenAI API format against LLM API Proxy
+    - [ ] Test =function_call= / =tool_calls= arrays in responses
+    - [ ] Test parallel tool calls (multiple in single response)
+    - [ ] Test streaming with =delta= content
+    - [ ] Verify token usage accounting matches OpenAI format
+    - [ ] Document any agent-specific behaviors
+
+*** Verification
+    - test_name: e2e_openai_tool_calls_array
+      description: OpenAI tool_calls array produces correct ACP ToolCall events
+      status: pending
+
+    - test_name: e2e_openai_parallel_tools
+      description: Multiple tools in single OpenAI response handled correctly
+      status: pending
+
+    - test_name: e2e_openai_streaming_deltas
+      description: OpenAI delta streaming reassembles correctly
+      status: pending
+
+    - test_name: e2e_openai_token_usage
+      description: Token usage in OpenAI format reported correctly
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/mod.rs
+    - (Reuse existing scenarios with OpenAI API configuration)
+
+** M16: Anthropic API Style Verification
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Configure agent to use Anthropic API format and verify format-specific behaviors.
+
+*** Deliverables
+    - [ ] Configure OpenCode to use Anthropic API format against LLM API Proxy
+    - [ ] Test =tool_use= content blocks
+    - [ ] Test =thinking= blocks (extended thinking)
+    - [ ] Test =anthropic-version= header handling
+    - [ ] Test =coalesceThinkingWithToolUse= configuration
+    - [ ] Verify token usage accounting (including cache tokens)
+
+*** Verification
+    - test_name: e2e_anthropic_tool_use_blocks
+      description: Anthropic tool_use content blocks produce correct ACP events
+      status: pending
+
+    - test_name: e2e_anthropic_thinking_blocks
+      description: Anthropic thinking blocks produce AgentThoughtChunk
+      status: pending
+
+    - test_name: e2e_anthropic_streaming_events
+      description: Anthropic SSE event format handled correctly
+      status: pending
+
+    - test_name: e2e_anthropic_cache_tokens
+      description: Cache token usage reported correctly
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs
+    - (Reuse existing scenarios with Anthropic API configuration)
+
+** M17: Bidirectional API Translation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Test API format translation by chaining two proxy instances.
+
+*** Deliverables
+    - [ ] Create chained proxy setup:
+      - Proxy1: Translator (OpenAI↔Anthropic)
+      - Proxy2: Scenario test server
+    - [ ] Test OpenAI client → Anthropic backend path
+    - [ ] Test Anthropic client → OpenAI backend path
+    - [ ] Verify tool definitions translate correctly
+    - [ ] Verify streaming events translate with correct timing
+    - [ ] Create round-trip tests: same scenario works with both API styles
+
+*** Verification
+    - test_name: e2e_translation_openai_to_anthropic
+      description: OpenAI request correctly translated to Anthropic format
+      status: pending
+
+    - test_name: e2e_translation_anthropic_to_openai
+      description: Anthropic request correctly translated to OpenAI format
+      status: pending
+
+    - test_name: e2e_translation_tool_schemas
+      description: Tool/function schemas preserved across translation
+      status: pending
+
+    - test_name: e2e_translation_streaming_fidelity
+      description: Streaming translation preserves timing and content
+      status: pending
+
+    - test_name: e2e_round_trip_scenario
+      description: Same scenario produces identical ACP events via both API styles
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/translation.rs
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs
+    - (Reuse existing scenarios via chained proxy setup)
+
+** M18: Scenario Assertions
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify scenario assertion constructs (=assert.fs=, =assert.git=, =assert.acp=).
+
+*** Deliverables
+    - [ ] Implement =FilesystemAssertions= checking (exists, not_exists)
+    - [ ] Implement =TextAssertions= checking (contains)
+    - [ ] Implement =JsonAssertions= checking (JSON pointer equality)
+    - [ ] Implement =GitAssertions= checking (commit message)
+    - [ ] Implement =AcpAssertions= checking (stop_reason, usage)
+
+*** Verification
+    - test_name: e2e_assert_fs_exists
+      description: assert.fs.exists verifies file creation
+      status: pending
+
+    - test_name: e2e_assert_fs_not_exists
+      description: assert.fs.not_exists verifies file absence
+      status: pending
+
+    - test_name: e2e_assert_json_pointer
+      description: assert.json.file with JSON pointer checks specific field
+      status: pending
+
+    - test_name: e2e_assert_git_commit
+      description: assert.git.commit verifies commit message content
+      status: pending
+
+    - test_name: e2e_assert_acp_stop_reason
+      description: assert.acp.session verifies stop_reason
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/assertions.rs
+    - crates/ah-scenario-format/src/model.rs (AssertionData types)
+
+** M19: End-to-End Side-Effect Verification
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Verify that agent actions produce expected side effects in the test environment.
+
+*** Deliverables
+    - [ ] Verify files created/modified by agent match expected content
+    - [ ] Verify diff content (lines added/removed) matches agentEdits
+    - [ ] Verify command execution artifacts (logs, exit codes)
+    - [ ] Add timing assertions (events within expected windows)
+    - [ ] Add execution count assertions (tools executed N times)
+
+*** Verification
+    - test_name: e2e_file_content_verification
+      description: Created files have expected content
+      status: pending
+
+    - test_name: e2e_diff_lines_verification
+      description: Diff shows correct lines_added/lines_removed
+      status: pending
+
+    - test_name: e2e_command_exit_code
+      description: Command exit codes match expectations
+      status: pending
+
+    - test_name: e2e_tool_execution_count
+      description: Tool executed exactly N times as expected
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/verification.rs
+
+** M20: Extension to Additional Agents
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Test with additional agents beyond OpenCode (Claude Code, etc.).
+
+*** Deliverables
+    - [ ] Test Claude Code via LLM API Proxy
+    - [ ] Document agent-specific configuration requirements
+    - [ ] Create agent-specific scenario variations as needed
+    - [ ] Catalog agent quirks (extra API calls, timing, tool requirements)
+    - [ ] Improve LLM API Proxy scenario executor based on findings
+    - [ ] Add agent selection parameter to test harness
+
+*** Verification
+    - test_name: e2e_claude_code_basic_scenario
+      description: Basic scenario completes with Claude Code
+      status: pending
+
+    - test_name: e2e_agent_quirks_handling
+      description: Proxy handles agent-specific extra requests gracefully
+      status: pending
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - specs/Public/3rd-Party-Agents/Claude-Code.md
+    - tests/e2e-tests/acp-client-runs-scenario/src/agents/
+
+*** Outstanding Tasks
+    - [ ] Evaluate which other agents have ACP support
+    - [ ] Prioritize based on user demand and testing value

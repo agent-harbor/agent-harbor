@@ -1213,7 +1213,7 @@ When `session/load` is called with this scenario's name, the mock-agent will:
 - TUI testing approach: [TUI-Testing-Architecture.md](TUI-Testing-Architecture.md)
 - CLI E2E plan: [Testing-Architecture.md](Testing-Architecture.md)
 - Terminal config format: [Terminal-Config.md](Terminal-Config.md)
-- Existing example scenario: `tests/tools/mock-agent/scenarios/realistic_development_scenario.yaml` (comprehensive timeline-based scenario with ~30-second execution)
+- Existing example scenario: `tests/scenarios/realistic/realistic_development_scenario.yaml` (comprehensive timeline-based scenario with ~30-second execution)
 - REST API behavior: [REST-Service/API.md](REST-Service/API.md)
 - Shared playback crate: [`crates/ah-scenario-format`](../../crates/ah-scenario-format)
 

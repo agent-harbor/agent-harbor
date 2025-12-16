@@ -611,7 +611,7 @@ def start_rust_mock_mode(
                 args.scenario,
             )
     else:
-        default_dir = project_root / "test_scenarios"
+        default_dir = project_root / "tests/scenarios/webui"
         if default_dir.exists():
             scenario_paths.append(default_dir)
         else:

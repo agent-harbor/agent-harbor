@@ -267,7 +267,7 @@ test.describe('Real-time Features', () => {
       // Load the test scenario directly (since we know what we want to test)
       const scenarioPath = path.join(
         process.cwd(),
-        '../../../tests/tools/mock-agent/scenarios',
+        '../../../tests/scenarios/mock-agent',
         'test_scenario.json',
       );
       expect(fs.existsSync(scenarioPath)).toBe(true);

@@ -5,7 +5,7 @@ Rust implementation of a deterministic ACP agent used for client-side protocol t
 ## CLI
 
 ```bash
-cargo run -p mock-agent -- --scenario tests/tools/mock-agent-acp/scenarios/acp_echo.yaml
+cargo run -p mock-agent -- --scenario tests/scenarios/basic/acp_echo.yaml
 ```
 
 Key flags:
@@ -21,7 +21,7 @@ Run the bundled client to sanity-check an agent binary (default: the local `mock
 
 ```bash
 cargo run -p mock-agent --example acp_client -- \
-  --scenario tests/tools/mock-agent-acp/scenarios/acp_echo.yaml
+  --scenario tests/scenarios/basic/acp_echo.yaml
 ```
 
 The client prints `session/update` streams and auto-approves permission/file/terminal requests to keep flows moving.

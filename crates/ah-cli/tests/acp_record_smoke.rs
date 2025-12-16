@@ -88,7 +88,7 @@ fn acp_recording_captures_terminal_output() {
     #[allow(deprecated)]
     let mock_agent_bin = assert_cmd::cargo::cargo_bin("mock-agent");
     let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/tools/mock-agent-acp/scenarios/acp_terminal.yaml")
+        .join("../../tests/scenarios/terminal/acp_terminal.yaml")
         .canonicalize()
         .expect("canonicalize scenario path");
     assert!(scenario.exists(), "scenario file missing: {:?}", scenario);
@@ -191,7 +191,7 @@ fn acp_json_normalized_emits_events() {
     #[allow(deprecated)]
     let mock_agent_bin = assert_cmd::cargo::cargo_bin("mock-agent");
     let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/tools/mock-agent-acp/scenarios/acp_terminal.yaml")
+        .join("../../tests/scenarios/terminal/acp_terminal.yaml")
         .canonicalize()
         .expect("canonicalize scenario path");
 

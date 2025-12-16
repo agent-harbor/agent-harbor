@@ -15,7 +15,7 @@
 
 - M1 verifications: CLI parsing/agent flag precedence, config precedence/provenance, help snapshot.
 - M2 verifications: prompt processing (template stripping, comment-prefix handling, empty detection), branch validation (regex, primary guard, follow-up detection), metadata commit message and `.agents/tasks` content.
-- Scenario coverage added (tests/tools/mock-agent/scenarios):
+- Scenario coverage added (tests/scenarios/mock-agent):
   - `task_create_new_branch.yaml`
   - `task_follow_up_append.yaml`
   - `task_metadata_only_commit.yaml`

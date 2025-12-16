@@ -22,7 +22,9 @@ Implementation efforts have now started on the agent-harbor MVP. Implementation 
 
 ### Status Files
 
-Status files track implementation progress and coordinate work between agents and humans. They use **Emacs Org-mode format** (`.status.org`) for stricter structure and machine-parseability.
+Status files track implementation progress and coordinate work between agents and humans. **All new status files MUST use Emacs Org-mode format** (`.status.org`) for stricter structure and machine-parseability.
+
+When starting a new initiative or milestone tracking effort, create a `.status.org` file following the template and structure defined in [Status-Files.md](Public/Status-Files.md).
 
 **Full specification:** See [Status-Files.md](Public/Status-Files.md) for the complete status file specification, including:
 
@@ -30,8 +32,9 @@ Status files track implementation progress and coordinate work between agents an
 - Session update patterns (agents MUST update status files at session end)
 - Test name requirements (greppable, unique, prefixed)
 - Linting rules and validation
+- Example complete status file
 
-**Legacy files:** Existing `.status.md` files will be migrated to `.status.org` format. During the transition period, both formats may exist.
+**Legacy files:** Existing `.status.md` files (our earlier practice) should be migrated to `.status.org` format using the `scripts/migrate-status-file.sh` script. During the transition period, both formats may exist, but prefer `.status.org` for all new work.
 
 ### Key Principles
 

@@ -183,7 +183,7 @@ async fn rest_client_streams_scenario_events() {
 async fn remote_task_manager_replays_scenario_fast() {
     let playback = ScenarioPlaybackOptions {
         linger_after_timeline_secs: None,
-        scenario_files: vec![scenario_fixture("long_running_demo.yaml")],
+        scenario_files: vec![realistic_scenario_fixture("long_running_demo.yaml")],
         speed_multiplier: 0.02,
         symbols: None,
     };
@@ -243,7 +243,13 @@ async fn remote_task_manager_replays_scenario_fast() {
 
 fn scenario_fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test_scenarios")
+        .join("../../tests/scenarios/webui")
+        .join(name)
+}
+
+fn realistic_scenario_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/realistic")
         .join(name)
 }
 

@@ -859,7 +859,7 @@ async fn test_session_isolation() -> Result<(), Box<dyn std::error::Error>> {
         scenario: ScenarioConfig {
             enabled: true,
             scenario_file: Some(format!(
-                "{}/../../tests/tools/mock-agent/scenarios/basic_timeline_scenario.yaml",
+                "{}/../../tests/scenarios/mock-agent/basic_timeline_scenario.yaml",
                 env!("CARGO_MANIFEST_DIR")
             )),
             ..Default::default()

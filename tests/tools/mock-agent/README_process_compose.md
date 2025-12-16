@@ -23,7 +23,7 @@ python3 scripts/agent-test-run.py [OPTIONS] (--scenario SCENARIO | --playbook PL
 
 One of the following must be specified:
 
-- `--scenario SCENARIO`: Use a YAML scenario file from `tests/tools/mock-agent/scenarios/`
+- `--scenario SCENARIO`: Use a YAML scenario file from `tests/scenarios/mock-agent/`
 - `--playbook PLAYBOOK`: Use a JSON playbook file from `tests/tools/mock-agent/examples/`
 
 ### Server Configuration
@@ -196,7 +196,7 @@ Run `python3 scripts/agent-test-run.py --scenario` to see available scenarios:
 - `realistic_development_scenario` (default)
 - `test_scenario`
 - `testing_workflow_scenario`
-- `timing_test_scenario`
+- `basic_file_write`
 
 ## Available Playbooks
 
@@ -291,7 +291,7 @@ cargo build
 Verify the scenario/playbook file exists:
 
 ```bash
-ls tests/tools/mock-agent/scenarios/
+ls tests/scenarios/mock-agent/
 ls tests/tools/mock-agent/examples/
 ```
 

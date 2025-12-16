@@ -344,12 +344,17 @@ Existing `.status.md` files should be migrated to `.status.org` format:
 
 ### Migration Script
 
+Migration is performed using Claude Code via the `scripts/migrate-status-file.sh` script:
+
 ```bash
 # Convert a markdown status file to org format
-ah-status-migrate specs/Public/MVP.status.md
+scripts/migrate-status-file.sh specs/Public/MVP.status.md
 
-# Batch migrate all status files
-ah-status-migrate --all
+# The script will:
+# 1. Read the source .status.md file
+# 2. Use Claude Code (--print mode) to convert to org format
+# 3. Write the result to a corresponding .status.org file
+# 4. Optionally remove the old .status.md file after verification
 ```
 
 ## Example Complete Status File

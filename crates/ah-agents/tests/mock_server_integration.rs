@@ -129,7 +129,7 @@ async fn test_claude_with_mock_server() {
     let port = 18081;
     let scenario_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/tools/mock-agent/scenarios/basic_timeline_scenario.yaml"
+        "/../../tests/scenarios/mock-agent/basic_timeline_scenario.yaml"
     );
     #[allow(clippy::zombie_processes)]
     let mut server = start_mock_llm_api_server(port, &agent_binary, scenario_path)
@@ -265,7 +265,7 @@ async fn test_codex_with_mock_server() {
         let port = find_free_port();
         let scenario_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/tools/mock-agent/scenarios/basic_timeline_scenario.yaml"
+            "/../../tests/scenarios/mock-agent/basic_timeline_scenario.yaml"
         );
         #[allow(clippy::zombie_processes)]
         let mut server = start_mock_llm_api_server(port, &agent_binary, scenario_path)

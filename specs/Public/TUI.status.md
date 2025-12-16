@@ -947,7 +947,7 @@ cargo run --bin ah-tui -- --remote-server http://localhost:3001
 - `tests/tools/mock-agent/README.md` - Mock agent setup and capabilities
 - `tests/tools/mock-agent/src/` - Agent simulation implementation
 - `specs/Public/MVP.status.md` - MVP agent integration testing details
-- `tests/tools/mock-agent/scenarios/` - Predefined test scenarios
+- `tests/scenarios/mock-agent/` - Predefined test scenarios
 - `crates/tui-testing/README.md` - TUI testing framework and scenario runners
 - `specs/Public/Scenario-Format.md` - Shared test scenario format for deterministic testing
 
