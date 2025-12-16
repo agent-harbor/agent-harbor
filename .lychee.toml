@@ -225,9 +225,32 @@ exclude = [
   "https://www.cs.hmc.edu/.*",
   "https://insiderthreatmatrix.org/.*",
   "https://neovim.io/.*",
+  # VentureBeat rate-limits automated link checkers (429)
+  "https://venturebeat.com/.*",
+  # OpenAI platform docs block automated requests (403)
+  "https://platform.openai.com/.*",
 ]
-max_concurrency = 8
-timeout = 20
+
+# Network resilience settings to handle transient failures
+# See: https://github.com/lycheeverse/lychee/blob/master/docs/TROUBLESHOOTING.md
+# Lower concurrency reduces connection pressure when pre-commit runs many lychee instances in parallel
+max_concurrency = 2
+timeout = 30
+max_retries = 5
+retry_wait_time = 3
+
+# Cache successful results for 30 days to avoid re-checking known-good URLs
+# This significantly reduces network requests and avoids transient failures on re-runs.
+# To populate cache locally:
+#   1. Run `just lychee-seed-cache` to add manually verified URLs
+#   2. Run `just md-links` to populate remaining URLs (~20s)
+# The .lycheecache file is gitignored; known-good URLs are in .lychee-known-good-urls
+cache = true
+max_cache_age = "30d"
+# Don't cache server errors - they should be retried
+# Note: Network failures (status 0/empty) are unfortunately cached by lychee.
+# If cache gets polluted, clean with: grep ",200," .lycheecache > .tmp && mv .tmp .lycheecache
+cache_exclude_status = "500..599"
 
 # Skip entire file trees (relative to repo root)
 exclude_path = ["vendor/acp-rust-sdk/**"]

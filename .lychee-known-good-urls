@@ -1,0 +1,11 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Manually verified URLs that are known to be valid but may fail automated checks
+# (e.g., due to rate limiting, bot detection, or require browser JavaScript)
+#
+# These URLs are merged into .lycheecache by running: just lychee-seed-cache
+# One URL per line, comments start with #
+
+# OpenAI - blocks automated requests with 403
+https://platform.openai.com/docs/guides/prompt-engineering
