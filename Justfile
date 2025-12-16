@@ -1418,6 +1418,7 @@ specs/Public/Code-Review-Agents/**
 specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
 specs/Public/Multi-OS-Testing.md
 specs/Public/Prompt-Engineering.md
+specs/Public/Stuck-Commands-Diagnostics.status.md
 """, "\n", ",")
 
 # Create repomix bundle of anti-halting and long-horizon task execution specs
