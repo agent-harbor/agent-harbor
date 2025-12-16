@@ -112,6 +112,10 @@
                 nix-ai-tools.packages.${system}.crush
                 # nix-ai-tools.packages.${system}.groq-code-cli
                 nix-ai-tools.packages.${system}.amp
+                nix-ai-tools.packages.${system}.claude-code-acp
+                nix-ai-tools.packages.${system}.codex-acp
+                nix-ai-tools.packages.${system}.ccusage
+                nix-ai-tools.packages.${system}.ccusage-codex
               ];
 
           in
