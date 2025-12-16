@@ -71,6 +71,7 @@ __metadata:
     eslint-import-resolver-typescript: "npm:^4.4.4"
     eslint-plugin-import-x: "npm:^4.16.1"
     eslint-plugin-solid: "npm:^0.14.5"
+    eslint-plugin-storybook: "npm:^10.1.9"
     globals: "npm:^16.5.0"
     knip: "npm:^5.64.1"
     prettier: "npm:3.6.2"
