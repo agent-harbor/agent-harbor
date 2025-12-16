@@ -16,6 +16,7 @@ export default defineConfig(
     '**/.output',
     '**/.next',
     '**/next-env.d.ts',
+    '**/.storybook',
     '.yarn/**',
     '.pnp.cjs',
     '.pnp.loader.mjs',
