@@ -3,6 +3,7 @@ import js from '@eslint/js';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 import solid from 'eslint-plugin-solid/configs/typescript';
+import storybook from 'eslint-plugin-storybook';
 import { createTypeScriptImportResolver } from 'eslint-import-resolver-typescript';
 import { flatConfigs as importConfigs } from 'eslint-plugin-import-x';
 
@@ -55,6 +56,8 @@ export default defineConfig(
   tseslint.configs.strict,
   importConfigs.recommended,
   importConfigs.typescript,
+  ...storybook.configs['flat/recommended'],
+
   {
     ...solid,
     settings: {
