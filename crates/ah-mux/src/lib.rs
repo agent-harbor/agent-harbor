@@ -9,6 +9,7 @@
 use tracing::{debug, error, info, instrument, warn};
 
 pub mod detection;
+pub mod utils;
 
 #[cfg(feature = "emacs")]
 pub mod emacs;
