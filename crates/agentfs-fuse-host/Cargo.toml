@@ -11,7 +11,7 @@ repository.workspace = true
 
 [features]
 default = []
-# Enable Linux FUSE support by turning on the optional, Linux-only `fuser` dep
+# Enable FUSE support (Linux libfuse or macOS macFUSE)
 fuse = ["dep:fuser"]
 
 [dependencies]
@@ -33,6 +33,11 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1.0", features = ["rt", "macros"] }
 
+# Linux: Use fuser with abi-7-40 for passthrough support
 [target.'cfg(target_os = "linux")'.dependencies]
-# FUSE dependency is Linux-only and optional; enabled via the `fuse` feature
 fuser = { version = "0.16", optional = true, features = ["abi-7-40"] }
+
+# macOS: Use fuser with libfuse feature (required for macFUSE)
+# The macfuse-4-compat feature is auto-detected by fuser's build script
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "0.16", optional = true, features = ["libfuse"] }

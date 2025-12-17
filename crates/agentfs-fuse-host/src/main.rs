@@ -6,20 +6,21 @@
 //! This binary implements a FUSE host that mounts AgentFS volumes
 //! using libfuse (Linux) or macFUSE (macOS).
 
-#[cfg(all(feature = "fuse", target_os = "linux"))]
+/// Cfg predicate for FUSE support on Linux or macOS
+#[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 mod adapter;
 
-#[cfg(all(feature = "fuse", target_os = "linux"))]
+#[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 use adapter::AgentFsFuse;
 use agentfs_core::FsConfig;
 use anyhow::Result;
-#[cfg(all(feature = "fuse", target_os = "linux"))]
+#[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 use anyhow::anyhow;
 use clap::Parser;
 use std::fs;
 use std::path::PathBuf;
 use tracing::info;
-#[cfg(not(all(feature = "fuse", target_os = "linux")))]
+#[cfg(not(all(feature = "fuse", any(target_os = "linux", target_os = "macos"))))]
 use tracing::warn;
 
 #[derive(Parser)]
@@ -113,7 +114,7 @@ fn main() -> Result<()> {
 
     info!("Configuration loaded: {:?}", config);
 
-    #[cfg(all(feature = "fuse", target_os = "linux"))]
+    #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     {
         let filesystem = AgentFsFuse::new(config.clone())?;
         let notifier_reg = filesystem.notifier_registration();
@@ -173,7 +174,7 @@ fn main() -> Result<()> {
         }
     }
 
-    #[cfg(not(all(feature = "fuse", target_os = "linux")))]
+    #[cfg(not(all(feature = "fuse", any(target_os = "linux", target_os = "macos"))))]
     {
         warn!("FUSE support not compiled in. This binary is for testing only.");
         info!(
@@ -263,7 +264,7 @@ mod tests {
         assert!(config.track_events);
     }
 
-    #[cfg(all(feature = "fuse", target_os = "linux"))]
+    #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn test_adapter_creation() {
         let config = FsConfig::default();
