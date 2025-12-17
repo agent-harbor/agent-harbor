@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /// Core traits and types for agent abstraction layer
-use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::{AcpLaunchCommand, AgentOutputConfig};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,9 +23,6 @@ pub struct AgentLaunchConfig {
 
     /// Whether to run in interactive mode
     pub interactive: bool,
-
-    /// Whether to request JSON-formatted output (if agent supports it)
-    pub json_output: bool,
 
     /// Optional custom API server URL for LLM requests
     pub api_server: Option<String>,
@@ -68,6 +65,9 @@ pub struct AgentLaunchConfig {
 
     /// Optional stdio launch command (binary + args) when bridging to external ACP servers
     pub acp_stdio_command: Option<AcpLaunchCommand>,
+
+    /// Output configuration combining TUI style, format, and flavor
+    pub output_config: AgentOutputConfig,
 }
 
 /// Agent version information
@@ -270,7 +270,6 @@ impl AgentLaunchConfig {
             prompt: None,
             home_dir: home_dir.into(),
             interactive: false,
-            json_output: false,
             api_server: None,
             api_key: None,
             mcp_servers: Vec::new(),
@@ -283,6 +282,7 @@ impl AgentLaunchConfig {
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
+            output_config: AgentOutputConfig::default(),
         }
     }
 
@@ -296,8 +296,9 @@ impl AgentLaunchConfig {
         self
     }
 
-    pub fn json_output(mut self, json: bool) -> Self {
-        self.json_output = json;
+    /// Set the output configuration (TUI style, output format, output flavor)
+    pub fn output_config(mut self, config: AgentOutputConfig) -> Self {
+        self.output_config = config;
         self
     }
 

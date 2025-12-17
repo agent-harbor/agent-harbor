@@ -123,12 +123,71 @@ Goose stores credentials and configuration in the following precise locations:
 - API keys are stored in the main config file (`~/.config/goose/config.yaml`) for different AI providers (OpenAI, Anthropic, etc.)
 - Provider-specific authentication tokens and credentials are managed within the config file structure
 
+### Agent Harbor Output Options Mapping
+
+Goose has limited output format support - primarily text-based.
+
+| AH Option                     | Values      | Goose Option              | Notes                                       |
+| ----------------------------- | ----------- | ------------------------- | ------------------------------------------- |
+| `--output-format=text`        | text        | (default)                 | Full TUI with live updates                  |
+| `--output-format=basic-text`  | basic-text  | Not supported             | Fallback to text                            |
+| `--output-format=json`        | json        | Not supported             | Fallback to text                            |
+| `--output-format=stream-json` | stream-json | Not supported             | Fallback to text                            |
+| `--non-interactive`           | -           | `run -t` / `--no-session` | Non-interactive mode, exits after execution |
+
+**Non-Interactive Mode:**
+
+Goose supports non-interactive execution via the `run` subcommand:
+
+```bash
+goose run -t "Generate unit tests for this function"
+goose run -i instructions.txt
+goose run --no-session -t "One-off task"
+```
+
+In this mode, Goose:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the task (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+- Can use `GOOSE_MODE=auto` environment variable for fully autonomous execution
+
+**Environment Variables:**
+
+- `GOOSE_MODE=auto`: Enable fully autonomous execution without user confirmation
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Goose Args          | Fallback     |
+| --------------- | ------------- | ------------- | --------- | ------------------- | ------------ |
+| animated        | text          | native        | ✓         | `session` (default) | -            |
+| basic           | text          | native        | ✗         | -                   | animated     |
+| non-interactive | text          | native        | ✓         | `run -t "prompt"`   | -            |
+| animated        | json          | native        | ✗         | -                   | text         |
+| basic           | json          | native        | ✗         | -                   | text         |
+| non-interactive | json          | native        | ✗         | -                   | text         |
+| animated        | stream-json   | native        | ✗         | -                   | text         |
+| basic           | stream-json   | native        | ✗         | -                   | text         |
+| non-interactive | stream-json   | native        | ✗         | -                   | text         |
+| \*              | \*            | ah            | ~         | Normalized by AH    | text parsing |
+
+Notes:
+
+- Goose does not have native JSON output support
+- Non-interactive mode via `run -t` or `run --no-session`
+- Session files are stored in JSONL format but this is for internal use
+- Output flavor `ah` requires Agent Harbor to parse text output
+- Use `--strict-output-spec` to fail instead of falling back to text
+- For machine-readable output, consider using the ACP bridge (`goose acp`)
+
 ### Known Issues
 
 - **Provider compatibility**: Some features may vary depending on the chosen AI provider
 - **Extension stability**: Custom extensions may have varying levels of stability
 - **Resource usage**: Sessions and extensions can consume significant system resources
 - **Network dependency**: Requires internet access for AI provider communication
+- **No JSON output**: JSON output format not supported (text only)
+- **No basic TUI**: No non-animated output mode available
 
 ## Findings — Session File Experiments (2025-09-10)
 

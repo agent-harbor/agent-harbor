@@ -30,4 +30,7 @@ pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
 pub use task::*;
 
 // Re-export shared enums
-pub use task::{MultiplexerType, OutputFormat, TaskState, TaskStatus, ToolStatus};
+pub use task::{
+    AgentOutputConfig, MultiplexerType, OutputFlavor, OutputFormat, TaskState, TaskStatus,
+    ToolStatus,
+};

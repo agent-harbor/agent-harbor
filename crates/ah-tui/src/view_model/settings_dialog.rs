@@ -238,6 +238,12 @@ pub struct AgentSettingsTabState {
     pub working_copy_mode: String,
     /// FS snapshots provider
     pub fs_snapshots_provider: String,
+    /// TUI style (animated, basic)
+    pub tui_style: String,
+    /// Output format mode (text, json, stream-json)
+    pub output_format: String,
+    /// Output flavor (native, ah)
+    pub output_flavor: String,
     /// Network permissions toggle
     pub allow_network: bool,
     /// Record sessions toggle
@@ -250,10 +256,13 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 6,
+            field_count: 9, // sandbox, working_copy, fs_snapshots, tui_style, output_format, output_flavor, allow_network, record_sessions, strict_output
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
+            tui_style: "animated".to_string(),
+            output_format: "text".to_string(),
+            output_flavor: "native".to_string(),
             allow_network: true,
             record_sessions: true,
             scroll_offset: 0,
@@ -482,10 +491,38 @@ impl SettingsDialogState {
             },
             SettingsTab::AgentSettings => match self.agent.selected_field {
                 3 => {
+                    // TUI style cycling: animated <-> basic
+                    self.agent.tui_style = match self.agent.tui_style.as_str() {
+                        "animated" => "basic".to_string(),
+                        "basic" => "animated".to_string(),
+                        _ => "animated".to_string(),
+                    };
+                }
+                4 => {
+                    // Output format cycling: text -> json -> stream-json
+                    self.agent.output_format = match self.agent.output_format.as_str() {
+                        "text" if forward => "json".to_string(),
+                        "json" if forward => "stream-json".to_string(),
+                        "stream-json" if forward => "text".to_string(),
+                        "text" => "stream-json".to_string(),
+                        "json" => "text".to_string(),
+                        "stream-json" => "json".to_string(),
+                        _ => "text".to_string(),
+                    };
+                }
+                5 => {
+                    // Output flavor cycling: native <-> ah
+                    self.agent.output_flavor = match self.agent.output_flavor.as_str() {
+                        "native" => "ah".to_string(),
+                        "ah" => "native".to_string(),
+                        _ => "native".to_string(),
+                    };
+                }
+                6 => {
                     // Allow network toggle
                     self.agent.allow_network = !self.agent.allow_network;
                 }
-                4 => {
+                7 => {
                     // Record sessions toggle
                     self.agent.record_sessions = !self.agent.record_sessions;
                 }
@@ -676,6 +713,20 @@ impl SettingsDialogState {
             &mut toml,
             "fs-snapshots-provider = \"{}\"",
             self.agent.fs_snapshots_provider
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(&mut toml, "tui-style = \"{}\"", self.agent.tui_style)
+            .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "output-format = \"{}\"",
+            self.agent.output_format
+        )
+        .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        writeln!(
+            &mut toml,
+            "output-flavor = \"{}\"",
+            self.agent.output_flavor
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(&mut toml, "allow-network = {}", self.agent.allow_network)

@@ -109,7 +109,18 @@ async fn main() -> Result<()> {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
-            AgentCommands::Start(ref args) => args.clone().run().await,
+            AgentCommands::Start(ref args) => {
+                let mut args = args.clone();
+                // Apply global --non-interactive flag
+                if cli.non_interactive {
+                    args.non_interactive = true;
+                }
+                // Apply global --json flag
+                if cli.json {
+                    args.output_format = ah_domain_types::OutputFormat::Json;
+                }
+                args.run().await
+            }
             AgentCommands::Record(args) => {
                 let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless)?;
                 ah_tui::record::execute(deps, args.clone()).await

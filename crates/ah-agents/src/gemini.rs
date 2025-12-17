@@ -4,6 +4,7 @@
 use crate::common::AgentStatus;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -473,10 +474,30 @@ impl AgentExecutor for GeminiAgent {
             cmd.arg("yolo");
         }
 
-        if config.json_output {
-            cmd.arg("--output-format").arg("json");
-        } else {
-            cmd.arg("--output-format").arg("text");
+        // Configure output format based on output_config
+        // Gemini CLI supports: text (default), json via -o/--output-format
+        // Note: JSON output has reported bugs (may return markdown-wrapped JSON)
+        // Stream-JSON is not yet implemented (Issue #8203)
+        match config.output_config.output_format {
+            OutputFormat::Json => {
+                cmd.arg("--output-format").arg("json");
+            }
+            OutputFormat::StreamJson => {
+                // Stream-JSON not yet supported; fall back to JSON
+                warn!("Stream-JSON output not yet supported by Gemini CLI; falling back to JSON");
+                cmd.arg("--output-format").arg("json");
+            }
+            OutputFormat::Text => {
+                cmd.arg("--output-format").arg("text");
+            }
+            OutputFormat::BasicText => {
+                // Note: Gemini CLI does not have a separate --print or basic text flag
+                // Falling back to text output
+                debug!(
+                    "BasicText output requested; Gemini CLI doesn't have a separate basic mode flag"
+                );
+                cmd.arg("--output-format").arg("text");
+            }
         }
 
         if let Some(prompt) = &config.prompt {

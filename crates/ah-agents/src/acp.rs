@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// ACP client executor that launches an external ACP-compliant agent binary
 pub struct AcpAgent {
@@ -300,9 +300,18 @@ impl AgentExecutor for AcpAgent {
             cmd.env("ACP_INITIAL_PROMPT", prompt);
         }
 
-        if config.json_output {
-            cmd.env("ACP_OUTPUT", "json");
-        }
+        // Note: ACP agents follow a structured JSON-RPC protocol where the agent always
+        // completes a turn and returns a stopReason. The non_interactive flag controls
+        // client behavior (whether to exit after the first turn), not agent behavior.
+        // The ACP client binary handles this internally based on its own logic.
+
+        // Log output configuration for debugging
+        debug!(
+            "ACP agent output config: output_format={:?}, output_flavor={:?}, non_interactive={}",
+            config.output_config.output_format,
+            config.output_config.output_flavor,
+            config.output_config.non_interactive
+        );
 
         if let Some(snapshot_cmd) = &config.snapshot_cmd {
             cmd.env("ACP_SNAPSHOT_CMD", snapshot_cmd);

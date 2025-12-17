@@ -197,13 +197,35 @@ def determine_core_command(args, repo_dir, user_home_dir, prompt=None):
     else:
         # For real agents, the core command is ah agent start
         cmd = [str(project_root / "target" / binary_dir / "ah"), "agent", "start"]
-        cmd.extend(["--agent", args.agent_type])
+
+        # Handle ACP wrapper agents (claude-code-acp, codex-acp)
+        if args.agent_type == "claude-code-acp":
+            cmd.extend(["--agent", "acp"])
+            cmd.extend(["--acp-agent-cmd", "claude-code-acp"])
+            # ACP agents use basic TUI and ah flavor by default
+            tui_style = args.tui_style if args.tui_style != "animated" else "basic"
+            output_flavor = args.output_flavor if args.output_flavor != "native" else "ah"
+        elif args.agent_type == "codex-acp":
+            cmd.extend(["--agent", "acp"])
+            cmd.extend(["--acp-agent-cmd", "codex-acp"])
+            # ACP agents use basic TUI and ah flavor by default
+            tui_style = args.tui_style if args.tui_style != "animated" else "basic"
+            output_flavor = args.output_flavor if args.output_flavor != "native" else "ah"
+        else:
+            cmd.extend(["--agent", args.agent_type])
+            tui_style = args.tui_style
+            output_flavor = args.output_flavor
 
         if args.non_interactive:
             cmd.append("--non-interactive")
 
-        if args.output_format:
-            cmd.extend(["--output", args.output_format])
+        # Add output options
+        cmd.extend(["--tui-style", tui_style])
+        cmd.extend(["--output-format", args.output_format])
+        cmd.extend(["--output-flavor", output_flavor])
+
+        if args.strict_output_spec:
+            cmd.append("--strict-output-spec")
 
         # Add prompt if provided
         if prompt:
@@ -303,6 +325,8 @@ def run_with_process_compose(args, repo_dir, user_home_dir, agent_version, initi
                 "qwen": "tongyi",
                 "cursor-cli": "openai",
                 "goose": "openai",
+                "claude-code-acp": "anthropic",
+                "codex-acp": "openai",
             }
             provider = provider_map.get(args.agent_type, args.agent_type)
             server_cmd.extend(["--provider", provider])
@@ -628,6 +652,8 @@ def get_agent_version(agent_type):
         "qwen": ["qwen", "--version"],
         "cursor-cli": ["cursor", "--version"],
         "goose": ["goose", "--version"],
+        "claude-code-acp": ["claude-code-acp", "--help"],  # Uses --help since --version may not be available
+        "codex-acp": ["codex-acp", "--help"],  # Uses --help since --version may not be available
     }
 
     if agent_type not in version_commands:
@@ -784,6 +810,8 @@ def create_process_compose_config(args, working_dir, repo_dir, user_home_dir, ag
                 "qwen": "tongyi",
                 "cursor-cli": "openai",
                 "goose": "openai",
+                "claude-code-acp": "anthropic",
+                "codex-acp": "openai",
             }
             provider = provider_map.get(args.agent_type, args.agent_type)
             server_cmd.extend(["--provider", provider])
@@ -940,6 +968,15 @@ Examples:
   # Claude agent with JSON output
   %(prog)s --scenario feature_implementation_scenario --agent-type claude --output-format json
 
+  # Basic TUI style (no animations, line-by-line output)
+  %(prog)s --interactive --agent-type codex --tui-style basic
+
+  # JSON output with Agent Harbor normalized schema
+  %(prog)s --interactive --agent-type claude --output-format json --output-flavor ah
+
+  # Stream JSON output (for agents that support it)
+  %(prog)s --interactive --agent-type claude --output-format stream-json
+
   # PROXY MODE: Live API calls to Claude (requires ANTHROPIC_API_KEY env var)
   %(prog)s --agent-type claude
 
@@ -1004,6 +1041,15 @@ Examples:
 
   # Generate config only
   %(prog)s --scenario test_scenario --config-only > config.yaml
+
+  # ACP WRAPPER AGENTS: Use Claude Code via ACP protocol (text-normalized mode)
+  %(prog)s --interactive --agent-type claude-code-acp
+
+  # ACP WRAPPER AGENTS: Use Codex via ACP protocol
+  %(prog)s --interactive --agent-type codex-acp
+
+  # ACP with recording
+  %(prog)s --interactive --agent-type claude-code-acp --record
         """
     )
 
@@ -1024,7 +1070,7 @@ Examples:
 
     parser.add_argument(
         "--server-tools-profile",
-        choices=["codex", "claude", "gemini", "opencode", "qwen", "cursor-cli", "goose"],
+        choices=["codex", "claude", "gemini", "opencode", "qwen", "cursor-cli", "goose", "claude-code-acp", "codex-acp"],
         default=None,
         help="Override the default tools profile for the mock server"
     )
@@ -1092,9 +1138,9 @@ Examples:
     # Agent options
     parser.add_argument(
         "--agent-type",
-        choices=["mock", "mock-simple", "codex", "claude", "gemini", "opencode", "qwen", "cursor-cli", "goose"],
+        choices=["mock", "mock-simple", "codex", "claude", "gemini", "opencode", "qwen", "cursor-cli", "goose", "claude-code-acp", "codex-acp"],
         default="codex",
-        help="Agent type to start: mock (testing), mock-simple (snapshot debugging), codex (OpenAI), claude (Anthropic), gemini (Google), opencode, qwen, cursor-cli, goose (default: codex)"
+        help="Agent type to start: mock (testing), mock-simple (snapshot debugging), codex (OpenAI), claude (Anthropic), gemini (Google), opencode, qwen, cursor-cli, goose, claude-code-acp (Claude via ACP), codex-acp (Codex via ACP) (default: codex)"
     )
 
     parser.add_argument(
@@ -1124,10 +1170,30 @@ Examples:
     )
 
     parser.add_argument(
+        "--tui-style",
+        choices=["animated", "basic"],
+        default="animated",
+        help="TUI style: animated (full TUI) or basic (line-by-line stdout)"
+    )
+
+    parser.add_argument(
         "--output-format",
-        choices=["text", "text-normalized", "json", "json-normalized"],
+        choices=["text", "json", "stream-json"],
         default="text",
-        help="Output format for the agent (default: text)"
+        help="Output format: text, json, or stream-json (default: text)"
+    )
+
+    parser.add_argument(
+        "--output-flavor",
+        choices=["native", "ah"],
+        default="native",
+        help="Output flavor: native (agent schema) or ah (normalized schema)"
+    )
+
+    parser.add_argument(
+        "--strict-output-spec",
+        action="store_true",
+        help="Fail if requested output configuration is not supported by the agent"
     )
 
     parser.add_argument(

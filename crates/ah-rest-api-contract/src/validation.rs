@@ -123,6 +123,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }],
             delivery: None,
+            output: OutputConfig::default(),
             labels: Default::default(),
             webhooks: vec![],
         };
@@ -160,6 +161,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }],
             delivery: None,
+            output: OutputConfig::default(),
             labels: Default::default(),
             webhooks: vec![],
         };
@@ -240,6 +242,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }],
             delivery: None,
+            output: OutputConfig::default(),
             labels: Default::default(),
             webhooks: vec![],
         };

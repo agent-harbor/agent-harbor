@@ -39,6 +39,7 @@ fn make_request() -> CreateTaskRequest {
             acp_stdio_launch_command: None,
         }],
         delivery: None,
+        output: ah_rest_api_contract::OutputConfig::default(),
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
     }

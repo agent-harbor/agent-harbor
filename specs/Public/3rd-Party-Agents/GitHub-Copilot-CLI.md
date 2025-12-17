@@ -172,11 +172,65 @@ The credentials are stored in the `$HOME/.config/gh` directory. Within this dire
 
 - GitHub Copilot CLI installed and authenticated
 
+### Agent Harbor Output Options Mapping
+
+GitHub Copilot CLI has limited output format support.
+
+| AH Option                     | Values      | Copilot CLI Option | Notes                                      |
+| ----------------------------- | ----------- | ------------------ | ------------------------------------------ |
+| `--output-format=text`        | text        | (default)          | Full TUI with live updates                 |
+| `--output-format=basic-text`  | basic-text  | `-p` / `--prompt`  | Line-by-line output without animations     |
+| `--output-format=json`        | json        | Not supported      | Fallback to text                           |
+| `--output-format=stream-json` | stream-json | Not supported      | Fallback to text                           |
+| `--non-interactive`           | -           | `-p` / `--prompt`  | Non-interactive mode, exits after response |
+
+**Non-Interactive Mode:**
+
+GitHub Copilot CLI supports non-interactive execution via the `-p` / `--prompt` flag:
+
+```bash
+copilot -p "Fix the bug in main.js" --allow-all-tools
+copilot --prompt "Generate unit tests" --allow-all-tools
+```
+
+In this mode, Copilot CLI:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the response (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+- Requires `--allow-all-tools` for programmatic use (auto-approves tool execution)
+- Exits with nonzero codes on permission or communication errors
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Copilot CLI Args       | Fallback     |
+| --------------- | ------------- | ------------- | --------- | ---------------------- | ------------ |
+| animated        | text          | native        | ✓         | (default)              | -            |
+| basic           | text          | native        | ✓         | (default, interactive) | -            |
+| non-interactive | text          | native        | ✓         | `-p --allow-all-tools` | -            |
+| animated        | json          | native        | ✗         | -                      | text         |
+| basic           | json          | native        | ✗         | -                      | text         |
+| non-interactive | json          | native        | ✗         | -                      | text         |
+| animated        | stream-json   | native        | ✗         | -                      | text         |
+| basic           | stream-json   | native        | ✗         | -                      | text         |
+| non-interactive | stream-json   | native        | ✗         | -                      | text         |
+| \*              | \*            | ah            | ~         | Normalized by AH       | text parsing |
+
+Notes:
+
+- Copilot CLI does not have native JSON output support (feature requested in GitHub issues)
+- `-p` / `--prompt` enables non-interactive mode (exits after response)
+- In `basic` mode, Agent Harbor stays running for follow-up prompts
+- `/share` command exports sessions as Markdown (not JSON)
+- Output flavor `ah` requires Agent Harbor to parse text output
+- Use `--strict-output-spec` to fail instead of falling back to text
+
 ### Known issues and quirks
 
 - **Public preview**: Still in development, features may change
 - **Subscription required**: Requires GitHub Copilot subscription
 - **Windows**: native PowerShell support is experimental; WSL is recommended for stability
+- **No JSON output**: JSON output format not supported (text only)
 - **Deprecation note**: Replaces older `gh copilot` extension (being deprecated October 25, 2025)
 - **Version compatibility**: Ensure Node.js ≥22 and npm ≥10 for stable operation
 - **Platform support**: Available for macOS, Linux, Windows

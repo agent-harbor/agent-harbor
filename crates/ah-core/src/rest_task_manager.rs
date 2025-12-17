@@ -276,6 +276,32 @@ where
             resources: None,
         };
 
+        // Convert AgentOutputConfig to REST API OutputConfig
+        let output_config = params.output_config();
+        let output = ah_rest_api_contract::OutputConfig {
+            format: match output_config.output_format {
+                ah_domain_types::OutputFormat::Text => {
+                    ah_rest_api_contract::OutputFormatConfig::Text
+                }
+                ah_domain_types::OutputFormat::BasicText => {
+                    ah_rest_api_contract::OutputFormatConfig::BasicText
+                }
+                ah_domain_types::OutputFormat::Json => {
+                    ah_rest_api_contract::OutputFormatConfig::Json
+                }
+                ah_domain_types::OutputFormat::StreamJson => {
+                    ah_rest_api_contract::OutputFormatConfig::StreamJson
+                }
+            },
+            flavor: match output_config.output_flavor {
+                ah_domain_types::OutputFlavor::Native => {
+                    ah_rest_api_contract::OutputFlavorConfig::Native
+                }
+                ah_domain_types::OutputFlavor::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
+            },
+            non_interactive: output_config.non_interactive,
+        };
+
         let request = ah_rest_api_contract::CreateTaskRequest {
             tenant_id: None,
             project_id: None,
@@ -285,6 +311,7 @@ where
             workspace: None,
             agents,
             delivery: None,
+            output,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
         };

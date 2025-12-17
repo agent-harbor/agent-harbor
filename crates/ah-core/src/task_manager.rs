@@ -56,7 +56,9 @@
 //! into domain messages for the Model.
 
 use ah_domain_types::AgentSoftware;
-use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
+use ah_domain_types::{
+    AgentChoice, AgentOutputConfig, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus,
+};
 use ah_local_db::models::DraftRecord;
 use ah_mux_core::SplitMode;
 use async_trait::async_trait;
@@ -99,6 +101,9 @@ pub struct TaskLaunchParams {
     record: bool,
     task_id: String,
 
+    // Output configuration (required)
+    output_config: AgentOutputConfig,
+
     // Advanced launch options
     sandbox_profile: Option<String>,
     fs_snapshots: Option<String>,
@@ -108,7 +113,6 @@ pub struct TaskLaunchParams {
     allow_vms: Option<bool>,
     allow_web_search: Option<bool>,
     interactive_mode: Option<bool>,
-    output_format: Option<String>,
     record_output: Option<bool>,
     timeout: Option<String>,
     llm_provider: Option<String>,
@@ -135,6 +139,9 @@ pub struct TaskLaunchParamsBuilder {
     record: Option<bool>,
     task_id: Option<String>,
 
+    // Output configuration
+    output_config: Option<AgentOutputConfig>,
+
     // Advanced launch options
     sandbox_profile: Option<String>,
     fs_snapshots: Option<String>,
@@ -144,7 +151,6 @@ pub struct TaskLaunchParamsBuilder {
     allow_vms: Option<bool>,
     allow_web_search: Option<bool>,
     interactive_mode: Option<bool>,
-    output_format: Option<String>,
     record_output: Option<bool>,
     timeout: Option<String>,
     llm_provider: Option<String>,
@@ -260,8 +266,9 @@ impl TaskLaunchParams {
         self.interactive_mode
     }
 
-    pub fn output_format(&self) -> Option<&str> {
-        self.output_format.as_deref()
+    /// Get the output configuration
+    pub fn output_config(&self) -> &AgentOutputConfig {
+        &self.output_config
     }
 
     pub fn record_output(&self) -> Option<bool> {
@@ -347,6 +354,9 @@ impl TaskLaunchParamsBuilder {
             record: Some(true),                     // Default record
             task_id: None,
 
+            // Output configuration defaults to standard settings
+            output_config: Some(AgentOutputConfig::default()),
+
             // Advanced launch options defaults
             sandbox_profile: None,
             fs_snapshots: None,
@@ -356,7 +366,6 @@ impl TaskLaunchParamsBuilder {
             allow_vms: None,
             allow_web_search: None,
             interactive_mode: None,
-            output_format: None,
             record_output: None,
             timeout: None,
             llm_provider: None,
@@ -503,9 +512,9 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
-    /// Set output format
-    pub fn output_format(mut self, output_format: String) -> Self {
-        self.output_format = Some(output_format);
+    /// Set output configuration
+    pub fn output_config(mut self, output_config: AgentOutputConfig) -> Self {
+        self.output_config = Some(output_config);
         self
     }
 
@@ -611,6 +620,7 @@ impl TaskLaunchParamsBuilder {
         let split_mode = self.split_mode.unwrap_or(SplitMode::None);
         let focus = self.focus.unwrap_or(false);
         let record = self.record.unwrap_or(true);
+        let output_config = self.output_config.unwrap_or_default();
 
         // Validate description
         if description.trim().is_empty() {
@@ -692,6 +702,7 @@ impl TaskLaunchParamsBuilder {
             focus,
             record,
             task_id,
+            output_config,
 
             // Advanced launch options
             sandbox_profile: self.sandbox_profile,
@@ -702,7 +713,6 @@ impl TaskLaunchParamsBuilder {
             allow_vms: self.allow_vms,
             allow_web_search: self.allow_web_search,
             interactive_mode: self.interactive_mode,
-            output_format: self.output_format,
             record_output: self.record_output,
             timeout: self.timeout,
             llm_provider: self.llm_provider,

@@ -289,31 +289,48 @@ impl MultiplexerType {
 }
 
 /// Output format for agent execution
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Controls the serialization format and TUI style of agent output:
+/// - `text`: Full animated TUI with human-readable text output (default)
+/// - `basic-text`: Simple stdout appending without cursor movement or animations
+/// - `json`: Single JSON object at completion
+/// - `stream-json`: Newline-delimited JSON events streamed in real-time
+///
+/// Supported agents:
+/// - Claude Code: `text`, `basic-text` (via `--print`), `json`, `stream-json` via `--output-format`
+/// - Codex: `text`, `basic-text` (via `exec`) only (no native JSON support)
+/// - Cursor CLI: `text`, `basic-text` (via `-p`), `json`, `stream-json` via `--output-format`
+/// - Gemini CLI: `text`, `basic-text` (via positional prompt), `json`, `stream-json` via `--output-format`
+/// - Qwen Code: `text`, `json`, `stream-json` via `--output-format`
+/// - OpenCode: `text`, `json` via `-f` flag
+/// - Copilot CLI: `text`, `basic-text` (via `-p`) only (JSON requested in GitHub issue #52)
+/// - Goose: `text`, `basic-text` (via `run -t`) only (no native JSON support)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
-    /// Display agent output unmodified (default)
+    /// Full animated TUI with human-readable text output (default)
+    #[default]
     Text,
-    /// Display textual output with consistent structure regardless of agent type
-    #[cfg_attr(feature = "clap", clap(name = "text-normalized"))]
-    TextNormalized,
-    /// Display JSON output if available (e.g., codex --json)
+    /// Simple stdout appending without cursor movement or animations
+    #[cfg_attr(feature = "clap", clap(name = "basic-text"))]
+    BasicText,
+    /// Single JSON object emitted at completion
     Json,
-    /// Map JSON to agent-harbor defined schema consistent across agent types
-    #[cfg_attr(feature = "clap", clap(name = "json-normalized"))]
-    JsonNormalized,
+    /// Newline-delimited JSON events streamed in real-time
+    #[cfg_attr(feature = "clap", clap(name = "stream-json"))]
+    StreamJson,
 }
 
 impl std::fmt::Display for OutputFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let format_str = match self {
-            OutputFormat::Text => "text",
-            OutputFormat::TextNormalized => "text-normalized",
-            OutputFormat::Json => "json",
-            OutputFormat::JsonNormalized => "json-normalized",
-        };
-        write!(f, "{}", format_str)
+        match self {
+            OutputFormat::Text => write!(f, "text"),
+            OutputFormat::BasicText => write!(f, "basic-text"),
+            OutputFormat::Json => write!(f, "json"),
+            OutputFormat::StreamJson => write!(f, "stream-json"),
+        }
     }
 }
 
@@ -323,11 +340,111 @@ impl std::str::FromStr for OutputFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "text" => Ok(OutputFormat::Text),
-            "text-normalized" => Ok(OutputFormat::TextNormalized),
+            "basic-text" | "basictext" => Ok(OutputFormat::BasicText),
             "json" => Ok(OutputFormat::Json),
-            "json-normalized" => Ok(OutputFormat::JsonNormalized),
-            _ => Err(format!("Unknown output format: {}", s)),
+            "stream-json" | "streamjson" => Ok(OutputFormat::StreamJson),
+            _ => Err(format!(
+                "Unknown output format: {}. Expected 'text', 'basic-text', 'json', or 'stream-json'",
+                s
+            )),
         }
+    }
+}
+
+/// Output flavor for agent execution
+///
+/// Controls whether the output uses the agent's native schema or Agent Harbor's
+/// normalized schema:
+/// - `native`: Use the agent's native output format/schema (default)
+/// - `ah`: Normalize output to Agent Harbor's unified schema
+///
+/// When `ah` is selected, Agent Harbor will parse agent output and transform it
+/// into a consistent schema regardless of which agent produced it. This is useful
+/// for:
+/// - Comparing output across different agents
+/// - Building tooling that works with any agent
+/// - Recording and replaying sessions with consistent structure
+///
+/// Example combinations:
+/// - `--output-format=text --output-flavor=ah` for normalized text output
+/// - `--output-format=json --output-flavor=ah` for normalized JSON output
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFlavor {
+    /// Use the agent's native output format/schema (default)
+    #[default]
+    Native,
+    /// Normalize output to Agent Harbor's unified schema
+    Ah,
+}
+
+impl std::fmt::Display for OutputFlavor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutputFlavor::Native => write!(f, "native"),
+            OutputFlavor::Ah => write!(f, "ah"),
+        }
+    }
+}
+
+impl std::str::FromStr for OutputFlavor {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "native" => Ok(OutputFlavor::Native),
+            "ah" => Ok(OutputFlavor::Ah),
+            _ => Err(format!(
+                "Unknown output flavor: {}. Expected 'native' or 'ah'",
+                s
+            )),
+        }
+    }
+}
+
+/// Agent output configuration combining format, flavor, and interaction mode
+///
+/// This struct combines the output knobs into a single configuration:
+/// - `output_format`: Controls text vs basic-text vs JSON vs stream-json
+/// - `output_flavor`: Controls native vs Agent Harbor normalized output
+/// - `non_interactive`: Controls whether agent exits after first turn
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AgentOutputConfig {
+    /// Output serialization format (also controls TUI style for text formats)
+    pub output_format: OutputFormat,
+    /// Output schema flavor (native vs normalized)
+    pub output_flavor: OutputFlavor,
+    /// Non-interactive mode: agent exits after first turn completes.
+    /// Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
+    #[serde(default)]
+    pub non_interactive: bool,
+}
+
+impl AgentOutputConfig {
+    /// Create a new output configuration with defaults
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Check if this configuration requires JSON output from the agent
+    pub fn requires_json(&self) -> bool {
+        matches!(
+            self.output_format,
+            OutputFormat::Json | OutputFormat::StreamJson
+        )
+    }
+
+    /// Check if this configuration requires basic (non-animated) TUI
+    pub fn requires_basic_tui(&self) -> bool {
+        matches!(self.output_format, OutputFormat::BasicText)
+    }
+
+    /// Check if output should be normalized to Agent Harbor schema
+    pub fn requires_normalization(&self) -> bool {
+        self.output_flavor == OutputFlavor::Ah
     }
 }
 

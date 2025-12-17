@@ -298,6 +298,57 @@ Claude Code stores credentials and configuration in the following precise locati
 
 The configuration system supports hierarchical settings (global → local → command-line overrides).
 
+### Agent Harbor Output Options Mapping
+
+Claude Code has comprehensive support for different output modes.
+
+| AH Option                     | Values      | Claude Code Option            | Notes                                      |
+| ----------------------------- | ----------- | ----------------------------- | ------------------------------------------ |
+| `--output-format=text`        | text        | (default)                     | Full TUI with live updates                 |
+| `--output-format=basic-text`  | basic-text  | `-p` / `--print`              | Line-by-line output without animations     |
+| `--output-format=json`        | json        | `--output-format json`        | JSON at completion                         |
+| `--output-format=stream-json` | stream-json | `--output-format stream-json` | Real-time JSON streaming                   |
+| `--non-interactive`           | -           | `-p` / `--print`              | Non-interactive mode, exits after response |
+
+**Non-Interactive Mode:**
+
+Claude Code supports non-interactive execution via the `-p` / `--print` flag:
+
+```bash
+claude -p "Generate unit tests for this function"
+claude --print "Explain this code"
+```
+
+In this mode, Claude Code:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the response (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+- Can be combined with `--output-format json` or `--output-format stream-json` for machine-readable output
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Claude Code Args                      |
+| --------------- | ------------- | ------------- | --------- | ------------------------------------- |
+| animated        | text          | native        | ✓         | (default)                             |
+| basic           | text          | native        | ✓         | (default, interactive)                |
+| non-interactive | text          | native        | ✓         | `--print`                             |
+| animated        | json          | native        | ✓         | `--output-format json`                |
+| basic           | json          | native        | ✓         | `--output-format json`                |
+| non-interactive | json          | native        | ✓         | `--print --output-format json`        |
+| animated        | stream-json   | native        | ✓         | `--output-format stream-json`         |
+| basic           | stream-json   | native        | ✓         | `--output-format stream-json`         |
+| non-interactive | stream-json   | native        | ✓         | `--print --output-format stream-json` |
+| \*              | \*            | ah            | ✓         | Normalized by Agent Harbor            |
+
+Notes:
+
+- Claude Code supports all output format combinations
+- `--print` enables non-interactive mode (exits after response)
+- In `basic` mode (without `--print`), Agent Harbor stays running for follow-up prompts
+- `stream-json` provides real-time JSON events for integration
+- Output flavor `ah` is handled by Agent Harbor's normalization layer
+
 ### Known Issues
 
 - **Subscription requirement**: Some features require a Claude Pro subscription

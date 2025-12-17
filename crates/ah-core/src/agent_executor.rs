@@ -293,19 +293,37 @@ impl AgentExecutor {
             }
         }
 
-        // Output format (maps to --output flag)
-        if let Some(output_format) = params.output_format() {
-            if output_format == "text-normalized" {
-                agent_args.push("--output".to_string());
-                agent_args.push("text-normalized".to_string());
-            } else if output_format == "json" {
-                agent_args.push("--output".to_string());
-                agent_args.push("json".to_string());
-            } else if output_format == "json-normalized" {
-                agent_args.push("--output".to_string());
-                agent_args.push("json-normalized".to_string());
+        // Output configuration (maps to --output-format, --output-flavor, --non-interactive flags)
+        let output_config = params.output_config();
+
+        // Output format (text, basic-text, json, stream-json)
+        match output_config.output_format {
+            ah_domain_types::OutputFormat::BasicText => {
+                agent_args.push("--output-format".to_string());
+                agent_args.push("basic-text".to_string());
             }
-            // "text" is the default, so no flag needed
+            ah_domain_types::OutputFormat::Json => {
+                agent_args.push("--output-format".to_string());
+                agent_args.push("json".to_string());
+            }
+            ah_domain_types::OutputFormat::StreamJson => {
+                agent_args.push("--output-format".to_string());
+                agent_args.push("stream-json".to_string());
+            }
+            ah_domain_types::OutputFormat::Text => {
+                // Text is the default, no flag needed
+            }
+        }
+
+        // Output flavor
+        if output_config.output_flavor == ah_domain_types::OutputFlavor::Ah {
+            agent_args.push("--output-flavor".to_string());
+            agent_args.push("ah".to_string());
+        }
+
+        // Non-interactive mode
+        if output_config.non_interactive {
+            agent_args.push("--non-interactive".to_string());
         }
 
         // LLM provider/API settings

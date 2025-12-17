@@ -19,7 +19,7 @@ use uuid;
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::{AgentSoftware, OutputFormat};
+use ah_domain_types::{AgentOutputConfig, AgentSoftware, OutputFlavor, OutputFormat};
 use ah_fs_snapshots::WorkingCopyMode;
 
 /// Agent start command arguments
@@ -29,13 +29,37 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "mock")]
     pub agent: AgentSoftware,
 
-    /// Enable non-interactive mode (e.g., codex exec)
+    /// Output format: text (default), basic-text, json, or stream-json
+    ///
+    /// - text: Full animated TUI with human-readable text output
+    /// - basic-text: Simple stdout appending without cursor movement or animations
+    /// - json: Single JSON object at completion
+    /// - stream-json: Newline-delimited JSON events streamed in real-time
+    #[arg(long, default_value = "text")]
+    pub output_format: OutputFormat,
+
+    /// Non-interactive mode: agent executes a single turn and exits.
+    ///
+    /// When enabled, the agent will not wait for follow-up prompts after
+    /// completing its first turn. This is equivalent to `codex exec`,
+    /// `claude -p`, `cursor-agent -p`, etc. for third-party agents.
     #[arg(long)]
     pub non_interactive: bool,
 
-    /// Output format: text, text-normalized, json, or json-normalized
-    #[arg(long, default_value = "text")]
-    pub output: OutputFormat,
+    /// Output flavor: native (default) or ah
+    ///
+    /// - native: Use the agent's native output schema
+    /// - ah: Normalize output to Agent Harbor's unified schema
+    #[arg(long, default_value = "native")]
+    pub output_flavor: OutputFlavor,
+
+    /// Strict output specification mode
+    ///
+    /// When enabled, the agent will fail immediately if the requested output
+    /// configuration is not supported by the agent. Without this flag, the
+    /// system will fallback to the closest supported mode.
+    #[arg(long)]
+    pub strict_output_spec: bool,
 
     /// Custom LLM API URI for agent backend
     #[arg(long, value_name = "URI")]
@@ -468,7 +492,7 @@ impl AgentStartArgs {
             return Err(anyhow::anyhow!(
                 "The --prompt parameter is required when --non-interactive is specified.\n\
                  In non-interactive mode, the agent needs a prompt to execute.\n\
-                 Use --prompt \"your task description\" or omit --non-interactive for interactive mode."
+                 Use --prompt \"your task description\" or remove --non-interactive."
             ));
         }
 
@@ -484,7 +508,7 @@ impl AgentStartArgs {
             config = config.prompt(prompt.clone());
         }
 
-        // Set interactive mode based on flags
+        // Set interactive mode based on --non-interactive flag
         config = config.interactive(!self.non_interactive);
 
         // Set API server if provided (will be overridden if using proxy)
@@ -568,16 +592,13 @@ impl AgentStartArgs {
             config = config.acp_stdio_command(launch);
         }
 
-        // Configure output format
-        // Map OutputFormat to json_output flag for agents that support it
-        match self.output {
-            OutputFormat::Json | OutputFormat::JsonNormalized => {
-                config = config.json_output(true);
-            }
-            OutputFormat::Text | OutputFormat::TextNormalized => {
-                config = config.json_output(false);
-            }
-        }
+        // Configure output settings (format, flavor, and non-interactive mode)
+        let output_config = AgentOutputConfig {
+            output_format: self.output_format,
+            output_flavor: self.output_flavor,
+            non_interactive: self.non_interactive,
+        };
+        config = config.output_config(output_config);
 
         // Set model based on agent type and precedence rules
         let model = match agent_type {

@@ -206,6 +206,60 @@ pub struct DeliveryConfig {
     pub target_branch: Option<String>,
 }
 
+/// Output format for agent execution
+///
+/// Controls the serialization format of agent output.
+/// - `text`: Full animated TUI with live updates (default)
+/// - `basic-text`: Simple stdout appending without cursor movement or animations
+/// - `json`: Single JSON object emitted at completion
+/// - `stream-json`: Newline-delimited JSON events streamed in real-time
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFormatConfig {
+    /// Human-readable text output with full animated TUI (default)
+    #[default]
+    Text,
+    /// Basic line-by-line text output without cursor movement or animations
+    BasicText,
+    /// Single JSON object emitted at completion
+    Json,
+    /// Newline-delimited JSON events streamed in real-time
+    StreamJson,
+}
+
+/// Output flavor for agent execution
+///
+/// Controls whether the output uses the agent's native schema or Agent Harbor's
+/// normalized schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFlavorConfig {
+    /// Use the agent's native output format/schema (default)
+    #[default]
+    Native,
+    /// Normalize output to Agent Harbor's unified schema
+    Ah,
+}
+
+/// Output configuration for task execution
+///
+/// Combines output format, output flavor, and non-interactive mode into a single configuration.
+/// All fields have sensible defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct OutputConfig {
+    /// Output serialization format (text, basic-text, json, or stream-json)
+    pub format: OutputFormatConfig,
+    /// Output schema flavor (native or ah)
+    pub flavor: OutputFlavorConfig,
+    /// Non-interactive mode: agent executes single turn and exits.
+    /// In ACP mode, Agent Harbor exits when the agent turn ends.
+    #[serde(rename = "nonInteractive", default)]
+    pub non_interactive: bool,
+}
+
 /// Task creation request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -226,6 +280,11 @@ pub struct CreateTaskRequest {
     pub agents: Vec<AgentChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryConfig>,
+    /// Output configuration for the task execution (required)
+    ///
+    /// Controls TUI style (animated/basic), output format (text/json/stream-json),
+    /// and output flavor (native/ah).
+    pub output: OutputConfig,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]

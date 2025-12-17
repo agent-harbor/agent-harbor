@@ -46,6 +46,20 @@ pub struct Cli {
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
+
+    /// Enable non-interactive mode for agent commands.
+    ///
+    /// The agent executes a single turn and exits without waiting for
+    /// follow-up prompts.
+    #[arg(long, global = true)]
+    pub non_interactive: bool,
+
+    /// Enable JSON output mode for agent commands.
+    ///
+    /// Sets --output-format=json for agent commands.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

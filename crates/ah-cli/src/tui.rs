@@ -335,6 +335,7 @@ impl TuiArgs {
                 let cfg = ah_tui::acp_client::AcpClientConfig {
                     acp_command,
                     prompt,
+                    non_interactive: false, // TUI subcommand always runs interactively
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
