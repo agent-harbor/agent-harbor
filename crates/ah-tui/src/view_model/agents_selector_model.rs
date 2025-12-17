@@ -2259,7 +2259,7 @@ impl Default for AdvancedLaunchOptions {
             interactive_mode: true,
             non_interactive: false,
             output_format: "text".to_string(),
-            output_flavor: "native".to_string(),
+            output_flavor: "ah".to_string(),
             record_output: false,
             timeout: "".to_string(),
             llm_provider: "".to_string(),

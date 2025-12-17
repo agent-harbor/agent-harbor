@@ -316,34 +316,97 @@ impl RemoteAgentCatalog {
     }
 
     /// Create default catalog with built-in agents
+    ///
+    /// This provides the initial "baked-in" defaults used before dynamic discovery.
+    /// Agents that support ACP (like Claude and Codex) have their `acp_stdio_launch_command`
+    /// set if the corresponding ACP wrapper binary is available in PATH.
+    ///
+    /// Note: Claude and Codex are NOT separate "ACP agents" - they are single agents
+    /// that happen to support the ACP protocol when the wrapper binaries are installed.
+    /// The `acp_stdio_launch_command` field indicates ACP capability, and background
+    /// model discovery will probe via ACP to get the actual model list.
     pub fn default_catalog() -> ah_domain_types::AgentCatalog {
+        // Check for ACP wrapper binaries to set acp_stdio_launch_command on main agents
+        let claude_acp_cmd = if which::which("claude-code-acp").is_ok() {
+            Some(AcpLaunchCommand {
+                binary: "claude-code-acp".into(),
+                args: vec![],
+            })
+        } else {
+            None
+        };
+
+        let codex_acp_cmd = if which::which("codex-acp").is_ok() {
+            Some(AcpLaunchCommand {
+                binary: "codex-acp".into(),
+                args: vec![],
+            })
+        } else {
+            None
+        };
+
         let agents = vec![
+            // Claude Code - supports ACP when claude-code-acp is installed
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
                 display_name: "Claude Code".to_string(),
-                description: "Anthropic's Claude Code agent".to_string(),
+                description: "Anthropic's Claude Code agent for software development".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
+                    // Default models - will be updated via ACP probing if acp_stdio_launch_command is set
                     supported_models: vec![
-                        "claude-3-5-sonnet".to_string(),
-                        "claude-3-haiku".to_string(),
+                        "sonnet".to_string(),
+                        "haiku".to_string(),
+                        "opus".to_string(),
                     ],
-                    supports_multi_instance: false,
-                    supports_custom_settings: false,
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
                     capabilities: vec![
                         ah_domain_types::AgentCapability::CodeGeneration,
                         ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "claude-3-5-sonnet".to_string(),
+                default_model: "sonnet".to_string(),
                 default_count: 1,
                 default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
-                acp_stdio_launch_command: None,
+                settings_schema_ref: Some("/api/v1/schemas/agents/claude-code.json".to_string()),
+                acp_stdio_launch_command: claude_acp_cmd,
             },
+            // OpenAI Codex - supports ACP when codex-acp is installed
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                display_name: "Codex".to_string(),
+                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    // Default models - will be updated via ACP probing if acp_stdio_launch_command is set
+                    supported_models: vec![
+                        "gpt-5.1-codex".to_string(),
+                        "gpt-5.1-codex-mini".to_string(),
+                        "gpt-5.1".to_string(),
+                    ],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                    ],
+                },
+                default_model: "gpt-5.1-codex".to_string(),
+                default_count: 1,
+                default_settings: std::collections::HashMap::new(),
+                settings_schema_ref: Some("/api/v1/schemas/agents/codex.json".to_string()),
+                acp_stdio_launch_command: codex_acp_cmd,
+            },
+            // GitHub Copilot CLI
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Copilot,
@@ -376,6 +439,7 @@ impl RemoteAgentCatalog {
                 settings_schema_ref: None,
                 acp_stdio_launch_command: None,
             },
+            // Google Gemini (experimental)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Gemini,
@@ -404,13 +468,14 @@ impl RemoteAgentCatalog {
                 settings_schema_ref: Some("/api/v1/schemas/agents/gemini.json".to_string()),
                 acp_stdio_launch_command: None,
             },
+            // OpenCode - native ACP agent (launches as `opencode acp`)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Opencode,
                     version: "latest".to_string(),
                 },
-                display_name: "OpenCode (ACP)".to_string(),
-                description: "OpenCode agent acting as an ACP server (launches as `opencode acp`)."
+                display_name: "OpenCode".to_string(),
+                description: "OpenCode agent with native ACP support (launches as `opencode acp`)."
                     .to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
@@ -432,6 +497,7 @@ impl RemoteAgentCatalog {
                     args: vec!["acp".to_string()],
                 }),
             },
+            // Cursor CLI (experimental)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::CursorCli,
@@ -455,14 +521,16 @@ impl RemoteAgentCatalog {
                 settings_schema_ref: None,
                 acp_stdio_launch_command: None,
             },
+            // Goose - native ACP agent (launches as `goose acp`)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Goose,
                     version: "latest".to_string(),
                 },
-                display_name: "Goose (ACP)".to_string(),
-                description: "Goose agent acting as an ACP server (launches as `goose acp`)."
-                    .to_string(),
+                display_name: "Goose".to_string(),
+                description:
+                    "Block's Goose agent with native ACP support (launches as `goose acp`)."
+                        .to_string(),
                 experimental: true,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec!["default".to_string()],
@@ -482,73 +550,6 @@ impl RemoteAgentCatalog {
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
-                }),
-            },
-            // ACP wrapper agents for text-normalized mode
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Acp,
-                    version: "claude".to_string(),
-                },
-                display_name: "Claude Code (ACP)".to_string(),
-                description: "Claude Code agent via ACP protocol (launches as `claude-code-acp`). \
-                    Use this for text-normalized output mode."
-                    .to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec![
-                        "sonnet".to_string(),
-                        "haiku".to_string(),
-                        "opus".to_string(),
-                    ],
-                    supports_multi_instance: false,
-                    supports_custom_settings: true,
-                    capabilities: vec![
-                        ah_domain_types::AgentCapability::CodeGeneration,
-                        ah_domain_types::AgentCapability::FileEditing,
-                        ah_domain_types::AgentCapability::TerminalAccess,
-                    ],
-                },
-                default_model: "sonnet".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
-                acp_stdio_launch_command: Some(AcpLaunchCommand {
-                    binary: "claude-code-acp".into(),
-                    args: vec![],
-                }),
-            },
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Acp,
-                    version: "codex".to_string(),
-                },
-                display_name: "Codex (ACP)".to_string(),
-                description: "OpenAI Codex agent via ACP protocol (launches as `codex-acp`). \
-                    Use this for text-normalized output mode."
-                    .to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec![
-                        "gpt-5.1".to_string(),
-                        "gpt-5.1-codex".to_string(),
-                        "gpt-5.1-codex-mini".to_string(),
-                    ],
-                    supports_multi_instance: false,
-                    supports_custom_settings: true,
-                    capabilities: vec![
-                        ah_domain_types::AgentCapability::CodeGeneration,
-                        ah_domain_types::AgentCapability::FileEditing,
-                        ah_domain_types::AgentCapability::TerminalAccess,
-                    ],
-                },
-                default_model: "gpt-5.1-codex".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
-                acp_stdio_launch_command: Some(AcpLaunchCommand {
-                    binary: "codex-acp".into(),
-                    args: vec![],
                 }),
             },
         ];
@@ -950,28 +951,83 @@ impl LocalAgentCatalog {
         binaries.values().cloned().collect()
     }
 
-    /// Discover models for an agent (local discovery or third-party API)
-    /// Returns a list of ModelInfo and an optional AcpLaunchCommand (if updated/discovered)
+    /// Discover models for an agent via ACP probing or static defaults
+    ///
+    /// For agents with `acp_stdio_launch_command` set, this will probe the agent
+    /// via the ACP protocol to get the actual list of supported models. Otherwise,
+    /// it returns static default models.
+    ///
+    /// Returns a list of ModelInfo and an optional AcpLaunchCommand (may be updated
+    /// if discovered during probing).
     async fn discover_models(
         &self,
         software: &AgentSoftware,
     ) -> (Vec<ModelInfo>, Option<AcpLaunchCommand>) {
+        // First, check if this agent has an ACP launch command we can use for probing
+        let acp_cmd = self.get_acp_launch_command(software);
+
+        if let Some(cmd) = acp_cmd {
+            // Probe via ACP protocol to get actual models
+            let prefix = software.cli_arg();
+            if let Ok((models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
+                if !models.is_empty() {
+                    return (models, Some(cmd));
+                }
+            }
+            // Fall through to static defaults if probe fails
+        }
+
+        // Return static default models for each agent type
         match software {
+            AgentSoftware::Claude => (
+                vec![
+                    ModelInfo {
+                        model_id: "sonnet".to_string(),
+                        name: "Claude Sonnet".to_string(),
+                        description: Some("Latest Claude Sonnet model".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "haiku".to_string(),
+                        name: "Claude Haiku".to_string(),
+                        description: Some("Fast and efficient Claude Haiku model".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "opus".to_string(),
+                        name: "Claude Opus".to_string(),
+                        description: Some("Most capable Claude Opus model".to_string()),
+                    },
+                ],
+                self.get_acp_launch_command(software),
+            ),
+            AgentSoftware::Codex => (
+                vec![
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex".to_string(),
+                        name: "GPT-5.1 Codex".to_string(),
+                        description: Some("Optimized for code assistance".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-mini".to_string(),
+                        name: "GPT-5.1 Codex Mini".to_string(),
+                        description: Some("Faster, lighter version".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1".to_string(),
+                        name: "GPT-5.1".to_string(),
+                        description: Some("General purpose model".to_string()),
+                    },
+                ],
+                self.get_acp_launch_command(software),
+            ),
             AgentSoftware::Opencode => {
                 let cmd = AcpLaunchCommand {
                     binary: "opencode".into(),
                     args: vec!["acp".to_string()],
                 };
-                if let Ok((models, _agent_name)) = probe_agent_models(&cmd, "opencode").await {
-                    if !models.is_empty() {
-                        return (models, Some(cmd));
-                    }
-                }
-                // Fallback if probe fails or returns empty
                 (
                     vec![ModelInfo {
                         model_id: "default".to_string(),
-                        name: "default".to_string(),
+                        name: "Default".to_string(),
                         description: None,
                     }],
                     Some(cmd),
@@ -982,91 +1038,30 @@ impl LocalAgentCatalog {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
                 };
-                if let Ok((models, _agent_name)) = probe_agent_models(&cmd, "goose").await {
-                    if !models.is_empty() {
-                        return (models, Some(cmd));
-                    }
-                }
-                // Fallback
                 (
                     vec![ModelInfo {
                         model_id: "default".to_string(),
-                        name: "default".to_string(),
+                        name: "Default".to_string(),
                         description: None,
                     }],
                     Some(cmd),
                 )
             }
-            AgentSoftware::Claude => (
-                vec![
-                    ModelInfo {
-                        model_id: "sonnet".to_string(),
-                        name: "sonnet".to_string(),
-                        description: None,
-                    }, // Latest Sonnet model
-                    ModelInfo {
-                        model_id: "haiku".to_string(),
-                        name: "haiku".to_string(),
-                        description: None,
-                    }, // Latest Haiku model
-                    ModelInfo {
-                        model_id: "opus".to_string(),
-                        name: "opus".to_string(),
-                        description: None,
-                    }, // Latest Opus model
-                ],
-                None,
-            ),
-            AgentSoftware::Codex => (
-                vec![
-                    ModelInfo {
-                        model_id: "gpt-5.1".to_string(),
-                        name: "gpt-5.1".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex".to_string(),
-                        name: "gpt-5.1-codex".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-mini".to_string(),
-                        name: "gpt-5.1-codex-mini".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-low".to_string(),
-                        name: "gpt-5.1-codex-low".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-medium".to_string(),
-                        name: "gpt-5.1-codex-medium".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-high".to_string(),
-                        name: "gpt-5.1-codex-high".to_string(),
-                        description: None,
-                    },
-                ],
-                None,
-            ),
             AgentSoftware::Gemini => (
                 vec![
                     ModelInfo {
                         model_id: "gemini-2.5-pro".to_string(),
-                        name: "gemini-2.5-pro".to_string(),
+                        name: "Gemini 2.5 Pro".to_string(),
                         description: None,
                     },
                     ModelInfo {
                         model_id: "gemini-2.5-flash".to_string(),
-                        name: "gemini-2.5-flash".to_string(),
+                        name: "Gemini 2.5 Flash".to_string(),
                         description: None,
                     },
                     ModelInfo {
                         model_id: "gemini-2.5-flash-lite".to_string(),
-                        name: "gemini-2.5-flash-lite".to_string(),
+                        name: "Gemini 2.5 Flash Lite".to_string(),
                         description: None,
                     },
                 ],
@@ -1120,7 +1115,7 @@ impl LocalAgentCatalog {
             _ => (
                 vec![ModelInfo {
                     model_id: "default".to_string(),
-                    name: "default".to_string(),
+                    name: "Default".to_string(),
                     description: None,
                 }],
                 None,
@@ -1128,7 +1123,49 @@ impl LocalAgentCatalog {
         }
     }
 
+    /// Get the ACP launch command for an agent, if available
+    ///
+    /// This checks if the agent supports ACP protocol (either natively or via wrapper)
+    /// and returns the appropriate launch command.
+    fn get_acp_launch_command(&self, software: &AgentSoftware) -> Option<AcpLaunchCommand> {
+        match software {
+            AgentSoftware::Claude => {
+                if which::which("claude-code-acp").is_ok() {
+                    Some(AcpLaunchCommand {
+                        binary: "claude-code-acp".into(),
+                        args: vec![],
+                    })
+                } else {
+                    None
+                }
+            }
+            AgentSoftware::Codex => {
+                if which::which("codex-acp").is_ok() {
+                    Some(AcpLaunchCommand {
+                        binary: "codex-acp".into(),
+                        args: vec![],
+                    })
+                } else {
+                    None
+                }
+            }
+            AgentSoftware::Opencode => Some(AcpLaunchCommand {
+                binary: "opencode".into(),
+                args: vec!["acp".to_string()],
+            }),
+            AgentSoftware::Goose => Some(AcpLaunchCommand {
+                binary: "goose".into(),
+                args: vec!["acp".to_string()],
+            }),
+            _ => None,
+        }
+    }
+
     /// Build catalog from available local agents
+    ///
+    /// This discovers available agent software and probes for models via ACP when
+    /// the agent supports it. Claude and Codex are single agents that may support
+    /// ACP when their wrapper binaries (claude-code-acp, codex-acp) are installed.
     async fn build_local_catalog(&self) -> AgentCatalogResult<AgentCatalog> {
         let mut agents = Vec::new();
 
@@ -1146,6 +1183,7 @@ impl LocalAgentCatalog {
         {
             if let Some(_agent_binary) = self.check_agent_availability(software).await {
                 // AgentBinary is now cached and available - we can use it if needed in the future
+                // discover_models() will probe via ACP if the agent supports it
                 let (models, launch_cmd) = self.discover_models(software).await;
 
                 // Create separate AgentMetadata for each model
@@ -1160,9 +1198,10 @@ impl LocalAgentCatalog {
             }
         }
 
-        // Check for ACP wrapper agents (claude-code-acp, codex-acp)
-        // These are standalone binaries that wrap the underlying agents with ACP protocol
-        agents.extend(self.discover_acp_wrapper_agents().await);
+        // Note: We no longer add separate ACP wrapper entries for Claude and Codex.
+        // Instead, Claude and Codex entries have acp_stdio_launch_command set when
+        // their ACP wrappers are available, and discover_models() probes via ACP
+        // to get the actual model list.
 
         Ok(AgentCatalog {
             agents,
@@ -1174,154 +1213,6 @@ impl LocalAgentCatalog {
             ),
             source: Some("local-discovery".to_string()),
         })
-    }
-
-    /// Discover ACP wrapper agents (claude-code-acp, codex-acp)
-    /// These are standalone binaries that provide ACP protocol access to underlying agents
-    async fn discover_acp_wrapper_agents(&self) -> Vec<AgentMetadata> {
-        let mut agents = Vec::new();
-
-        // Check for claude-code-acp
-        if which::which("claude-code-acp").is_ok() {
-            let cmd = AcpLaunchCommand {
-                binary: "claude-code-acp".into(),
-                args: vec![],
-            };
-            // Try to probe models, fallback to defaults if probe fails
-            let models = if let Ok((probed_models, _agent_name)) =
-                probe_agent_models(&cmd, "claude").await
-            {
-                if !probed_models.is_empty() {
-                    probed_models
-                } else {
-                    Self::claude_acp_default_models()
-                }
-            } else {
-                Self::claude_acp_default_models()
-            };
-
-            for model_info in models {
-                agents.push(AgentMetadata {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Acp,
-                        version: "claude".to_string(),
-                    },
-                    display_name: format!("Claude Code (ACP) {}", model_info.name),
-                    description:
-                        "Claude Code agent via ACP protocol (launches as `claude-code-acp`). \
-                        Use this for text-normalized output mode."
-                            .to_string(),
-                    experimental: false,
-                    capabilities: AgentCapabilities {
-                        supported_models: vec![model_info.model_id.clone()],
-                        supports_multi_instance: false,
-                        supports_custom_settings: true,
-                        capabilities: vec![
-                            AgentCapability::CodeGeneration,
-                            AgentCapability::FileEditing,
-                            AgentCapability::TerminalAccess,
-                        ],
-                    },
-                    default_model: model_info.model_id,
-                    default_count: 1,
-                    default_settings: std::collections::HashMap::new(),
-                    settings_schema_ref: None,
-                    acp_stdio_launch_command: Some(cmd.clone()),
-                });
-            }
-        }
-
-        // Check for codex-acp
-        if which::which("codex-acp").is_ok() {
-            let cmd = AcpLaunchCommand {
-                binary: "codex-acp".into(),
-                args: vec![],
-            };
-            // Try to probe models, fallback to defaults if probe fails
-            let models =
-                if let Ok((probed_models, _agent_name)) = probe_agent_models(&cmd, "codex").await {
-                    if !probed_models.is_empty() {
-                        probed_models
-                    } else {
-                        Self::codex_acp_default_models()
-                    }
-                } else {
-                    Self::codex_acp_default_models()
-                };
-
-            for model_info in models {
-                agents.push(AgentMetadata {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Acp,
-                        version: "codex".to_string(),
-                    },
-                    display_name: format!("Codex (ACP) {}", model_info.name),
-                    description: "OpenAI Codex agent via ACP protocol (launches as `codex-acp`). \
-                        Use this for text-normalized output mode."
-                        .to_string(),
-                    experimental: false,
-                    capabilities: AgentCapabilities {
-                        supported_models: vec![model_info.model_id.clone()],
-                        supports_multi_instance: false,
-                        supports_custom_settings: true,
-                        capabilities: vec![
-                            AgentCapability::CodeGeneration,
-                            AgentCapability::FileEditing,
-                            AgentCapability::TerminalAccess,
-                        ],
-                    },
-                    default_model: model_info.model_id,
-                    default_count: 1,
-                    default_settings: std::collections::HashMap::new(),
-                    settings_schema_ref: None,
-                    acp_stdio_launch_command: Some(cmd.clone()),
-                });
-            }
-        }
-
-        agents
-    }
-
-    /// Default models for Claude Code ACP wrapper
-    fn claude_acp_default_models() -> Vec<ModelInfo> {
-        vec![
-            ModelInfo {
-                model_id: "sonnet".to_string(),
-                name: "Sonnet".to_string(),
-                description: Some("Claude Sonnet model".to_string()),
-            },
-            ModelInfo {
-                model_id: "haiku".to_string(),
-                name: "Haiku".to_string(),
-                description: Some("Claude Haiku model".to_string()),
-            },
-            ModelInfo {
-                model_id: "opus".to_string(),
-                name: "Opus".to_string(),
-                description: Some("Claude Opus model".to_string()),
-            },
-        ]
-    }
-
-    /// Default models for Codex ACP wrapper
-    fn codex_acp_default_models() -> Vec<ModelInfo> {
-        vec![
-            ModelInfo {
-                model_id: "gpt-5.1-codex".to_string(),
-                name: "GPT-5.1 Codex".to_string(),
-                description: Some("GPT-5.1 Codex model".to_string()),
-            },
-            ModelInfo {
-                model_id: "gpt-5.1-codex-mini".to_string(),
-                name: "GPT-5.1 Codex Mini".to_string(),
-                description: Some("GPT-5.1 Codex Mini model".to_string()),
-            },
-            ModelInfo {
-                model_id: "gpt-5.1".to_string(),
-                name: "GPT-5.1".to_string(),
-                description: Some("GPT-5.1 model".to_string()),
-            },
-        ]
     }
 
     /// Create agent metadata for a discovered agent and specific model

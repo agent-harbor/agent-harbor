@@ -47,11 +47,12 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub non_interactive: bool,
 
-    /// Output flavor: native (default) or ah
+    /// Output flavor: native or ah (default)
     ///
     /// - native: Use the agent's native output schema
-    /// - ah: Normalize output to Agent Harbor's unified schema
-    #[arg(long, default_value = "native")]
+    /// - ah: Normalize output to Agent Harbor's unified schema. When combined
+    ///   with agents that support ACP, this enables the Agent Activity TUI.
+    #[arg(long, default_value = "ah")]
     pub output_flavor: OutputFlavor,
 
     /// Strict output specification mode

@@ -373,10 +373,12 @@ impl std::str::FromStr for OutputFormat {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFlavor {
-    /// Use the agent's native output format/schema (default)
-    #[default]
+    /// Use the agent's native output format/schema
     Native,
-    /// Normalize output to Agent Harbor's unified schema
+    /// Normalize output to Agent Harbor's unified schema (default).
+    /// When combined with agents that support ACP, this enables the
+    /// Agent Activity TUI with structured display of thoughts, tool calls, and file edits.
+    #[default]
     Ah,
 }
 

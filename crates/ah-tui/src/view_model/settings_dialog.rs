@@ -269,7 +269,7 @@ impl Default for AgentSettingsTabState {
             fs_snapshots_provider: "auto".to_string(),
             tui_style: "animated".to_string(),
             output_format: "text".to_string(),
-            output_flavor: "native".to_string(),
+            output_flavor: "ah".to_string(),
             allow_network: true,
             record_sessions: true,
             mcp_config_path: None,
