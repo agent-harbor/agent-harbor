@@ -5,22 +5,25 @@
 //!
 //! Maps FUSE operations to AgentFS Core calls.
 
-#[cfg(not(all(feature = "fuse", target_os = "linux")))]
-compile_error!("This module requires the 'fuse' feature on Linux");
+#[cfg(not(all(feature = "fuse", any(target_os = "linux", target_os = "macos"))))]
+compile_error!("This module requires the 'fuse' feature on Linux or macOS");
 
+#[cfg(target_os = "linux")]
+use agentfs_core::FallocateMode;
 use agentfs_core::{
-    Attributes, FallocateMode, FsConfig, FsCore, FsError, HandleId, OpenOptions, ShareMode,
-    SpecialNodeKind, error::FsResult, vfs::PID,
+    Attributes, FsConfig, FsCore, FsError, HandleId, OpenOptions, ShareMode, SpecialNodeKind,
+    error::FsResult, vfs::PID,
 };
 use agentfs_proto::messages::{StatData, TimespecData};
 use crossbeam_queue::SegQueue;
 use fuser::{
-    BackingId, FUSE_ROOT_ID, FileAttr, FileType, Notifier, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
-    Request, TimeOrNow,
-    consts::{FOPEN_DIRECT_IO, FUSE_PASSTHROUGH},
-    fuse_forget_one,
+    FUSE_ROOT_ID, FileAttr, FileType, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    consts::FOPEN_DIRECT_IO, fuse_forget_one,
 };
+// Linux-only passthrough support (requires abi-7-40 feature)
+#[cfg(target_os = "linux")]
+use fuser::{BackingId, consts::FUSE_PASSTHROUGH};
 use libc::{
     EACCES, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSYS,
     ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
@@ -28,7 +31,9 @@ use libc::{
 use ssz::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions as StdOpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions as StdOpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
@@ -102,60 +107,19 @@ impl NotifierRegistration {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agentfs_proto::{Request as ControlRequest, Response as ControlResponse};
-
-    #[test]
-    fn cache_ttls_follow_config() {
-        let mut config = FsConfig::default();
-        config.cache.attr_ttl_ms = 1500;
-        config.cache.entry_ttl_ms = 2500;
-        config.cache.negative_ttl_ms = 3500;
-
-        let fuse = AgentFsFuse::new(config).expect("fuse init");
-        assert_eq!(fuse.attr_ttl, Duration::from_millis(1500));
-        assert_eq!(fuse.entry_ttl, Duration::from_millis(2500));
-        assert_eq!(fuse.negative_ttl, Duration::from_millis(3500));
-    }
-
-    #[test]
-    fn control_ioctl_snapshot_roundtrip() {
-        let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
-
-        let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()));
-        let create_resp = fuse
-            .handle_control_ioctl(&create_req.as_ssz_bytes())
-            .expect("snapshot create resp");
-        match ControlResponse::from_ssz_bytes(&create_resp).expect("decode response") {
-            ControlResponse::SnapshotCreate(info) => {
-                assert!(info.snapshot.name.is_some());
-            }
-            other => panic!("unexpected response: {:?}", other),
-        }
-
-        let list_req = ControlRequest::snapshot_list();
-        let list_resp =
-            fuse.handle_control_ioctl(&list_req.as_ssz_bytes()).expect("snapshot list resp");
-        match ControlResponse::from_ssz_bytes(&list_resp).expect("decode list") {
-            ControlResponse::SnapshotList(entries) => {
-                assert_eq!(entries.snapshots.len(), 1);
-            }
-            other => panic!("unexpected response: {:?}", other),
-        }
-    }
-}
-
 struct LowerHandle {
     file: File,
 }
 
+// Linux-only passthrough handle (requires abi-7-40 feature for BackingId)
+#[cfg(target_os = "linux")]
 struct PassthroughHandle {
     backing: BackingId,
     writable: bool,
 }
 
+// Linux-only passthrough metrics (used for abi-7-40 passthrough feature)
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct PassthroughMetrics {
     attempts: AtomicU64,
@@ -166,6 +130,7 @@ struct PassthroughMetrics {
     ioctl_failed: AtomicU64,
 }
 
+#[cfg(target_os = "linux")]
 impl PassthroughMetrics {
     fn record_attempt(&self) {
         self.attempts.fetch_add(1, Ordering::Relaxed);
@@ -203,6 +168,7 @@ impl PassthroughMetrics {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct PassthroughMetricsSnapshot {
     attempts: u64,
     successes: u64,
@@ -454,12 +420,16 @@ pub struct AgentFsFuse {
     path_special_kinds: HashMap<Vec<u8>, SpecialNodeKind>,
     /// If true, force DIRECT_IO on opened files to bypass the kernel page cache
     force_direct_io: bool,
-    /// Whether to attempt Linux passthrough fast-path
+    /// Whether to attempt Linux passthrough fast-path (Linux only)
+    #[cfg(target_os = "linux")]
     enable_passthrough: bool,
-    /// True when kernel accepted the passthrough capability
+    /// True when kernel accepted the passthrough capability (Linux only)
+    #[cfg(target_os = "linux")]
     passthrough_ready: bool,
-    /// Active passthrough handles, keyed by FUSE file handle
+    /// Active passthrough handles, keyed by FUSE file handle (Linux only)
+    #[cfg(target_os = "linux")]
     passthrough_handles: HashMap<u64, PassthroughHandle>,
+    #[cfg(target_os = "linux")]
     passthrough_metrics: PassthroughMetrics,
     /// Lower pass-through handles
     lower_handles: HashMap<u64, LowerHandle>,
@@ -550,6 +520,7 @@ impl AgentFsFuse {
         let trace_writes = std::env::var("AGENTFS_FUSE_TRACE_WRITES")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        #[cfg(target_os = "linux")]
         let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -587,9 +558,13 @@ impl AgentFsFuse {
             handle_write_states: HashMap::new(),
             path_special_kinds: HashMap::new(),
             force_direct_io,
+            #[cfg(target_os = "linux")]
             enable_passthrough,
+            #[cfg(target_os = "linux")]
             passthrough_ready: false,
+            #[cfg(target_os = "linux")]
             passthrough_handles: HashMap::new(),
+            #[cfg(target_os = "linux")]
             passthrough_metrics: PassthroughMetrics::default(),
             lower_handles: HashMap::new(),
             next_lower_fh: LOWER_HANDLE_BASE,
@@ -1306,13 +1281,14 @@ impl AgentFsFuse {
     }
 
     fn stat_to_file_attr(&self, stat: &StatData, ino: u64) -> FileAttr {
-        let kind = match stat.st_mode & libc::S_IFMT {
-            m if m == libc::S_IFDIR => FileType::Directory,
-            m if m == libc::S_IFLNK => FileType::Symlink,
-            m if m == libc::S_IFCHR => FileType::CharDevice,
-            m if m == libc::S_IFBLK => FileType::BlockDevice,
-            m if m == libc::S_IFIFO => FileType::NamedPipe,
-            m if m == libc::S_IFSOCK => FileType::Socket,
+        // Cast libc constants to u32 for cross-platform compatibility (they're u16 on macOS)
+        let kind = match stat.st_mode & (libc::S_IFMT as u32) {
+            m if m == libc::S_IFDIR as u32 => FileType::Directory,
+            m if m == libc::S_IFLNK as u32 => FileType::Symlink,
+            m if m == libc::S_IFCHR as u32 => FileType::CharDevice,
+            m if m == libc::S_IFBLK as u32 => FileType::BlockDevice,
+            m if m == libc::S_IFIFO as u32 => FileType::NamedPipe,
+            m if m == libc::S_IFSOCK as u32 => FileType::Socket,
             _ => FileType::RegularFile,
         };
 
@@ -1347,14 +1323,29 @@ impl AgentFsFuse {
         }
     }
 
+    // Linux-only passthrough methods (require abi-7-40 feature)
+    #[cfg(target_os = "linux")]
     fn passthrough_active(&self) -> bool {
         self.enable_passthrough && self.passthrough_ready
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn passthrough_active(&self) -> bool {
+        false // Passthrough not supported on macOS
+    }
+
+    #[cfg(target_os = "linux")]
     fn passthrough_writable(&self, fh: u64) -> bool {
         self.passthrough_handles.get(&fh).map(|state| state.writable).unwrap_or(false)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)] // Stub to maintain API parity with Linux
+    fn passthrough_writable(&self, _fh: u64) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
     fn log_passthrough_stats(&self) {
         if !self.enable_passthrough {
             return;
@@ -1372,6 +1363,12 @@ impl AgentFsFuse {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn log_passthrough_stats(&self) {
+        // Passthrough not supported on macOS
+    }
+
+    #[cfg(target_os = "linux")]
     fn maybe_refresh_passthrough_metadata(&self, fh: u64) {
         if !self.passthrough_writable(fh) {
             return;
@@ -1386,6 +1383,13 @@ impl AgentFsFuse {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)] // Stub to maintain API parity with Linux
+    fn maybe_refresh_passthrough_metadata(&self, _fh: u64) {
+        // Passthrough not supported on macOS
+    }
+
+    #[cfg(target_os = "linux")]
     fn try_passthrough_open(
         &mut self,
         ino: u64,
@@ -1526,6 +1530,19 @@ impl AgentFsFuse {
         } else {
             Err(reply)
         }
+    }
+
+    /// macOS stub for try_passthrough_open - passthrough not supported on macOS
+    #[cfg(not(target_os = "linux"))]
+    fn try_passthrough_open(
+        &mut self,
+        _ino: u64,
+        _user_path: &Path,
+        _handle_id: HandleId,
+        _options: &OpenOptions,
+        reply: ReplyOpen,
+    ) -> Result<(), ReplyOpen> {
+        Err(reply) // Passthrough not supported on macOS
     }
 
     /// Convert FUSE flags to OpenOptions
@@ -1892,25 +1909,29 @@ impl Drop for AgentFsFuse {
 
 impl fuser::Filesystem for AgentFsFuse {
     fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> Result<(), c_int> {
-        if self.enable_passthrough {
-            match config.add_capabilities(FUSE_PASSTHROUGH) {
-                Ok(()) => {
-                    self.passthrough_ready = true;
-                    info!("Passthrough capability negotiated with kernel");
+        // Linux-only passthrough capability negotiation
+        #[cfg(target_os = "linux")]
+        {
+            if self.enable_passthrough {
+                match config.add_capabilities(FUSE_PASSTHROUGH) {
+                    Ok(()) => {
+                        self.passthrough_ready = true;
+                        info!("Passthrough capability negotiated with kernel");
+                    }
+                    Err(unsupported) => {
+                        self.passthrough_ready = false;
+                        warn!(
+                            "Kernel rejected passthrough capability bits: {:#x}",
+                            unsupported
+                        );
+                    }
                 }
-                Err(unsupported) => {
-                    self.passthrough_ready = false;
-                    warn!(
-                        "Kernel rejected passthrough capability bits: {:#x}",
-                        unsupported
-                    );
-                }
+            } else {
+                self.passthrough_ready = false;
             }
-        } else {
-            self.passthrough_ready = false;
-        }
-        if self.enable_passthrough && !self.passthrough_ready {
-            self.log_passthrough_stats();
+            if self.enable_passthrough && !self.passthrough_ready {
+                self.log_passthrough_stats();
+            }
         }
 
         if self.force_direct_io {
@@ -2408,7 +2429,7 @@ impl fuser::Filesystem for AgentFsFuse {
             if flags & O_NOFOLLOW != 0 {
                 if let Ok(stat) = self.core.lstat(&client_pid, path) {
                     let mode = stat.st_mode;
-                    if (mode & libc::S_IFMT) == libc::S_IFLNK {
+                    if (mode & libc::S_IFMT as u32) == libc::S_IFLNK as u32 {
                         reply.error(ELOOP);
                         return;
                     }
@@ -2608,7 +2629,7 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let perm_bits = mode & 0o7777;
         let masked_perm = perm_bits & (!umask & 0o7777);
-        let file_type = mode & libc::S_IFMT;
+        let file_type = mode & (libc::S_IFMT as u32);
         let final_mode = file_type | masked_perm;
         debug!(
             target: "agentfs::fuse",
@@ -2781,6 +2802,7 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
+        #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
         }
@@ -2797,6 +2819,7 @@ impl fuser::Filesystem for AgentFsFuse {
             Ok(()) => reply.ok(),
             Err(_) => reply.error(EIO),
         }
+        #[cfg(target_os = "linux")]
         self.passthrough_handles.remove(&fh);
         self.untrack_handle(ino, fh);
     }
@@ -3376,6 +3399,7 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
+        #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
         }
@@ -3395,6 +3419,7 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
+        #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
         }
@@ -3573,41 +3598,53 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(libc::EINVAL);
             return;
         }
-        let punch = mode & libc::FALLOC_FL_PUNCH_HOLE;
-        let zero_range = mode & libc::FALLOC_FL_ZERO_RANGE;
-        let unsupported = mode
-            & !(libc::FALLOC_FL_PUNCH_HOLE
-                | libc::FALLOC_FL_KEEP_SIZE
-                | libc::FALLOC_FL_ZERO_RANGE);
-        if unsupported != 0 {
-            reply.error(libc::EOPNOTSUPP);
-            return;
+
+        // fallocate is Linux-specific; macOS doesn't support it
+        #[cfg(target_os = "macos")]
+        {
+            // Suppress unused variable warnings
+            let _ = (req, fh, mode);
+            reply.error(libc::ENOTSUP);
         }
-        let mut fallocate_mode = FallocateMode::Allocate;
-        if punch != 0 {
-            if (mode & libc::FALLOC_FL_KEEP_SIZE) == 0 {
+
+        #[cfg(target_os = "linux")]
+        {
+            let punch = mode & libc::FALLOC_FL_PUNCH_HOLE;
+            let zero_range = mode & libc::FALLOC_FL_ZERO_RANGE;
+            let unsupported = mode
+                & !(libc::FALLOC_FL_PUNCH_HOLE
+                    | libc::FALLOC_FL_KEEP_SIZE
+                    | libc::FALLOC_FL_ZERO_RANGE);
+            if unsupported != 0 {
                 reply.error(libc::EOPNOTSUPP);
                 return;
             }
-            fallocate_mode = FallocateMode::PunchHole;
-        } else if zero_range != 0 {
-            fallocate_mode = FallocateMode::Allocate;
-        }
+            let mut fallocate_mode = FallocateMode::Allocate;
+            if punch != 0 {
+                if (mode & libc::FALLOC_FL_KEEP_SIZE) == 0 {
+                    reply.error(libc::EOPNOTSUPP);
+                    return;
+                }
+                fallocate_mode = FallocateMode::PunchHole;
+            } else if zero_range != 0 {
+                fallocate_mode = FallocateMode::Allocate;
+            }
 
-        let client_pid = self.get_client_pid(req);
-        let handle_id = HandleId(fh);
-        match self.core.fallocate(
-            &client_pid,
-            handle_id,
-            fallocate_mode,
-            offset as u64,
-            length as u64,
-        ) {
-            Ok(()) => reply.ok(),
-            Err(FsError::AccessDenied) => reply.error(EACCES),
-            Err(FsError::InvalidArgument) => reply.error(EINVAL),
-            Err(FsError::Unsupported) => reply.error(libc::ENOTSUP),
-            Err(_) => reply.error(EIO),
+            let client_pid = self.get_client_pid(req);
+            let handle_id = HandleId(fh);
+            match self.core.fallocate(
+                &client_pid,
+                handle_id,
+                fallocate_mode,
+                offset as u64,
+                length as u64,
+            ) {
+                Ok(()) => reply.ok(),
+                Err(FsError::AccessDenied) => reply.error(EACCES),
+                Err(FsError::InvalidArgument) => reply.error(EINVAL),
+                Err(FsError::Unsupported) => reply.error(libc::ENOTSUP),
+                Err(_) => reply.error(EIO),
+            }
         }
     }
 
@@ -4100,6 +4137,51 @@ impl fuser::Filesystem for AgentFsFuse {
             }
             Err(FsError::NotFound) => reply.error(ENOENT),
             Err(_) => reply.error(EIO),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentfs_proto::{Request as ControlRequest, Response as ControlResponse};
+
+    #[test]
+    fn cache_ttls_follow_config() {
+        let mut config = FsConfig::default();
+        config.cache.attr_ttl_ms = 1500;
+        config.cache.entry_ttl_ms = 2500;
+        config.cache.negative_ttl_ms = 3500;
+
+        let fuse = AgentFsFuse::new(config).expect("fuse init");
+        assert_eq!(fuse.attr_ttl, Duration::from_millis(1500));
+        assert_eq!(fuse.entry_ttl, Duration::from_millis(2500));
+        assert_eq!(fuse.negative_ttl, Duration::from_millis(3500));
+    }
+
+    #[test]
+    fn control_ioctl_snapshot_roundtrip() {
+        let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
+
+        let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()));
+        let create_resp = fuse
+            .handle_control_ioctl(&create_req.as_ssz_bytes())
+            .expect("snapshot create resp");
+        match ControlResponse::from_ssz_bytes(&create_resp).expect("decode response") {
+            ControlResponse::SnapshotCreate(info) => {
+                assert!(info.snapshot.name.is_some());
+            }
+            other => panic!("unexpected response: {:?}", other),
+        }
+
+        let list_req = ControlRequest::snapshot_list();
+        let list_resp =
+            fuse.handle_control_ioctl(&list_req.as_ssz_bytes()).expect("snapshot list resp");
+        match ControlResponse::from_ssz_bytes(&list_resp).expect("decode list") {
+            ControlResponse::SnapshotList(entries) => {
+                assert_eq!(entries.snapshots.len(), 1);
+            }
+            other => panic!("unexpected response: {:?}", other),
         }
     }
 }

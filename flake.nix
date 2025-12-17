@@ -492,6 +492,14 @@
                 );
 
                 # macOS-specific packages
+                #
+                # EXTERNAL DEPENDENCY: macFUSE (not nix-managed)
+                # For FUSE host builds on macOS, macFUSE must be installed separately:
+                #   - Install from: https://osxfuse.github.io/
+                #   - Or via Homebrew: brew install macfuse
+                # macFUSE requires a kernel extension which cannot be managed through nix
+                # due to macOS security requirements (kext approval in System Settings).
+                #
                 darwinPackages = pkgs.lib.optionals hostIsDarwin [
                   # Xcode environment wrapper
                   (pkgs.xcodeenv.composeXcodeWrapper {
@@ -543,6 +551,12 @@
                       # binaries under /bin, /usr/bin, etc. This directory provides Nix-compiled
                       # equivalents that don't have this limitation.
                       export AH_SANDBOX_TOOLS_DIR="${config.flake.packages.${system}.sandbox-tools}"
+
+                      # Include macFUSE's pkg-config path for FUSE host builds
+                      # macFUSE is an external dependency (kernel extension) that can't be nix-managed
+                      # Note: nix's pkg-config wrapper uses PKG_CONFIG_PATH_FOR_TARGET, not PKG_CONFIG_PATH
+                      export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+                      export PKG_CONFIG_PATH_FOR_TARGET="/usr/local/lib/pkgconfig''${PKG_CONFIG_PATH_FOR_TARGET:+:$PKG_CONFIG_PATH_FOR_TARGET}"
                     ''
                   else
                     "";
