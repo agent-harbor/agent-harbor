@@ -1,4 +1,4 @@
-1570
+1572
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -776,9 +776,11 @@ getsockopt
 gettime
 getuid
 getxattr
+gguf
 ghapi
 giacomodebidda
 gitattributes
+githubcopilot
 gitlink
 gitmodules
 gitpython
