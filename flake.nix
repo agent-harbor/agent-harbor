@@ -32,8 +32,6 @@
     codex = {
       url = "git+file:./vendor/codex";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.flake-utils.follows = "nixos-modules/flake-utils";
-      inputs.rust-overlay.follows = "rust-overlay";
     };
     sosumi-docs-downloader = {
       url = "git+https://github.com/blocksense-network/sosumi-docs-downloader.git";
