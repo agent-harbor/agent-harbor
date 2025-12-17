@@ -284,6 +284,48 @@ impl AgentExecutor for AcpAgent {
         cmd.current_dir(&config.working_dir);
         cmd.env("HOME", &config.home_dir);
 
+        // Set up agent-specific home directories for ACP wrappers.
+        // This matches the pattern used by native agent executors and allows Agent Harbor's
+        // credential manager to populate the session directory with credentials.
+        let binary_name = launch.binary.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        // codex-acp: Set up CODEX_HOME
+        if binary_name.contains("codex-acp") {
+            let codex_home =
+                crate::codex::prepare_session_codex_home(&config.home_dir, config.copy_credentials)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!("Failed to prepare CODEX_HOME: {}", e);
+                        config.home_dir.join(".codex")
+                    });
+            cmd.env("CODEX_HOME", &codex_home);
+        }
+
+        // claude-code-acp: Set up Claude credentials in session home
+        if binary_name.contains("claude-code-acp") || binary_name.contains("claude-acp") {
+            if let Err(e) = crate::claude::prepare_session_claude_home(
+                &config.home_dir,
+                config.copy_credentials,
+            )
+            .await
+            {
+                warn!("Failed to prepare Claude home: {}", e);
+            }
+        }
+
+        // opencode: Set up OpenCode data directory in session home
+        // OpenCode uses XDG directories, so it will automatically use $HOME/.local/share/opencode/
+        if binary_name == "opencode" {
+            if let Err(e) = crate::opencode::prepare_session_opencode_home(
+                &config.home_dir,
+                config.copy_credentials,
+            )
+            .await
+            {
+                warn!("Failed to prepare OpenCode home: {}", e);
+            }
+        }
+
         for (k, v) in &config.env_vars {
             cmd.env(k, v);
         }

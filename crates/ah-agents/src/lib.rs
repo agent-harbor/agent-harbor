@@ -88,6 +88,9 @@ pub mod copilot;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 
+// OpenCode credential/config helpers (always available for ACP wrapper support)
+pub mod opencode;
+
 // Common types module
 pub mod common;
 

@@ -13,8 +13,103 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use tokio::fs;
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
+
+/// Credential paths for Claude Code and claude-code-acp.
+/// These paths are relative to the HOME directory.
+pub fn credential_paths() -> Vec<PathBuf> {
+    // Note: On macOS, credentials are stored in Keychain and retrieved via `security` command,
+    // then written to a file during credential copy. On Linux, credentials are stored in files.
+    vec![
+        PathBuf::from(".claude/.credentials.json"),
+        PathBuf::from(".config/claude/.credentials.json"),
+    ]
+}
+
+/// Prepare the session's Claude home directory.
+///
+/// This function:
+/// 1. Creates the `.claude` directory inside `session_home` if it doesn't exist
+/// 2. Copies Claude credentials from the user's system home directory if `copy_credentials` is true
+///    and the credentials haven't already been populated (e.g., by a credential manager)
+/// 3. On macOS, retrieves credentials from Keychain and writes them to the session directory
+///
+/// This is used by both `ClaudeAgent` (for native Claude Code CLI) and `AcpAgent` (when launching
+/// `claude-code-acp`).
+///
+/// # Arguments
+/// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/claude/`)
+/// * `copy_credentials` - Whether to copy credentials from the user's system home
+///
+/// # Returns
+/// Ok(()) on success
+pub async fn prepare_session_claude_home(
+    session_home: &Path,
+    copy_credentials: bool,
+) -> AgentResult<()> {
+    let claude_dir = session_home.join(".claude");
+
+    // Create the .claude directory if it doesn't exist
+    if !claude_dir.exists() {
+        fs::create_dir_all(&claude_dir).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to create .claude directory {:?}: {}",
+                claude_dir, e
+            ))
+        })?;
+    }
+
+    // Copy credentials from system home if requested and they don't already exist
+    if copy_credentials {
+        let credentials_path = claude_dir.join(".credentials.json");
+        // Only copy if the destination doesn't exist (don't overwrite credential manager)
+        if !credentials_path.exists() {
+            #[cfg(target_os = "macos")]
+            {
+                // On macOS, retrieve credentials from Keychain
+                if let Ok(output) = Command::new("security")
+                    .args([
+                        "find-generic-password",
+                        "-s",
+                        "Claude Code-credentials",
+                        "-w",
+                    ])
+                    .output()
+                    .await
+                {
+                    if output.status.success() {
+                        let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if let Err(e) = fs::write(&credentials_path, &json_str).await {
+                            debug!("Failed to write Claude credentials from Keychain: {}", e);
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                // On Linux/other platforms, copy from file system
+                if let Some(system_home) = dirs::home_dir() {
+                    if system_home != session_home {
+                        let paths = credential_paths();
+                        if let Err(e) =
+                            crate::credentials::copy_files(&paths, &system_home, session_home).await
+                        {
+                            debug!(
+                                "Failed to copy Claude credentials (may not exist in system home): {}",
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// Claude Code agent executor
 pub struct ClaudeAgent {
@@ -529,54 +624,8 @@ impl AgentExecutor for ClaudeAgent {
         }
 
         // Copy credentials if requested and using custom HOME
-        if config.copy_credentials && using_custom_home {
-            if let Ok(system_home) = std::env::var("HOME") {
-                let system_home = PathBuf::from(system_home);
-                debug!(
-                    "Copying credentials from {:?} to {:?}",
-                    system_home, config.home_dir
-                );
-
-                // On macOS, credentials are in Keychain, not files. We need to extract them
-                // and write to a file in the sandboxed HOME.
-                #[cfg(target_os = "macos")]
-                {
-                    // Retrieve credentials from system Keychain BEFORE entering sandbox
-                    if let Some(credentials_json) = self.retrieve_credentials(None).await? {
-                        // Write credentials to the sandboxed HOME
-                        let claude_dir = config.home_dir.join(".claude");
-                        tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
-                            AgentError::CredentialCopyFailed(format!(
-                                "Failed to create .claude directory in sandboxed HOME: {}",
-                                e
-                            ))
-                        })?;
-
-                        let credentials_path = claude_dir.join(".credentials.json");
-                        tokio::fs::write(&credentials_path, &credentials_json).await.map_err(
-                            |e| {
-                                AgentError::CredentialCopyFailed(format!(
-                                    "Failed to write credentials to sandboxed HOME: {}",
-                                    e
-                                ))
-                            },
-                        )?;
-
-                        debug!(
-                            "Wrote Claude credentials from Keychain to {:?}",
-                            credentials_path
-                        );
-                    } else {
-                        warn!("No Claude credentials found in Keychain to copy to sandboxed HOME");
-                    }
-                }
-
-                // On Linux, use the default file-based copy
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.copy_credentials(&system_home, &config.home_dir).await?;
-                }
-            }
+        if using_custom_home {
+            prepare_session_claude_home(&config.home_dir, config.copy_credentials).await?;
         }
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
@@ -733,13 +782,7 @@ impl AgentExecutor for ClaudeAgent {
 
     /// Platform-specific credential paths for Claude Code
     fn credential_paths(&self) -> Vec<PathBuf> {
-        // Note: On macOS, we now extract credentials from Keychain and write them to a file
-        // during the credential copy phase, so we include the file path here as well.
-        // On Linux, we check multiple possible locations.
-        vec![
-            PathBuf::from(".claude/.credentials.json"),
-            PathBuf::from(".config/claude/.credentials.json"),
-        ]
+        credential_paths()
     }
 
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {

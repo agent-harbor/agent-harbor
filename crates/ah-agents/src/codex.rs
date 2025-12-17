@@ -12,8 +12,76 @@ use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
+use tokio::fs;
 use tokio::process::{Child, Command};
 use tracing::{debug, error, info, warn};
+
+/// Credential paths for Codex CLI and codex-acp.
+/// These paths are relative to the HOME directory.
+pub fn credential_paths() -> Vec<PathBuf> {
+    vec![
+        // Authentication file (as defined in Codex Rust code)
+        // Contains OAuth tokens or API key for ChatGPT/OpenAI authentication
+        PathBuf::from(".codex/auth.json"),
+    ]
+}
+
+/// Prepare the session's CODEX_HOME directory.
+///
+/// This function:
+/// 1. Creates the `.codex` directory inside `session_home` if it doesn't exist
+/// 2. Copies Codex credentials from the user's system home directory if `copy_credentials` is true
+///    and the credentials haven't already been populated (e.g., by a credential manager)
+/// 3. Returns the path to the CODEX_HOME directory for use in environment variables
+///
+/// This is used by both `CodexAgent` (for native Codex CLI) and `AcpAgent` (when launching
+/// `codex-acp`).
+///
+/// # Arguments
+/// * `session_home` - The session's HOME directory (e.g., `~/.agent-harbor/agents/codex/`)
+/// * `copy_credentials` - Whether to copy credentials from the user's system home
+///
+/// # Returns
+/// The path to the CODEX_HOME directory (`session_home/.codex`)
+pub async fn prepare_session_codex_home(
+    session_home: &Path,
+    copy_credentials: bool,
+) -> AgentResult<PathBuf> {
+    let codex_home = session_home.join(".codex");
+
+    // Create the .codex directory if it doesn't exist
+    if !codex_home.exists() {
+        fs::create_dir_all(&codex_home).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to create CODEX_HOME directory {:?}: {}",
+                codex_home, e
+            ))
+        })?;
+    }
+
+    // Copy credentials from system home if requested and they don't already exist
+    if copy_credentials {
+        if let Some(system_home) = dirs::home_dir() {
+            if system_home != session_home {
+                let auth_file = codex_home.join("auth.json");
+                // Only copy if the destination doesn't exist (don't overwrite credential manager)
+                if !auth_file.exists() {
+                    let paths = credential_paths();
+                    if let Err(e) =
+                        crate::credentials::copy_files(&paths, &system_home, session_home).await
+                    {
+                        debug!(
+                            "Failed to copy Codex credentials (may not exist in system home): {}",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(codex_home)
+}
 
 /// Codex CLI agent executor
 pub struct CodexAgent {
@@ -421,19 +489,9 @@ impl AgentExecutor for CodexAgent {
                 .unwrap_or_else(|| "None".to_string())
         );
 
-        // Copy credentials if requested and home_dir differs from system HOME
-        if config.copy_credentials {
-            if let Ok(system_home) = std::env::var("HOME") {
-                let system_home = PathBuf::from(system_home);
-                if system_home != config.home_dir {
-                    debug!(
-                        "Copying credentials from {:?} to {:?}",
-                        system_home, config.home_dir
-                    );
-                    self.copy_credentials(&system_home, &config.home_dir).await?;
-                }
-            }
-        }
+        // Set up CODEX_HOME and copy credentials
+        let codex_home =
+            prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?;
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
@@ -442,8 +500,7 @@ impl AgentExecutor for CodexAgent {
             Self::configure_mcp_servers(&config, &mut cmd);
         }
 
-        // Set custom CODEX_HOME directory (Codex-specific home directory)
-        let codex_home = config.home_dir.join(".codex");
+        // Set CODEX_HOME directory (already prepared by prepare_session_codex_home above)
         cmd.env("CODEX_HOME", &codex_home);
 
         // Set current directory
@@ -548,10 +605,7 @@ impl AgentExecutor for CodexAgent {
 
     /// Platform-specific credential paths for Codex CLI
     fn credential_paths(&self) -> Vec<PathBuf> {
-        vec![
-            // Authentication file (as defined in Codex Rust code)
-            PathBuf::from(".codex/auth.json"),
-        ]
+        credential_paths()
     }
 
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
