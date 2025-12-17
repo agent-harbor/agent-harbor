@@ -391,6 +391,41 @@ Notes:
 - `stream-json` provides real-time JSON events for integration
 - Output flavor `ah` is handled by Agent Harbor's normalization layer
 
+### Model Selection
+
+Claude Code supports multiple Claude models with several selection methods:
+
+**Available Models:**
+
+- Claude Opus 4.5 (`claude-opus-4-5-20251101`)
+- Claude Sonnet 4.5 (`claude-sonnet-4-5-20250929`)
+- Claude Haiku 4.5
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` during a session to see available models and select one interactively
+2. **CLI `--model` flag**: Specify model at launch (e.g., `claude --model claude-opus-4-5-20251101`)
+3. **Check current model**: Use `/status` to see which model is currently active
+4. **Environment variable**: Set `CLAUDE_MODEL` in your environment
+
+**Programmatic Model Discovery:**
+
+Claude Code does not provide a direct API to list available models. Agent Harbor uses the following approaches:
+
+- Parse `/model` command output when running interactively
+- Use known model list from Anthropic documentation
+- For Enterprise users with Bedrock/Vertex AI, models depend on deployment configuration
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Claude
+ah agent models --agent claude
+
+# Start with specific model
+ah agent start --agent claude --model opus
+```
+
 ### Known Issues
 
 - **Subscription requirement**: Some features require a Claude Pro subscription
