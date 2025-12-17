@@ -138,3 +138,30 @@ body {
 .font-mono {
   font-family: var(--font-jetbrains-mono), 'Fira Code', monospace;
 }
+
+/* Rotating text animation */
+.rotating-text {
+  display: inline;
+}
+
+.rotating-text .word {
+  display: none;
+}
+
+.rotating-text .word.active {
+  display: inline;
+}
+
+/* Fade in animation for demo text */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.6s ease-in-out forwards;
+}
