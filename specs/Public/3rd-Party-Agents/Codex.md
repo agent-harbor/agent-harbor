@@ -1,0 +1,439 @@
+# Codex CLI Integration Notes
+
+## Overview
+
+- **Website:** <https://developers.openai.com/codex>
+- **Documentation:**
+  - Codex CLI docs hub: <https://developers.openai.com/codex/cli>
+  - Codex CLI reference: <https://developers.openai.com/codex/cli/reference>
+  - OSS (repo) docs (raw markdown): <https://github.com/openai/codex/tree/main/docs>
+- **Source/GitHub:** <https://github.com/openai/codex>
+- **Version tested:** Codex CLI rust-v0.73.0 (0.73.0) - latest GitHub release as of Dec 15, 2025
+- **Short description:** Codex CLI is an open-source coding agent from OpenAI that runs locally in your terminal, can read/modify code, and can be used interactively (TUI) or in non-interactive automation mode (`codex exec`).
+
+### Task start-up commands
+
+Codex supports both interactive TUI mode and non-interactive automation mode with flexible options for output formatting and session management.
+
+### Direct prompt on the CLI
+
+Interactive TUI with an initial prompt:
+
+```bash
+codex "fix lint errors"
+```
+
+### Interactive vs non-interactive mode
+
+- **Interactive mode** (default): `codex` or `codex "prompt"`
+- **Non-interactive mode** (automation): `codex exec "prompt"`
+
+### Human-readable vs machine-readable output
+
+- `codex exec` defaults to streaming activity to **stderr** and printing only the final agent message to **stdout** (easy piping)
+- `codex exec --json` streams events to stdout as **JSON Lines (JSONL)** while the agent runs
+- `codex exec --output-schema <schema.json>` requests **structured JSON output** based on a JSON Schema
+- Can be combined with `-o/--output-last-message` to only emit the final JSON
+
+### Resuming previous sessions
+
+**Interactive session resume:**
+
+- `codex resume` opens a session picker UI
+- `codex resume --last` resumes most recent
+- `codex resume <SESSION_ID>` resumes by id
+
+**Non-interactive (`exec`) session resume:**
+
+- `codex exec resume --last "follow-up prompt"`
+- Note: Only conversation context is preserved; flags must be re-passed
+
+### Model selection
+
+- Set model via config: `model = "gpt-5"` in `~/.codex/config.toml`
+- Or via CLI: `codex --model gpt-5`
+- Config overrides: `codex --config key=value` (TOML value syntax)
+- Profiles: define `[profiles.<name>]` in config and run with `codex --profile <name>`
+
+### Concrete examples
+
+```bash
+# 1) Interactive TUI start with an initial prompt
+codex "Carefully review this repo, and propose 3 high impact well-scoped PRs"
+```
+
+```bash
+# 2) Non-interactive automation run with machine-readable streaming JSONL
+codex exec --json "count the total number of lines of code in this project"
+```
+
+```bash
+# 3) Resume last non-interactive exec session with a follow-up task
+codex exec "Review the change, look for use-after-free issues"
+codex exec resume --last "Fix use-after-free issues"
+```
+
+## Support for custom hooks
+
+Codex provides an **official notification hook mechanism** via the `notify` configuration option. You can configure an external command to run when Codex emits supported events, and Codex passes a **JSON payload** to that command.
+
+### Configuration
+
+In `~/.codex/config.toml`:
+
+```toml
+notify = ["python3", "/path/to/notify.py"]
+```
+
+### What you can implement (for Agent Time Travel)
+
+The `notify` hook is invoked on `agent-turn-complete` events, making it suitable for per-turn checkpointing:
+
+- Snapshot git state
+- Copy/serialize session logs
+- Export telemetry
+- Write your own "time travel index" keyed by session/thread id
+
+### Limitations
+
+The current event coverage is **(today) only** `agent-turn-complete`, not "after every tool call" or "after every file modification." This is best treated as **per turn** (agent step/turn) rather than per low-level action.
+
+## How to skip the initial onboarding screens on first launch of the agent?
+
+Codex CLI's "first run" friction is mainly **authentication prompts**. Official ways to bypass those in automated test/integration contexts:
+
+### 1. Pre-seed credentials by provisioning `auth.json`
+
+- Codex stores credentials at `$CODEX_HOME/auth.json`
+- Defaults:
+  - macOS/Linux: `~/.codex/auth.json`
+  - Windows: `%USERPROFILE%\.codex\auth.json`
+- If `auth.json` is already present, you avoid the interactive sign-in flow on launch
+- Typical automation approach: authenticate once, then copy `auth.json` into your test environment/container
+
+### 2. Non-interactive API key login
+
+Authenticate with an OpenAI API key without putting the key in shell history:
+
+```bash
+printenv OPENAI_API_KEY | codex login --with-api-key
+```
+
+### 3. Force API-key auth method via config
+
+In `~/.codex/config.toml`, set:
+
+```toml
+preferred_auth_method = "apikey"
+```
+
+Or one-shot: `codex --config preferred_auth_method="apikey"`
+
+### 4. For headless automation with `codex exec`, bypass stored login
+
+`codex exec` supports `CODEX_API_KEY` as an override (explicitly noted as **only supported in `codex exec`**), which can eliminate any interactive login dependency in CI.
+
+### 5. Automation-friendly login check
+
+`codex login status` exits 0 when credentials are present (useful in scripts to decide whether to provision `auth.json` before starting).
+
+### Headless machines note
+
+The ChatGPT login flow involves a local server on `localhost:1455`. The official workaround is to authenticate locally and copy `auth.json`, or to port-forward `1455` over SSH.
+
+## Checkpointing (point-in-time restore of chat + filesystem)
+
+### Does the tool have official checkpointing?
+
+**No.** No single "checkpoint/restore" feature is documented as a first-class mechanism that _guarantees_ restoring both chat and filesystem to an earlier point in time. The official docs instead recommend using **git checkpoints** before/after tasks for rollback.
+
+### What exists that is adjacent / useful?
+
+1. **Conversation persistence (chat/tool logs)**
+   - Codex stores transcripts/sessions locally and supports `codex resume` to continue earlier conversations
+   - These are persisted as "rollout" JSONL files
+
+2. **Experimental git-based checkpointing via ghost commits**
+   - Codex exposes an experimental feature flag `features.ghost_commit` described as "Create a ghost commit on each turn"
+   - Recent releases explicitly mention "Support ghost commits in config" and "ghost snapshot v2 for improved session capture"
+
+### Scope / granularity
+
+- The documented ghost commit feature is explicitly **per turn**
+- The docs do **not** specify that restoring a past ghost commit automatically restores chat context; you would typically pair git restore with `codex resume` (conversation) manually
+
+### Restore semantics
+
+- **Conversation resume is supported** (interactive and exec), but `codex exec resume` explicitly states that **only conversation context is preserved** and you must re-provide flags
+- **Filesystem restore is not guaranteed by a "checkpoint restore" command** in the official docs; the recommended rollback mechanism is git
+
+### Operational notes
+
+- If you adopt ghost commits/checkpoints, it's still git under the hood (so performance/storage is repo-dependent)
+- If you need strict point-in-time filesystem restoration aligned with conversation state, you'll likely need to implement it yourself by combining:
+  - `notify` hook (per turn)
+  - git commits or snapshots (your tooling; optionally Codex ghost commits)
+  - persisted rollout logs + resume ids
+
+## Session continuation (conversation resume)
+
+This is distinct from checkpointing (filesystem restore).
+
+### Interactive sessions
+
+- `codex resume` opens a picker of recent interactive sessions
+- `codex resume --last` resumes the most recent session
+- `codex resume <SESSION_ID>` resumes a specific run
+- `codex resume` accepts the same global flags as `codex` (including model/sandbox overrides)
+
+**Persisted context:** Conversation transcript is persisted locally; resume reopens earlier thread.
+
+### Non-interactive (`exec`) sessions
+
+Resume with:
+
+```bash
+codex exec resume --last "<follow-up prompt>"
+```
+
+**Limitation:** `codex exec resume` preserves **only conversation context**; you must pass flags again to customize behavior (model, sandbox, etc.).
+
+## Where are chat sessions stored?
+
+Codex stores session logs under `$CODEX_HOME/sessions/...`.
+
+`$CODEX_HOME` defaults:
+
+- macOS/Linux: `~/.codex`
+- Windows: `%USERPROFILE%\.codex`
+
+From official docs and repo issues, rollout paths commonly look like:
+
+- **macOS/Linux (default):** `~/.codex/sessions/...`
+- **Windows (default):** `%USERPROFILE%\.codex\sessions\YYYY\MM\DD\rollout-....jsonl`
+
+**Practical note:** If you need test isolation, set `CODEX_HOME` to a temp directory so sessions/config/auth don't collide across test runs.
+
+## What is the format of the persistent chat sessions?
+
+Codex sessions are persisted as **JSON Lines (JSONL)** "rollout" files, typically named like `rollout-{timestamp}-{conversationId}.jsonl`.
+
+Each rollout file has a **first line** with `type` = `session_meta`, and it includes a `cwd` field (useful for mapping sessions to repos).
+
+### Example snippet (JSONL)
+
+Below is an official example of the JSONL event stream format emitted by `codex exec --json`:
+
+```jsonl
+{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Searching for README files**"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Yep  there's a `README.md` in the repository root."}}
+{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"output_tokens":122}}
+```
+
+### Would it be easy to trim a session to a point in time?
+
+- **Mechanically:** JSONL is easy to truncate at a line boundary
+- **Operationally:** Resume behavior depends on internal IDs stored inside the JSONL; the CLI does not support manually setting session IDs / rollout filenames, and resume relies on the original ID stored in the JSONL
+
+So trimming may work for "viewing" or "tooling," but you should validate resume behavior after any surgical edits.
+
+## Reverse engineering policy for session formats
+
+If you treat the on-disk format as partially undocumented and want robust integration, here's a careful workflow aligned with what Codex already exposes:
+
+### 1. Generate a minimal session
+
+Run a tiny interactive session (e.g., ask it to summarize `README.md`) and exit, or run a non-interactive `codex exec` command.
+
+### 2. Locate the rollout file
+
+Look under `$CODEX_HOME/sessions/&` (defaults described above).
+
+### 3. Inspect filename + header/meta
+
+Expect `rollout-{timestamp}-{conversationId}.jsonl` and that the first record is `session_meta` containing `cwd`.
+
+### 4. Determine serialization
+
+Confirm it is JSONL (one JSON object per line). This is consistent with Codex's own JSONL streaming mode and rollout naming in issues.
+
+### 5. Attempt a surgical trim
+
+- Backup the rollout file
+- Truncate to the end of a `turn` boundary (you'll typically see repeated "turn started/completed" or item boundaries depending on the exact on-disk schema version)
+
+### 6. Validate by resuming
+
+Use `codex resume <SESSION_ID>` (interactive) or `codex exec resume --last` (exec mode) to see what Codex accepts. Remember: you cannot override session IDs/rollout IDs via flags; they're auto-generated.
+
+### 7. Per-version notes
+
+Keep notes per Codex release (formats can change; releases are frequent and explicitly mention session-capture changes like "ghost snapshot v2").
+
+## How to run the agent with a set of MCP servers?
+
+Codex is an MCP client and can be configured to connect to MCP servers via `~/.codex/config.toml` (shared between CLI and IDE extension).
+
+### Global vs project-scoped
+
+- MCP servers are configured in the **global Codex config** (`~/.codex/config.toml` / `$CODEX_HOME/config.toml`)
+- Codex does have a concept of per-project trust configuration (e.g., `[projects."..."] trust_level = ...`), but MCP server declarations themselves are under `[mcp_servers.*]` in the main config
+- Agent Harbor isolates MCP configuration by setting `CODEX_CONFIG_DIR` to an agent-specific directory
+
+### Configuration format
+
+MCP servers are declared in TOML format under `[mcp_servers.<name>]` sections. The transport type is inferred from which fields are present:
+
+- **STDIO transport**: Identified by presence of `command` field
+- **HTTP transport**: Identified by presence of `url` field
+
+### STDIO-based MCP server configuration
+
+Basic STDIO server example in `config.toml`:
+
+```toml
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+```
+
+STDIO server with environment variables and tool filtering:
+
+```toml
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env_vars = ["GITHUB_PERSONAL_ACCESS_TOKEN", "STATIC_TOKEN"]
+tool_timeout_sec = 30
+enabled_tools = ["repo-sync", "pull-request"]
+```
+
+**Environment variable handling:**
+
+- Environment variables for STDIO servers are listed in the `env_vars` array
+- Actual values are set via the process environment (not in the config file)
+- This allows secrets to be passed through environment variables without writing them to disk
+- Agent Harbor resolves `${VAR_NAME}` references in the environment to their actual values
+
+### HTTP-based MCP server configuration
+
+Basic HTTP server example:
+
+```toml
+[mcp_servers.weather]
+url = "http://localhost:8080"
+bearer_token_env_var = "API_KEY"
+tool_timeout_sec = 60
+```
+
+HTTP server with custom headers:
+
+```toml
+[mcp_servers.my_http_server]
+url = "https://mcp.example.com"
+bearer_token_env_var = "MCP_BEARER_TOKEN"
+enabled = true
+
+[mcp_servers.my_http_server.http_headers]
+X-Region = "us-east-1"
+X-Custom-Header = "value"
+```
+
+**Authentication handling:**
+
+- Bearer tokens are referenced via `bearer_token_env_var` (specifies the environment variable name)
+- Additional HTTP headers can be set in the `http_headers` table
+- Authorization headers with `Bearer ${VAR_NAME}` syntax are automatically extracted to `bearer_token_env_var`
+
+### Tool filtering and timeouts
+
+All MCP servers support:
+
+- `enabled_tools = ["tool1", "tool2"]` - Allowlist of specific tools to enable
+- `disabled_tools = ["tool3"]` - Denylist of tools to disable
+- `tool_timeout_sec = 30` - Timeout in seconds for tool execution (converted from milliseconds in Agent Harbor)
+
+### Enabling the Rust MCP client
+
+Agent Harbor automatically enables the Rust MCP client feature when configuring MCP servers:
+
+```toml
+[features]
+rmcp_client = true
+```
+
+This experimental feature flag enables OAuth support for HTTP MCP servers and improves MCP client functionality.
+
+### CLI-based management / running Codex as an MCP server
+
+- Codex can also be run as an MCP **server** via `codex mcp-server`
+- Docs mention using `codex mcp` to add/list/get/remove MCP server launchers in config
+
+### Agent Harbor integration notes
+
+When Agent Harbor launches Codex with MCP servers:
+
+1. **Isolated configuration**: Creates a dedicated `.codex` directory in the agent's home directory
+2. **Config generation**: Automatically generates `config.toml` with all MCP server definitions
+3. **Environment isolation**: Sets `CODEX_CONFIG_DIR` to use the isolated config directory
+4. **Secret handling**: Resolves environment variable references (e.g., `${GITHUB_PAT}`) before spawning the agent
+5. **Transport detection**: Automatically determines STDIO vs HTTP based on provided configuration fields
+6. **Timeout conversion**: Converts millisecond timeouts to seconds for Codex compatibility
+
+## Credentials
+
+### Primary credential storage
+
+Credentials are stored in `$CODEX_HOME/auth.json`. Defaults:
+
+- macOS/Linux: `~/.codex/auth.json`
+- Windows: `C:\Users\USERNAME\.codex\auth.json`
+
+### Settings/config storage
+
+Main config: `~/.codex/config.toml` (shared by CLI + IDE extension)
+
+### Environment variables relevant to auth
+
+- `OPENAI_API_KEY` is used for API-key auth workflows (and is piped into `codex login --with-api-key`)
+- `CODEX_API_KEY` can override the API key for **`codex exec` only**
+- `CODEX_HOME` controls where Codex reads/writes config/auth/logs/sessions
+
+### Headless/CI credential provisioning
+
+Officially supported approach: authenticate once (on a machine with browser access) and copy `$CODEX_HOME/auth.json` to the target machine/container.
+
+## Known issues and quirks
+
+- **Windows support is experimental**; OpenAI recommends WSL for Windows usage in official quickstart guidance.
+
+- **Non-interactive mode is intentionally "hands-off":**
+  - `codex exec` does **not** ask for command/edit approvals and defaults to a restrictive sandbox ("read-only")
+  - Use `--full-auto` to allow edits, or `--sandbox danger-full-access` to allow edits + networked commands
+
+- **Git repo requirement in `exec`:**
+  - Codex requires a Git repository to avoid destructive changes
+  - Override with `codex exec --skip-git-repo-check` if needed
+
+- **Resume semantics differ by mode:**
+  - `codex exec resume` preserves conversation context only; you must re-pass flags (model/sandbox/output)
+
+- **Session file naming / IDs aren't user-controlled:**
+  - No official support to manually set session IDs or rollout filenames
+  - IDs are auto-generated and resume relies on the ID stored inside the JSONL
+
+- **Sessions can be noisy across repos:**
+  - `codex resume` currently shows sessions across multiple repositories
+  - Issue reports propose filtering by `cwd` recorded in `session_meta`
+
+- **Windows path quirks in session handling:**
+  - A Windows issue report shows an "archive task" failure where rollout paths under `%USERPROFILE%\.codex\sessions\...` were rejected as "must be in sessions directory," hinting at path normalization edge cases
+
+- **Login flow uses a local webserver (`localhost:1455`):**
+  - On headless machines, you must copy `auth.json` or port-forward
+
+- **Logging locations differ by mode:**
+  - Interactive TUI logs to `~/.codex/log/codex-tui.log` and honors `RUST_LOG`
+  - Exec mode defaults to `RUST_LOG=error` and prints inline
