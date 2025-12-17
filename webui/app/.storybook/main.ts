@@ -15,7 +15,7 @@ function getAbsolutePath(value: string): any {
 
 const config: StorybookConfig = {
   stories: ['../src/**/*.mdx', '../src/**/*.stories.@(js|jsx|mjs|ts|tsx)'],
-  addons: ['@storybook/addon-docs', '@storybook/addon-a11y'],
+  addons: ['@storybook/addon-docs', '@storybook/addon-a11y', '@storybook/addon-storysource'],
   framework: getAbsolutePath('storybook-solidjs-vite'),
   async viteFinal(config: UserConfig) {
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
