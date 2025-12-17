@@ -1562,6 +1562,7 @@ OPTIONS
   --timeout <DURATION>          Maximum execution time before auto-termination
   --output-dir <PATH>           Directory for recordings and artifacts
   --follow                      Monitor execution and emit notifications on completion
+  --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
 ```
 
 BEHAVIOR:
@@ -1630,6 +1631,170 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
   - Other agents → OpenRouter fallback
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
+
+**MCP Configuration (Model Context Protocol):**
+
+Agent Harbor supports extending agents with external tools and capabilities through the Model Context Protocol (MCP). MCP servers can be configured via command-line flags or JSON configuration files, enabling agents to interact with external services, databases, APIs, and custom tools.
+
+**Configuration Methods:**
+
+**JSON Configuration File** (`--mcp-config <PATH>`):
+
+- Load MCP server definitions from a JSON file
+- Path supports tilde expansion (e.g., `~/.config/mcp-servers.json`)
+
+**MCP Configuration File Format:**
+
+The JSON configuration file should contain a `mcpServers` object where each key is a server name and the value is the server configuration:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "weather-api": {
+      "url": "https://mcp.example.com/weather",
+      "headers": {
+        "Authorization": "Bearer ${WEATHER_API_KEY}"
+      },
+      "timeout": 30000
+    }
+  }
+}
+```
+
+**Transport Types:**
+
+MCP servers support three transport mechanisms:
+
+1. **STDIO Transport** (local process communication):
+   - Fields: `command` (required), `args` (optional), `env` (optional)
+   - Use for Node.js servers, Docker containers, local binaries
+   - Example: `{"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]}`
+
+2. **HTTP Transport** (HTTP-based communication):
+   - Fields: `url` (required), `headers` (optional), `timeout` (optional)
+   - Use for remote REST API servers
+   - Example: `{"url": "http://localhost:8080", "timeout": 60000}`
+
+3. **SSE Transport** (Server-Sent Events streaming):
+   - Fields: `url` (required), `headers` (optional), `timeout` (optional)
+   - Use for real-time event streaming servers
+   - Example: `{"url": "https://mcp.example.com/events"}`
+
+**Common Configuration Fields:**
+
+- `name`: Server identifier
+- `transport_type`: One of `stdio`, `http`, or `sse` (auto-detected from fields present)
+- `command`: Executable command (STDIO only)
+- `args`: Command arguments array (STDIO only)
+- `url`: Server URL (HTTP/SSE only)
+- `env`: Environment variables object (STDIO only, supports `${VAR_NAME}` resolution)
+- `headers`: HTTP headers object (HTTP/SSE only, supports `${VAR_NAME}` resolution)
+- `timeout`: Request timeout in milliseconds (HTTP/SSE only)
+- `enabled_tools`: Array of tool names to enable (allowlist)
+- `disabled_tools`: Array of tool names to disable (denylist)
+- `tools`: Tool configuration (agent-specific, see below)
+
+**Environment Variable Resolution:**
+
+Agent Harbor resolves environment variable references in the `${VAR_NAME}` format:
+
+- **Supported Fields**: `env` object values, `headers` object values
+- **Resolution**: Variables are resolved from the agent's environment before launch
+- **Use Case**: Safely pass secrets without writing them to disk
+- **Example**: `"GITHUB_TOKEN": "${GITHUB_TOKEN}"` resolves to the actual token value
+
+**Agent-Specific MCP Configuration:**
+
+Each agent type has unique MCP configuration requirements and behaviors:
+
+**1. Claude Code Agent:**
+
+- **Configuration Method**: Writes `mcp-config.json` to agent's home directory
+- **CLI Flag**: `--mcp-config <path>`
+- **Transport Support**: All (stdio, http, sse)
+- **Tool Filtering**: Supports `enabled_tools` and `disabled_tools`
+- **Special Behavior**: None
+- **Example**:
+  ```bash
+  ah agent start --agent claude --mcp-config ~/.config/mcp-servers.json
+  ```
+
+**2. Codex Agent:**
+
+- **Configuration Method**: Generates TOML config in isolated `.codex` directory
+- **Config Location**: `<agent_home>/.codex/config.toml`
+- **Environment**: Sets `CODEX_CONFIG_DIR` to isolated config directory
+- **Transport Support**: STDIO and HTTP (SSE treated as HTTP)
+- **TOML Format**: Uses `[mcp_servers.<name>]` sections
+- **Environment Variables**: Listed in `env_vars` array (STDIO), values from process environment
+- **Authentication**: HTTP servers use `bearer_token_env_var` for tokens
+- **Tool Filtering**: Supports `enabled_tools`, `disabled_tools`, and `tool_timeout_sec`
+- **Special Features**: Automatically enables `rmcp_client` feature flag
+- **TOML Example**:
+  ```toml
+  [mcp_servers.github]
+  command = "npx"
+  args = ["-y", "@modelcontextprotocol/server-github"]
+  env_vars = ["GITHUB_TOKEN"]
+  tool_timeout_sec = 30
+  enabled_tools = ["create_issue", "list_repos"]
+  ```
+
+**3. Gemini Agent:**
+
+- **Configuration Method**: Appends to existing `~/.gemini/settings.json`
+- **CLI Flag**: `--allowed-mcp-server-names <comma-separated>`
+- **Transport Support**: All (stdio, http, sse)
+- **HTTP Field Mapping**: Uses `httpUrl` instead of `url` for HTTP transport
+- **Selective Activation**: Only newly added servers are activated via `--allowed-mcp-server-names`
+- **Tool Filtering**: Supports tool filtering via configuration
+- **Special Behavior**: Preserves existing settings, appends new servers
+- **Example**:
+  ```bash
+  ah agent start --agent gemini --mcp-config ~/.config/mcp-servers.json
+  # Internally translates to: gemini --allowed-mcp-server-names github,weather-api
+  ```
+
+**4. GitHub Copilot CLI Agent:**
+
+- **Configuration Method**: Writes `mcp-config.json` to agent's home directory
+- **CLI Flag**: `--additional-mcp-config @<path>` (note the `@` prefix requirement)
+- **Transport Support**: All (stdio, http, sse)
+- **Tool Filtering**: Automatically defaults `tools` to `["*"]` (all tools) if not specified
+- **Special Behavior**: Requires `@` prefix for file paths, aggressive tool defaulting
+- **Example**:
+  ```bash
+  ah agent start --agent copilot --mcp-config ~/.config/mcp-servers.json
+  # Internally translates to: copilot --additional-mcp-config @/path/to/mcp-config.json
+  ```
+
+**Security Considerations:**
+
+- **Environment Variables**: Never hardcode secrets in configuration files; use `${VAR_NAME}` references
+- **File Permissions**: Ensure MCP configuration files have appropriate permissions (e.g., `chmod 600`)
+- **Network Isolation**: Consider sandbox `--allow-egress` settings when using HTTP/SSE MCP servers
+- **Credential Rotation**: Regularly rotate tokens and API keys referenced in configurations
+
+**Error Handling:**
+
+- Missing environment variables in `${VAR_NAME}` references result in clear error messages
+- Invalid transport configurations (e.g., missing required fields) are caught during validation
+- MCP server connectivity failures are logged with diagnostic information
+- Agent-specific configuration errors reference the relevant documentation
+
+For detailed agent-specific MCP configuration patterns and troubleshooting, see:
+
+- Claude Code: `specs/Public/3rd-Party-Agents/Claude-Code.md`
+- Codex: `specs/Public/3rd-Party-Agents/Codex.md`
+- Gemini CLI: `specs/Public/3rd-Party-Agents/Gemini-CLI.md`
+- GitHub Copilot CLI: `specs/Public/3rd-Party-Agents/GitHub-Copilot-CLI.md`
 
 7. **Monitoring and Completion**: Tracks agent execution and handles completion:
    - Real-time event streaming for TUI integration
