@@ -151,6 +151,39 @@ OpenCode uses a provider-based authentication system with the following precise 
 - Different AI providers may use different credential storage mechanisms
 - Some providers may use API keys, OAuth tokens, or other authentication methods
 
+### Agent Harbor Output Options Mapping
+
+OpenCode has partial support for different output modes.
+
+| AH Option                     | Values      | OpenCode Option             | Notes                               |
+| ----------------------------- | ----------- | --------------------------- | ----------------------------------- |
+| `--output-format=text`        | text        | (default)                   | Full TUI with live updates          |
+| `--output-format=basic-text`  | basic-text  | `-q` / `--quiet`            | Disables spinner, quiet mode        |
+| `--output-format=json`        | json        | `-f json`                   | JSON output in non-interactive mode |
+| `--output-format=stream-json` | stream-json | Not documented              | Feature requested in issues         |
+| `--non-interactive`           | -           | (inherent in non-TUI modes) | Non-interactive execution           |
+
+**Supported Combinations:**
+
+| Output Format     | Output Flavor | Non-Interactive | Supported | OpenCode Args    | Fallback |
+| ----------------- | ------------- | --------------- | --------- | ---------------- | -------- |
+| text              | native        | no              | ✓         | (default)        | -        |
+| basic-text        | native        | no              | ✓         | `-q`             | -        |
+| json              | native        | yes             | ✓         | `-f json`        | -        |
+| basic-text + json | native        | yes             | ✓         | `-q -f json`     | -        |
+| stream-json       | native        | yes             | ✗         | -                | json     |
+| basic             | stream-json   | native          | ✗         | -                | json     |
+| \*                | \*            | ah              | ✓         | Normalized by AH | -        |
+
+Notes:
+
+- OpenCode uses `-f json` for JSON output (not `--output-format`)
+- `-q` / `--quiet` disables spinner animation for scripting
+- Stream-JSON support has been requested but not yet documented
+- JSON Lines parsing available through opencode-mcp integration
+- Output flavor `ah` is handled by Agent Harbor's normalization layer
+- Use `--strict-output-spec` to fail instead of falling back
+
 ### Known Issues
 
 - **Early development**: As a newer tool (v0.6.3), some features may be in active development
@@ -158,6 +191,7 @@ OpenCode uses a provider-based authentication system with the following precise 
 - **Network dependency**: Requires internet access for AI provider communication
 - **TUI limitations**: Terminal user interface may have limitations on some systems
 - **Agent customization**: Custom agent creation and management features are still evolving
+- **No stream-json**: Streaming JSON output not yet documented
 
 ## Findings — Session File Experiments (2025-09-10)
 

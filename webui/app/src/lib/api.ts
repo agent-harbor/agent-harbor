@@ -32,6 +32,12 @@ export interface Delivery {
   targetBranch?: string;
 }
 
+export interface OutputConfig {
+  format: 'text' | 'basic-text' | 'json' | 'stream-json';
+  flavor: 'native' | 'ah';
+  nonInteractive?: boolean;
+}
+
 export interface CreateTaskRequest {
   tenantId?: string;
   projectId?: string;
@@ -40,6 +46,7 @@ export interface CreateTaskRequest {
   runtime: Runtime;
   agent: Agent;
   delivery?: Delivery;
+  output: OutputConfig;
   labels?: Record<string, string>;
   webhooks?: Array<{
     event: string;

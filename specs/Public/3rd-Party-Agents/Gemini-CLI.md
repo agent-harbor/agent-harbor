@@ -205,6 +205,63 @@ Gemini CLI supports multiple authentication methods (as of version 0.8.1):
 - **OAuth tokens**: Stored in `~/.gemini/` directory when using LOGIN_WITH_GOOGLE
 - **.env files**: Supported for environment variable configuration (no reload needed)
 
+### Agent Harbor Output Options Mapping
+
+Gemini CLI has partial support for different output modes with known issues.
+
+| AH Option                     | Values      | Gemini CLI Option                  | Notes                                      |
+| ----------------------------- | ----------- | ---------------------------------- | ------------------------------------------ |
+| `--output-format=text`        | text        | (default)                          | Full TUI with live updates                 |
+| `--output-format=basic-text`  | basic-text  | Not supported                      | Fallback to text                           |
+| `--output-format=json`        | json        | `-o json` / `--output-format json` | JSON at completion (buggy)                 |
+| `--output-format=stream-json` | stream-json | Not yet implemented                | Issue #8203 open                           |
+| `--non-interactive`           | -           | `-p` / `--prompt` (deprecated)     | Non-interactive mode, exits after response |
+
+**Non-Interactive Mode:**
+
+Gemini CLI supports non-interactive execution via the `-p` / `--prompt` flag (deprecated):
+
+```bash
+gemini -p "Generate unit tests for this function"
+gemini "Your prompt here"  # Positional argument (recommended)
+```
+
+In this mode, Gemini CLI:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the response (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+
+**Note:** The `-p` / `--prompt` flag is deprecated. Use positional prompts instead:
+
+```bash
+gemini "Your prompt here"
+```
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Gemini CLI Args         | Fallback        |
+| --------------- | ------------- | ------------- | --------- | ----------------------- | --------------- |
+| animated        | text          | native        | ✓         | (default)               | -               |
+| basic           | text          | native        | ✗         | -                       | animated        |
+| non-interactive | text          | native        | ✓         | `"prompt"` (positional) | -               |
+| animated        | json          | native        | ~         | `-o json`               | text (if buggy) |
+| basic           | json          | native        | ✗         | -                       | animated + json |
+| non-interactive | json          | native        | ~         | `"prompt" -o json`      | text (if buggy) |
+| animated        | stream-json   | native        | ✗         | -                       | json or text    |
+| basic           | stream-json   | native        | ✗         | -                       | json or text    |
+| non-interactive | stream-json   | native        | ✗         | -                       | json or text    |
+| \*              | \*            | ah            | ~         | Normalized by AH        | text parsing    |
+
+Notes:
+
+- Gemini CLI has limited TUI style support (no basic mode without non-interactive)
+- Non-interactive mode via positional prompt argument (deprecated `-p` flag)
+- JSON output (`-o json`) has reported bugs where response contains markdown-wrapped JSON (Issue #9009, #11184)
+- Stream-JSON support requested in Issue #8203 but not yet implemented
+- Output flavor `ah` requires Agent Harbor to parse potentially buggy JSON or text output
+- Use `--strict-output-spec` to fail instead of falling back
+
 ### Known Issues
 
 - **Experimental status**: Many features are marked as experimental (ACP mode, some extensions)
@@ -213,6 +270,7 @@ Gemini CLI supports multiple authentication methods (as of version 0.8.1):
 - **Rate limiting**: Subject to Google's API rate limits and quotas
 - **Checkpoint stability**: Checkpointing feature may have stability issues in complex scenarios
 - **MCP compatibility**: MCP server compatibility may vary
+- **JSON output bugs**: `--output-format json` may return JSON wrapped in markdown code blocks
 - **Deprecated flags**: Several command-line flags are deprecated in favor of settings.json configuration:
   - `--prompt` (use positional arguments)
   - `--checkpointing` (use settings.json)

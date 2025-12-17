@@ -6,6 +6,7 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -642,8 +643,12 @@ impl AgentExecutor for ClaudeAgent {
             cmd.stderr(Stdio::piped());
         }
 
-        // Add flags for non-interactive or permission bypassing
-        if !config.interactive {
+        // Add --print for basic-text format (non-animated line-by-line output)
+        // or non-interactive mode. Note: --print is used for non-interactive scripting
+        if config.output_config.output_format == OutputFormat::BasicText
+            || config.output_config.non_interactive
+            || !config.interactive
+        {
             cmd.arg("--print");
         }
 
@@ -658,10 +663,21 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg(model);
         }
 
-        // Configure output format
-        if config.json_output {
-            cmd.arg("--output-format");
-            cmd.arg("json");
+        // Configure output format based on output_config
+        // Claude Code supports: text (default), json, stream-json
+        // BasicText is handled above via --print flag
+        match config.output_config.output_format {
+            OutputFormat::Json => {
+                cmd.arg("--output-format");
+                cmd.arg("json");
+            }
+            OutputFormat::StreamJson => {
+                cmd.arg("--output-format");
+                cmd.arg("stream-json");
+            }
+            OutputFormat::Text | OutputFormat::BasicText => {
+                // Text/BasicText is the default, no flag needed (BasicText handled via --print above)
+            }
         }
 
         // Add the prompt as argument if provided
@@ -1045,7 +1061,6 @@ mod tests {
             api_server: None,
             model: None,
             interactive: false,
-            json_output: false,
             unrestricted: false,
             web_search: false,
             copy_credentials: false, // Don't copy credentials
@@ -1054,6 +1069,7 @@ mod tests {
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
         };
 
         // This should fail because no credentials are available

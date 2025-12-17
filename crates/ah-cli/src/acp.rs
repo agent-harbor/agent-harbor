@@ -1616,6 +1616,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
             acp_stdio_launch_command: None,
         }],
         delivery: None,
+        output: ah_rest_api_contract::OutputConfig::default(),
         labels: Default::default(),
         webhooks: Default::default(),
     })

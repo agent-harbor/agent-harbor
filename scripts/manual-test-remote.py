@@ -421,6 +421,11 @@ def create_sample_task(base_url: str) -> None:
                 "display_name": "Claude (Mock)",
             }
         ],
+        "output": {
+            "format": "text",
+            "flavor": "native",
+            "nonInteractive": False,
+        },
         "labels": {
             "origin": "manual-test-remote",
         },

@@ -264,6 +264,60 @@ Cursor CLI stores authentication tokens in a SQLite database shared with the Cur
 
 Agent Harbor automatically extracts the access token from the system Cursor database and passes it via `--api-key` flag, avoiding the need to copy the entire SQLite database.
 
+### Agent Harbor Output Options Mapping
+
+Cursor CLI has comprehensive support for different output modes.
+
+| AH Option                     | Values      | Cursor CLI Option             | Notes                                      |
+| ----------------------------- | ----------- | ----------------------------- | ------------------------------------------ |
+| `--output-format=text`        | text        | (default)                     | Full TUI with live updates                 |
+| `--output-format=basic-text`  | basic-text  | `-p` / `--print`              | Line-by-line output without animations     |
+| `--output-format=json`        | json        | `--output-format json`        | JSON at completion                         |
+| `--output-format=stream-json` | stream-json | `--output-format stream-json` | Real-time JSON streaming (default)         |
+| `--non-interactive`           | -           | `-p` / `--print`              | Non-interactive mode, exits after response |
+
+**Non-Interactive Mode:**
+
+Cursor CLI supports non-interactive execution via the `-p` / `--print` flag:
+
+```bash
+cursor-agent -p "Find bugs and fix them"
+cursor-agent --print "Generate unit tests"
+```
+
+In this mode, Cursor CLI:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the response (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+- Can be combined with `--output-format json` or `--output-format stream-json` for machine-readable output
+- Thinking events are suppressed in print mode
+
+**Known Issue:** There are reports of the process not exiting properly in some cases when using `-p` mode.
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Cursor CLI Args                         |
+| --------------- | ------------- | ------------- | --------- | --------------------------------------- |
+| animated        | text          | native        | ✓         | `--output-format text`                  |
+| basic           | text          | native        | ✓         | `--output-format text`                  |
+| non-interactive | text          | native        | ✓         | `-p --output-format text`               |
+| animated        | json          | native        | ✓         | `--output-format json`                  |
+| basic           | json          | native        | ✓         | `--output-format json`                  |
+| non-interactive | json          | native        | ✓         | `-p --output-format json`               |
+| animated        | stream-json   | native        | ✓         | `--output-format stream-json` (default) |
+| basic           | stream-json   | native        | ✓         | `--output-format stream-json`           |
+| non-interactive | stream-json   | native        | ✓         | `-p --output-format stream-json`        |
+| \*              | \*            | ah            | ✓         | Normalized by Agent Harbor              |
+
+Notes:
+
+- Cursor CLI supports all output format combinations
+- `-p` / `--print` enables non-interactive mode (exits after response)
+- In `basic` mode, Agent Harbor stays running for follow-up prompts
+- `stream-json` is the default output format, emitting NDJSON events
+- Output flavor `ah` is handled by Agent Harbor's normalization layer
+
 ### Known issues and quirks
 
 - **Platform support**: Linux, macOS, Windows - cross-platform

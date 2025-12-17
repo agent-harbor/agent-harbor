@@ -6,6 +6,7 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -358,8 +359,12 @@ impl AgentExecutor for CursorAgent {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
-        // Use --print for non-interactive mode when not in interactive mode
-        if !config.interactive {
+        // Use --print for basic-text format (non-animated line-by-line output)
+        // or non-interactive mode. Cursor supports -p/--print for non-interactive scripting
+        if config.output_config.output_format == OutputFormat::BasicText
+            || config.output_config.non_interactive
+            || !config.interactive
+        {
             cmd.arg("--print");
         }
 
@@ -375,10 +380,21 @@ impl AgentExecutor for CursorAgent {
             cmd.env(key, value);
         }
 
-        // Configure output format
-        if config.json_output {
-            cmd.arg("--output-format");
-            cmd.arg("json");
+        // Configure output format based on output_config
+        // Cursor supports: text (default), json, stream-json via --output-format
+        // BasicText is handled above via --print flag
+        match config.output_config.output_format {
+            OutputFormat::Json => {
+                cmd.arg("--output-format");
+                cmd.arg("json");
+            }
+            OutputFormat::StreamJson => {
+                cmd.arg("--output-format");
+                cmd.arg("stream-json");
+            }
+            OutputFormat::Text | OutputFormat::BasicText => {
+                // Text/BasicText is the default, no flag needed (BasicText handled via --print above)
+            }
         }
 
         // NOTE: Don't set up piped stdio for cursor-agent - let it inherit stdio from parent

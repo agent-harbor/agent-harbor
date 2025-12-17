@@ -1513,6 +1513,13 @@ impl ViewModel {
                     "TUI launch_task: Applying advanced options to builder: {:?}",
                     options
                 );
+                // Convert string options to AgentOutputConfig
+                let output_config = ah_domain_types::AgentOutputConfig {
+                    output_format: options.output_format.parse().unwrap_or_default(),
+                    output_flavor: options.output_flavor.parse().unwrap_or_default(),
+                    non_interactive: options.non_interactive,
+                };
+
                 builder = builder
                     .sandbox_profile(options.sandbox_profile.clone())
                     .fs_snapshots(options.fs_snapshots.clone())
@@ -1522,7 +1529,7 @@ impl ViewModel {
                     .allow_vms(options.allow_vms)
                     .allow_web_search(options.allow_web_search)
                     .interactive_mode(options.interactive_mode)
-                    .output_format(options.output_format.clone())
+                    .output_config(output_config)
                     .record_output(options.record_output)
                     .timeout(options.timeout.clone())
                     .llm_provider(options.llm_provider.clone())
@@ -2096,7 +2103,12 @@ pub struct AdvancedLaunchOptions {
 
     // Agent Configuration
     pub interactive_mode: bool,
+    /// Non-interactive mode: agent executes single turn and exits
+    pub non_interactive: bool,
+    /// Output format: "text", "basic-text", "json", or "stream-json"
     pub output_format: String,
+    /// Output flavor: "native" or "ah"
+    pub output_flavor: String,
     pub record_output: bool,
     pub timeout: String,
     pub llm_provider: String,
@@ -2124,7 +2136,9 @@ impl Default for AdvancedLaunchOptions {
             allow_vms: false,
             allow_web_search: false,
             interactive_mode: true,
+            non_interactive: false,
             output_format: "text".to_string(),
+            output_flavor: "native".to_string(),
             record_output: false,
             timeout: "".to_string(),
             llm_provider: "".to_string(),

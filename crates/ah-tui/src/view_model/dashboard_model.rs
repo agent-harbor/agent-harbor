@@ -1245,6 +1245,13 @@ impl ViewModel {
 
             // Add advanced launch options if provided
             if let Some(options) = &advanced_options {
+                // Convert string options to AgentOutputConfig
+                let output_config = ah_domain_types::AgentOutputConfig {
+                    output_format: options.output_format.parse().unwrap_or_default(),
+                    output_flavor: options.output_flavor.parse().unwrap_or_default(),
+                    non_interactive: options.non_interactive,
+                };
+
                 builder = builder
                     .sandbox_profile(options.sandbox_profile.clone())
                     .fs_snapshots(options.fs_snapshots.clone())
@@ -1254,7 +1261,7 @@ impl ViewModel {
                     .allow_vms(options.allow_vms)
                     .allow_web_search(options.allow_web_search)
                     .interactive_mode(options.interactive_mode)
-                    .output_format(options.output_format.clone())
+                    .output_config(output_config)
                     .record_output(options.record_output)
                     .timeout(options.timeout.clone())
                     .llm_provider(options.llm_provider.clone())

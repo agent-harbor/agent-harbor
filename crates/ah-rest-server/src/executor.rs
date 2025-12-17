@@ -843,6 +843,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }],
             delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
             labels: HashMap::new(),
             webhooks: vec![],
         };
@@ -921,6 +922,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }],
             delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
         }

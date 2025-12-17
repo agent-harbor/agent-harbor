@@ -112,10 +112,18 @@ async fn test_credential_copying() {
 
 #[tokio::test]
 async fn test_launch_config_builder() {
+    use ah_domain_types::{AgentOutputConfig, OutputFormat};
+
+    let output_config = AgentOutputConfig {
+        output_format: OutputFormat::Json,
+        non_interactive: true,
+        ..Default::default()
+    };
+
     let config = AgentLaunchConfig::new("/tmp/home")
         .prompt("test prompt")
         .interactive(true)
-        .json_output(true)
+        .output_config(output_config)
         .api_server("http://localhost:18080")
         .mcp_server("server1")
         .env("KEY1", "VALUE1")
@@ -124,7 +132,8 @@ async fn test_launch_config_builder() {
     assert_eq!(config.prompt, Some("test prompt".to_string()));
     assert_eq!(config.home_dir, PathBuf::from("/tmp/home"));
     assert!(config.interactive);
-    assert!(config.json_output);
+    assert_eq!(config.output_config.output_format, OutputFormat::Json);
+    assert!(config.output_config.non_interactive);
     assert_eq!(
         config.api_server,
         Some("http://localhost:18080".to_string())

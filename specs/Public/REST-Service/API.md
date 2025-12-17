@@ -113,6 +113,11 @@ Request (multi-modal prompt, ACP-compatible):
       "settings": { "maxTokens": 8000 }
     }
   ],
+  "output": {
+    "format": "text",
+    "flavor": "native",
+    "nonInteractive": false
+  },
   "delivery": {
     "mode": "pr",
     "targetBranch": "main"
@@ -125,6 +130,19 @@ Request (multi-modal prompt, ACP-compatible):
 Notes:
 
 - `prompt` mirrors ACP `session/prompt` content blocks: `text`, `image` (by URI or base64), `audio`, and `resource` are allowed. A legacy string `prompt` is still accepted for backward compatibility and is treated as a single `{ "type": "text" }` block.
+
+- `output` is a required field that configures agent output behavior:
+  - `format`: Controls output serialization format and TUI style
+    - `"text"` (default): Full animated TUI with live updates, progress bars, etc.
+    - `"basic-text"`: Simple line-by-line text output without cursor movement or animations
+    - `"json"`: Single JSON object emitted at completion
+    - `"stream-json"`: Newline-delimited JSON events streamed in real-time
+  - `flavor`: Controls output schema
+    - `"native"` (default): Use the agent's native output format/schema
+    - `"ah"`: Normalize output to Agent Harbor's unified schema
+  - `nonInteractive`: Controls whether the agent exits after the first turn
+    - `false` (default): Agent remains running for follow-up prompts
+    - `true`: Agent Harbor exits when the agent turn ends (equivalent to `--print` mode in claude-code, `exec` in codex, etc.)
 
 Response `201 Created`:
 
@@ -1718,7 +1736,8 @@ curl -X POST "$BASE/api/v1/tasks" \
     "prompt": "Refactor build pipeline to reduce flakiness.",
     "repo": {"mode": "git", "url": "git@github.com:acme/storefront.git", "branch": "agent/refactor"},
     "runtime": {"type": "devcontainer"},
-    "agents": [{"type": "openhands", "version": "latest", "count": 1}]
+    "agents": [{"type": "openhands", "version": "latest", "count": 1}],
+    "output": {"format": "text", "flavor": "native", "nonInteractive": false}
   }'
 ```
 

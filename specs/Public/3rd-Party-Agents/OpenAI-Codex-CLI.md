@@ -164,6 +164,59 @@ Codex CLI uses OpenAI authentication with the following precise storage location
 - **Config file**: `~/.codex/config.toml`
 - **Authentication tokens**: Stored within the config file or OS keychain (depending on authentication method)
 
+### Agent Harbor Output Options Mapping
+
+Codex supports JSON output via the `--json` flag when using the `exec` subcommand.
+
+| AH Option                     | Values      | Codex Option           | Notes                                       |
+| ----------------------------- | ----------- | ---------------------- | ------------------------------------------- |
+| `--output-format=text`        | text        | (default)              | Full TUI with live updates                  |
+| `--output-format=basic-text`  | basic-text  | `exec` subcommand      | Line-by-line output without animations      |
+| `--output-format=json`        | json        | `--json` (with `exec`) | JSON output at completion                   |
+| `--output-format=stream-json` | stream-json | `--json` (with `exec`) | Newline-delimited JSON events               |
+| `--non-interactive`           | -           | `exec` subcommand      | Non-interactive mode, exits after execution |
+
+**Non-Interactive Mode:**
+
+Codex CLI supports non-interactive execution via the `exec` subcommand:
+
+```bash
+codex exec "Generate unit tests for this function"
+echo "Refactor this legacy code" | codex exec -
+```
+
+In this mode, Codex:
+
+- Executes the prompt in headless mode without TUI
+- Exits after completing the task (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+- Can be combined with `--json` for machine-readable output
+- Supports `--full-auto` for fully autonomous execution
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Codex Args             | Fallback               |
+| --------------- | ------------- | ------------- | --------- | ---------------------- | ---------------------- |
+| animated        | text          | native        | ✓         | (default)              | -                      |
+| basic           | text          | native        | ✓         | (default, interactive) | -                      |
+| non-interactive | text          | native        | ✓         | `exec`                 | -                      |
+| animated        | json          | native        | ✗         | -                      | non-interactive + json |
+| basic           | json          | native        | ✗         | -                      | non-interactive + json |
+| non-interactive | json          | native        | ✓         | `exec --json`          | -                      |
+| animated        | stream-json   | native        | ✗         | -                      | non-interactive + json |
+| basic           | stream-json   | native        | ✗         | -                      | non-interactive + json |
+| non-interactive | stream-json   | native        | ✓         | `exec --json`          | -                      |
+| \*              | \*            | ah            | ✓         | Normalized by AH       | -                      |
+
+Notes:
+
+- Codex supports JSON output via `--json` flag only with the `exec` subcommand
+- Use `exec` subcommand for non-interactive mode (headless execution)
+- JSON output requires non-interactive mode (falls back automatically)
+- In `basic` mode, Agent Harbor stays running for follow-up prompts
+- Output flavor `ah` requires Agent Harbor to normalize the JSON output
+- Use `--strict-output-spec` to fail instead of falling back
+
 ### Known Issues
 
 - **Git repository dependency**: By default requires execution within a Git repository

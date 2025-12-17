@@ -615,6 +615,8 @@ log-level = "debug"  # overrides system
             repo: None,
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git),
             experimental_features: Some(vec![ah_domain_types::ExperimentalFeature::Gemini]),
+            non_interactive: false,
+            json: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -645,6 +647,8 @@ log-level = "debug"  # overrides system
             repo: None,
             fs_snapshots: None,
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -671,6 +675,8 @@ log-level = "debug"  # overrides system
             repo: Some("/path/to/repo".to_string()), // This should be skipped
             fs_snapshots: None,                      // Not provided
             experimental_features: Some(vec![]),     // Empty vec provided
+            non_interactive: false,
+            json: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -944,6 +950,8 @@ editor = "vim"
             repo: Some(repo_dir.to_string_lossy().to_string()),
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git), // Should add new setting
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1003,6 +1011,8 @@ editor = "vim"
             repo: None,
             fs_snapshots: None,
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1054,6 +1064,8 @@ editor = "vim"
             repo: None,
             fs_snapshots: None,
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Tui(tui_args),
         };
 
@@ -1092,6 +1104,8 @@ editor = "vim"
             repo: None,
             fs_snapshots: None,
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Health(health_args),
         };
 
@@ -1129,6 +1143,8 @@ editor = "vim"
             repo: None,
             fs_snapshots: None,
             experimental_features: None,
+            non_interactive: false,
+            json: false,
             command: Commands::Tui(tui_args),
         };
 

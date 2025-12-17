@@ -4,6 +4,7 @@
 use crate::common::AgentStatus;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -439,8 +440,22 @@ impl AgentExecutor for CopilotAgent {
             cmd.env("COPILOT_MODEL", model);
         }
 
-        if config.json_output {
-            warn!("JSON output is not yet supported by Copilot CLI");
+        // Configure output format based on output_config
+        // Note: Copilot CLI has limited output format support
+        // - TUI style: -p flag enables non-interactive mode (used with prompt)
+        // - JSON output: Not supported (text only)
+        match config.output_config.output_format {
+            OutputFormat::Json | OutputFormat::StreamJson => {
+                warn!("JSON output is not supported by Copilot CLI; using text output");
+            }
+            OutputFormat::Text => {
+                // Text is the default, no flag needed
+            }
+            OutputFormat::BasicText => {
+                // Basic text output doesn't have a separate flag in Copilot CLI
+                // The -p flag handles non-interactive mode when a prompt is provided
+                debug!("BasicText output requested; Copilot CLI will use -p with prompt");
+            }
         }
 
         if let Some(prompt) = &config.prompt {

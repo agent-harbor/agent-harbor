@@ -6,6 +6,7 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -287,8 +288,14 @@ impl AgentExecutor for CodexAgent {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
-        // Codex uses exec subcommand for non-interactive mode
-        if !config.interactive {
+        // Codex uses exec subcommand for non-interactive/basic-text mode
+        // This enables line-by-line output without full TUI
+        // Also required for JSON output since --json only works with exec
+        let needs_exec = config.output_config.output_format == OutputFormat::BasicText
+            || config.output_config.non_interactive
+            || !config.interactive
+            || config.output_config.output_format != OutputFormat::Text;
+        if needs_exec {
             cmd.arg("exec");
         }
 
@@ -332,8 +339,19 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Configure output format
-        if config.json_output {
-            cmd.arg("--json");
+        // Codex exec supports --json flag for JSON output
+        // BasicText is handled above via exec subcommand
+        match config.output_config.output_format {
+            OutputFormat::Json => {
+                cmd.arg("--json");
+            }
+            OutputFormat::StreamJson => {
+                // Stream-JSON uses the same --json flag; Codex outputs newline-delimited JSON events
+                cmd.arg("--json");
+            }
+            OutputFormat::Text | OutputFormat::BasicText => {
+                // Text/BasicText is the default, no flag needed (BasicText handled via exec above)
+            }
         }
 
         // Configure stdio for piped I/O

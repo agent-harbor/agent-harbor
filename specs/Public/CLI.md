@@ -1522,9 +1522,23 @@ OPTIONS
   --agent <TYPE>[@VERSION]      Agent type and optional version to use
   --prompt <TEXT>               Prompt text to pass to the agent (required with --non-interactive)
   --from-snapshot <SNAPSHOT_ID> Snapshot to restore before starting
-  --non-interactive             Enable non-interactive mode (e.g., codex exec)
-  --output <text|text-normalized|json|json-normalized>
-                                 Output format (default: text)
+  --output-format <text|basic-text|json|stream-json>
+                                 Output format and TUI style (default: text)
+                                 text: Full animated TUI with live updates, progress bars, etc.
+                                 basic-text: Line-by-line stdout appending without cursor
+                                        movement or animations. Suitable for scripting.
+                                 json: Single JSON object emitted at completion
+                                 stream-json: Newline-delimited JSON events streamed in real-time
+                                 Note: Specifying the global --json flag implies
+                                       --output-format=json.
+  --non-interactive             Agent executes a single turn and exits.
+                                 In ACP mode, Agent Harbor exits when the agent turn ends.
+                                 Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
+                                 The global --non-interactive flag also enables this.
+  --output-flavor <native|ah>   Output schema flavor (default: native)
+                                 native: Use agent's native output format/schema
+                                 ah: Normalize output to Agent Harbor's unified schema
+  --strict-output-spec          Fail if agent doesn't support requested output config
   --llm-api <URI>               Custom LLM API URI for agent backend
   --llm-api-key <KEY>           API key for custom LLM API
   --llm-api-proxy-url <URL>     LLM API proxy URL
@@ -1590,11 +1604,16 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
-   - **Output Formatting**: Controls output format via `--output`:
-     - `text`: Display agent output unmodified (default)
-     - `text-normalized`: Display textual output with consistent structure regardless of agent type
-     - `json`: Display JSON output if available (e.g., `codex --json`)
-     - `json-normalized`: Map JSON to agent-harbor defined schema consistent across agent types
+   - **Output Formatting**: Output is controlled by two separate knobs:
+     - `--output-format`: Controls both TUI style and serialization format
+       - `text`: Full animated TUI with live updates (default)
+       - `basic-text`: Non-animated line-by-line output, suitable for scripting
+       - `json`: Single JSON object emitted at completion
+       - `stream-json`: Newline-delimited JSON events streamed in real-time
+     - `--output-flavor`: Controls output schema
+       - `native`: Use agent's native output format/schema (default)
+       - `ah`: Normalize output to Agent Harbor's unified schema
+     - `--strict-output-spec`: When set, fail if the agent doesn't support the requested output configuration instead of falling back to a supported format. Different agents have varying levels of output format support - see each agent's integration notes for details.
    - Local agents: Launches directly in the prepared sandbox environment
    - Cloud agents: May use browser automation when `--browser-automation true`
    - Session recording: Captures output with `ah agent record` when `--record-output yes`

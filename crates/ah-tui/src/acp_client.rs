@@ -79,6 +79,9 @@ fn write_line_stdout(line: &str) {
 pub struct AcpClientConfig {
     pub acp_command: AcpLaunchCommand,
     pub prompt: Option<String>,
+    /// Non-interactive mode: exit after first agent turn completes without
+    /// allowing follow-up prompts.
+    pub non_interactive: bool,
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
@@ -1235,7 +1238,11 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     let client_for_conn = client;
     client_for_events.attach_task_event_sender(task_event_tx);
 
-    let run_viewer = std::io::stdout().is_terminal()
+    // Non-interactive mode: exit after first agent turn completes without TUI viewer
+    let is_non_interactive = config.non_interactive;
+
+    let run_viewer = !is_non_interactive
+        && std::io::stdout().is_terminal()
         && std::env::var("AH_TASK_MANAGER_SOCKET").is_err()
         && std::env::var("AH_RECORDER_IPC_SOCKET").is_err();
     let deps = if run_viewer {
@@ -1368,47 +1375,59 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         }
 
         // Interactive prompt input (stdin lines) forwarded to ACP.
-        let conn_clone = std::sync::Arc::clone(&conn);
-        let session_id = session.session_id.clone();
-        tokio::task::spawn_local(async move {
-            let mut reader = BufReader::new(tokio::io::stdin()).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let _ = conn_clone
-                    .prompt(acp::PromptRequest {
-                        session_id: session_id.clone(),
-                        prompt: vec![line.into()],
-                        meta: None,
-                    })
-                    .await;
-            }
-        });
+        // Skip in non-interactive mode - we don't accept follow-up prompts.
+        if !is_non_interactive {
+            let conn_clone = std::sync::Arc::clone(&conn);
+            let session_id = session.session_id.clone();
+            tokio::task::spawn_local(async move {
+                let mut reader = BufReader::new(tokio::io::stdin()).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = conn_clone
+                        .prompt(acp::PromptRequest {
+                            session_id: session_id.clone(),
+                            prompt: vec![line.into()],
+                            meta: None,
+                        })
+                        .await;
+                }
+            });
+        }
 
         // Forward prompts coming from the TUI task entry to ACP.
-        let conn_clone = std::sync::Arc::clone(&conn);
-        let session_id_for_ui = session.session_id.clone();
-        tokio::task::spawn_local(async move {
-            while let Some(text) = prompt_rx.recv().await {
-                let _ = conn_clone
-                    .prompt(acp::PromptRequest {
-                        session_id: session_id_for_ui.clone(),
-                        prompt: vec![text.into()],
-                        meta: None,
-                    })
-                    .await;
-            }
-        });
+        // Skip in non-interactive mode - we don't accept follow-up prompts.
+        if !is_non_interactive {
+            let conn_clone = std::sync::Arc::clone(&conn);
+            let session_id_for_ui = session.session_id.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(text) = prompt_rx.recv().await {
+                    let _ = conn_clone
+                        .prompt(acp::PromptRequest {
+                            session_id: session_id_for_ui.clone(),
+                            prompt: vec![text.into()],
+                            meta: None,
+                        })
+                        .await;
+                }
+            });
+        }
 
         // Wait for a completion signal from TaskEvents, but don't block indefinitely.
-        let _ = timeout(Duration::from_secs(6), async {
+        // In non-interactive mode, wait longer to ensure we capture the full response.
+        let completion_timeout = if is_non_interactive {
+            Duration::from_secs(30) // Give more time for complex agent responses
+        } else {
+            Duration::from_secs(6)
+        };
+        let _ = timeout(completion_timeout, async {
             let _ = completion_rx.await;
         })
         .await;
         debug_note!("completion wait finished");
 
-        // If we've seen a completed tool call, proactively request session
-        // cancellation so agents that stay alive for additional prompts can
-        // shut down cleanly (prevents the recorder wrapper from timing out).
-        if *client_for_stream.tool_completed.borrow() {
+        // Request session cancellation when:
+        // - Non-interactive mode: always cancel after first turn (agent should exit)
+        // - Interactive mode: only if we've seen a completed tool call
+        if is_non_interactive || *client_for_stream.tool_completed.borrow() {
             let _ = conn
                 .cancel(acp::CancelNotification {
                     session_id: session.session_id.clone(),

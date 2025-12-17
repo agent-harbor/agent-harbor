@@ -97,6 +97,44 @@ Provide the exact command-line options, configuration files, or environment vari
 
 Where are the agent login credentials stored? What are the precise paths of its settings and credentials files? If the help screens don't provide this information, use web search to find a definitive answer and provide links to the discovered resources.
 
+### Agent Harbor Output Options Mapping
+
+Agent Harbor uses two output configuration knobs that need to be mapped to each agent's native options:
+
+| AH Option           | Values                                                | Description                                   |
+| ------------------- | ----------------------------------------------------- | --------------------------------------------- |
+| `--output-format`   | `text` (default), `basic-text`, `json`, `stream-json` | Output format and TUI style                   |
+| `--output-flavor`   | `native` (default), `ah`                              | Output schema (native vs normalized)          |
+| `--non-interactive` | flag                                                  | Exit after first turn (single-shot execution) |
+
+**Mapping Table:**
+
+Fill in this table showing how Agent Harbor options map to the agent's native CLI options:
+
+| AH Options                    | Agent Native Option                | Notes                                       |
+| ----------------------------- | ---------------------------------- | ------------------------------------------- |
+| `--output-format=text`        | (default)                          | Full TUI with live updates                  |
+| `--output-format=basic-text`  | `--print` or `exec` subcommand     | Line-by-line output without animations      |
+| `--output-format=json`        | `--json` or `--output-format json` | JSON output at completion                   |
+| `--output-format=stream-json` | `--output-format stream-json`      | Real-time JSON streaming                    |
+| `--non-interactive`           | `--print` or `exec` subcommand     | Non-interactive mode, exits after execution |
+
+**Supported Combinations:**
+
+| Output Format | Output Flavor | Non-Interactive | Supported | Fallback |
+| ------------- | ------------- | --------------- | --------- | -------- |
+| text          | native        | no              | ✓         | -        |
+| basic-text    | native        | no              | ?         | ?        |
+| json          | native        | yes             | ?         | ?        |
+| stream-json   | native        | yes             | ?         | ?        |
+
+Notes:
+
+- ✓ = Fully supported
+- ~ = Partial support (note limitations)
+- ✗ = Not supported
+- Use `--strict-output-spec` to disable fallbacks
+
 ### Known issues and quirks
 
 Platform limitations, rate limits, stability notes, experimental features, and any other gotchas relevant to AH integration.

@@ -452,6 +452,21 @@ fn render_agent_settings_tab(
             "Snapshot backend selection",
         ),
         (
+            "TUI Style",
+            settings_state.agent.tui_style.as_str(),
+            "animated: full TUI, basic: line-by-line stdout",
+        ),
+        (
+            "Output Format",
+            settings_state.agent.output_format.as_str(),
+            "text, json, or stream-json",
+        ),
+        (
+            "Output Flavor",
+            settings_state.agent.output_flavor.as_str(),
+            "native: agent schema, ah: normalized schema",
+        ),
+        (
             "Network Permissions",
             if settings_state.agent.allow_network {
                 "Allowed"

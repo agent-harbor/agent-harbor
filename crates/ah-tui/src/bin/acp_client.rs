@@ -16,6 +16,9 @@ struct Args {
     /// Optional initial prompt
     #[arg(long)]
     prompt: Option<String>,
+    /// Non-interactive mode: exit after first agent turn completes
+    #[arg(long)]
+    non_interactive: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -27,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
     run_acp_client(AcpClientConfig {
         acp_command: command,
         prompt: args.prompt,
+        non_interactive: args.non_interactive,
     })
     .await
     .context("acp client failed")
