@@ -232,8 +232,8 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Add direction
         match dir {
-            SplitDirection::Horizontal => args.push("-h".to_string()),
-            SplitDirection::Vertical => args.push("-v".to_string()),
+            SplitDirection::Horizontal => args.push("-v".to_string()),
+            SplitDirection::Vertical => args.push("-h".to_string()),
             SplitDirection::Auto => args.push("-h".to_string()), // Fall back to horizontal split for now
         }
 
