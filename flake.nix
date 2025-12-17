@@ -15,9 +15,18 @@
   inputs = {
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
-    nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
-    nix-bundlers.follows = "nixos-modules/nix-bundlers";
+    nixpkgs.follows = "nixos-modules/nixpkgs";
+
+    # TODO: Uncomment when #360 is merged in `nixos-modules`
+    # nix-bundlers.follows = "nixos-modules/nix-bundlers";
+    nix-bundlers.url = "github:blocksense-network/nix-bundlers";
+    nix-bundlers.inputs.nixpkgs.follows = "nixos-modules/nixpkgs";
+    nix-bundlers.inputs.systems.follows = "nixos-modules/systems";
+    nix-bundlers.inputs.flake-parts.follows = "nixos-modules/flake-parts";
+    nix-bundlers.inputs.flake-utils.follows = "nixos-modules/flake-utils";
+
     nix-appimage.follows = "nixos-modules/nix-appimage";
+    nix2container.follows = "nixos-modules/nix2container";
 
     # TODO: Replace with fenix
     rust-overlay = {
@@ -267,6 +276,57 @@
                     platforms = platforms.all;
                   };
                 };
+
+                allBundlers =
+                  let
+                    compose = lib.flip lib.pipe;
+
+                    runtimeDeps = [
+                      pkgs.tmux
+                      pkgs.screen
+                      pkgs.zellij
+                    ];
+
+                    mkContainer =
+                      deps: ah:
+                      inputs.nix2container.packages.${system}.nix2container.buildImage {
+                        name = "agent-harbor";
+                        tag = "latest";
+                        copyToRoot = [
+                          (pkgs.buildEnv {
+                            name = "root";
+                            paths = [
+                              ah
+                              pkgs.bashInteractive
+                              pkgs.coreutils
+                              pkgs.gitMinimal
+                            ]
+                            ++ deps;
+                            pathsToLink = [ "/bin" ];
+                          })
+                        ];
+                        config = {
+                          entrypoint = [
+                            "${lib.getExe pkgs.bashInteractive}"
+                          ];
+                        };
+                      };
+                  in
+                  {
+                    # TODO: Uncomment when #360 is merged in `nixos-modules`
+                    # deb = inputs.nix-modules.bundlers.${system}.toDeb;
+                    # rpm = inputs.nix-modules.bundlers.${system}.toRpm;
+                    # appimage = inputs.nix-modules.bundlers.${system}.toAppimage;
+                    deb = inputs.nix-bundlers.bundlers.${system}.toDeb;
+                    rpm = inputs.nix-bundlers.bundlers.${system}.toRpm;
+                    appimage = inputs.nix-appimage.bundlers.${system}.default;
+                    container = mkContainer runtimeDeps;
+                    container-minimal = mkContainer [ ];
+                  };
+
+                ah-bundles = lib.mapAttrs' (
+                  type: bundler: lib.nameValuePair "ah-${type}" (bundler config.flake.packages.${system}.ah)
+                ) allBundlers;
               in
               {
                 ah = ah-binary;
@@ -278,6 +338,7 @@
                 codetracer-python-recorder = codetracerPythonRecorderForSystem system;
                 default = ah-binary;
               }
+              // ah-bundles
             );
 
             devShells = forAllSystems (
