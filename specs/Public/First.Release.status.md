@@ -732,13 +732,13 @@
 **Context:**
 
 - `ah_agents::AgentLaunchConfig` carries an `mcp_servers: Vec<String>`, yet neither the CLI nor TUI populate it, so downstream agent integrations (Claude Code, Gemini, Copilot CLI, Cursor) run without the configured MCP tools.
-- MCP server configuration today is manual (users edit agent-specific config files). We need a unified mechanism to pass `--mcp-server` definitions via `ah agent start`, `ah task`, and REST requests.
+- MCP server configuration today is manual (users edit agent-specific config files). We need a unified mechanism to pass `--mcp-config` definitions via `ah agent start`, `ah task`, and REST requests.
 - Without automated tests, regressions in MCP wiring go undetected; we rely on manual verification through hosted agents.
 - The LLM API proxy needs to emulate MCP capabilities in integration tests to ensure the agent loads the expected MCP manifests.
 
 **Deliverables:**
 
-- [ ] Extend `ah agent start` (CLI + spec) with flags for MCP enablement (`--mcp-server <name=uri>` and `--mcp-config <path>`), wiring them into `AgentLaunchConfig::mcp_servers`. Propagate the same settings through `TaskLaunchParams` so TUI and REST launches gain parity.
+- [ ] Extend `ah agent start` (CLI + spec) with flags for MCP enablement (`--mcp-config <path>`), wiring them into `AgentLaunchConfig::mcp_servers`. Propagate the same settings through `TaskLaunchParams` so TUI and REST launches gain parity.
 - [ ] Update configuration loading (`ah-config-types`, `.ah/config.toml`) to support persistent MCP server definitions (per repo, per user) and make them discoverable by both CLI and TUI.
 - [ ] Ensure agent-specific adapters (`ah-agents::claude`, `::gemini`, `::copilot_cli`, `::cursor_cli`) translate the canonical MCP configuration into the agent's native CLI/environment variables, including temporary config files when required.
 - [ ] Document MCP usage in `specs/Public/CLI.md` and relevant agent specs (Gemini, Copilot, Cursor) with examples showing local + remote workflows.
