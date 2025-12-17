@@ -76,29 +76,80 @@ impl AgentModelsArgs {
         Ok(())
     }
 
-    /// List models for the configured agent using the AgentCatalog
+    /// List models for the configured agent
     ///
-    /// The AgentCatalog is the single source of truth for agent metadata
-    /// including supported models. For ACP agents, we return the static
-    /// model list from the catalog. Dynamic model listing via ACP session
-    /// creation is handled separately (through the ACP server's session/new
-    /// response which includes SessionModelState).
+    /// Model listing prefers ACP probing when available:
+    /// 1. If `--acp-agent-cmd` is provided, use that command
+    /// 2. If the agent has `acp_stdio_launch_command` in the catalog, use ACP probing
+    /// 3. Fall back to static catalog information
+    ///
+    /// ACP probing provides dynamic, accurate model lists directly from the agent,
+    /// while catalog information is static and may be outdated.
     async fn list_models(&self) -> anyhow::Result<ModelsResult> {
-        // For ACP agents, check if a specific command was provided
+        // For explicit ACP agents, require a command
         if self.agent == AgentSoftware::Acp {
             return self.list_acp_models().await;
         }
 
-        // Get the default catalog
+        // Get the default catalog to check for ACP support
         let catalog = RemoteAgentCatalog::default_catalog();
-
-        // Find the agent in the catalog
-        // Note: We use "latest" as the version since the CLI typically uses latest versions
         let metadata = catalog.find_agent(&self.agent, "latest");
 
+        // Determine the ACP launch command to use:
+        // 1. Explicit --acp-agent-cmd takes priority
+        // 2. Otherwise use the agent's acp_stdio_launch_command from catalog
+        let acp_launch_cmd = if let Some(cmd) = &self.acp_agent_cmd {
+            Some(
+                AcpLaunchCommand::from_command_string(cmd)
+                    .map_err(|e| anyhow::anyhow!("Invalid --acp-agent-cmd: {}", e))?,
+            )
+        } else {
+            metadata.as_ref().and_then(|m| m.acp_stdio_launch_command.clone())
+        };
+
+        // If ACP is available, prefer probing for dynamic model list
+        if let Some(launch_cmd) = acp_launch_cmd {
+            let binary_name = launch_cmd
+                .binary
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| self.agent.cli_arg().to_string());
+
+            match probe_agent_models(&launch_cmd, &binary_name).await {
+                Ok((probed_models, agent_name)) => {
+                    if !probed_models.is_empty() {
+                        // ACP probing succeeded with models
+                        let models: Vec<ModelInfo> = probed_models
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, m)| {
+                                ModelInfo::new(m.model_id)
+                                    .with_name(m.name)
+                                    .with_default(idx == 0)
+                                    .with_description_opt(m.description)
+                            })
+                            .collect();
+
+                        return Ok(ModelsResult {
+                            agent: agent_name
+                                .unwrap_or_else(|| format!("{:?}", self.agent).to_lowercase()),
+                            models,
+                            error: None,
+                            source: Some("acp-probe".to_string()),
+                        });
+                    }
+                    // ACP returned empty models - fall through to catalog
+                }
+                Err(e) => {
+                    // ACP probing failed - log and fall through to catalog
+                    tracing::debug!("ACP probing failed, falling back to catalog: {}", e);
+                }
+            }
+        }
+
+        // Fall back to catalog information
         match metadata {
             Some(agent_metadata) => {
-                // Convert supported_models (Vec<String>) to Vec<ModelInfo>
                 let models: Vec<ModelInfo> = agent_metadata
                     .capabilities
                     .supported_models
@@ -330,9 +381,21 @@ mod tests {
         };
 
         let result = args.list_models().await.unwrap();
-        assert_eq!(result.agent, "claude");
+        // Agent name depends on whether ACP probing succeeded (returns agent's self-reported name)
+        // or fell back to catalog (returns "claude")
+        assert!(
+            result.agent == "claude" || result.agent.contains("claude"),
+            "Expected agent name to contain 'claude', got: {}",
+            result.agent
+        );
         assert!(result.error.is_none());
         assert!(!result.models.is_empty());
-        assert_eq!(result.source, Some("catalog".to_string()));
+        // Source is either "acp-probe" (if claude-code-acp is available) or "catalog"
+        assert!(
+            result.source == Some("catalog".to_string())
+                || result.source == Some("acp-probe".to_string()),
+            "Expected source to be 'catalog' or 'acp-probe', got: {:?}",
+            result.source
+        );
     }
 }
