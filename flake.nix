@@ -16,6 +16,9 @@
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
+    nix-bundlers.follows = "nixos-modules/nix-bundlers";
+    nix-appimage.follows = "nixos-modules/nix-appimage";
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
