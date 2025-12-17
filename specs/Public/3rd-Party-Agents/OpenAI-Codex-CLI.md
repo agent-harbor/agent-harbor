@@ -217,6 +217,47 @@ Notes:
 - Output flavor `ah` requires Agent Harbor to normalize the JSON output
 - Use `--strict-output-spec` to fail instead of falling back
 
+### Model Selection
+
+Codex CLI supports multiple OpenAI models:
+
+**Default Model:**
+
+- `o4-mini` (default on most platforms)
+- `gpt-5-codex` (macOS/Linux)
+- `gpt-5` (Windows)
+
+**Available Models:**
+
+- `gpt-5.1-codex-max`, `gpt-5.1-codex`, `gpt-5.1-codex-mini`
+- `gpt-5-codex`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`
+- `gpt-4.1`, `o4-mini`
+- Third-party models via Ollama or custom providers
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` during a session to change models
+2. **CLI `--model` flag**: Specify model at launch (e.g., `codex --model gpt-5`)
+3. **Configuration file**: Set in `~/.codex/config.toml`
+
+**Programmatic Model Discovery:**
+
+Codex CLI doesn't expose a direct model listing command. Agent Harbor uses:
+
+- Query OpenAI API: `GET https://api.openai.com/v1/models` (requires `OPENAI_API_KEY`)
+- Parse known model list from documentation
+- For third-party providers (Ollama), query their model endpoints
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Codex
+ah agent models --agent codex
+
+# Start with specific model
+ah agent start --agent codex --model gpt-5
+```
+
 ### Known Issues
 
 - **Git repository dependency**: By default requires execution within a Git repository

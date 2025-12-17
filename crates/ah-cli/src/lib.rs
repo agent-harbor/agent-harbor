@@ -95,6 +95,8 @@ pub enum AgentCommands {
     Sandbox(sandbox::SandboxRunArgs),
     AccessPoint(agent::access_point::AccessPointArgs),
     Start(agent::start::AgentStartArgs),
+    /// List available models for an agent
+    Models(agent::models::AgentModelsArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),

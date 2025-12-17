@@ -5,7 +5,9 @@ use crate::common::AgentStatus;
 /// Claude Code agent implementation
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
-use crate::traits::*;
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;

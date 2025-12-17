@@ -140,6 +140,86 @@ pub enum AgentCapability {
     InteractiveDebugging,
 }
 
+/// Detailed information about an AI model
+///
+/// Used for model listing and selection in agent commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ModelInfo {
+    /// Model identifier (e.g., "claude-sonnet-4.5", "gpt-5")
+    pub id: String,
+
+    /// Human-readable name (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// Model description (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+
+    /// Provider name (e.g., "anthropic", "openai")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+
+    /// Whether this is the default model for the agent
+    #[serde(default)]
+    pub is_default: bool,
+
+    /// Context window size in tokens (optional)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl ModelInfo {
+    /// Create a new ModelInfo with just the ID
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: None,
+            description: None,
+            provider: None,
+            is_default: false,
+            context_window: None,
+        }
+    }
+
+    /// Set the model as default
+    pub fn with_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default;
+        self
+    }
+
+    /// Set the provider name
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    /// Set the human-readable name
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Set the description
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Set the description from an Option
+    pub fn with_description_opt(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Set the context window size
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_window = Some(context_window);
+        self
+    }
+}
+
 /// Agent capabilities and metadata
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

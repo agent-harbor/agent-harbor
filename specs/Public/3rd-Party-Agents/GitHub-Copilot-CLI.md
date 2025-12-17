@@ -276,6 +276,46 @@ Notes:
 - Output flavor `ah` requires Agent Harbor to parse text output
 - Use `--strict-output-spec` to fail instead of falling back to text
 
+### Model Selection
+
+GitHub Copilot CLI supports multiple AI models:
+
+**Default Model:**
+
+- Claude Sonnet 4.5 (default)
+
+**Available Models:**
+
+- Claude Sonnet 4
+- GPT-5
+- Additional models as part of GitHub Copilot subscription
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` to see a dropdown/picker of available models
+2. **Persistent selection**: Selected model is saved and used for future sessions
+
+**Programmatic Model Discovery:**
+
+Copilot CLI queries its backend for available models when `/model` is invoked. There's no direct API for listing models programmatically.
+
+**Known Issues:**
+
+- Some CLI versions have bugs where the model list doesn't load correctly on startup
+- If you see "no available models" error, try:
+  - Update `gh` CLI: `gh extension upgrade copilot`
+  - Reauthenticate: `gh auth refresh -h github.com -s copilot`
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Copilot
+ah agent models --agent copilot
+
+# Start with specific model
+ah agent start --agent copilot --model claude-sonnet-4
+```
+
 ### Known issues and quirks
 
 - **Public preview**: Still in development, features may change

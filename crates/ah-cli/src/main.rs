@@ -121,6 +121,14 @@ async fn main() -> Result<()> {
                 }
                 args.run().await
             }
+            AgentCommands::Models(ref args) => {
+                let mut args = args.clone();
+                // Apply global --json flag
+                if cli.json {
+                    args.output_format = ah_domain_types::OutputFormat::Json;
+                }
+                args.run().await
+            }
             AgentCommands::Record(args) => {
                 let deps = get_record_tui_dependencies(&cli, &config_result.config, args.headless)?;
                 ah_tui::record::execute(deps, args.clone()).await

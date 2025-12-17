@@ -318,6 +318,42 @@ Notes:
 - `stream-json` is the default output format, emitting NDJSON events
 - Output flavor `ah` is handled by Agent Harbor's normalization layer
 
+### Model Selection
+
+Cursor CLI supports multiple frontier models from various providers:
+
+**Available Models:**
+
+- Claude Sonnet 4, Sonnet 4 Thinking (Anthropic)
+- GPT-5 (OpenAI)
+- Gemini models (Google)
+- Additional models as part of Cursor subscription
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` during a session to see and switch models
+2. **CLI `-m, --model` flag**: Specify model at launch (e.g., `cursor-agent -m sonnet-4`)
+
+**Programmatic Model Discovery:**
+
+Cursor provides an API endpoint to list available models:
+
+```bash
+curl -H "Authorization: Bearer <token>" https://api.cursor.com/v0/models
+```
+
+This endpoint returns recommended models for the background agent.
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Cursor
+ah agent models --agent cursor
+
+# Start with specific model
+ah agent start --agent cursor --model sonnet-4-thinking
+```
+
 ### Known issues and quirks
 
 - **Platform support**: Linux, macOS, Windows - cross-platform

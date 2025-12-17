@@ -180,6 +180,55 @@ Notes:
 - Use `--strict-output-spec` to fail instead of falling back to text
 - For machine-readable output, consider using the ACP bridge (`goose acp`)
 
+### Model Selection
+
+Goose supports multiple AI providers and models:
+
+**Supported Providers:**
+
+- Anthropic (Claude models)
+- OpenAI (GPT models)
+- Amazon Bedrock
+- Google (Gemini)
+- Databricks
+- Ollama (local models)
+
+**Available Models (examples):**
+
+- `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-2.0-flash-lite`
+- `gpt-5` (Recommended), `gpt-5-mini`, `gpt-5-nano`, `gpt-4.1`
+- Claude models (via Anthropic provider)
+- Local models via Ollama
+
+**Selection Methods:**
+
+1. **Interactive `goose configure`**: Guided setup to select provider and model
+2. **Environment variables**:
+   - `GOOSE_PROVIDER`, `GOOSE_MODEL` for default agent
+   - `GOOSE_PLANNER_PROVIDER`, `GOOSE_PLANNER_MODEL` for planning agent
+3. **Configuration file**: Set in `~/.config/goose/config.yaml`
+
+**Multi-Model Configuration:**
+
+Goose supports using different models for different purposes:
+
+```bash
+export GOOSE_PROVIDER=openai
+export GOOSE_MODEL=gpt-5
+export GOOSE_PLANNER_PROVIDER=anthropic
+export GOOSE_PLANNER_MODEL=claude-sonnet
+```
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Goose
+ah agent models --agent goose
+
+# Start with specific model
+ah agent start --agent goose --model gpt-5
+```
+
 ### Known Issues
 
 - **Provider compatibility**: Some features may vary depending on the chosen AI provider

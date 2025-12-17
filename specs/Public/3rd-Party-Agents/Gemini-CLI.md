@@ -315,6 +315,45 @@ Notes:
 - Output flavor `ah` requires Agent Harbor to parse potentially buggy JSON or text output
 - Use `--strict-output-spec` to fail instead of falling back
 
+### Model Selection
+
+Gemini CLI currently supports a limited set of models:
+
+**Available Models:**
+
+- `gemini-2.5-pro` (default, requires API key or may downgrade to Flash)
+- `gemini-2.5-flash` (used when quota limits apply)
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` during a session (added Nov 5, 2025)
+2. **CLI `--model` flag**: Specify model at launch (e.g., `gemini --model gemini-2.5-flash`)
+3. **Environment variable**: Set `GEMINI_MODEL` in your environment
+4. **Settings file**: Configure in `~/.gemini/settings.json`
+
+**Important Notes:**
+
+- Free tier users may be automatically downgraded to `gemini-2.5-flash` due to quota limits
+- The `/model` command does NOT override models used by sub-agents
+- Using `--model auto` (default) lets Gemini select based on task complexity
+
+**Programmatic Model Discovery:**
+
+Gemini CLI doesn't provide a model listing API. Agent Harbor uses:
+
+- Known model list from Google documentation
+- Query Vertex AI model catalog (for enterprise users)
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Gemini
+ah agent models --agent gemini
+
+# Start with specific model
+ah agent start --agent gemini --model gemini-2.5-pro
+```
+
 ### Known Issues
 
 - **Experimental status**: Many features are marked as experimental (ACP mode, some extensions)
