@@ -78,9 +78,6 @@ fn create_test_catalog() -> AgentCatalog {
             capabilities: vec![AgentCapability::CodeGeneration],
         },
         default_model: "model-1".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: None,
         acp_stdio_launch_command: None,
     };
 
@@ -99,9 +96,6 @@ fn create_test_catalog() -> AgentCatalog {
             capabilities: vec![AgentCapability::CodeGeneration],
         },
         default_model: "model-2".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: None,
         acp_stdio_launch_command: None,
     };
 

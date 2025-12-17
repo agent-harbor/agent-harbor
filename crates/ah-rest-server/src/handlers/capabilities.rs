@@ -13,12 +13,10 @@ pub async fn list_agents() -> ServerResult<Json<Vec<AgentCapability>>> {
         AgentCapability {
             agent_type: "claude-code".to_string(),
             versions: vec!["latest".to_string()],
-            settings_schema_ref: Some("/api/v1/schemas/agents/claude-code.json".to_string()),
         },
         AgentCapability {
             agent_type: "openhands".to_string(),
             versions: vec!["latest".to_string()],
-            settings_schema_ref: Some("/api/v1/schemas/agents/openhands.json".to_string()),
         },
     ];
 

@@ -4686,8 +4686,8 @@ impl ViewModel {
                                 .map(|meta| ah_domain_types::AgentChoice {
                                     agent: meta.agent,
                                     model: meta.default_model,
-                                    count: meta.default_count,
-                                    settings: meta.default_settings,
+                                    count: 1,
+                                    settings: std::collections::HashMap::new(),
                                     display_name: Some(meta.display_name),
                                     acp_stdio_launch_command: meta.acp_stdio_launch_command,
                                 })

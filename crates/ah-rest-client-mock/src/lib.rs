@@ -67,12 +67,10 @@ impl ClientApi for MockClient {
             AgentCapability {
                 agent_type: "claude-code".into(),
                 versions: vec!["latest".into()],
-                settings_schema_ref: None,
             },
             AgentCapability {
                 agent_type: "gpt-engineer".into(),
                 versions: vec!["v1.0".into()],
-                settings_schema_ref: None,
             },
         ])
     }
