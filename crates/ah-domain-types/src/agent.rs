@@ -254,15 +254,6 @@ pub struct AgentMetadata {
     pub capabilities: AgentCapabilities,
     /// Default model to use if not specified
     pub default_model: String,
-    /// Default instance count
-    #[serde(default = "default_count")]
-    pub default_count: usize,
-    /// Default settings
-    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty", default)]
-    pub default_settings: std::collections::HashMap<String, serde_json::Value>,
-    /// Settings schema reference (JSON Schema URL)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings_schema_ref: Option<String>,
     /// Optional ACP stdio launch command for agents that act as ACP servers
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_stdio_launch_command: Option<AcpLaunchCommand>,
@@ -288,8 +279,8 @@ impl AgentMetadata {
         AgentChoice {
             agent: self.agent.clone(),
             model: self.default_model.clone(),
-            count: self.default_count,
-            settings: self.default_settings.clone(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
             display_name: Some(self.display_name.clone()),
             acp_stdio_launch_command: self.acp_stdio_launch_command.clone(),
         }

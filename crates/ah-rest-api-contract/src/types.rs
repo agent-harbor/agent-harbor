@@ -800,8 +800,6 @@ pub struct AgentCapability {
     #[serde(rename = "type")]
     pub agent_type: String,
     pub versions: Vec<String>,
-    #[serde(rename = "settingsSchemaRef", skip_serializing_if = "Option::is_none")]
-    pub settings_schema_ref: Option<String>,
 }
 
 /// Runtime capability information

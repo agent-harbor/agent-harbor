@@ -1508,13 +1508,11 @@ Accepted event types (minimum set):
     "items": [
       {
         "type": "openhands",
-        "versions": ["latest"],
-        "settingsSchemaRef": "/api/v1/schemas/agents/openhands.json"
+        "versions": ["latest"]
       },
       {
         "type": "claude-code",
-        "versions": ["latest"],
-        "settingsSchemaRef": "/api/v1/schemas/agents/claude-code.json"
+        "versions": ["latest"]
       }
     ]
   }

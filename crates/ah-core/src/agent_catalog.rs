@@ -297,20 +297,17 @@ impl RemoteAgentCatalog {
             agent: ah_domain_types::AgentSoftwareBuild { software, version },
             display_name: capability.agent_type.clone(),
             description: format!("{} agent", capability.agent_type),
-            experimental: capability.settings_schema_ref.is_some(),
+            experimental: false,
             capabilities: ah_domain_types::AgentCapabilities {
                 supported_models: vec!["default".to_string()],
                 supports_multi_instance: false,
-                supports_custom_settings: capability.settings_schema_ref.is_some(),
+                supports_custom_settings: false,
                 capabilities: vec![
                     ah_domain_types::AgentCapability::CodeGeneration,
                     ah_domain_types::AgentCapability::FileEditing,
                 ],
             },
             default_model: "default".to_string(),
-            default_count: 1,
-            default_settings: std::collections::HashMap::new(),
-            settings_schema_ref: capability.settings_schema_ref,
             acp_stdio_launch_command: None,
         })
     }
@@ -371,9 +368,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "sonnet".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: Some("/api/v1/schemas/agents/claude-code.json".to_string()),
                 acp_stdio_launch_command: claude_acp_cmd,
             },
             // OpenAI Codex - supports ACP when codex-acp is installed
@@ -401,9 +395,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "gpt-5.1-codex".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: Some("/api/v1/schemas/agents/codex.json".to_string()),
                 acp_stdio_launch_command: codex_acp_cmd,
             },
             // GitHub Copilot CLI
@@ -434,9 +425,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "claude-sonnet-4.5".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
                 acp_stdio_launch_command: None,
             },
             // Google Gemini (experimental)
@@ -463,9 +451,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "gemini-2.5-pro".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: Some("/api/v1/schemas/agents/gemini.json".to_string()),
                 acp_stdio_launch_command: None,
             },
             // OpenCode - native ACP agent (launches as `opencode acp`)
@@ -489,9 +474,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "default".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: Some("/api/v1/schemas/agents/opencode.json".to_string()),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "opencode".into(),
                     args: vec!["acp".to_string()],
@@ -516,9 +498,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "default".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
                 acp_stdio_launch_command: None,
             },
             // Goose - native ACP agent (launches as `goose acp`)
@@ -544,9 +523,6 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "default".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: Some("/api/v1/schemas/agents/goose.json".to_string()),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
@@ -645,9 +621,6 @@ fn _default_catalog() -> AgentCatalog {
                 ],
             },
             default_model: model.to_string(),
-            default_count: 1,
-            default_settings: std::collections::HashMap::new(),
-            settings_schema_ref: Some("/api/v1/schemas/agents/claude-code.json".to_string()),
             acp_stdio_launch_command: None,
         });
     }
@@ -683,9 +656,6 @@ fn _default_catalog() -> AgentCatalog {
                 ],
             },
             default_model: model.to_string(),
-            default_count: 1,
-            default_settings: std::collections::HashMap::new(),
-            settings_schema_ref: Some("/api/v1/schemas/agents/codex.json".to_string()),
             acp_stdio_launch_command: None,
         });
     }
@@ -718,9 +688,6 @@ fn _default_catalog() -> AgentCatalog {
             ],
         },
         default_model: "claude-sonnet-4.5".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: None,
         acp_stdio_launch_command: None,
     });
 
@@ -749,9 +716,6 @@ fn _default_catalog() -> AgentCatalog {
                 ],
             },
             default_model: model.to_string(),
-            default_count: 1,
-            default_settings: std::collections::HashMap::new(),
-            settings_schema_ref: Some("/api/v1/schemas/agents/gemini.json".to_string()),
             acp_stdio_launch_command: None,
         });
     }
@@ -774,9 +738,6 @@ fn _default_catalog() -> AgentCatalog {
             ],
         },
         default_model: "default".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: None,
         acp_stdio_launch_command: None,
     });
 
@@ -799,9 +760,6 @@ fn _default_catalog() -> AgentCatalog {
             ],
         },
         default_model: "default".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: Some("/api/v1/schemas/agents/opencode.json".to_string()),
         acp_stdio_launch_command: Some(AcpLaunchCommand {
             binary: "opencode".into(),
             args: vec!["acp".to_string()],
@@ -828,9 +786,6 @@ fn _default_catalog() -> AgentCatalog {
             ],
         },
         default_model: "default".to_string(),
-        default_count: 1,
-        default_settings: std::collections::HashMap::new(),
-        settings_schema_ref: Some("/api/v1/schemas/agents/goose.json".to_string()),
         acp_stdio_launch_command: Some(AcpLaunchCommand {
             binary: "goose".into(),
             args: vec!["acp".to_string()],
@@ -1372,9 +1327,6 @@ impl LocalAgentCatalog {
                 capabilities,
             },
             default_model: model,
-            default_count: 1,
-            default_settings: std::collections::HashMap::new(),
-            settings_schema_ref: None,
             acp_stdio_launch_command: final_launch_command,
         }
     }
