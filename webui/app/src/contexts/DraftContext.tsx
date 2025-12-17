@@ -382,6 +382,10 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
           type: primaryAgent.type,
           version: primaryAgent.version,
         },
+        output: {
+          format: 'text',
+          flavor: 'native',
+        },
       };
 
       const response = await apiClient.createTask(taskData);
