@@ -1067,16 +1067,17 @@ mod viewmodel_tests {
         let mut vm = create_test_view_model();
 
         // Update the default draft task with a model
+        // Use "sonnet" which is the default model ID in the catalog
         if let Some(card) = vm.draft_cards.first_mut() {
             card.selected_agents = vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
-                model: "claude-3-5-sonnet".to_string(),
+                model: "sonnet".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
-                display_name: Some("Claude Latest".to_string()),
+                display_name: Some("Claude Code".to_string()),
                 acp_stdio_launch_command: None,
             }];
         }
@@ -1094,8 +1095,11 @@ mod viewmodel_tests {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options } => {
-                    // Should have all available models (8 default agents including ACP wrappers)
-                    assert_eq!(options.len(), 8);
+                    // Should have all available agents from the catalog.
+                    // Note: Claude and Codex are single entries (not separate ACP variants).
+                    // The count depends on the default catalog which includes:
+                    // Claude, Codex, Copilot, Gemini, OpenCode, Cursor CLI, Goose = 7 agents
+                    assert_eq!(options.len(), 7);
                     // Find the "Claude Code" that was selected
                     let test_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(test_model.count, 1);

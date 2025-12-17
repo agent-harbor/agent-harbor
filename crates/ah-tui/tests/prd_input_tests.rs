@@ -2158,7 +2158,8 @@ mod mouse {
         if let Some(card) = vm.draft_cards.first_mut() {
             if let Some(agent) = card.selected_agents.first_mut() {
                 if agent.agent.software == AgentSoftware::Claude {
-                    agent.model = "claude-3-5-sonnet".to_string();
+                    // Use "sonnet" which is the default model ID in the catalog
+                    agent.model = "sonnet".to_string();
                 }
             }
         }
@@ -4280,7 +4281,8 @@ mod mouse {
         if let Some(card) = vm.draft_cards.first_mut() {
             if let Some(agent) = card.selected_agents.first_mut() {
                 if agent.agent.software == AgentSoftware::Claude {
-                    agent.model = "claude-3-5-sonnet".to_string();
+                    // Use "sonnet" which is the default model ID in the catalog
+                    agent.model = "sonnet".to_string();
                 }
             }
         }

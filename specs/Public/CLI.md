@@ -1535,9 +1535,12 @@ OPTIONS
                                  In ACP mode, Agent Harbor exits when the agent turn ends.
                                  Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
                                  The global --non-interactive flag also enables this.
-  --output-flavor <native|ah>   Output schema flavor (default: native)
+  --output-flavor <native|ah>   Output schema flavor (default: ah)
                                  native: Use agent's native output format/schema
-                                 ah: Normalize output to Agent Harbor's unified schema
+                                 ah: Normalize output to Agent Harbor's unified schema.
+                                     When combined with agents that support ACP, this
+                                     enables the Agent Activity TUI with structured
+                                     display of thoughts, tool calls, and file edits.
   --strict-output-spec          Fail if agent doesn't support requested output config
   --llm-api <URI>               Custom LLM API URI for agent backend
   --llm-api-key <KEY>           API key for custom LLM API
@@ -1612,8 +1615,10 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
        - `json`: Single JSON object emitted at completion
        - `stream-json`: Newline-delimited JSON events streamed in real-time
      - `--output-flavor`: Controls output schema
-       - `native`: Use agent's native output format/schema (default)
-       - `ah`: Normalize output to Agent Harbor's unified schema
+       - `native`: Use agent's native output format/schema
+       - `ah`: Normalize output to Agent Harbor's unified schema (default). When combined
+         with agents that support ACP (via `acp_stdio_launch_command`), this enables the
+         Agent Activity TUI for structured display of thoughts, tool calls, and file edits.
      - `--strict-output-spec`: When set, fail if the agent doesn't support the requested output configuration instead of falling back to a supported format. Different agents have varying levels of output format support - see each agent's integration notes for details.
    - Local agents: Launches directly in the prepared sandbox environment
    - Cloud agents: May use browser automation when `--browser-automation true`

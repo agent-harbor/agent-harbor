@@ -764,9 +764,57 @@ To ensure an instantaneous startup experience, the TUI employs a "stale-while-re
 
 The list of available agents and their models is loaded using a two-tiered approach:
 
-1. **Instant Cache / Defaults**: On startup, the TUI immediately loads the agent catalog from an in-memory or persisted cache. If no cache exists, it falls back to a hardcoded set of "known good" default agents (e.g., built-in definitions for Claude, Codex). This ensures the agent selection menus are populated immediately.
-2. **Asynchronous Background Refresh**: Concurrently, a background task is triggered to perform dynamic discovery. This is particularly important for ACP (Agent Client Protocol) agents, where the system must spawn the agent binary and perform a handshake (`initialize` -> `session/new`) to request the authoritative list of supported models.
+1. **Instant Cache / Defaults**: On startup, the TUI immediately loads the agent catalog from an in-memory or persisted cache. If no cache exists, it falls back to a hardcoded set of "known good" default agents (e.g., built-in definitions for Claude, Codex) with their default model lists. This ensures the agent selection menus are populated immediately.
+
+2. **Asynchronous Background Refresh**: Concurrently, a background task is triggered to perform dynamic discovery. For agents that support ACP (Agent Client Protocol), the system spawns the agent binary and performs a brief handshake (`initialize` -> `session/new`) to request the authoritative list of supported models, then immediately terminates the session. This probing happens in the background and does not block the UI.
+
 3. **Reactive Update**: Once the background discovery completes, the internal catalog state is updated, and the UI (if looking at an agent list) invalidates its derived state to show the newly discovered models or agents.
+
+##### Unified Agent Model with ACP Support
+
+Agents are represented as single catalog entries regardless of their protocol capabilities. An agent's ACP support is indicated by the presence of an `acp_stdio_launch_command` field in its metadata:
+
+- **Claude Code**: Single `Claude` entry with `acp_stdio_launch_command` set to `claude-code-acp` when installed. Models are probed via ACP to get the actual list (e.g., sonnet, haiku, opus with their variants).
+
+- **Codex**: Single `Codex` entry with `acp_stdio_launch_command` set to `codex-acp` when installed. Models are probed via ACP to get the actual list (e.g., gpt-5.1-codex variants with reasoning levels).
+
+- **OpenCode, Goose**: Native ACP agents where the primary binary itself supports ACP (e.g., `opencode acp`, `goose acp`). These always have `acp_stdio_launch_command` set.
+
+- **Other agents** (Gemini, Cursor CLI, etc.): May or may not support ACP. The catalog reflects their actual capabilities.
+
+The key principle is: **there are no separate "ACP versions" of agents**. Claude is Claude, with or without the ACP wrapper installed. The wrapper simply enables ACP protocol support and dynamic model discovery.
+
+##### Model Discovery Flow
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     TUI Startup                                  │
+├─────────────────────────────────────────────────────────────────┤
+│  1. Load cached/default catalog (instant)                       │
+│     - Claude: [sonnet, haiku, opus] (defaults)                  │
+│     - Codex: [gpt-5.1-codex, gpt-5.1-codex-mini] (defaults)     │
+│                                                                  │
+│  2. Check for ACP wrappers in PATH                              │
+│     - claude-code-acp found? → set acp_stdio_launch_command     │
+│     - codex-acp found? → set acp_stdio_launch_command           │
+│                                                                  │
+│  3. Background: For agents with acp_stdio_launch_command        │
+│     - Spawn agent, send initialize + session/new                │
+│     - Extract availableModels from SessionModelState            │
+│     - Kill session immediately                                  │
+│     - Update catalog with discovered models                     │
+│                                                                  │
+│  4. UI receives catalog update notification                     │
+│     - Re-render agent selection dialog with new models          │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+This architecture ensures:
+
+- **Instant startup**: Default models shown immediately
+- **Accurate models**: Actual models discovered in background
+- **Single source of truth**: One entry per agent, not separate "native" and "ACP" variants
+- **Real-time updates**: TUI reflects discovered models as they become available
 
 #### Repository and Branch Loading
 
