@@ -21,8 +21,7 @@
 { inputs, ... }:
 let
   # The crate source directory, relative to the flake root.
-  # Using inputs.self ensures we get the correct store path.
-  crateRoot = inputs.self + "/crates/ah-status-lint";
+  crateRoot = ../crates/ah-status-lint;
 in
 {
   perSystem =
