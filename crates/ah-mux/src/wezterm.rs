@@ -24,6 +24,7 @@
 
 use std::process::Command;
 
+use crate::utils::{build_env_wrapped_command, sanitize_command_for_logging};
 use ah_mux_core::*;
 use serde_json::Value;
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -396,7 +397,7 @@ impl WezTermMultiplexer {
             cmd.arg("--cwd").arg(cwd);
         }
 
-        debug!("Executing: {}", Self::sanitize_command_for_logging(&cmd));
+        debug!("Executing: {}", sanitize_command_for_logging(&cmd));
         let output = cmd.output().map_err(|e| {
             error!("Failed to spawn WezTerm tab: {}", e);
             MuxError::Other(format!("Failed to spawn wezterm tab: {}", e))
@@ -446,47 +447,6 @@ impl WezTermMultiplexer {
 
         info!("Successfully opened WezTerm tab with ID: {}", window_id);
         Ok(window_id)
-    }
-
-    /// Wrap a command with PATH environment variable for execution in bash
-    ///
-    /// When spawning shells via WezTerm we want to ensure the current
-    /// PATH from the Agent Harbor process is propagated explicitly.
-    /// This mirrors the behavior used in the Tilix multiplexer.
-    #[instrument]
-    fn wrap_command_with_path(cmd: &str) -> String {
-        let path = std::env::var("PATH").unwrap_or_default();
-        // Escape spaces with backslash so WezTerm/bash sees a single PATH element
-        let escaped_path = path.replace(' ', "\\s");
-        debug!("Wrapping command with PATH environment");
-        format!("env PATH={} bash -c '{}'", escaped_path, cmd)
-    }
-
-    /// Sanitize command for logging by replacing PATH values with placeholder
-    ///
-    /// This prevents sensitive PATH information from appearing in logs while
-    /// still providing useful debugging information.
-    fn sanitize_command_for_logging(cmd: &Command) -> String {
-        let program = cmd.get_program().to_string_lossy();
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|arg| {
-                let arg_str = arg.to_string_lossy();
-                if arg_str.starts_with("env PATH=") {
-                    // Replace the actual PATH value with $PATH placeholder
-                    let after_equals = arg_str.find('=').map(|i| &arg_str[i + 1..]).unwrap_or("");
-                    if let Some(bash_pos) = after_equals.find(" bash ") {
-                        format!("env PATH=$PATH {}", &after_equals[bash_pos..])
-                    } else {
-                        "env PATH=$PATH bash -c '...'".to_string()
-                    }
-                } else {
-                    arg_str.to_string()
-                }
-            })
-            .collect();
-
-        format!("{:?} {:?}", program, args)
     }
 
     /// Check if WezTerm is installed and available
@@ -599,7 +559,10 @@ impl Multiplexer for WezTermMultiplexer {
         // Build shell command with environment variables and initial command
         let mut shell_cmd_parts = Vec::new();
 
-        // Add environment variables
+        // Add environment variables using export statements
+        // Note: WezTerm uses export statements in the shell command itself,
+        // unlike Tilix which passes env vars directly to the env command.
+        // Both approaches work, but this maintains WezTerm's existing behavior.
         if let Some(env_vars) = opts.env {
             for (key, value) in env_vars {
                 shell_cmd_parts.push(format!("export {}='{}'", key, value));
@@ -614,10 +577,12 @@ impl Multiplexer for WezTermMultiplexer {
         }
 
         let raw_shell_command = shell_cmd_parts.join(" && ");
-        let shell_command = Self::wrap_command_with_path(&raw_shell_command);
+        // Use the common build_env_wrapped_command function from utils
+        // This ensures consistent PATH handling across all multiplexers
+        let shell_command = build_env_wrapped_command(&raw_shell_command, None);
         cmd.arg("--").arg("bash").arg("-lc").arg(shell_command);
 
-        debug!("Executing: {}", Self::sanitize_command_for_logging(&cmd));
+        debug!("Executing: {}", sanitize_command_for_logging(&cmd));
         let output = cmd.output().map_err(|e| {
             error!("Failed to split WezTerm pane: {}", e);
             MuxError::Other(format!("Failed to split wezterm pane: {}", e))
@@ -723,10 +688,7 @@ impl Multiplexer for WezTermMultiplexer {
             .arg(pane)
             .arg(text);
 
-        debug!(
-            "Executing: {}",
-            Self::sanitize_command_for_logging(&command)
-        );
+        debug!("Executing: {}", sanitize_command_for_logging(&command));
         let output = command.output().map_err(|e| {
             error!("Failed to send text to WezTerm pane '{}': {}", pane, e);
             MuxError::Other(format!("Failed to send text to wezterm: {}", e))
