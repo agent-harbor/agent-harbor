@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+'use client';
+
+import { useEffect, useState } from 'react';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -16,14 +19,14 @@ interface Task {
   steps: string[];
 }
 
-const tasks: Task[] = [
+const allTasks: Task[] = [
   {
     id: '1',
     title: 'Implement payment processing',
     repo: 'ecommerce-platform',
     branch: 'feature/payments',
     agent: 'claude-3-5 (x1)',
-    timeAgo: '5 min ago',
+    timeAgo: 'Just now',
     status: 'active',
     steps: [
       'Evaluating performance implications',
@@ -36,13 +39,75 @@ const tasks: Task[] = [
     repo: 'analytics-platform',
     branch: 'main',
     agent: 'gpt-4 (x1)',
-    timeAgo: '10 min ago',
+    timeAgo: 'Just now',
     status: 'inactive',
     steps: ['Considering edge cases...'],
   },
 ];
 
 export default function TaskManager() {
+  const [inputValue, setInputValue] = useState('');
+  const [visibleTaskIds, setVisibleTaskIds] = useState<string[]>([]);
+  const [isButtonActive, setIsButtonActive] = useState(false);
+
+  useEffect(() => {
+    const sequence = async () => {
+      // Type "Optimize database queries" (1000ms total + 50ms per char)
+      const task1Text = 'Optimize database queries';
+      for (let i = 0; i <= task1Text.length; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        setInputValue(task1Text.slice(0, i));
+        // Turn button green after first letter
+        if (i === 1) {
+          setIsButtonActive(true);
+        }
+      }
+
+      // Turn button grey 50ms before showing task
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      setIsButtonActive(false);
+
+      // Wait then show first task
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      setVisibleTaskIds(['2']);
+
+      // Clear input (simulate backspace or clear)
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      setInputValue('');
+
+      // Type "Implement payment processing"
+      const task2Text = 'Implement payment processing';
+      for (let i = 0; i <= task2Text.length; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        setInputValue(task2Text.slice(0, i));
+        // Turn button green after first letter
+        if (i === 1) {
+          setIsButtonActive(true);
+        }
+      }
+
+      // Turn button grey 50ms before showing task
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      setIsButtonActive(false);
+
+      // Wait then show second task (above the first)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      setVisibleTaskIds(['1', '2']);
+
+      // Loop back after a delay
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      setInputValue('');
+      setVisibleTaskIds([]);
+      setIsButtonActive(false);
+    };
+
+    // Restart animation every ~8 seconds
+    const interval = setInterval(sequence, 8500);
+    sequence(); // Start immediately
+
+    return () => clearInterval(interval);
+  }, []);
+
   return (
     <div className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square transform -rotate-1 hover:rotate-0 transition-transform duration-500 font-mono text-[10px] hover:border-brand/30 flex flex-col leading-relaxed">
       <div className="flex justify-between items-center p-4 border-b border-gray-800/50">
@@ -56,8 +121,11 @@ export default function TaskManager() {
       </div>
 
       <div className="p-4 flex flex-col h-full overflow-hidden">
-        <NewTaskForm />
-        <TaskList tasks={tasks} />
+        <NewTaskForm inputValue={inputValue} isButtonActive={isButtonActive} />
+        <TaskList
+          tasks={allTasks.filter(task => visibleTaskIds.includes(task.id))}
+          visibleTaskIds={visibleTaskIds}
+        />
       </div>
 
       <div className="mt-auto pt-2 pb-2 px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117]">
@@ -75,21 +143,33 @@ export default function TaskManager() {
   );
 }
 
-function NewTaskForm() {
+function NewTaskForm({
+  inputValue,
+  isButtonActive,
+}: {
+  inputValue: string;
+  isButtonActive: boolean;
+}) {
   return (
     <div className="relative border border-brand/50 rounded-lg p-3 mb-6 bg-[#0d1117] group">
       <div className="absolute -top-2 left-2 bg-[#0d1117] px-1 text-brand text-[10px] font-bold tracking-wide">
         New Task
       </div>
       <div className="h-12 text-gray-500 pt-1">
-        Describe what you want the agent to do...
-        <span className="animate-pulse text-brand">|</span>
+        {inputValue || 'Describe what you want the agent to do...'}
+        {inputValue && <span className="animate-pulse text-brand">|</span>}
       </div>
       <div className="flex gap-2 mt-2 text-[10px] items-center">
         <Badge icon="folder" label="agent-harbor" />
         <Badge icon="book" label="main" brand />
         <Badge icon="cpu" label="claude-3-5-sonnet (x1)" purple />
-        <div className="ml-auto text-gray-600 text-[9px] flex items-center gap-1 border border-gray-800 rounded px-1.5 py-0.5">
+        <div
+          className={`ml-auto text-[9px] flex items-center gap-1 border rounded px-1.5 py-0.5 transition-colors ${
+            isButtonActive
+              ? 'text-green-400 border-green-900/50 bg-green-900/10'
+              : 'text-gray-600 border-gray-800'
+          }`}
+        >
           ⏎ Go
         </div>
       </div>
@@ -120,7 +200,13 @@ function Badge({
   );
 }
 
-function TaskList({ tasks }: { tasks: Task[] }) {
+function TaskList({
+  tasks,
+  visibleTaskIds,
+}: {
+  tasks: Task[];
+  visibleTaskIds: string[];
+}) {
   return (
     <>
       <div className="flex gap-4 text-gray-600 mb-3 text-[10px] items-center border-b border-gray-800/50 pb-2">
@@ -131,8 +217,14 @@ function TaskList({ tasks }: { tasks: Task[] }) {
       </div>
 
       <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-        {tasks.map(task => (
-          <TaskCard key={task.id} task={task} />
+        {tasks.map((task, index) => (
+          <div
+            key={task.id}
+            className="opacity-0 animate-fadeIn"
+            style={{ animationDelay: `${index * 0.1}s` }}
+          >
+            <TaskCard task={task} />
+          </div>
         ))}
       </div>
     </>
