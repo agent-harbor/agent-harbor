@@ -9,6 +9,7 @@ import Hero from './components/sections/Hero';
 import Features from './components/sections/Features';
 import Benefits from './components/sections/Benefits';
 import EarlyAccess from './components/sections/EarlyAccess';
+import { ConsentManager } from './components/ui/ConsentManager';
 
 export default function Home() {
   return (
@@ -22,6 +23,7 @@ export default function Home() {
       <Benefits />
       <EarlyAccess />
       <Footer />
+      <ConsentManager />
     </>
   );
 }
