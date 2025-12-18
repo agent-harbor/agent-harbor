@@ -378,7 +378,7 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
 
 ---
 
-## M10. Full-suite reruns and “beat the baseline” proof — NOT STARTED
+## M10. Full-suite reruns and “beat the baseline” proof — IN PROGRESS
 
 - **Deliverables**
   - Run the full 89-task suite with matched settings for:
@@ -391,7 +391,42 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
   - [ ] Final report includes run commands, versions, and result.json paths.
 
 - **Implementation Status**
-  - Pending.
+  - In progress:
+    - Finished `codex-ah` full-suite run (TerminalBench 2.0, all tasks) using the latest prompt snapshot (v28):
+      - Prompt: `bench/terminalbench/prompts/codex-ah/v28-terminalbench-mission-brief-tokens-nocleanup-copyfirst-playbooks.md.j2`
+      - Config: `bench/terminalbench/configs/tbench-codex-ah-v28-full-iter33-20251217-144251.json`
+      - Job: `jobs/tbench-codex-ah-v28-full-iter33-20251217-144251`
+      - Runner: `bin/harbor-patched`
+      - Finished: `2025-12-18T02:37:42.888404` (`jobs/tbench-codex-ah-v28-full-iter33-20251217-144251/result.json`)
+      - Result: **54/89 passed**, mean **0.607**, **6 errors** (`AgentTimeoutError`) (`jobs/tbench-codex-ah-v28-full-iter33-20251217-144251/result.json`)
+      - Timeout tasks: `caffe-cifar-10`, `extract-moves-from-video`, `largest-eigenval`, `make-mips-interpreter`, `qemu-alpine-ssh`, `train-fasttext`
+      - Run log: `jobs/tbench-codex-ah-v28-full-iter33-20251217-144251.nohup.log`
+    - Running a “baseline completion” `pure-codex` job for the 22 tasks that did not execute in the original `pure-codex` baseline run (so we can later compute a combined 89-task baseline without rerunning the already-done 67):
+      - Original partial baseline: `jobs/tbench-pure-codex-20251212` (67/89 executed; `finished_at=null`)
+      - Subset: `bench/terminalbench/subsets/pure-codex-missing22-from-20251212-20251218.txt`
+      - Config: `bench/terminalbench/configs/tbench-pure-codex-missing22-iter34-20251218-062105.json`
+      - Job: `jobs/tbench-pure-codex-missing22-iter34-20251218-062105`
+      - Started: `2025-12-18T06:21:16.964077` (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+      - Finished: `2025-12-18T08:39:36.729184` (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+      - Result: **13/22 passed**, mean **0.591** (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+    - Aggregated full-suite comparison (`python scripts/termbench.py compare-multi --baseline jobs/tbench-pure-codex-20251212 --baseline jobs/tbench-pure-codex-missing22-iter34-20251218-062105 --variant jobs/tbench-codex-ah-v28-full-iter33-20251217-144251`):
+      - Eligible tasks overlap: 89
+      - Baseline pass: **57/89** (mean **0.640**)
+      - Variant pass: **54/89** (mean **0.607**)
+      - Regressions (baseline pass → variant fail): 11
+        - `adaptive-rejection-sampler` (missing artifact `/app/run_test.R`)
+        - `bn-fit-modify` (wrong output)
+        - `caffe-cifar-10` (agent timeout)
+        - `compile-compcert` (wrong output)
+        - `fix-code-vulnerability` (missing artifact `/app/report.jsonl`)
+        - `gcode-to-text` (wrong output)
+        - `mcmc-sampling-stan` (missing artifact `/app/analysis.R`)
+        - `mteb-leaderboard` (wrong output)
+        - `password-recovery` (missing artifact `/app/recovered_passwords.txt`)
+        - `path-tracing-reverse` (missing artifact `/app/mystery.c`)
+        - `qemu-alpine-ssh` (agent timeout)
+      - Improvements (variant pass → baseline fail): 8
+        - `break-filter-js-from-html`, `build-pmars`, `cancel-async-tasks`, `chess-best-move`, `crack-7z-hash`, `fix-git`, `kv-store-grpc`, `mteb-retrieve`
 
 ---
 
@@ -515,8 +550,29 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
   - Subset: `bench/terminalbench/subsets/v28-test-25tasks-20251216.txt`
   - Config: `bench/terminalbench/configs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.json`
   - Job: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`
-  - Status: RUNNING (monitor `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log` and `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid`)
-  - Intent: address v27 regressions on `cancel-async-tasks` (SIGINT/async cancellation) and `mteb-retrieve` (SentenceTransformer prompts / `prompt_name`).
+  - Finished: `2025-12-16T04:58:44.346623` (`jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/result.json`)
+  - Result on 25-task subset: **10/25 passed**, mean **0.400**.
+  - Passes: `cancel-async-tasks`, `count-dataset-tokens`, `db-wal-recovery`, `feal-differential-cryptanalysis`, `fix-code-vulnerability`, `fix-ocaml-gc`, `kv-store-grpc`, `mailman`, `mteb-retrieve`, `overfull-hbox`
+  - Fails: `bn-fit-modify`, `break-filter-js-from-html`, `configure-git-webserver`, `dna-assembly`, `dna-insert`, `extract-moves-from-video`, `filter-js-from-html`, `gcode-to-text`, `gpt2-codegolf`, `install-windows-3.11`, `largest-eigenval`, `make-doom-for-mips`, `make-mips-interpreter`, `model-extraction-relu-logits`, `mteb-leaderboard`
+  - Failure breakdown (`python scripts/termbench.py failures jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`):
+    - `fail:wrong-output`: 11 (`bn-fit-modify`, `break-filter-js-from-html`, `configure-git-webserver`, `dna-insert`, `extract-moves-from-video`, `gcode-to-text`, `gpt2-codegolf`, `install-windows-3.11`, `largest-eigenval`, `model-extraction-relu-logits`, `mteb-leaderboard`)
+    - `fail:missing-artifact`: 3 (`dna-assembly` missing `/app/primers.fasta`; `make-doom-for-mips` missing `/app/vm.js`; `make-mips-interpreter` missing `/app/vm.js`)
+    - `fail:missing-service`: 1 (`filter-js-from-html`)
+  - Delta vs v27 on the shared 15-task subset (`bench/terminalbench/subsets/v26-test-15tasks-20251215.txt`): **3 improvements, 3 regressions (net 0)**.
+    - Improvements: `cancel-async-tasks`, `count-dataset-tokens`, `mteb-retrieve`
+    - Regressions: `break-filter-js-from-html`, `configure-git-webserver`, `mteb-leaderboard`
+  - Notable regressions (evidence pointers):
+    - `configure-git-webserver`: reset/cleanup after validating caused HTTP 404 at verify time (see `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/configure-git-webserver__ec9i68Z/verifier/test-stdout.txt` and `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/configure-git-webserver__ec9i68Z/agent/codex.txt`).
+    - `mteb-leaderboard`: wrote `Salesforce/SFR-Embedding-2_R` but verifier expected `GritLM/GritLM-7B` (see `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/mteb-leaderboard__HP5iSxn/verifier/test-stdout.txt`).
+  - Intent (worked): address v27 regressions on `cancel-async-tasks` (SIGINT/async cancellation) and `mteb-retrieve` (SentenceTransformer prompts / `prompt_name`).
+  - Matched baseline (`pure-codex`) on the same 25-task subset:
+    - Config: `bench/terminalbench/configs/tbench-pure-codex-v28-25tasks-20251216-074300.json`
+    - Job: `jobs/tbench-pure-codex-v28-25tasks-20251216-074300`
+    - Result: **5/25 passed**, mean **0.200** (`jobs/tbench-pure-codex-v28-25tasks-20251216-074300/result.json`)
+    - Passes: `bn-fit-modify`, `configure-git-webserver`, `fix-ocaml-gc`, `mailman`, `model-extraction-relu-logits`
+  - A/B comparison (`python scripts/termbench.py compare --baseline jobs/tbench-pure-codex-v28-25tasks-20251216-074300 --variant jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`):
+    - Improvements (variant pass → baseline fail): 8 (`cancel-async-tasks`, `count-dataset-tokens`, `db-wal-recovery`, `feal-differential-cryptanalysis`, `fix-code-vulnerability`, `kv-store-grpc`, `mteb-retrieve`, `overfull-hbox`)
+    - Regressions (baseline pass → variant fail): 3 (`bn-fit-modify`, `configure-git-webserver`, `model-extraction-relu-logits`)
 
 ## Known confounds / blockers
 
