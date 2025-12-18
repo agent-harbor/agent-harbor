@@ -29,6 +29,8 @@ on:
         required: true
       NEXT_PUBLIC_API_KEY:
         required: true
+      NEXT_PUBLIC_GA_ID:
+        required: false
 
 jobs:
   deploy-site:
@@ -60,6 +62,7 @@ jobs:
         env:
           NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
           NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+          NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
         run: ${{ inputs.build_command }}
 
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
