@@ -14,16 +14,9 @@
 
   inputs = {
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
+    # nixos-modules.url = "git+path:///home/reo101/Projects/Metacraft/nixos-modules";
 
     nixpkgs.follows = "nixos-modules/nixpkgs";
-
-    # TODO: Uncomment when #360 is merged in `nixos-modules`
-    # nix-bundlers.follows = "nixos-modules/nix-bundlers";
-    nix-bundlers.url = "github:blocksense-network/nix-bundlers";
-    nix-bundlers.inputs.nixpkgs.follows = "nixos-modules/nixpkgs";
-    nix-bundlers.inputs.systems.follows = "nixos-modules/systems";
-    nix-bundlers.inputs.flake-parts.follows = "nixos-modules/flake-parts";
-    nix-bundlers.inputs.flake-utils.follows = "nixos-modules/flake-utils";
 
     nix-appimage.follows = "nixos-modules/nix-appimage";
     nix2container.follows = "nixos-modules/nix2container";

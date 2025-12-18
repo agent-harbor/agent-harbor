@@ -18,8 +18,13 @@
 name: CI
 
 on:
-  # Enable option to manually run the action:
   workflow_dispatch:
+    inputs:
+      bundle_artifacts:
+        description: 'Build and upload Deb/RPM/AppImage bundles'
+        type: boolean
+        # TODO: disable before merging
+        default: true
 
   # Run on PRs that target `main`:
   pull_request:
@@ -115,6 +120,69 @@ jobs:
 
       - name: Build the main AH Nix Package
         run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${{ matrix.system }}.default
+
+  bundle-artifacts:
+    name: Bundle artifacts | x86_64-linux
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bundle_artifacts == 'true' }}
+    needs:
+      - build-and-cache-ah-package
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build Debian, RPM and AppImage bundles
+        run: |
+          system=${{ matrix.system }}
+          nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached \
+            --flake .#packages.${system}.ah-deb \
+            --flake .#packages.${system}.ah-rpm \
+            --flake .#packages.${system}.ah-appimage
+
+          deb_store=$(nix path-info .#packages.${system}.ah-deb)
+          rpm_store=$(nix path-info .#packages.${system}.ah-rpm)
+          appimage_store=$(nix path-info .#packages.${system}.ah-appimage)
+
+          mkdir -p artifacts
+
+          # NOTE: both the `deb` and `rpm` outputs are directories
+          #       with a single file inside
+          cp "$deb_store"/*.deb artifacts/
+          cp "$rpm_store"/*.rpm artifacts/
+          # NOTE: `AppImage` output is the result itself
+          #       just copy it to a stable name for upload
+          cp "$appimage_store" artifacts/ah.AppImage
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-deb
+          path: artifacts/*.deb
+          if-no-files-found: error
+
+      - name: Upload RPM package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-rpm
+          path: artifacts/*.rpm
+          if-no-files-found: error
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: ah-appimage
+          path: artifacts/ah.AppImage
+          if-no-files-found: error
 
   test:
     strategy:
