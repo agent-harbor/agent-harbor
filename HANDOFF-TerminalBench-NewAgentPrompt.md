@@ -28,10 +28,22 @@ Hard constraints:
 3. If a job is running and you need to stop it:
    - `kill "$(cat jobs/<job>.harbor.pid)"`
 
-Current state (at time of writing):
+Current state:
 
-- RUNNING: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222` (see `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid` + `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log`)
-- Always trust `ps`, not the pidfile alone (PID files can be stale).
+- FINISHED: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222` — **10/25 passed**, mean **0.400** (`jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/result.json`)
+- FINISHED: `jobs/tbench-codex-ah-v28-full-iter33-20251217-144251` — **54/89 passed**, mean **0.607**, 6 timeouts (`jobs/tbench-codex-ah-v28-full-iter33-20251217-144251/result.json`)
+  - Timeout tasks: `caffe-cifar-10`, `extract-moves-from-video`, `largest-eigenval`, `make-mips-interpreter`, `qemu-alpine-ssh`, `train-fasttext`
+- The `.harbor.pid` file is now stale; always trust `ps`, not pidfiles alone.
+- FINISHED: `jobs/tbench-pure-codex-missing22-iter34-20251218-062105` — baseline completion run for the 22 tasks that did not execute in the original `pure-codex` baseline (`jobs/tbench-pure-codex-20251212`)
+  - Config: `bench/terminalbench/configs/tbench-pure-codex-missing22-iter34-20251218-062105.json`
+  - Subset: `bench/terminalbench/subsets/pure-codex-missing22-from-20251212-20251218.txt`
+  - Started: `2025-12-18T06:21:16.964077` (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+  - Finished: `2025-12-18T08:39:36.729184` (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+  - Result: **13/22 passed**, mean **0.591** (`jobs/tbench-pure-codex-missing22-iter34-20251218-062105/result.json`)
+- Aggregated full-suite baseline vs v28 full-suite (`python scripts/termbench.py compare-multi --baseline jobs/tbench-pure-codex-20251212 --baseline jobs/tbench-pure-codex-missing22-iter34-20251218-062105 --variant jobs/tbench-codex-ah-v28-full-iter33-20251217-144251`):
+  - Baseline pass: **57/89** (mean **0.640**)
+  - `codex-ah` v28 full-suite pass: **54/89** (mean **0.607**)
+  - Regressions: 11; Improvements: 8
 
 ## Where the benchmark artifacts live
 
@@ -42,6 +54,14 @@ Current state (at time of writing):
 - Analysis tooling: `scripts/termbench.py`
 
 ## Latest concrete results (most important recent signal)
+
+v28 full-suite run (finished; matched baseline aggregation indicates v28 is behind baseline):
+
+- Prompt: `bench/terminalbench/prompts/codex-ah/v28-terminalbench-mission-brief-tokens-nocleanup-copyfirst-playbooks.md.j2`
+- Config: `bench/terminalbench/configs/tbench-codex-ah-v28-full-iter33-20251217-144251.json`
+- Job: `jobs/tbench-codex-ah-v28-full-iter33-20251217-144251`
+- Result: **54/89 passed**, mean **0.607**, 6 timeouts (`jobs/tbench-codex-ah-v28-full-iter33-20251217-144251/result.json`)
+- Run log: `jobs/tbench-codex-ah-v28-full-iter33-20251217-144251.nohup.log`
 
 v27 15-task subset run (finished):
 
@@ -61,15 +81,25 @@ v26 15-task subset run (baseline for v27 comparison):
 - Result: **5/15 passed**, mean **0.333** (`jobs/tbench-codex-ah-v26-15tasks-iter29-20251215-201048/result.json`)
 - Passes: `break-filter-js-from-html`, `cancel-async-tasks`, `fix-code-vulnerability`, `kv-store-grpc`, `mteb-retrieve`
 
-Current RUNNING run: v28 25-task subset (broader coverage):
+Latest run: v28 25-task subset (broader coverage, finished):
 
 - Prompt: `bench/terminalbench/prompts/codex-ah/v28-terminalbench-mission-brief-tokens-nocleanup-copyfirst-playbooks.md.j2`
 - Subset: `bench/terminalbench/subsets/v28-test-25tasks-20251216.txt`
 - Config: `bench/terminalbench/configs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.json`
 - Job: `jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`
-- Monitor:
-  - `tail -n 60 jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.log`
-  - `ps -p "$(cat jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222.harbor.pid)" -o pid,etime,cmd`
+- Result: **10/25 passed**, mean **0.400** (`jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222/result.json`)
+- Passes: `cancel-async-tasks`, `count-dataset-tokens`, `db-wal-recovery`, `feal-differential-cryptanalysis`, `fix-code-vulnerability`, `fix-ocaml-gc`, `kv-store-grpc`, `mailman`, `mteb-retrieve`, `overfull-hbox`
+- Failure breakdown (`python scripts/termbench.py failures jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`):
+  - `fail:wrong-output`: 11 (`bn-fit-modify`, `break-filter-js-from-html`, `configure-git-webserver`, `dna-insert`, `extract-moves-from-video`, `gcode-to-text`, `gpt2-codegolf`, `install-windows-3.11`, `largest-eigenval`, `model-extraction-relu-logits`, `mteb-leaderboard`)
+  - `fail:missing-artifact`: 3 (`dna-assembly` missing `/app/primers.fasta`; `make-doom-for-mips` missing `/app/vm.js`; `make-mips-interpreter` missing `/app/vm.js`)
+  - `fail:missing-service`: 1 (`filter-js-from-html`)
+- Matched baseline (`pure-codex`) on the same 25-task subset:
+  - Config: `bench/terminalbench/configs/tbench-pure-codex-v28-25tasks-20251216-074300.json`
+  - Job: `jobs/tbench-pure-codex-v28-25tasks-20251216-074300`
+  - Result: **5/25 passed**, mean **0.200** (`jobs/tbench-pure-codex-v28-25tasks-20251216-074300/result.json`)
+  - A/B compare: `python scripts/termbench.py compare --baseline jobs/tbench-pure-codex-v28-25tasks-20251216-074300 --variant jobs/tbench-codex-ah-v28-25tasks-iter31-20251216-012222`
+    - Improvements (variant pass → baseline fail): 8
+    - Regressions (baseline pass → variant fail): 3
 
 Older signal: v16 “prompt-fixable 3” subset run (finished, all failed):
 

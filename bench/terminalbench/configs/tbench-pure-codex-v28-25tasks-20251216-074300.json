@@ -1,0 +1,90 @@
+{
+    "agents": [
+        {
+            "import_path": null,
+            "kwargs": {},
+            "max_timeout_sec": null,
+            "model_name": "gpt-5.1-codex",
+            "name": "codex",
+            "override_timeout_sec": 3600.0
+        }
+    ],
+    "datasets": [
+        {
+            "download_dir": null,
+            "exclude_task_names": null,
+            "name": "terminal-bench",
+            "overwrite": false,
+            "registry": {
+                "name": null,
+                "url": "https://raw.githubusercontent.com/laude-institute/harbor/main/registry.json"
+            },
+            "task_names": [
+                "bn-fit-modify",
+                "break-filter-js-from-html",
+                "cancel-async-tasks",
+                "configure-git-webserver",
+                "count-dataset-tokens",
+                "db-wal-recovery",
+                "dna-assembly",
+                "dna-insert",
+                "extract-moves-from-video",
+                "feal-differential-cryptanalysis",
+                "filter-js-from-html",
+                "fix-code-vulnerability",
+                "fix-ocaml-gc",
+                "gcode-to-text",
+                "gpt2-codegolf",
+                "install-windows-3.11",
+                "kv-store-grpc",
+                "largest-eigenval",
+                "mailman",
+                "make-doom-for-mips",
+                "make-mips-interpreter",
+                "model-extraction-relu-logits",
+                "mteb-leaderboard",
+                "mteb-retrieve",
+                "overfull-hbox"
+            ],
+            "version": "2.0"
+        }
+    ],
+    "debug": false,
+    "environment": {
+        "delete": true,
+        "force_build": false,
+        "kwargs": {},
+        "override_cpus": null,
+        "override_memory_mb": null,
+        "override_storage_mb": null,
+        "type": "docker"
+    },
+    "job_name": "tbench-pure-codex-v28-25tasks-20251216-074300",
+    "jobs_dir": "jobs",
+    "metrics": [],
+    "n_attempts": 1,
+    "orchestrator": {
+        "kwargs": {},
+        "n_concurrent_trials": 1,
+        "quiet": false,
+        "retry": {
+            "exclude_exceptions": [
+                "AgentTimeoutError",
+                "VerifierTimeoutError"
+            ],
+            "include_exceptions": null,
+            "max_retries": 0,
+            "max_wait_sec": 60.0,
+            "min_wait_sec": 1.0,
+            "wait_multiplier": 1.0
+        },
+        "type": "local"
+    },
+    "tasks": [],
+    "timeout_multiplier": 1.0,
+    "verifier": {
+        "disable": false,
+        "max_timeout_sec": null,
+        "override_timeout_sec": 3600.0
+    }
+}

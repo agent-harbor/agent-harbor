@@ -1,0 +1,87 @@
+{
+    "agents": [
+        {
+            "import_path": null,
+            "kwargs": {},
+            "max_timeout_sec": null,
+            "model_name": "gpt-5.1-codex",
+            "name": "codex",
+            "override_timeout_sec": null
+        }
+    ],
+    "datasets": [
+        {
+            "download_dir": null,
+            "exclude_task_names": null,
+            "name": "terminal-bench",
+            "overwrite": false,
+            "registry": {
+                "name": null,
+                "url": "https://raw.githubusercontent.com/laude-institute/harbor/main/registry.json"
+            },
+            "task_names": [
+                "qemu-alpine-ssh",
+                "qemu-startup",
+                "query-optimize",
+                "raman-fitting",
+                "regex-chess",
+                "regex-log",
+                "reshard-c4-data",
+                "rstan-to-pystan",
+                "sam-cell-seg",
+                "sanitize-git-repo",
+                "schemelike-metacircular-eval",
+                "sparql-university",
+                "sqlite-db-truncate",
+                "sqlite-with-gcov",
+                "torch-pipeline-parallelism",
+                "torch-tensor-parallelism",
+                "train-fasttext",
+                "tune-mjcf",
+                "video-processing",
+                "vulnerable-secret",
+                "winning-avg-corewars",
+                "write-compressor"
+            ],
+            "version": "2.0"
+        }
+    ],
+    "debug": false,
+    "environment": {
+        "delete": true,
+        "force_build": false,
+        "kwargs": {},
+        "override_cpus": null,
+        "override_memory_mb": null,
+        "override_storage_mb": null,
+        "type": "docker"
+    },
+    "job_name": "tbench-pure-codex-missing22-iter34-20251218-062105",
+    "jobs_dir": "jobs",
+    "metrics": [],
+    "n_attempts": 1,
+    "orchestrator": {
+        "kwargs": {},
+        "n_concurrent_trials": 1,
+        "quiet": false,
+        "retry": {
+            "exclude_exceptions": [
+                "AgentTimeoutError",
+                "VerifierTimeoutError"
+            ],
+            "include_exceptions": null,
+            "max_retries": 0,
+            "max_wait_sec": 60.0,
+            "min_wait_sec": 1.0,
+            "wait_multiplier": 1.0
+        },
+        "type": "local"
+    },
+    "tasks": [],
+    "timeout_multiplier": 1.0,
+    "verifier": {
+        "disable": false,
+        "max_timeout_sec": null,
+        "override_timeout_sec": null
+    }
+}
