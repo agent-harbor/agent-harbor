@@ -388,11 +388,14 @@ impl Multiplexer for ITerm2Multiplexer {
     #[instrument]
     fn current_window(&self) -> Result<Option<WindowId>, MuxError> {
         debug!("Getting current iTerm2 window");
-        // For iTerm2, return the frontmost window
+        // Get the current window id using AppleScript
+        // Returns the window ID of the window that would receive keyboard input
         let script = r#"
             tell application "iTerm2"
                 if (count of windows) > 0 then
-                    return "window-1"
+                    tell current window
+                        return id as string
+                    end tell
                 else
                     return ""
                 end if
@@ -405,8 +408,36 @@ impl Multiplexer for ITerm2Multiplexer {
             Ok(None)
         } else {
             let window_id = result.trim().to_string();
-            debug!("Current window: {}", window_id);
+            debug!("Current window id: {}", window_id);
             Ok(Some(window_id))
+        }
+    }
+
+    #[instrument]
+    fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
+        debug!("Getting current iTerm2 pane");
+        // Get the current session's unique id using AppleScript
+        // Returns the unique identifier of the session that would receive keyboard input
+        let script = r#"
+            tell application "iTerm2"
+                if (count of windows) > 0 then
+                    tell current session of current window
+                        return unique id as string
+                    end tell
+                else
+                    return ""
+                end if
+            end tell
+        "#;
+
+        let result = self.run_applescript(script)?;
+        if result.trim().is_empty() {
+            debug!("No current pane found");
+            Ok(None)
+        } else {
+            let pane_id = result.trim().to_string();
+            debug!("Current pane id: {}", pane_id);
+            Ok(Some(pane_id))
         }
     }
 
@@ -1104,6 +1135,23 @@ end extractUUID
         tracing::debug!("Current window after focus: {:?}", current);
 
         stop_test_iterm2(test_window_id);
+    }
+
+    #[test]
+    fn test_current_pane() {
+        // Test that current_pane() returns the expected type
+        // On systems with iTerm2 available, it should return Some(pane_id) or None
+        // On systems without iTerm2, it may return an error
+        let mux = ITerm2Multiplexer::default();
+
+        // This will either return Ok(Some(id)), Ok(None), or Err
+        // We just verify it doesn't panic and returns the expected type
+        let result = mux.current_pane();
+
+        // If iTerm2 is available and we get a pane ID, verify it's not empty
+        if let Ok(Some(pane_id)) = result {
+            assert!(!pane_id.is_empty(), "pane ID should not be empty");
+        }
     }
 
     #[test]
