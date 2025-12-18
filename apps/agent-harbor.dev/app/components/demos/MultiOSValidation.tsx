@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+'use client';
+
+import { useEffect, useState } from 'react';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -17,7 +20,7 @@ interface Task {
   os: 'macos' | 'linux';
 }
 
-const tasks: Task[] = [
+const allTasks: Task[] = [
   {
     id: '1',
     title: 'Validate Patch #1249 (MacOS)',
@@ -43,6 +46,28 @@ const tasks: Task[] = [
 ];
 
 export default function MultiOSValidation() {
+  const [visibleTaskIds, setVisibleTaskIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    const sequence = async () => {
+      // Show Linux task immediately
+      setVisibleTaskIds(['2']);
+
+      // Show MacOS task after 1 second
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setVisibleTaskIds(['2', '1']);
+
+      // Loop back after 3 seconds
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      setVisibleTaskIds([]);
+    };
+
+    const interval = setInterval(sequence, 5000);
+    sequence(); // Start immediately
+
+    return () => clearInterval(interval);
+  }, []);
+
   return (
     <div className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square transform rotate-1 hover:rotate-0 transition-transform duration-500 font-mono text-[12px] hover:border-brand/30 flex flex-col leading-relaxed">
       <div className="flex justify-between items-center p-4 border-b border-gray-800/50">
@@ -51,13 +76,16 @@ export default function MultiOSValidation() {
         </div>
         <div className="text-gray-600 flex items-center gap-1 hover:text-gray-400 transition-colors cursor-pointer">
           <IconSettings />
-          Config
+          Settings
         </div>
       </div>
 
       <div className="p-4 flex flex-col h-full overflow-hidden">
         <ValidationHeader />
-        <TaskList tasks={tasks} />
+        <TaskList
+          tasks={allTasks.filter(task => visibleTaskIds.includes(task.id))}
+          visibleTaskIds={visibleTaskIds}
+        />
       </div>
 
       <div className="mt-auto pt-2 pb-2 px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117]">
@@ -117,11 +145,23 @@ function Badge({
   );
 }
 
-function TaskList({ tasks }: { tasks: Task[] }) {
+function TaskList({
+  tasks,
+  visibleTaskIds,
+}: {
+  tasks: Task[];
+  visibleTaskIds: string[];
+}) {
   return (
     <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-      {tasks.map(task => (
-        <TaskCard key={task.id} task={task} />
+      {tasks.map((task, index) => (
+        <div
+          key={task.id}
+          className="opacity-0 animate-fadeIn"
+          style={{ animationDelay: `${index * 0.1}s` }}
+        >
+          <TaskCard task={task} />
+        </div>
       ))}
     </div>
   );
