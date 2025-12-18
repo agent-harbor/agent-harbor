@@ -23,7 +23,7 @@ export default function Hero() {
     <section className="relative z-10 pt-20 pb-24 lg:pt-32 lg:pb-32 overflow-hidden">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
         <p className="text-brand font-mono text-sm mb-8">
-          // LONG-HORIZON AI AGENT HARNESS
+          // LONG-HORIZON CODING AGENT HARNESS
         </p>
 
         <h1 className="text-5xl md:text-6xl font-extrabold tracking-tight text-white mb-6">
@@ -51,7 +51,7 @@ export default function Hero() {
           Copy-on-write filesystem that's <strong>10x faster</strong> than git worktrees.
         </p>
 
-        {/* Video frame placeholder */}
+{/* Video frame placeholder - hidden for now
         <div className="mb-8">
           <div className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 aspect-video lg:aspect-auto lg:h-[calc(100vh-300px)] max-h-[600px] lg:max-h-none shadow-2xl max-w-4xl" style={{ boxShadow: '0 0 40px rgba(0, 255, 247, 0.3)' }}>
             <div className="absolute inset-0 bg-gradient-to-br from-gray-800/50 to-gray-900/50 flex items-center justify-center">
@@ -66,6 +66,7 @@ export default function Hero() {
             </div>
           </div>
         </div>
+        */}
 
         <div className="flex flex-col sm:flex-row justify-start gap-4">
           <button
