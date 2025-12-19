@@ -109,6 +109,7 @@ struct RunResult {
     prime: Option<PrimeResult>,
     command: Vec<String>,
     out_dir: PathBuf,
+    tmp_root: PathBuf,
     fs_used_bytes_before: Option<u64>,
     fs_used_bytes_after_prime: Option<u64>,
     fs_used_bytes_before_cleanup: Option<u64>,
@@ -271,10 +272,7 @@ async fn main() -> Result<()> {
         args.instances
     ]));
     let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
-    let tmp_root = out_dir.join("tmp");
-    tokio::fs::create_dir_all(&tmp_root)
-        .await
-        .with_context(|| format!("Failed to create tmp dir {}", tmp_root.display()))?;
+    let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
 
     let ctx = RunnerCtx {
         running_process_groups: running_process_groups.clone(),
@@ -522,6 +520,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         prime,
         command: args.command.clone(),
         out_dir: out_dir.to_path_buf(),
+        tmp_root: ctx.tmp_root.clone(),
         fs_used_bytes_before: fs_used_before,
         fs_used_bytes_after_prime: fs_used_after_prime,
         fs_used_bytes_before_cleanup: fs_used_before_cleanup,
@@ -1905,6 +1904,7 @@ fn build_summary(run: &RunResult) -> String {
         run.instances,
         run.command.join(" "),
     ));
+    lines.push(format!("tmp_root={}\n", run.tmp_root.display()));
 
     if let Some(prime) = &run.prime {
         lines.push(format!(
@@ -1972,6 +1972,29 @@ fn build_summary(run: &RunResult) -> String {
     }
 
     lines.concat()
+}
+
+async fn create_short_tmp_root(
+    out_dir: &Path,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> Result<PathBuf> {
+    let run_id = started_at.format("%Y%m%d-%H%M%S").to_string();
+    let pid = std::process::id();
+
+    #[cfg(unix)]
+    let candidate = PathBuf::from("/tmp").join(format!("ah-wsbench-{run_id}-{pid}"));
+    #[cfg(not(unix))]
+    let candidate = std::env::temp_dir().join(format!("ah-wsbench-{run_id}-{pid}"));
+
+    if tokio::fs::create_dir_all(&candidate).await.is_ok() {
+        return Ok(candidate);
+    }
+
+    let fallback = out_dir.join("tmp");
+    tokio::fs::create_dir_all(&fallback)
+        .await
+        .with_context(|| format!("Failed to create tmp dir {}", fallback.display()))?;
+    Ok(fallback)
 }
 
 fn working_copy_config_str(mode: WorkingCopyMode) -> &'static str {
