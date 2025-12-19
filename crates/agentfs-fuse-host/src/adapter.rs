@@ -760,12 +760,18 @@ impl AgentFsFuse {
             let hash = Self::groups_hash(&groups);
             (client_pid, groups, false, hash)
         };
+        let parent_pid = if used_pseudo {
+            effective_pid
+        } else {
+            Self::load_process_parent_pid(client_pid).unwrap_or(effective_pid)
+        };
         debug!(
             target: "agentfs::metadata",
             fuse_pid = client_pid,
             client_uid,
             client_gid,
             effective_pid,
+            parent_pid,
             synthetic = used_pseudo,
             groups = ?groups,
             groups_hash = format_args!("{:016x}", groups_hash),
@@ -774,7 +780,7 @@ impl AgentFsFuse {
 
         self.core.register_process_with_groups(
             effective_pid,
-            effective_pid,
+            parent_pid,
             client_uid,
             client_gid,
             groups.as_slice(),
@@ -853,6 +859,19 @@ impl AgentFsFuse {
         }
 
         groups
+    }
+
+    fn load_process_parent_pid(pid: u32) -> Option<u32> {
+        let status_path = format!("/proc/{pid}/status");
+        let contents = std::fs::read_to_string(&status_path).ok()?;
+        let ppid = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:").map(|rest| rest.trim().parse::<u32>().ok()))
+            .flatten()?;
+        if ppid == 0 || ppid == pid {
+            return Some(pid);
+        }
+        Some(ppid)
     }
 
     fn fuse_ino_from_node(&self, node_id: u64) -> u64 {
