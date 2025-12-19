@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use tokio::sync::Mutex;
 
 use ah_cli::tui::FsSnapshotsType;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+use ah_fs_snapshots_traits::SnapshotProviderKind;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 
 enum CleanupPlan {
@@ -157,12 +160,71 @@ struct InstanceResult {
     log_path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+struct InstanceRuntimeProgress {
+    phase: &'static str,
+    pid: Option<u32>,
+    temp_dir: Option<PathBuf>,
+    last_output_at: Option<Instant>,
+    last_test_at: Option<Instant>,
+}
+
+impl Default for InstanceRuntimeProgress {
+    fn default() -> Self {
+        Self {
+            phase: "pending",
+            pid: None,
+            temp_dir: None,
+            last_output_at: None,
+            last_test_at: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RunnerCtx {
+    running_process_groups: Arc<Mutex<HashSet<u32>>>,
+    progress: Arc<Mutex<Vec<InstanceRuntimeProgress>>>,
+    cleanup_tokens: Arc<Mutex<Vec<Option<String>>>>,
+    tmp_root: PathBuf,
+}
+
+struct BenchmarkRun<'a> {
+    args: &'a Args,
+    repo: &'a Path,
+    out_dir: &'a Path,
+    ctx: RunnerCtx,
+    provider: Option<Arc<dyn FsSnapshotProvider>>,
+    git_worktree_lock: Arc<Mutex<()>>,
+    started_at: chrono::DateTime<chrono::Utc>,
+    git_head: Option<String>,
+    fs_used_before: Option<u64>,
+}
+
+#[derive(Clone)]
+struct InstancePaths {
+    repo: PathBuf,
+    out_dir: PathBuf,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+struct CommandRunParams<'a> {
+    log_path: &'a Path,
+    instance_start: Instant,
+    temp_dir: Option<&'a Path>,
+    ctx: &'a RunnerCtx,
+    instance_index: Option<usize>,
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
     args.logging
         .clone()
         .init_with_default_level("workspace-bench", false, CliLogLevel::Info)?;
+
+    #[cfg(target_os = "linux")]
+    install_linux_parent_death_signal()?;
 
     let repo = args
         .repo
@@ -192,17 +254,121 @@ async fn main() -> Result<()> {
         .join("workspacebench")
         .join(started_at.format("%Y%m%d-%H%M%S").to_string());
     let out_dir = args.out_dir.clone().unwrap_or(default_out_dir);
+    let out_dir = if out_dir.is_absolute() {
+        out_dir
+    } else {
+        std::env::current_dir()
+            .context("Failed to resolve current directory")?
+            .join(out_dir)
+    };
     tokio::fs::create_dir_all(out_dir.join("instances"))
         .await
         .with_context(|| format!("Failed to create output directory {}", out_dir.display()))?;
 
-    let git_head = git_rev_parse_head(&repo);
+    let running_process_groups = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let progress = Arc::new(Mutex::new(vec![
+        InstanceRuntimeProgress::default();
+        args.instances
+    ]));
+    let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
+    let tmp_root = out_dir.join("tmp");
+    tokio::fs::create_dir_all(&tmp_root)
+        .await
+        .with_context(|| format!("Failed to create tmp dir {}", tmp_root.display()))?;
 
+    let ctx = RunnerCtx {
+        running_process_groups: running_process_groups.clone(),
+        progress: progress.clone(),
+        cleanup_tokens: cleanup_tokens.clone(),
+        tmp_root,
+    };
+
+    let git_head = git_rev_parse_head(&repo);
     let fs_used_before = statvfs_used_bytes(&repo);
+
+    let provider: Option<Arc<dyn FsSnapshotProvider>> =
+        if args.strategy == Strategy::Ah && args.fs_snapshots != FsSnapshotsType::Disable {
+            Some(Arc::from(provider_from_args(
+                args.fs_snapshots.clone(),
+                &repo,
+            )?))
+        } else {
+            None
+        };
+
+    let git_worktree_lock = Arc::new(Mutex::new(()));
+    let bench_start = Instant::now();
+
+    let heartbeat_handle = tokio::spawn(heartbeat_loop(
+        progress.clone(),
+        bench_start,
+        args.instances,
+    ));
+
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    let result: Result<()> = tokio::select! {
+        res = run_benchmark(BenchmarkRun{
+            args: &args,
+            repo: repo.as_path(),
+            out_dir: out_dir.as_path(),
+            ctx: ctx.clone(),
+            provider: provider.clone(),
+            git_worktree_lock: git_worktree_lock.clone(),
+            started_at,
+            git_head: git_head.clone(),
+            fs_used_before,
+        }) => res,
+        _ = &mut shutdown => {
+            tracing::warn!("WorkspaceBench interrupted; terminating child processes");
+            terminate_running_process_groups(&ctx.running_process_groups).await;
+            if !args.keep_workspaces {
+                let tokens = cleanup_tokens.lock().await.clone();
+                if let Some(provider) = provider.as_ref() {
+                    for token in tokens.iter().flatten() {
+                        if let Err(e) = provider.cleanup(token) {
+                            tracing::warn!("cleanup failed token {}: {}", token, e);
+                        }
+                    }
+                } else if args.strategy == Strategy::GitWorktree {
+                    for token in tokens.iter().flatten() {
+                        let path = PathBuf::from(token);
+                        if let Err(e) = git_worktree_remove(&repo, &path) {
+                            tracing::warn!("git worktree remove failed path {}: {}", path.display(), e);
+                        }
+                    }
+                    if let Err(e) = git_worktree_prune(&repo) {
+                        tracing::warn!("git worktree prune failed: {}", e);
+                    }
+                }
+            }
+            Err(anyhow!("Interrupted"))
+        }
+    };
+
+    heartbeat_handle.abort();
+    let _ = heartbeat_handle.await;
+
+    result
+}
+
+async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
+    let args = run.args;
+    let repo = run.repo;
+    let out_dir = run.out_dir;
+    let ctx = run.ctx;
+    let provider = run.provider;
+    let git_worktree_lock = run.git_worktree_lock;
+    let started_at = run.started_at;
+    let git_head = run.git_head;
+    let fs_used_before = run.fs_used_before;
+
+    let prime_tmp_dir = ctx.tmp_root.join("prime");
 
     let prime = if args.prime_base {
         Some(
-            prime_base_once(&repo, &out_dir, args.prime_fraction)
+            prime_base_once(repo, out_dir, args.prime_fraction, &ctx, &prime_tmp_dir)
                 .await
                 .context("Prime step failed")?,
         )
@@ -210,9 +376,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    let fs_used_after_prime = statvfs_used_bytes(&repo);
-
-    let git_worktree_lock = Arc::new(Mutex::new(()));
+    let fs_used_after_prime = statvfs_used_bytes(repo);
 
     let mut cleanup_errors: Vec<String> = Vec::new();
     let mut instance_results: Vec<InstanceResult> = Vec::new();
@@ -223,29 +387,35 @@ async fn main() -> Result<()> {
             if args.fs_snapshots == FsSnapshotsType::Disable {
                 // In-place mode is only supported with a single instance (validated earlier).
                 instance_results.push(
-                    run_instance_in_place(0, &repo, &out_dir, &args.command, args.no_du).await,
+                    run_instance_in_place(0, repo, out_dir, &args.command, args.no_du, ctx.clone())
+                        .await,
                 );
             } else {
-                let provider = provider_from_args(args.fs_snapshots.clone(), &repo)?;
-                let provider: Arc<dyn FsSnapshotProvider> = Arc::from(provider);
+                let provider = provider
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Missing provider for --strategy ah"))?
+                    .clone();
 
                 let tasks = (0..args.instances)
                     .map(|index| {
-                        let repo = repo.clone();
-                        let out_dir = out_dir.clone();
+                        let paths = InstancePaths {
+                            repo: repo.to_path_buf(),
+                            out_dir: out_dir.to_path_buf(),
+                        };
                         let command = args.command.clone();
                         let provider = provider.clone();
                         let working_copy = args.working_copy;
                         let no_du = args.no_du;
+                        let ctx = ctx.clone();
                         async move {
                             run_instance_ah(
                                 index,
-                                &repo,
-                                &out_dir,
+                                &paths,
                                 &command,
                                 provider,
                                 working_copy,
                                 no_du,
+                                ctx,
                             )
                             .await
                         }
@@ -273,14 +443,17 @@ async fn main() -> Result<()> {
 
             let tasks = (0..args.instances)
                 .map(|index| {
-                    let repo = repo.clone();
-                    let out_dir = out_dir.clone();
+                    let repo = repo.to_path_buf();
+                    let out_dir = out_dir.to_path_buf();
                     let command = args.command.clone();
                     let no_du = args.no_du;
                     let lock = git_worktree_lock.clone();
+                    let ctx = ctx.clone();
                     async move {
-                        run_instance_git_worktree(index, &repo, &out_dir, &command, lock, no_du)
-                            .await
+                        run_instance_git_worktree(
+                            index, &repo, &out_dir, &command, lock, no_du, ctx,
+                        )
+                        .await
                     }
                 })
                 .collect::<Vec<_>>();
@@ -291,7 +464,7 @@ async fn main() -> Result<()> {
             }
 
             cleanup_plan = CleanupPlan::GitWorktree {
-                repo: repo.clone(),
+                repo: repo.to_path_buf(),
                 paths: instance_results
                     .iter()
                     .filter_map(|r| r.cleanup_token.as_ref().map(PathBuf::from))
@@ -300,13 +473,13 @@ async fn main() -> Result<()> {
         }
     }
 
-    let fs_used_before_cleanup = statvfs_used_bytes(&repo);
+    let fs_used_before_cleanup = statvfs_used_bytes(repo);
 
     if !args.keep_workspaces {
         cleanup_errors.extend(execute_cleanup_plan(&cleanup_plan)?);
     }
 
-    let fs_used_after_cleanup = statvfs_used_bytes(&repo);
+    let fs_used_after_cleanup = statvfs_used_bytes(repo);
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -334,11 +507,11 @@ async fn main() -> Result<()> {
 
     let run = RunResult {
         started_at_rfc3339: started_at.to_rfc3339(),
-        repo: repo.clone(),
+        repo: repo.to_path_buf(),
         git_head,
         strategy: args.strategy,
         fs_snapshots: match args.strategy {
-            Strategy::Ah => Some(args.fs_snapshots),
+            Strategy::Ah => Some(args.fs_snapshots.clone()),
             Strategy::GitWorktree => None,
         },
         working_copy: match args.strategy {
@@ -348,7 +521,7 @@ async fn main() -> Result<()> {
         instances: args.instances,
         prime,
         command: args.command.clone(),
-        out_dir: out_dir.clone(),
+        out_dir: out_dir.to_path_buf(),
         fs_used_bytes_before: fs_used_before,
         fs_used_bytes_after_prime: fs_used_after_prime,
         fs_used_bytes_before_cleanup: fs_used_before_cleanup,
@@ -380,9 +553,96 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn prime_base_once(repo: &Path, out_dir: &Path, fraction: f64) -> Result<PrimeResult> {
+async fn heartbeat_loop(
+    progress: Arc<Mutex<Vec<InstanceRuntimeProgress>>>,
+    bench_start: Instant,
+    instances: usize,
+) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        interval.tick().await;
+        let snapshot = progress.lock().await.clone();
+        let completed = snapshot.iter().filter(|p| p.phase == "done").count();
+        let elapsed = bench_start.elapsed();
+        let now = Instant::now();
+
+        let mut details = Vec::new();
+        for (idx, p) in snapshot.iter().enumerate().take(instances) {
+            let since_last_out = p
+                .last_output_at
+                .map(|at| now.duration_since(at).as_secs())
+                .map(|secs| format!("last_out={}s", secs))
+                .unwrap_or_else(|| "last_out=-".to_string());
+            let since_last_test = p
+                .last_test_at
+                .map(|at| now.duration_since(at).as_secs())
+                .map(|secs| format!("last_test={}s", secs))
+                .unwrap_or_else(|| "last_test=-".to_string());
+            let pid = p.pid.map(|pid| pid.to_string()).unwrap_or_else(|| "-".to_string());
+            details.push(format!(
+                "#{idx} phase={} pid={} {} {}",
+                p.phase, pid, since_last_out, since_last_test
+            ));
+        }
+
+        tracing::info!(
+            "heartbeat elapsed={}s completed={}/{} {}",
+            elapsed.as_secs(),
+            completed,
+            instances,
+            details.join(" | ")
+        );
+
+        if instances > 0 && completed >= instances {
+            break;
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = sigterm.recv() => {},
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn terminate_running_process_groups(running: &Arc<Mutex<HashSet<u32>>>) {
+    #[cfg(unix)]
+    {
+        let pids = running.lock().await.iter().copied().collect::<Vec<_>>();
+        for pid in &pids {
+            let _ = unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGTERM) };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        for pid in &pids {
+            let _ = unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+        }
+    }
+}
+
+async fn prime_base_once(
+    repo: &Path,
+    out_dir: &Path,
+    fraction: f64,
+    ctx: &RunnerCtx,
+    temp_dir: &Path,
+) -> Result<PrimeResult> {
     let started = Instant::now();
     let log_path = out_dir.join("prime.log");
+
+    tokio::fs::create_dir_all(temp_dir)
+        .await
+        .with_context(|| format!("Failed to create prime tmp dir {}", temp_dir.display()))?;
 
     let (candidates, selected_packages) = select_prime_packages(repo, fraction)
         .await
@@ -400,7 +660,16 @@ async fn prime_base_once(repo: &Path, out_dir: &Path, fraction: f64) -> Result<P
         cmd.push(pkg.clone());
     }
 
-    let run = run_command_in_workspace(&cmd, repo, &log_path, Instant::now()).await;
+    let run = run_command_in_workspace(
+        &cmd,
+        repo,
+        &log_path,
+        Instant::now(),
+        Some(temp_dir),
+        ctx,
+        None,
+    )
+    .await;
 
     let (exit_code, success, error) = match run {
         Ok(r) => (r.exit_code, r.success, None),
@@ -615,14 +884,59 @@ async fn run_instance_in_place(
     out_dir: &Path,
     command: &[String],
     no_du: bool,
+    ctx: RunnerCtx,
 ) -> InstanceResult {
     let instance_start = Instant::now();
     let log_path = out_dir.join("instances").join(format!("instance-{}.log", index));
+    let temp_dir = ctx.tmp_root.join(format!("instance-{}", index));
+
+    if let Err(err) = tokio::fs::create_dir_all(&temp_dir).await {
+        return InstanceResult {
+            index,
+            workspace_exec_path: repo.to_path_buf(),
+            provider: "disable".to_string(),
+            working_copy: "in-place".to_string(),
+            cleanup_token: None,
+            t_setup_ms: 0,
+            t_cargo_start_ms: 0,
+            t_first_output_ms: None,
+            t_first_test_ms: None,
+            t_first_test_since_cargo_ms: None,
+            t_exit_ms: 0,
+            exit_code: None,
+            success: false,
+            error: Some(format!(
+                "Failed to create temp dir {}: {}",
+                temp_dir.display(),
+                err
+            )),
+            workspace_apparent_bytes_before: None,
+            workspace_apparent_bytes_after: None,
+            log_path,
+        };
+    }
+
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "running";
+            p.temp_dir = Some(temp_dir.clone());
+        }
+    }
 
     let workspace_bytes_before = if no_du { None } else { du_bytes(repo) };
 
     let t_cargo_start_ms = instance_start.elapsed().as_millis();
-    let run_result = run_command_in_workspace(command, repo, &log_path, instance_start).await;
+    let run_result = run_command_in_workspace(
+        command,
+        repo,
+        &log_path,
+        instance_start,
+        Some(&temp_dir),
+        &ctx,
+        Some(index),
+    )
+    .await;
 
     let (
         t_first_output_ms,
@@ -655,6 +969,14 @@ async fn run_instance_in_place(
 
     let workspace_bytes_after = if no_du { None } else { du_bytes(repo) };
 
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "done";
+            p.pid = None;
+        }
+    }
+
     InstanceResult {
         index,
         workspace_exec_path: repo.to_path_buf(),
@@ -678,18 +1000,53 @@ async fn run_instance_in_place(
 
 async fn run_instance_ah(
     index: usize,
-    repo: &Path,
-    out_dir: &Path,
+    paths: &InstancePaths,
     command: &[String],
     provider: Arc<dyn FsSnapshotProvider>,
     working_copy: WorkingCopyMode,
     no_du: bool,
+    ctx: RunnerCtx,
 ) -> InstanceResult {
     let instance_start = Instant::now();
-    let log_path = out_dir.join("instances").join(format!("instance-{}.log", index));
+    let log_path = paths.out_dir.join("instances").join(format!("instance-{}.log", index));
+    let temp_dir = ctx.tmp_root.join(format!("instance-{}", index));
+
+    if let Err(err) = tokio::fs::create_dir_all(&temp_dir).await {
+        return InstanceResult {
+            index,
+            workspace_exec_path: PathBuf::from("<no-workspace>"),
+            provider: "<none>".to_string(),
+            working_copy: "<none>".to_string(),
+            cleanup_token: None,
+            t_setup_ms: 0,
+            t_cargo_start_ms: 0,
+            t_first_output_ms: None,
+            t_first_test_ms: None,
+            t_first_test_since_cargo_ms: None,
+            t_exit_ms: 0,
+            exit_code: None,
+            success: false,
+            error: Some(format!(
+                "Failed to create temp dir {}: {}",
+                temp_dir.display(),
+                err
+            )),
+            workspace_apparent_bytes_before: None,
+            workspace_apparent_bytes_after: None,
+            log_path,
+        };
+    }
+
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "provisioning";
+            p.temp_dir = Some(temp_dir.clone());
+        }
+    }
 
     let workspace = tokio::task::spawn_blocking({
-        let repo = repo.to_path_buf();
+        let repo = paths.repo.clone();
         let provider = provider.clone();
         move || provider.prepare_writable_workspace(&repo, working_copy)
     })
@@ -719,6 +1076,13 @@ async fn run_instance_ah(
 
     let t_setup_ms = instance_start.elapsed().as_millis();
 
+    if let Some(token) = cleanup_token.as_ref() {
+        let mut tokens = ctx.cleanup_tokens.lock().await;
+        if let Some(slot) = tokens.get_mut(index) {
+            *slot = Some(token.clone());
+        }
+    }
+
     let workspace_bytes_before = if no_du || workspace.is_none() {
         None
     } else {
@@ -727,10 +1091,55 @@ async fn run_instance_ah(
 
     let t_cargo_start_ms = instance_start.elapsed().as_millis();
 
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "running";
+        }
+    }
+
     let run_result: std::result::Result<CommandRunMetrics, String> = if let Some(ws) = &workspace {
-        run_command_in_workspace(command, &ws.exec_path, &log_path, instance_start)
+        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        let run = if ws.provider == SnapshotProviderKind::AgentFs {
+            run_command_in_agentfs_workspace(
+                command,
+                &ws.exec_path,
+                &ws.cleanup_token,
+                CommandRunParams {
+                    log_path: &log_path,
+                    instance_start,
+                    temp_dir: Some(&temp_dir),
+                    ctx: &ctx,
+                    instance_index: Some(index),
+                },
+            )
             .await
-            .map_err(|e| e.to_string())
+        } else {
+            run_command_in_workspace(
+                command,
+                &ws.exec_path,
+                &log_path,
+                instance_start,
+                Some(&temp_dir),
+                &ctx,
+                Some(index),
+            )
+            .await
+        };
+
+        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+        let run = run_command_in_workspace(
+            command,
+            &ws.exec_path,
+            &log_path,
+            instance_start,
+            Some(&temp_dir),
+            &ctx,
+            Some(index),
+        )
+        .await;
+
+        run.map_err(|e| e.to_string())
     } else {
         Err("workspace provisioning failed".to_string())
     };
@@ -777,6 +1186,14 @@ async fn run_instance_ah(
         du_bytes(&workspace_exec_path)
     };
 
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "done";
+            p.pid = None;
+        }
+    }
+
     InstanceResult {
         index,
         workspace_exec_path,
@@ -805,9 +1222,45 @@ async fn run_instance_git_worktree(
     command: &[String],
     lock: Arc<Mutex<()>>,
     no_du: bool,
+    ctx: RunnerCtx,
 ) -> InstanceResult {
     let instance_start = Instant::now();
     let log_path = out_dir.join("instances").join(format!("instance-{}.log", index));
+    let temp_dir = ctx.tmp_root.join(format!("instance-{}", index));
+
+    if let Err(err) = tokio::fs::create_dir_all(&temp_dir).await {
+        return InstanceResult {
+            index,
+            workspace_exec_path: PathBuf::from("<no-worktree>"),
+            provider: "manual-git-worktree".to_string(),
+            working_copy: "worktree".to_string(),
+            cleanup_token: None,
+            t_setup_ms: 0,
+            t_cargo_start_ms: 0,
+            t_first_output_ms: None,
+            t_first_test_ms: None,
+            t_first_test_since_cargo_ms: None,
+            t_exit_ms: 0,
+            exit_code: None,
+            success: false,
+            error: Some(format!(
+                "Failed to create temp dir {}: {}",
+                temp_dir.display(),
+                err
+            )),
+            workspace_apparent_bytes_before: None,
+            workspace_apparent_bytes_after: None,
+            log_path,
+        };
+    }
+
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "provisioning";
+            p.temp_dir = Some(temp_dir.clone());
+        }
+    }
 
     let worktree_path = out_dir.join("worktrees").join(format!("wt-{}", index));
 
@@ -827,6 +1280,13 @@ async fn run_instance_git_worktree(
 
     let t_setup_ms = instance_start.elapsed().as_millis();
 
+    if !setup_failed {
+        let mut tokens = ctx.cleanup_tokens.lock().await;
+        if let Some(slot) = tokens.get_mut(index) {
+            *slot = Some(worktree_path.to_string_lossy().to_string());
+        }
+    }
+
     let workspace_bytes_before = if no_du || setup_failed {
         None
     } else {
@@ -835,10 +1295,25 @@ async fn run_instance_git_worktree(
 
     let t_cargo_start_ms = instance_start.elapsed().as_millis();
 
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "running";
+        }
+    }
+
     let run_result: std::result::Result<CommandRunMetrics, String> = if !setup_failed {
-        run_command_in_workspace(command, &workspace_exec_path, &log_path, instance_start)
-            .await
-            .map_err(|e| e.to_string())
+        run_command_in_workspace(
+            command,
+            &workspace_exec_path,
+            &log_path,
+            instance_start,
+            Some(&temp_dir),
+            &ctx,
+            Some(index),
+        )
+        .await
+        .map_err(|e| e.to_string())
     } else {
         Err("git worktree setup failed".to_string())
     };
@@ -885,6 +1360,14 @@ async fn run_instance_git_worktree(
         du_bytes(&workspace_exec_path)
     };
 
+    {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.phase = "done";
+            p.pid = None;
+        }
+    }
+
     InstanceResult {
         index,
         workspace_exec_path: workspace_exec_path.clone(),
@@ -920,94 +1403,370 @@ struct CommandRunMetrics {
     success: bool,
 }
 
+fn configure_spawned_process(cmd: &mut Command) {
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
+            Ok(())
+        });
+    }
+}
+
 async fn run_command_in_workspace(
     command: &[String],
     cwd: &Path,
     log_path: &Path,
     instance_start: Instant,
+    temp_dir: Option<&Path>,
+    ctx: &RunnerCtx,
+    instance_index: Option<usize>,
 ) -> Result<CommandRunMetrics> {
     if command.is_empty() {
         return Err(anyhow!("missing command"));
     }
 
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..])
         .current_dir(cwd)
         .env("CARGO_TERM_COLOR", "never")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(temp_dir) = temp_dir {
+        cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
+    }
+
+    configure_spawned_process(&mut cmd);
+
+    let child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn command {:?} in {}", command, cwd.display()))?;
+    let pid = child.id().ok_or_else(|| {
+        anyhow!(
+            "Failed to get PID for command {:?} in {}",
+            command,
+            cwd.display()
+        )
+    })?;
 
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to capture stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("Failed to capture stderr"))?;
+    {
+        let mut running = ctx.running_process_groups.lock().await;
+        running.insert(pid);
+    }
 
-    let log_file = tokio::fs::File::create(log_path)
-        .await
-        .with_context(|| format!("Failed to create log file {}", log_path.display()))?;
-    let mut log = BufWriter::new(log_file);
-
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut stderr_lines = BufReader::new(stderr).lines();
-    let mut stdout_done = false;
-    let mut stderr_done = false;
-
-    let cargo_start_ms = instance_start.elapsed().as_millis();
-
-    let mut first_output_ms: Option<u128> = None;
-    let mut first_test_ms: Option<u128> = None;
-
-    while !(stdout_done && stderr_done) {
-        tokio::select! {
-            line = stdout_lines.next_line(), if !stdout_done => {
-                match line? {
-                    Some(text) => {
-                        let now_ms = instance_start.elapsed().as_millis();
-                        if first_output_ms.is_none() {
-                            first_output_ms = Some(now_ms);
-                        }
-                        if first_test_ms.is_none() && line_looks_like_tests_started(&text) {
-                            first_test_ms = Some(now_ms);
-                        }
-                        log.write_all(format!("{:>8}ms [stdout] {}\n", now_ms, text).as_bytes()).await?;
-                    }
-                    None => stdout_done = true,
-                }
-            }
-            line = stderr_lines.next_line(), if !stderr_done => {
-                match line? {
-                    Some(text) => {
-                        let now_ms = instance_start.elapsed().as_millis();
-                        if first_output_ms.is_none() {
-                            first_output_ms = Some(now_ms);
-                        }
-                        if first_test_ms.is_none() && line_looks_like_tests_started(&text) {
-                            first_test_ms = Some(now_ms);
-                        }
-                        log.write_all(format!("{:>8}ms [stderr] {}\n", now_ms, text).as_bytes()).await?;
-                    }
-                    None => stderr_done = true,
-                }
-            }
+    if let Some(index) = instance_index {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.pid = Some(pid);
         }
     }
 
-    let status = child.wait().await?;
-    let exit_code = status.code();
-    let success = status.success();
+    run_spawned_child_with_logging(child, pid, log_path, instance_start, ctx, instance_index).await
+}
 
-    log.flush().await?;
+async fn run_spawned_child_with_logging(
+    mut child: tokio::process::Child,
+    child_pid: u32,
+    log_path: &Path,
+    instance_start: Instant,
+    ctx: &RunnerCtx,
+    instance_index: Option<usize>,
+) -> Result<CommandRunMetrics> {
+    let result = async {
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to capture stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("Failed to capture stderr"))?;
 
-    let t_exit_ms = instance_start.elapsed().as_millis();
+        let log_file = tokio::fs::File::create(log_path)
+            .await
+            .with_context(|| format!("Failed to create log file {}", log_path.display()))?;
+        let mut log = BufWriter::new(log_file);
 
-    Ok(CommandRunMetrics {
-        t_first_output_ms: first_output_ms,
-        t_first_test_ms: first_test_ms,
-        t_first_test_since_cargo_ms: first_test_ms.map(|t| t.saturating_sub(cargo_start_ms)),
-        t_exit_ms,
-        exit_code,
-        success,
-    })
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        let mut stderr_lines = BufReader::new(stderr).lines();
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+
+        let cargo_start_ms = instance_start.elapsed().as_millis();
+
+        let mut first_output_ms: Option<u128> = None;
+        let mut first_test_ms: Option<u128> = None;
+        let mut last_flush_at = Instant::now();
+
+        while !(stdout_done && stderr_done) {
+            tokio::select! {
+                line = stdout_lines.next_line(), if !stdout_done => {
+                    match line? {
+                        Some(text) => {
+                            let now_ms = instance_start.elapsed().as_millis();
+                            if first_output_ms.is_none() {
+                                first_output_ms = Some(now_ms);
+                            }
+                            if first_test_ms.is_none() && line_looks_like_tests_started(&text) {
+                                first_test_ms = Some(now_ms);
+                            }
+                            if let Some(index) = instance_index {
+                                let mut progress = ctx.progress.lock().await;
+                                if let Some(p) = progress.get_mut(index) {
+                                    p.last_output_at = Some(Instant::now());
+                                    if line_looks_like_tests_started(&text) {
+                                        p.last_test_at = Some(Instant::now());
+                                    }
+                                }
+                            }
+                            log.write_all(format!("{:>8}ms [stdout] {}\n", now_ms, text).as_bytes()).await?;
+                        }
+                        None => stdout_done = true,
+                    }
+                }
+                line = stderr_lines.next_line(), if !stderr_done => {
+                    match line? {
+                        Some(text) => {
+                            let now_ms = instance_start.elapsed().as_millis();
+                            if first_output_ms.is_none() {
+                                first_output_ms = Some(now_ms);
+                            }
+                            if first_test_ms.is_none() && line_looks_like_tests_started(&text) {
+                                first_test_ms = Some(now_ms);
+                            }
+                            if let Some(index) = instance_index {
+                                let mut progress = ctx.progress.lock().await;
+                                if let Some(p) = progress.get_mut(index) {
+                                    p.last_output_at = Some(Instant::now());
+                                    if line_looks_like_tests_started(&text) {
+                                        p.last_test_at = Some(Instant::now());
+                                    }
+                                }
+                            }
+                            log.write_all(format!("{:>8}ms [stderr] {}\n", now_ms, text).as_bytes()).await?;
+                        }
+                        None => stderr_done = true,
+                    }
+                }
+            }
+
+            if last_flush_at.elapsed() >= std::time::Duration::from_secs(1) {
+                log.flush().await?;
+                last_flush_at = Instant::now();
+            }
+        }
+
+        let status = child.wait().await?;
+        let exit_code = status.code();
+        let success = status.success();
+
+        log.flush().await?;
+
+        let t_exit_ms = instance_start.elapsed().as_millis();
+
+        Ok(CommandRunMetrics {
+            t_first_output_ms: first_output_ms,
+            t_first_test_ms: first_test_ms,
+            t_first_test_since_cargo_ms: first_test_ms.map(|t| t.saturating_sub(cargo_start_ms)),
+            t_exit_ms,
+            exit_code,
+            success,
+        })
+    }
+    .await;
+
+    {
+        let mut running = ctx.running_process_groups.lock().await;
+        running.remove(&child_pid);
+    }
+
+    result
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+async fn run_command_in_agentfs_workspace(
+    command: &[String],
+    workspace_path: &Path,
+    cleanup_token: &str,
+    params: CommandRunParams<'_>,
+) -> Result<CommandRunMetrics> {
+    use std::time::Duration;
+
+    use agentfs_proto::Response;
+    use ah_cli::transport::{ControlTransport, build_branch_bind_request, send_control_request};
+
+    let log_path = params.log_path;
+    let instance_start = params.instance_start;
+    let temp_dir = params.temp_dir;
+    let ctx = params.ctx;
+
+    let branch_id = agentfs_branch_id_from_cleanup_token(cleanup_token).ok_or_else(|| {
+        anyhow!(
+            "AgentFS cleanup token missing branch id (expected agentfs:<branch_id>:...): {}",
+            cleanup_token
+        )
+    })?;
+    let mount_root = agentfs_mount_root_for_path(workspace_path).ok_or_else(|| {
+        anyhow!(
+            "AgentFS mount root not found for {} (missing .agentfs/control)",
+            workspace_path.display()
+        )
+    })?;
+
+    if command.is_empty() {
+        return Err(anyhow!("missing command"));
+    }
+
+    // To avoid any repo I/O before branch binding is applied, spawn a tiny shell shim that
+    // SIGSTOPs itself immediately, then `cd`s to the workspace and `exec`s the target command.
+    // The parent binds this PID to the branch and SIGCONT's it; the PID is preserved across exec.
+    let mut cmd = Command::new("bash");
+    cmd.arg("-lc")
+        .arg("kill -STOP $$; cd \"$1\"; shift; exec \"$@\"")
+        .arg("--")
+        .arg(workspace_path)
+        .args(command)
+        .current_dir("/")
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(temp_dir) = temp_dir {
+        cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
+    }
+
+    configure_spawned_process(&mut cmd);
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn AgentFS shim for {:?} (workspace {})",
+            command,
+            workspace_path.display()
+        )
+    })?;
+
+    let pid = child
+        .id()
+        .ok_or_else(|| anyhow!("Failed to get PID for AgentFS shim process"))?;
+
+    {
+        let mut running = ctx.running_process_groups.lock().await;
+        running.insert(pid);
+    }
+
+    if let Some(instance_index) = params.instance_index {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(instance_index) {
+            p.pid = Some(pid);
+        }
+    }
+
+    wait_for_linux_pid_stop(pid, Duration::from_secs(5)).await?;
+
+    let transport = ControlTransport::new(mount_root)?;
+    match send_control_request(
+        transport,
+        build_branch_bind_request(branch_id.to_string(), Some(pid)),
+    )
+    .await?
+    {
+        Response::BranchBind(_) => {}
+        Response::Error(err) => {
+            return Err(anyhow!(
+                "AgentFS branch_bind failed: {} (errno={})",
+                String::from_utf8_lossy(&err.error),
+                err.code.unwrap_or_default()
+            ));
+        }
+        other => {
+            return Err(anyhow!(
+                "unexpected response to AgentFS branch_bind: {:?}",
+                other
+            ));
+        }
+    }
+
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+    if rc != 0 {
+        return Err(anyhow!(
+            "Failed to SIGCONT AgentFS shim PID {}: {}",
+            pid,
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    run_spawned_child_with_logging(
+        child,
+        pid,
+        log_path,
+        instance_start,
+        ctx,
+        params.instance_index,
+    )
+    .await
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+fn agentfs_mount_root_for_path(start_path: &Path) -> Option<PathBuf> {
+    let mut cursor = start_path;
+    loop {
+        if cursor.join(".agentfs").join("control").exists() {
+            return Some(cursor.to_path_buf());
+        }
+        cursor = cursor.parent()?;
+    }
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+fn agentfs_branch_id_from_cleanup_token(token: &str) -> Option<&str> {
+    let mut parts = token.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("agentfs"), Some(branch_id), Some(_)) if !branch_id.is_empty() => Some(branch_id),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+async fn wait_for_linux_pid_stop(pid: u32, timeout: std::time::Duration) -> Result<()> {
+    let started = Instant::now();
+    let status_path = format!("/proc/{}/status", pid);
+
+    loop {
+        let status = match tokio::fs::read_to_string(&status_path).await {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(anyhow!("PID {} exited before STOP handshake", pid));
+            }
+            Err(err) => return Err(anyhow!("Failed to read {}: {}", status_path, err)),
+        };
+
+        if let Some(state) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:").map(str::trim))
+            .and_then(|rest| rest.chars().next())
+        {
+            // 'T' = stopped (job control), 't' = stopped by debugger.
+            if state == 'T' || state == 't' {
+                return Ok(());
+            }
+        }
+
+        if started.elapsed() >= timeout {
+            return Err(anyhow!(
+                "Timed out waiting for PID {} to reach STOP state",
+                pid
+            ));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 fn line_looks_like_tests_started(line: &str) -> bool {
@@ -1119,6 +1878,20 @@ fn statvfs_used_bytes(path: &Path) -> Option<u64> {
         let _ = path;
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_parent_death_signal() -> Result<()> {
+    // Ensure we are terminated if our parent (e.g. `cargo run`) is killed, so we don't
+    // leave orphaned `cargo test` processes behind.
+    let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(anyhow!(
+            "prctl(PR_SET_PDEATHSIG) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 fn build_summary(run: &RunResult) -> String {
