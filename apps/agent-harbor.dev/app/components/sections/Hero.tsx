@@ -13,7 +13,7 @@ export default function Hero() {
 
   useEffect(() => {
     const interval = setInterval(() => {
-      setActiveIndex((prev) => (prev + 1) % 3);
+      setActiveIndex(prev => (prev + 1) % 3);
     }, 3000);
 
     return () => clearInterval(interval);
@@ -22,9 +22,7 @@ export default function Hero() {
   return (
     <section className="relative z-10 pt-20 pb-24 lg:pt-32 lg:pb-32 overflow-hidden">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-        <p className="text-brand font-mono text-sm mb-8">
-          // LONG-HORIZON CODING AGENT HARNESS
-        </p>
+        <p className="text-brand font-mono text-sm mb-8">// LONG-HORIZON CODING AGENT HARNESS</p>
 
         <h1 className="text-5xl md:text-6xl font-extrabold tracking-tight text-white mb-6">
           <s className="text-gray-500">Babysit</s>
@@ -44,14 +42,15 @@ export default function Hero() {
             <span className={`word ${activeIndex === 0 ? 'active' : ''}`}>Claude</span>
             <span className={`word ${activeIndex === 1 ? 'active' : ''}`}>Gemini</span>
             <span className={`word ${activeIndex === 2 ? 'active' : ''}`}>Codex</span>
-          </span> run <strong>for hours</strong>.
+          </span>{' '}
+          run <strong>for hours</strong>.
           <br />
           Entire features, migrations, refactors.
           <br />
           Copy-on-write filesystem that's <strong>10x faster</strong> than git worktrees.
         </p>
 
-{/* Video frame placeholder - hidden for now
+        {/* Video frame placeholder - hidden for now
         <div className="mb-8">
           <div className="relative bg-gray-900 rounded-xl overflow-hidden border border-gray-800 aspect-video lg:aspect-auto lg:h-[calc(100vh-300px)] max-h-[600px] lg:max-h-none shadow-2xl max-w-4xl" style={{ boxShadow: '0 0 40px rgba(0, 255, 247, 0.3)' }}>
             <div className="absolute inset-0 bg-gradient-to-br from-gray-800/50 to-gray-900/50 flex items-center justify-center">

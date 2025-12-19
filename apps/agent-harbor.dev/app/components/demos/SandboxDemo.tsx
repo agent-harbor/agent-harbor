@@ -17,7 +17,7 @@ export default function SandboxDemo() {
       // Type "ah" prompt (50ms per character)
       const promptText = 'ah';
       for (let i = 0; i <= promptText.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise(resolve => setTimeout(resolve, 50));
         setTypedPrompt(promptText.slice(0, i));
       }
 
@@ -25,31 +25,32 @@ export default function SandboxDemo() {
       setVisibleLines(1);
 
       // Wait and show remaining output lines with delays
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise(resolve => setTimeout(resolve, 400));
       setVisibleLines(2);
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise(resolve => setTimeout(resolve, 600));
       setVisibleLines(3);
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise(resolve => setTimeout(resolve, 600));
       setVisibleLines(4);
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise(resolve => setTimeout(resolve, 600));
       setVisibleLines(5);
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise(resolve => setTimeout(resolve, 600));
       setVisibleLines(6);
 
       // Type out the command starting after prompt
-      const commandText = 'ah task --agent claude --prompt "Create a new file \'hello.py\' that prints \'Hello, Agent Harbor!\'"';
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      const commandText =
+        "ah task --agent claude --prompt \"Create a new file 'hello.py' that prints 'Hello, Agent Harbor!'\"";
+      await new Promise(resolve => setTimeout(resolve, 200));
       for (let i = 0; i <= commandText.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 30));
+        await new Promise(resolve => setTimeout(resolve, 30));
         setTypedCommand(commandText.slice(0, i));
       }
 
       // Wait before looping
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+      await new Promise(resolve => setTimeout(resolve, 2000));
       setVisibleLines(0);
       setTypedPrompt('');
       setTypedCommand('');
@@ -82,35 +83,50 @@ export default function SandboxDemo() {
 
           {/* Line 2: Starting copy-on-write */}
           {visibleLines >= 2 && (
-            <p className="text-gray-500 opacity-0 animate-fadeIn" style={{ animationDelay: '0.1s' }}>
+            <p
+              className="text-gray-500 opacity-0 animate-fadeIn"
+              style={{ animationDelay: '0.1s' }}
+            >
               Starting copy-on-write environment...
             </p>
           )}
 
           {/* Line 3: Replicating configs */}
           {visibleLines >= 3 && (
-            <p className="text-gray-500 opacity-0 animate-fadeIn" style={{ animationDelay: '0.2s' }}>
+            <p
+              className="text-gray-500 opacity-0 animate-fadeIn"
+              style={{ animationDelay: '0.2s' }}
+            >
               Replicating local configs... Done (12ms)
             </p>
           )}
 
           {/* Line 4: Snapshot created */}
           {visibleLines >= 4 && (
-            <p className="text-gray-500 opacity-0 animate-fadeIn" style={{ animationDelay: '0.3s' }}>
+            <p
+              className="text-gray-500 opacity-0 animate-fadeIn"
+              style={{ animationDelay: '0.3s' }}
+            >
               Snapshot 0d8F2A created.
             </p>
           )}
 
           {/* Line 5: Ready for autonomous */}
           {visibleLines >= 5 && (
-            <p className="text-brand animate-pulse opacity-0 animate-fadeIn" style={{ animationDelay: '0.4s' }}>
+            <p
+              className="text-brand animate-pulse opacity-0 animate-fadeIn"
+              style={{ animationDelay: '0.4s' }}
+            >
               Ready for autonomous execution.
             </p>
           )}
 
           {/* Line 6: ah task command prompt */}
           {visibleLines >= 6 && (
-            <p className="flex gap-2 pt-1 opacity-0 animate-fadeIn" style={{ animationDelay: '0.5s' }}>
+            <p
+              className="flex gap-2 pt-1 opacity-0 animate-fadeIn"
+              style={{ animationDelay: '0.5s' }}
+            >
               <span className="text-purple-400">➜</span>
               <span className="text-gray-300">{typedCommand}</span>
             </p>

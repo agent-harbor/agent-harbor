@@ -54,11 +54,11 @@ export default function MultiOSValidation() {
       setVisibleTaskIds(['2']);
 
       // Show MacOS task after 1 second
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise(resolve => setTimeout(resolve, 1000));
       setVisibleTaskIds(['2', '1']);
 
       // Loop back after 3 seconds
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await new Promise(resolve => setTimeout(resolve, 3000));
       setVisibleTaskIds([]);
     };
 
@@ -147,7 +147,7 @@ function Badge({
 
 function TaskList({
   tasks,
-  visibleTaskIds,
+  visibleTaskIds: _visibleTaskIds,
 }: {
   tasks: Task[];
   visibleTaskIds: string[];
