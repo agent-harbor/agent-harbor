@@ -258,6 +258,13 @@ fn refresh_ui(
     view_model.process_pending_task_events();
     view_model.update_footer();
 
+    // Clear terminal buffer completely if needed (e.g., after closing modal)
+    // This ensures visual artifacts from previous overlays are removed
+    if view_model.needs_full_clear {
+        terminal.clear()?;
+        view_model.needs_full_clear = false;
+    }
+
     if view_model.needs_redraw {
         terminal.draw(|frame| {
             let size = frame.area();
