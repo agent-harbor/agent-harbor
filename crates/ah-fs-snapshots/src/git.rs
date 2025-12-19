@@ -573,8 +573,8 @@ impl FsSnapshotProvider for GitProvider {
             WorkingCopyMode::Worktree => {
                 // Create a git worktree for isolated workspace
                 let session_id = ah_fs_snapshots_traits::generate_unique_id();
-                let branch_name = format!("ah-worktree-{}", session_id);
-                let worktree_path = self.worktree_path(&session_id, "main");
+                let branch_id = "main";
+                let worktree_path = self.worktree_path(&session_id, branch_id);
 
                 // Create worktree
                 let status = Command::new("git")
@@ -606,7 +606,7 @@ impl FsSnapshotProvider for GitProvider {
                     exec_path: worktree_path,
                     working_copy: mode,
                     provider: self.kind(),
-                    cleanup_token: format!("git:worktree:{}:{}", session_id, branch_name),
+                    cleanup_token: format!("git:worktree:{}:{}", session_id, branch_id),
                 })
             }
             WorkingCopyMode::CowOverlay | WorkingCopyMode::Auto => {

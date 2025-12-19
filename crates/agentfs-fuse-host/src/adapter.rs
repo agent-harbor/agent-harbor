@@ -1129,6 +1129,53 @@ impl AgentFsFuse {
         })
     }
 
+    fn rewrite_cached_path_prefix(&mut self, old_prefix: &[u8], new_prefix: &[u8]) {
+        if old_prefix == new_prefix {
+            return;
+        }
+
+        let updates = self
+            .paths
+            .iter()
+            .filter_map(|(path, inode)| {
+                if !path.starts_with(old_prefix) {
+                    return None;
+                }
+                let mut new_path = new_prefix.to_vec();
+                new_path.extend_from_slice(&path[old_prefix.len()..]);
+                Some((path.clone(), new_path, *inode))
+            })
+            .collect::<Vec<_>>();
+
+        for (old_path, new_path, inode) in updates {
+            // Remove the old mapping if it still points at the inode we discovered.
+            if self.paths.get(&old_path).copied() == Some(inode) {
+                self.paths.remove(&old_path);
+            }
+
+            // If the new key is currently mapped to a different inode, it's stale.
+            if let Some(existing) = self.paths.get(&new_path).copied() {
+                if existing != inode {
+                    self.paths.remove(&new_path);
+                }
+            }
+
+            self.paths.insert(new_path.clone(), inode);
+
+            if self.inodes.get(&inode).is_some_and(|p| p.as_slice() == old_path.as_slice()) {
+                self.inodes.insert(inode, new_path.clone());
+            }
+
+            if let Some(kind) = self.path_special_kinds.remove(&old_path) {
+                self.path_special_kinds.insert(new_path.clone(), kind);
+            }
+
+            if self.whiteouts.remove(&old_path) {
+                self.whiteouts.insert(new_path);
+            }
+        }
+    }
+
     fn purge_by_canonical_path(
         &mut self,
         canonical_path: &[u8],
@@ -1570,11 +1617,7 @@ impl AgentFsFuse {
     fn handle_control_ioctl(&self, data: &[u8]) -> Result<Vec<u8>, c_int> {
         use agentfs_proto::*;
 
-        let request_bytes = Self::extract_framed_payload(data).inspect_err(|&code| {
-            error!("Malformed control request payload (errno={})", code);
-        })?;
-
-        let request: Request = <Request as Decode>::from_ssz_bytes(request_bytes).map_err(|e| {
+        let request: Request = <Request as Decode>::from_ssz_bytes(data).map_err(|e| {
             error!("Failed to decode SSZ control request: {:?}", e);
             EINVAL
         })?;
@@ -1583,9 +1626,7 @@ impl AgentFsFuse {
         if let Err(e) = validate_request(&request) {
             error!("Request validation failed: {}", e);
             let response = Response::error(format!("{}", e), Some(EINVAL as u32));
-            return Ok(Self::frame_response_bytes(
-                <Response as Encode>::as_ssz_bytes(&response),
-            ));
+            return Ok(<Response as Encode>::as_ssz_bytes(&response));
         }
 
         match request {
@@ -1604,9 +1645,7 @@ impl AgentFsFuse {
                             id: snapshot_id.to_string().into_bytes(),
                             name: name.map(|s| s.into_bytes()),
                         });
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                     Err(e) => {
                         let errno = match e {
@@ -1619,9 +1658,7 @@ impl AgentFsFuse {
                             _ => EIO,
                         };
                         let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                 }
             }
@@ -1636,7 +1673,7 @@ impl AgentFsFuse {
                     .collect();
 
                 let response = Response::snapshot_list(snapshot_infos);
-                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                Ok(response.as_ssz_bytes())
             }
             Request::BranchCreate((_, req)) => {
                 let from_str = String::from_utf8_lossy(&req.from).to_string();
@@ -1659,9 +1696,7 @@ impl AgentFsFuse {
                                 .unwrap_or_default()
                                 .into_bytes(),
                         });
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                     Err(e) => {
                         let errno = match e {
@@ -1674,9 +1709,7 @@ impl AgentFsFuse {
                             _ => EIO,
                         };
                         let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                 }
             }
@@ -1688,9 +1721,7 @@ impl AgentFsFuse {
                 match self.core.bind_process_to_branch_with_pid(branch_id, pid) {
                     Ok(()) => {
                         let response = Response::branch_bind(req.branch.clone(), pid);
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                     Err(e) => {
                         let errno = match e {
@@ -1703,9 +1734,7 @@ impl AgentFsFuse {
                             _ => EIO,
                         };
                         let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                 }
             }
@@ -1720,9 +1749,7 @@ impl AgentFsFuse {
                 match self.core.branch_delete(branch_id, force) {
                     Ok(bytes_reclaimed) => {
                         let response = Response::branch_delete(req.branch.clone(), bytes_reclaimed);
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                     Err(e) => {
                         let errno = match e {
@@ -1734,9 +1761,7 @@ impl AgentFsFuse {
                             _ => EIO,
                         };
                         let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                 }
             }
@@ -1755,9 +1780,7 @@ impl AgentFsFuse {
                 match self.core.unbind_process_with_pid(pid) {
                     Ok(()) => {
                         let response = Response::branch_unbind(pid, previous_branch);
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                     Err(e) => {
                         let errno = match e {
@@ -1768,9 +1791,7 @@ impl AgentFsFuse {
                             _ => EIO,
                         };
                         let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
+                        Ok(<Response as Encode>::as_ssz_bytes(&response))
                     }
                 }
             }
@@ -1778,7 +1799,7 @@ impl AgentFsFuse {
                 // For now, only handle the basic control operations mentioned in the milestone
                 let response =
                     Response::error("Unsupported operation".to_string(), Some(ENOTSUP as u32));
-                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+                Ok(response.as_ssz_bytes())
             }
         }
     }
@@ -2722,9 +2743,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let handle_id = HandleId(fh);
         let client_pid = self.get_client_pid(req);
-        let mut buffer = Vec::with_capacity(data.len());
-        buffer.extend_from_slice(data);
-        let trace = self.start_write_trace(req, ino, fh, offset, buffer.len());
+        let trace = self.start_write_trace(req, ino, fh, offset, data.len());
 
         let state = match self.handle_write_state(fh) {
             Some(state) => state,
@@ -2746,18 +2765,46 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         state.begin_write();
+        let async_writes = std::env::var("AGENTFS_FUSE_ASYNC_WRITES")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if async_writes {
+            let mut buffer = Vec::with_capacity(data.len());
+            buffer.extend_from_slice(data);
+            let job = WriteJob {
+                pid: client_pid,
+                handle_id,
+                offset: offset as u64,
+                data: buffer,
+                completion: state.clone(),
+                trace,
+            };
+            self.write_dispatcher.submit(job);
+            reply.written(data.len() as u32);
+            return;
+        }
 
-        let job = WriteJob {
-            pid: client_pid,
-            handle_id,
-            offset: offset as u64,
-            data: buffer,
-            completion: state.clone(),
-            trace,
-        };
-
-        self.write_dispatcher.submit(job);
-        reply.written(data.len() as u32);
+        // Writes must be applied before we reply to preserve POSIX write ordering semantics.
+        // Some toolchains (e.g., linkers/archivers) may read output files before close/fsync,
+        // and asynchronous writeback can produce corrupted binaries or missing objects.
+        match self.core.write(&client_pid, handle_id, offset as u64, data) {
+            Ok(written) => {
+                state.finish_write();
+                if let Some(trace) = trace {
+                    trace.finish();
+                }
+                reply.written(written as u32);
+            }
+            Err(err) => {
+                let errno = errno_from_fs_error(&err);
+                state.record_error(errno);
+                state.finish_write();
+                if let Some(trace) = trace {
+                    trace.finish();
+                }
+                reply.error(errno);
+            }
+        }
     }
 
     fn release(
@@ -3178,6 +3225,16 @@ impl fuser::Filesystem for AgentFsFuse {
                     self.path_special_kinds.insert(old_path.clone(), kind);
                 }
 
+                let mut old_prefix = old_path.clone();
+                if !old_prefix.ends_with(b"/") {
+                    old_prefix.push(b'/');
+                }
+                let mut new_prefix = new_path.clone();
+                if !new_prefix.ends_with(b"/") {
+                    new_prefix.push(b'/');
+                }
+                self.rewrite_cached_path_prefix(&old_prefix, &new_prefix);
+
                 self.invalidate_entry(parent, old_name_bytes);
                 self.invalidate_entry(newparent, new_name_bytes);
                 reply.ok();
@@ -3330,8 +3387,17 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        match self.handle_control_ioctl(data) {
-            Ok(response_data) => {
+        let request_payload = match Self::extract_framed_payload(data) {
+            Ok(payload) => payload,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
+
+        match self.handle_control_ioctl(request_payload) {
+            Ok(response_payload) => {
+                let response_data = Self::frame_response_bytes(response_payload);
                 if response_data.len() > out_size as usize {
                     reply.error(libc::EINVAL);
                 } else {
