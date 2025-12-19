@@ -129,7 +129,7 @@ impl AgentFsProvider {
             (branch.id, Some(snapshot.id))
         };
 
-        let cleanup_token = generate_unique_id();
+        let cleanup_token = format!("agentfs:{}:{}", branch_id, generate_unique_id());
         let session = FuseSession {
             control,
             cleanup_token: cleanup_token.clone(),
@@ -663,7 +663,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
             control.branch_bind(&branch.id, Some(std::process::id()))?;
 
-            let cleanup_token = generate_unique_id();
+            let cleanup_token = format!("agentfs:{}:{}", branch.id, generate_unique_id());
             let session = FuseSession {
                 control,
                 cleanup_token: cleanup_token.clone(),
@@ -997,7 +997,7 @@ impl AgentFsProvider {
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
             control.branch_bind(&branch.id, Some(std::process::id()))?;
 
-            let cleanup_token = generate_unique_id();
+            let cleanup_token = format!("agentfs:{}:{}", branch.id, generate_unique_id());
             let session = FuseSession {
                 control,
                 cleanup_token: cleanup_token.clone(),
