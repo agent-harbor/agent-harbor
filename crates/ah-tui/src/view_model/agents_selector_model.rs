@@ -2357,7 +2357,8 @@ pub struct ViewModel {
     pub selected_card: usize,
     pub last_textarea_area: Option<ratatui::layout::Rect>, // Last rendered textarea area for caret positioning
 
-    pub needs_redraw: bool, // Flag to indicate when UI needs to be redrawn
+    pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
+    pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
@@ -2660,6 +2661,7 @@ impl ViewModel {
             },
 
             needs_redraw: true,
+            needs_full_clear: false,
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
@@ -6354,6 +6356,7 @@ impl ViewModel {
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
         self.needs_redraw = true; // Force redraw to clear settings dialog artifacts
+        self.needs_full_clear = true; // Force full terminal clear to remove modal artifacts
     }
 
     /// Select a repository from modal
