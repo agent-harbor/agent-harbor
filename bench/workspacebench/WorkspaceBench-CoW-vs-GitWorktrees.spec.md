@@ -1,0 +1,207 @@
+# WorkspaceBench: CoW vs Git Worktrees
+
+## Goal
+
+Benchmark **5 parallel “agent workspaces”** that each run `cargo test`, comparing:
+
+- **Agent Harbor FS snapshot providers** (AgentFS / ZFS / Btrfs / Git / Auto)
+- **Git worktrees** (baseline approximation of Codex / ClaudeCode workspace isolation)
+
+We measure:
+
+- **Workspace setup time** (“time to first thought”): time to provision an isolated workspace directory.
+- **Time to first test**: time from workspace provisioning start until tests begin executing (first observed `running N tests` / `Running unittests ...` line).
+- **Disk usage**: workspace size before + after `cargo test`, plus overall filesystem delta for the whole experiment.
+
+## What This Benchmark Is (and Isn’t)
+
+- This is a **workspace + build/test** benchmark, not an LLM-quality benchmark.
+- We intentionally avoid including model inference time; “agents” here means “parallel sessions that need isolated workspaces and run tests”.
+
+## Workload
+
+Default command (overridable by CLI):
+
+```bash
+cargo test -j 1 -- --test-threads=1
+```
+
+Notes:
+
+- Use `-j 1` (or `CARGO_BUILD_JOBS=1`) to avoid extreme CPU oversubscription when running 5 instances.
+- Set `CARGO_TERM_COLOR=never` so output parsing is stable.
+- Use `-- --test-threads=1` (or `RUST_TEST_THREADS=1`) to avoid flaky tests that mutate process-global environment variables.
+
+## Variants (Matrix)
+
+### Primary comparisons
+
+- **AH / AgentFS / cow-overlay** (expected best CoW behavior)
+- **Git worktrees (manual)** (competitor baseline)
+
+### Additional providers
+
+- **AH / auto**
+- **AH / zfs**
+- **AH / btrfs**
+- **AH / git**
+- **AH / disable** (note: in-place has no isolation; only meaningful for `--instances 1`)
+
+## Measurement Definitions
+
+### Base priming (warm-start simulation)
+
+When `--prime-base` is enabled, the runner performs a **single priming build** in the base repo **before** creating per-instance workspaces. This simulates a developer who has already been working in the repo and has a partially-warm `target/`.
+
+Default priming behavior:
+
+- Runs `cargo test --no-run -j 1` for a subset of workspace packages
+- Subset size is controlled by `--prime-fraction` (default: `0.5`)
+
+This is intentionally “build-only” so the priming phase mainly creates build artifacts (instead of spending time running tests).
+
+Per instance `i`:
+
+- `t_setup_ms`: `prepare_workspace_end - prepare_workspace_start`
+- `t_first_output_ms`: first stdout/stderr byte observed from `cargo test`, relative to `prepare_workspace_start`
+- `t_first_test_ms`: first detected “tests executing” line, relative to `prepare_workspace_start`
+- `t_exit_ms`: process exit time, relative to `prepare_workspace_start`
+- `workspace_apparent_bytes_before`: `du -sb` after workspace is prepared (best-effort)
+- `workspace_apparent_bytes_after`: `du -sb` after `cargo test` completes (best-effort)
+
+Whole-run:
+
+- `fs_used_bytes_delta_before_cleanup`: `statvfs(repo_fs).used_before_cleanup - used_before` (captures footprint while all workspaces still exist)
+- `fs_used_bytes_delta_after_cleanup`: `statvfs(repo_fs).used_after_cleanup - used_before` (captures persistent footprint after cleanup)
+
+## Disk Usage Caveats (Important)
+
+`du` reports **apparent size** and can **misrepresent** physical bytes with CoW/ref-linking.
+
+To make results interpretable:
+
+- Always record the whole-filesystem `statvfs` delta.
+- If running on **ZFS** or **Btrfs**, prefer provider-native “exclusive bytes” reporting (future enhancement in the runner).
+
+## How To Run
+
+This benchmark is implemented as a dedicated runner binary:
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- --help
+```
+
+### Smoke test (2 instances)
+
+Example: AgentFS (CoW overlay), 2 instances:
+
+```bash
+cargo run -p ah-cli --features agentfs --bin workspace_bench -- \
+  --strategy ah \
+  --fs-snapshots agentfs \
+  --working-copy cow-overlay \
+  --instances 2 \
+  --prime-base \
+  -- cargo test -j 1 -- --test-threads=1
+```
+
+Example: Git worktrees baseline, 2 instances:
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- \
+  --strategy git-worktree \
+  --instances 2 \
+  --prime-base \
+  -- cargo test -j 1 -- --test-threads=1
+```
+
+### Full run (5 instances)
+
+Repeat the same commands with `--instances 5` to match the headline benchmark.
+
+## Optional: Launch Real Codex / Claude Agents in Git Worktrees
+
+If you want the “5 parallel agents” to be literal LLM agents (instead of just `cargo test` processes), you can:
+
+1. Create 5 worktrees:
+
+```bash
+BASE="$(pwd)"
+ROOT="$BASE/test-runs/workspacebench/manual-worktrees"
+mkdir -p "$ROOT"
+for i in 0 1 2 3 4; do
+  git -C "$BASE" worktree add --detach "$ROOT/wt-$i" HEAD
+done
+```
+
+2. Launch Codex in each worktree (non-interactive):
+
+```bash
+for i in 0 1 2 3 4; do
+  ( codex exec \
+      --dangerously-bypass-approvals-and-sandbox \
+      -m gpt-5.1-codex \
+      -C "$ROOT/wt-$i" \
+      "Run cargo test -j 1 and report failures." ) &
+done
+wait
+```
+
+3. Launch Claude Code in each worktree (non-interactive):
+
+```bash
+for i in 0 1 2 3 4; do
+  ( cd "$ROOT/wt-$i" && claude --print --dangerously-skip-permissions \
+      "Run cargo test -j 1 and report failures." ) &
+done
+wait
+```
+
+Notes:
+
+- You may want separate `HOME` per agent process to avoid config/log contention.
+- This mode includes model inference time and tool overhead; it’s a different benchmark than the pure workspace+build benchmark above.
+
+## Provider Prerequisites
+
+- **AgentFS**: start the snapshots daemon (e.g., `just start-ah-fs-snapshots-daemon`) and ensure `ah agent fs status` reports `AgentFs`.
+- **ZFS**: repo must live on a ZFS dataset; daemon must be available.
+- **Btrfs**: repo must live on a Btrfs filesystem/subvolume; appropriate tools available.
+- **Git**: works on any normal filesystem.
+
+## Linux Notes (NixOS, AgentFS/FUSE)
+
+On this Linux host, running the snapshots daemon required:
+
+- Disable `allow_other` (system does not enable `user_allow_other` in `/etc/fuse.conf`):
+  - `AGENTFS_FUSE_ALLOW_OTHER=0`
+- Disable auto-unmount (because `fusermount3` implies `allow_other` when `auto_unmount` is enabled):
+  - `AGENTFS_FUSE_AUTO_UNMOUNT=0`
+- Use an on-disk HostFS backstore root (avoid `/run/user/<uid>` if it’s a small tmpfs):
+  - `AGENTFS_FUSE_BACKSTORE=hostfs`
+  - `AGENTFS_FUSE_HOSTFS_ROOT=$REPO/tmp/agentfs-hostfs` (ignored by `.gitignore`)
+
+Example:
+
+```bash
+AGENTFS_FUSE_ALLOW_OTHER=0 \
+AGENTFS_FUSE_ALLOW_ROOT=0 \
+AGENTFS_FUSE_AUTO_UNMOUNT=0 \
+AGENTFS_FUSE_BACKSTORE=hostfs \
+AGENTFS_FUSE_HOSTFS_ROOT="$PWD/tmp/agentfs-hostfs" \
+  just start-ah-fs-snapshots-daemon
+```
+
+## Known Limitations (as of 2025-12-19)
+
+- `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; for meaningful disk usage numbers, the runner should also measure the underlying HostFS root (future work).
+- The AgentFS snapshots provider currently binds “branch selection” to the creating process; multi-instance runs from a single harness process can contend on the same build directory (observed `Blocking waiting for file lock on build directory`). Treat multi-instance AgentFS results as _not yet representative_ until the harness/provider is updated.
+
+## Output Artifacts
+
+The runner writes a directory under `test-runs/workspacebench/<timestamp>/` containing:
+
+- `run.json` (machine-readable full results)
+- `summary.txt` (human-readable table)
+- `prime.log` (base priming output when `--prime-base` is enabled)
+- `instances/<i>.log` (combined stdout/stderr for each instance)
