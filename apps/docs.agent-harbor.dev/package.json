@@ -6,7 +6,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "next",
+    "dev": "next --turbopack",
     "build": "next build && yarn build:pagefind",
     "build:pagefind": "pagefind --site .next/server/app --output-path public/_pagefind && cp -r public/_pagefind/ out/"
   },
