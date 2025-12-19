@@ -23,6 +23,10 @@ PoC/
 jobs/
 competitors/
 
+# Local AgentFS backstores (large, machine-specific)
+tmp/agentfs-hostfs/
+tmp/agentsf-hostfs/
+
 # Debugger temp files
 .rdbgrc.breakpoints
 
