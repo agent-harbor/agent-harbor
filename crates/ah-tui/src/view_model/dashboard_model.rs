@@ -1931,7 +1931,8 @@ pub struct ViewModel {
     pub selected_card: usize,
     pub last_textarea_area: Option<ratatui::layout::Rect>, // Last rendered textarea area for caret positioning
 
-    pub needs_redraw: bool, // Flag to indicate when UI needs to be redrawn
+    pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
+    pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
     #[allow(unused)]
     pending_bubbled_operation: Option<KeyboardOperation>,
@@ -2300,6 +2301,7 @@ impl ViewModel {
             },
 
             needs_redraw: true,
+            needs_full_clear: false,
             pending_bubbled_operation: None,
             bubbled_operation_consumed: false,
         };
@@ -5210,6 +5212,7 @@ impl ViewModel {
         self.active_modal = None;
         self.settings_dialog = None;
         self.exit_confirmation_armed = false;
+        self.needs_full_clear = true; // Force full terminal clear to remove modal artifacts
     }
 
     /// Select a repository from modal
