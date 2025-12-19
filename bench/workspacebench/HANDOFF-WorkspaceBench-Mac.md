@@ -1,0 +1,133 @@
+# Handoff: WorkspaceBench on macOS (CoW vs Git Worktrees)
+
+## Goal
+
+Run the WorkspaceBench benchmark on macOS and record comparable results to the Linux run(s):
+
+- **Git worktrees baseline** (competitor-style isolation)
+- **AH AgentFS + CoW overlay** (if available on this Mac)
+
+Metrics:
+
+- Workspace setup time (“time to first thought”)
+- Time to first test (“time to first test output”)
+- Disk usage deltas (see caveats below)
+
+The benchmark runner writes machine-readable artifacts under `test-runs/workspacebench/<timestamp>/` (gitignored).
+
+## Before You Start (record these)
+
+- macOS version + build
+- Hardware: CPU model, core count, RAM
+- Disk type + filesystem (APFS, etc.)
+- `rustc -V` and `cargo -V`
+
+## Build / Runner
+
+The runner is `crates/ah-cli/src/bin/workspace_bench.rs`.
+
+Smoke build:
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- --help
+```
+
+If you will exercise AgentFS provider selection:
+
+```bash
+cargo build -p ah-cli --features agentfs --bin workspace_bench
+```
+
+## Test Command (important for determinism)
+
+Use single-threaded Rust tests to avoid known flakiness in `agent-browser-profiles` (tests mutate process-global env vars):
+
+```bash
+cargo test -j 1 -- --test-threads=1
+```
+
+## Run: Git Worktrees (baseline)
+
+### 2-instance smoke
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- \
+  --strategy git-worktree \
+  --instances 2 \
+  --prime-base \
+  --prime-fraction 0.5 \
+  -- cargo test -j 1 -- --test-threads=1
+```
+
+### 5-instance headline
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- \
+  --strategy git-worktree \
+  --instances 5 \
+  --prime-base \
+  --prime-fraction 0.5 \
+  -- cargo test -j 1 -- --test-threads=1
+```
+
+## Run: Agent Harbor (AgentFS + CoW overlay)
+
+### Prerequisite
+
+Ensure an AgentFS-capable FS snapshots provider is available on this Mac (see `specs/Public/CLI.md` “ah agent start” options for `--fs-snapshots agentfs`).
+
+If a daemon is required on this host, start it the same way as on Linux:
+
+```bash
+just start-ah-fs-snapshots-daemon
+```
+
+If you hit FUSE permission errors, consult the Linux notes in:
+
+- `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`
+
+### 2-instance smoke
+
+```bash
+cargo run -p ah-cli --features agentfs --bin workspace_bench -- \
+  --strategy ah \
+  --fs-snapshots agentfs \
+  --working-copy cow-overlay \
+  --instances 2 \
+  --prime-base \
+  --prime-fraction 0.5 \
+  -- cargo test -j 1 -- --test-threads=1
+```
+
+### 5-instance headline
+
+Same command with `--instances 5`.
+
+## Disk usage caveat (AgentFS)
+
+On the Linux host, `statvfs()` deltas on the AgentFS mount reported `0`, so the runner currently cannot produce meaningful “filesystem used bytes” deltas for AgentFS.
+
+If this happens on macOS too, note it in your report and also record disk usage from the underlying backing store (if you know where it lives) using:
+
+```bash
+du -sk <backing-store-root>
+df -k <backing-store-root>
+```
+
+## Known harness limitation (AgentFS multi-instance)
+
+On Linux, multi-instance AgentFS runs showed build-directory contention (`Blocking waiting for file lock on build directory`), consistent with branch selection being bound to the harness process rather than each spawned instance process.
+
+If you see this, include:
+
+- The `summary.txt`
+- The `instances/instance-*.log` excerpt showing the lock
+
+## What to send back
+
+For each run directory under `test-runs/workspacebench/<timestamp>/`:
+
+- `summary.txt`
+- `run.json`
+- `prime.log` (if priming enabled)
+- `instances/instance-*.log` (only if failures/oddities; otherwise just note the path)

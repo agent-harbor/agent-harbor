@@ -568,7 +568,8 @@ async fn supervisor_loop(
                     request.mount_timeout_ms
                 } as u64);
 
-                match wait_for_control(&control_path, ready_deadline, &shutdown).await {
+                match wait_for_control(&control_path, &mount_point, ready_deadline, &shutdown).await
+                {
                     Ok(()) => {
                         backoff = BACKOFF_MIN;
                         update_status(
@@ -808,12 +809,20 @@ fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Err
 
 async fn wait_for_control(
     control_path: &Path,
+    mount_point: &Path,
     timeout: Duration,
     shutdown: &CancellationToken,
 ) -> Result<(), FuseError> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if control_path.exists() {
+            return Ok(());
+        }
+
+        // When the FUSE host is mounted without `allow_other`/`allow_root`, the daemon (root)
+        // may not be able to stat the control file even though the mount is healthy for the
+        // requesting user. Fall back to checking whether the mount point is mounted.
+        if is_agentfs_mount(mount_point) {
             return Ok(());
         }
 
@@ -825,6 +834,77 @@ async fn wait_for_control(
     }
 
     Err(FuseError::ReadyTimeout(timeout))
+}
+
+#[cfg(target_os = "linux")]
+fn is_agentfs_mount(mount_point: &Path) -> bool {
+    let mount_point = mount_point.to_string_lossy();
+    let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+
+    for line in contents.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let _ = left_fields.next(); // mount_id
+        let _ = left_fields.next(); // parent_id
+        let _ = left_fields.next(); // major:minor
+        let _ = left_fields.next(); // root
+        let Some(raw_mount_point) = left_fields.next() else {
+            continue;
+        };
+        if mountinfo_unescape(raw_mount_point) != mount_point.as_ref() {
+            continue;
+        }
+
+        let fstype = right.split_whitespace().next().unwrap_or_default();
+        if fstype == "fuse.agentfs" || fstype.ends_with(".agentfs") {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_agentfs_mount(_mount_point: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut bytes = value.as_bytes().iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b as char);
+            continue;
+        }
+
+        let mut octal = [0u8; 3];
+        let mut ok = true;
+        for slot in &mut octal {
+            match bytes.next() {
+                Some(d) if d.is_ascii_digit() => *slot = d,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if !ok {
+            out.push('\\');
+            continue;
+        }
+
+        let decoded = (octal[0] - b'0') * 64 + (octal[1] - b'0') * 8 + (octal[2] - b'0');
+        out.push(decoded as char);
+    }
+
+    out
 }
 
 async fn terminate_child(child: &mut Child) -> std::io::Result<()> {
