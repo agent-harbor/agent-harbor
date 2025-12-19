@@ -6,8 +6,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "next --webpack",
-    "build": "next build --webpack && yarn build:pagefind",
+    "dev": "next",
+    "build": "next build && yarn build:pagefind",
     "build:pagefind": "pagefind --site .next/server/app --output-path public/_pagefind && cp -r public/_pagefind/ out/"
   },
   "dependencies": {
