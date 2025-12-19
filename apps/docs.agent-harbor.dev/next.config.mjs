@@ -12,4 +12,10 @@ export default withNextra({
   images: {
     unoptimized: true,
   },
+  turbopack: {
+    resolveAlias: {
+      // Path to your `mdx-components` file with extension
+      'next-mdx-import-source-file': './mdx-components.tsx',
+    },
+  },
 });
