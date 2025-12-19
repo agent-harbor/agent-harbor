@@ -55,7 +55,7 @@ export function Dropdown({ value, onChange, options, placeholder, required }: Dr
         type="button"
         onClick={() => setIsOpen(!isOpen)}
         onKeyDown={handleKeyDown}
-        className={`w-full bg-gray-950 border border-gray-700 rounded-lg px-4 py-3 text-left focus:border-brand focus:ring-1 focus:ring-brand outline-none transition-colors flex items-center justify-between font-mono ${
+        className={`w-full bg-gray-950 border border-gray-700 rounded-lg px-4 py-3 text-left focus:border-brand focus:ring-1 focus:ring-brand outline-none transition-colors flex items-center justify-between font-mono cursor-pointer ${
           !value ? 'text-gray-600' : 'text-white'
         }`}
         aria-haspopup="listbox"
@@ -83,7 +83,7 @@ export function Dropdown({ value, onChange, options, placeholder, required }: Dr
                   onChange(option);
                   setIsOpen(false);
                 }}
-                className={`w-full px-4 py-3 text-left text-white transition-all duration-150 font-mono ${
+                className={`w-full px-4 py-3 text-left text-white transition-all duration-150 font-mono cursor-pointer ${
                   value === option
                     ? 'bg-gray-800'
                     : 'bg-gray-950 hover:bg-gray-800 hover:text-gray-100'

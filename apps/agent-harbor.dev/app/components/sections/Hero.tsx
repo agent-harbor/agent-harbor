@@ -70,7 +70,7 @@ export default function Hero() {
         <div className="flex flex-col sm:flex-row justify-start gap-4">
           <button
             onClick={() => scrollToElement('early-access')}
-            className="px-8 py-3 rounded-lg bg-brand text-black font-mono font-bold hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.4)] hover:shadow-[0_0_30px_rgba(0,255,247,0.6)] transform hover:-translate-y-0.5"
+            className="px-8 py-3 rounded-lg bg-brand text-black font-mono font-bold hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.4)] hover:shadow-[0_0_30px_rgba(0,255,247,0.6)] transform hover:-translate-y-0.5 cursor-pointer"
           >
             Be an early tester
           </button>

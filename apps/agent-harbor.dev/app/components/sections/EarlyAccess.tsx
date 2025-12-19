@@ -515,7 +515,7 @@ export default function EarlyAccess() {
                               codeProfileUrls: [...formData.codeProfileUrls, ''],
                             });
                           }}
-                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-xs sm:text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors whitespace-nowrap"
+                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-xs sm:text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors whitespace-nowrap cursor-pointer"
                         >
                           Add more
                         </button>
@@ -529,7 +529,7 @@ export default function EarlyAccess() {
                             );
                             setFormData({ ...formData, codeProfileUrls: newUrls });
                           }}
-                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors"
+                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors cursor-pointer"
                           aria-label="Remove this field"
                         >
                           <svg
@@ -655,7 +655,7 @@ export default function EarlyAccess() {
             <button
               type="submit"
               disabled={isSubmitting}
-              className="w-full bg-brand text-black font-mono font-bold text-lg py-4 rounded-lg hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.3)] hover:shadow-[0_0_30px_rgba(0,255,247,0.5)] mt-4 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="w-full bg-brand text-black font-mono font-bold text-lg py-4 rounded-lg hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.3)] hover:shadow-[0_0_30px_rgba(0,255,247,0.5)] mt-4 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {isSubmitting ? 'Submitting...' : 'Submit'}
             </button>

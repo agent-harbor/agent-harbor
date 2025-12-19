@@ -252,7 +252,7 @@ function TaskCard({ task }: { task: Task }) {
           <span className="text-gray-600">•</span>
           <span>{task.timeAgo}</span>
         </div>
-        <button className="bg-red-900/20 text-red-400 px-2 py-0.5 rounded text-[9px] hover:bg-red-900/30 transition-colors border border-red-900/30">
+        <button className="bg-red-900/20 text-red-400 px-2 py-0.5 rounded text-[9px] hover:bg-red-900/30 transition-colors border border-red-900/30 cursor-pointer">
           Stop
         </button>
       </div>

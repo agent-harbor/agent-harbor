@@ -65,14 +65,14 @@ export function ConsentManager() {
         <button
           type="button"
           onClick={handleReject}
-          className="inline-flex items-center justify-center rounded-lg px-4 py-3 text-sm font-semibold transition border border-white/15 text-white/90 hover:bg-white/5 focus:outline-none focus:ring-2 focus:ring-white/30"
+          className="inline-flex items-center justify-center rounded-lg px-4 py-3 text-sm font-semibold transition border border-white/15 text-white/90 hover:bg-white/5 focus:outline-none focus:ring-2 focus:ring-white/30 cursor-pointer"
         >
           Reject
         </button>
         <button
           type="button"
           onClick={handleAccept}
-          className="inline-flex items-center justify-center rounded-lg px-4 py-3 text-sm font-semibold transition border border-white/30 text-white hover:bg-white/10 focus:outline-none focus:ring-2 focus:ring-white/30"
+          className="inline-flex items-center justify-center rounded-lg px-4 py-3 text-sm font-semibold transition border border-white/30 text-white hover:bg-white/10 focus:outline-none focus:ring-2 focus:ring-white/30 cursor-pointer"
         >
           Accept all
         </button>
