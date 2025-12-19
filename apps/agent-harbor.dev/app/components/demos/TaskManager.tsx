@@ -55,7 +55,7 @@ export default function TaskManager() {
       // Type "Optimize database queries" (1000ms total + 50ms per char)
       const task1Text = 'Optimize database queries';
       for (let i = 0; i <= task1Text.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise(resolve => setTimeout(resolve, 50));
         setInputValue(task1Text.slice(0, i));
         // Turn button green after first letter
         if (i === 1) {
@@ -64,21 +64,21 @@ export default function TaskManager() {
       }
 
       // Turn button grey 50ms before showing task
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise(resolve => setTimeout(resolve, 150));
       setIsButtonActive(false);
 
       // Wait then show first task
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
       setVisibleTaskIds(['2']);
 
       // Clear input (simulate backspace or clear)
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise(resolve => setTimeout(resolve, 400));
       setInputValue('');
 
       // Type "Implement payment processing"
       const task2Text = 'Implement payment processing';
       for (let i = 0; i <= task2Text.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise(resolve => setTimeout(resolve, 50));
         setInputValue(task2Text.slice(0, i));
         // Turn button green after first letter
         if (i === 1) {
@@ -87,15 +87,15 @@ export default function TaskManager() {
       }
 
       // Turn button grey 50ms before showing task
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise(resolve => setTimeout(resolve, 150));
       setIsButtonActive(false);
 
       // Wait then show second task (above the first)
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 50));
       setVisibleTaskIds(['1', '2']);
 
       // Loop back after a delay
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await new Promise(resolve => setTimeout(resolve, 3000));
       setInputValue('');
       setVisibleTaskIds([]);
       setIsButtonActive(false);
@@ -202,7 +202,7 @@ function Badge({
 
 function TaskList({
   tasks,
-  visibleTaskIds,
+  visibleTaskIds: _visibleTaskIds,
 }: {
   tasks: Task[];
   visibleTaskIds: string[];
