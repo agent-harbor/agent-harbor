@@ -1483,6 +1483,26 @@ fn configure_spawned_process(cmd: &mut Command) {
     }
 }
 
+fn configure_git_identity_env(cmd: &mut Command) {
+    // Some tests create git commits and expect an author identity to be present.
+    // Make benchmark runs deterministic across machines that may not have global git config set.
+    const DEFAULT_NAME: &str = "Agent Harbor WorkspaceBench";
+    const DEFAULT_EMAIL: &str = "workspacebench@agentharbor.invalid";
+
+    if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+        cmd.env("GIT_AUTHOR_NAME", DEFAULT_NAME);
+    }
+    if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+        cmd.env("GIT_AUTHOR_EMAIL", DEFAULT_EMAIL);
+    }
+    if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
+        cmd.env("GIT_COMMITTER_NAME", DEFAULT_NAME);
+    }
+    if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+        cmd.env("GIT_COMMITTER_EMAIL", DEFAULT_EMAIL);
+    }
+}
+
 async fn run_command_in_workspace(
     command: &[String],
     cwd: &Path,
@@ -1507,6 +1527,7 @@ async fn run_command_in_workspace(
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
     }
 
+    configure_git_identity_env(&mut cmd);
     configure_spawned_process(&mut cmd);
 
     let child = cmd
@@ -1775,6 +1796,7 @@ async fn spawn_bound_agentfs_child(
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
     }
 
+    configure_git_identity_env(&mut cmd);
     configure_spawned_process(&mut cmd);
 
     let child = cmd.spawn().with_context(|| {
