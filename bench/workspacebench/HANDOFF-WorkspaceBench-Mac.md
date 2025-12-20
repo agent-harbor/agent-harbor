@@ -46,12 +46,31 @@ Use single-threaded Rust tests to avoid known flakiness in `agent-browser-profil
 cargo test -j 1 -- --test-threads=1
 ```
 
+If this host is headless (or terminal GUI dependencies aren’t available), set `CI=1` for the benchmark runs so terminal/kitty integration tests skip appropriately.
+
+Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
+
+## Recommended runner invocation (avoid “hangs”)
+
+Prefer running the built binary directly and logging to a file:
+
+```bash
+OUT_DIR="test-runs/workspacebench/<name>-$(date -u +%Y%m%d-%H%M%S)"
+mkdir -p "$OUT_DIR"
+CI=1 CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench <args...> \
+  >"$OUT_DIR/runner.log" 2>&1 &
+echo $! >"$OUT_DIR/runner.pid"
+tail -n 50 "$OUT_DIR/runner.log"
+```
+
 ## Run: Git Worktrees (baseline)
 
 ### 2-instance smoke
 
 ```bash
-cargo run -p ah-cli --bin workspace_bench -- \
+CI=1 CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench \
   --strategy git-worktree \
   --instances 2 \
   --prime-base \
@@ -62,7 +81,8 @@ cargo run -p ah-cli --bin workspace_bench -- \
 ### 5-instance headline
 
 ```bash
-cargo run -p ah-cli --bin workspace_bench -- \
+CI=1 CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench \
   --strategy git-worktree \
   --instances 5 \
   --prime-base \
@@ -89,7 +109,8 @@ If you hit FUSE permission errors, consult the Linux notes in:
 ### 2-instance smoke
 
 ```bash
-cargo run -p ah-cli --features agentfs --bin workspace_bench -- \
+CI=1 CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench \
   --strategy ah \
   --fs-snapshots agentfs \
   --working-copy cow-overlay \
