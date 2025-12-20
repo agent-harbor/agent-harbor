@@ -40,15 +40,20 @@ cargo build -p ah-cli --features agentfs --bin workspace_bench
 
 ## Test Command (important for determinism)
 
-Use single-threaded Rust tests to avoid known flakiness in `agent-browser-profiles` (tests mutate process-global env vars):
+Use single-threaded Rust tests to avoid known flakiness in `agent-browser-profiles` (tests mutate process-global env vars).
+
+On the Linux host, running the full workspace test suite was not stable (host-dependent tests + historically-broken doctests), so we used this stable subset and also skipped doctests:
 
 ```bash
-cargo test -j 1 -- --test-threads=1
+cargo test -j 1 \
+  -p agentfs-core -p ah-agents -p agent-browser-profiles \
+  --lib --tests --bins \
+  -- --test-threads=1
 ```
 
 If this host is headless (or terminal GUI dependencies aren’t available), set `CI=1` for the benchmark runs so terminal/kitty integration tests skip appropriately.
 
-Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
+Also ensure you’re on `workspace-bench` branch (commit `b622d76d` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
 
 ## Recommended runner invocation (avoid “hangs”)
 
@@ -75,7 +80,7 @@ CI=1 CARGO_TERM_COLOR=never \
   --instances 2 \
   --prime-base \
   --prime-fraction 0.5 \
-  -- cargo test -j 1 -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
 ```
 
 ### 5-instance headline
@@ -87,7 +92,7 @@ CI=1 CARGO_TERM_COLOR=never \
   --instances 5 \
   --prime-base \
   --prime-fraction 0.5 \
-  -- cargo test -j 1 -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
 ```
 
 ## Run: Agent Harbor (AgentFS + CoW overlay)
@@ -117,7 +122,7 @@ CI=1 CARGO_TERM_COLOR=never \
   --instances 2 \
   --prime-base \
   --prime-fraction 0.5 \
-  -- cargo test -j 1 -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
 ```
 
 ### 5-instance headline
@@ -137,7 +142,9 @@ df -k <backing-store-root>
 
 ## Known harness limitation (AgentFS multi-instance)
 
-On Linux, multi-instance AgentFS runs showed build-directory contention (`Blocking waiting for file lock on build directory`), consistent with branch selection being bound to the harness process rather than each spawned instance process.
+On Linux, multi-instance AgentFS runs showed build-directory contention (`Blocking waiting for file lock on build directory`).
+
+The likely cause is that cargo’s `target/.cargo-lock` lives in the shared lower layer under **lazy** overlay materialization, so locks are shared across branches and the “parallel” builds effectively serialize.
 
 If you see this, include:
 
