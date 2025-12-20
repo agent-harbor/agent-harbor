@@ -20,6 +20,10 @@ We measure:
 
 ## Workload
 
+This repo has a few environment-dependent / flaky tests, so we track two workloads:
+
+### Workload A (full workspace, when it passes)
+
 Default command (overridable by CLI):
 
 ```bash
@@ -31,6 +35,17 @@ Notes:
 - Use `-j 1` (or `CARGO_BUILD_JOBS=1`) to avoid extreme CPU oversubscription when running 5 instances.
 - Set `CARGO_TERM_COLOR=never` so output parsing is stable.
 - Use `-- --test-threads=1` (or `RUST_TEST_THREADS=1`) to avoid flaky tests that mutate process-global environment variables.
+
+### Workload B (stable subset used for Linux results)
+
+This skips known host-dependent tests and also skips doctests (which have been broken in the past):
+
+```bash
+cargo test -j 1 \
+  -p agentfs-core -p ah-agents -p agent-browser-profiles \
+  --lib --tests --bins \
+  -- --test-threads=1
+```
 
 ## Variants (Matrix)
 
@@ -103,7 +118,7 @@ cargo run -p ah-cli --features agentfs --bin workspace_bench -- \
   --working-copy cow-overlay \
   --instances 2 \
   --prime-base \
-  -- cargo test -j 1 -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
 ```
 
 Example: Git worktrees baseline, 2 instances:
@@ -113,7 +128,7 @@ cargo run -p ah-cli --bin workspace_bench -- \
   --strategy git-worktree \
   --instances 2 \
   --prime-base \
-  -- cargo test -j 1 -- --test-threads=1
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
 ```
 
 ### Full run (5 instances)
@@ -197,6 +212,10 @@ AGENTFS_FUSE_HOSTFS_ROOT="$PWD/tmp/agentfs-hostfs" \
 
 - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; for meaningful disk usage numbers, the runner should also measure the underlying HostFS root (future work).
 - AgentFS branch bindings are per-process (TGID), but Linux FUSE request headers report the calling thread ID (TID). The FUSE host must map TID → TGID when registering processes; otherwise multithreaded workloads (e.g. `cargo`) can see a mixed branch view across threads.
+- **AgentFS + Cargo parallelism**: with the default **lazy** overlay materialization, branches share the lower-layer `target/.cargo-lock` inode. Cargo uses that lock for “build directory” exclusion, so parallel branches can end up _serializing_ with `Blocking waiting for file lock on build directory`. Mitigations to evaluate:
+  - delete `target/.cargo-lock` in the base repo _after priming and before branching_ so each branch creates its own lock file in the upper layer
+  - mount AgentFS with `--overlay-materialization clone-eager` (or `eager`) so each branch gets its own copy/reflink of `target/` including the lock file
+  - set a per-instance `CARGO_TARGET_DIR` (trades isolation for cache-sharing depending on how it’s configured)
 
 ## Output Artifacts
 
