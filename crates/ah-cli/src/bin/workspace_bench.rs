@@ -188,6 +188,7 @@ struct RunnerCtx {
     progress: Arc<Mutex<Vec<InstanceRuntimeProgress>>>,
     cleanup_tokens: Arc<Mutex<Vec<Option<String>>>>,
     tmp_root: PathBuf,
+    agentfs_spawn_lock: Option<Arc<Mutex<()>>>,
 }
 
 struct BenchmarkRun<'a> {
@@ -273,12 +274,19 @@ async fn main() -> Result<()> {
     ]));
     let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
     let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
+    let agentfs_spawn_lock =
+        if args.strategy == Strategy::Ah && args.fs_snapshots == FsSnapshotsType::Agentfs {
+            Some(Arc::new(Mutex::new(())))
+        } else {
+            None
+        };
 
     let ctx = RunnerCtx {
         running_process_groups: running_process_groups.clone(),
         progress: progress.clone(),
         cleanup_tokens: cleanup_tokens.clone(),
         tmp_root,
+        agentfs_spawn_lock,
     };
 
     let git_head = git_rev_parse_head(&repo);
@@ -373,6 +381,10 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     } else {
         None
     };
+
+    if prime.is_some() {
+        remove_cargo_lock_files(repo).await;
+    }
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
 
@@ -687,6 +699,26 @@ async fn prime_base_once(
         log_path,
         error,
     })
+}
+
+async fn remove_cargo_lock_files(repo: &Path) {
+    let candidates = [
+        repo.join("target").join(".cargo-lock"),
+        repo.join("target").join("debug").join(".cargo-lock"),
+        repo.join("target").join("release").join(".cargo-lock"),
+    ];
+
+    for path in &candidates {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {
+                tracing::info!("Removed {}", path.display());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("Failed to remove {}: {}", path.display(), e);
+            }
+        }
+    }
 }
 
 async fn select_prime_packages(repo: &Path, fraction: f64) -> Result<(usize, Vec<String>)> {
@@ -1044,14 +1076,41 @@ async fn run_instance_ah(
         }
     }
 
-    let workspace = tokio::task::spawn_blocking({
-        let repo = paths.repo.clone();
-        let provider = provider.clone();
-        move || provider.prepare_writable_workspace(&repo, working_copy)
-    })
-    .await
-    .map_err(|e| anyhow!("workspace provision task panicked: {}", e))
-    .and_then(|r| r.map_err(|e| anyhow!("workspace provision failed: {}", e)));
+    let workspace = {
+        // AgentFS provider binds the calling PID during provisioning; serialize provisioning so
+        // we don't race parent-branch bindings across instances.
+        let _agentfs_guard = match ctx.agentfs_spawn_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+
+        let workspace = tokio::task::spawn_blocking({
+            let repo = paths.repo.clone();
+            let provider = provider.clone();
+            move || provider.prepare_writable_workspace(&repo, working_copy)
+        })
+        .await
+        .map_err(|e| anyhow!("workspace provision task panicked: {}", e))
+        .and_then(|r| r.map_err(|e| anyhow!("workspace provision failed: {}", e)));
+
+        #[cfg(all(feature = "agentfs", target_os = "linux"))]
+        {
+            // Ensure the orchestrator PID is unbound so child processes don't inherit an
+            // unrelated branch binding when they are spawned.
+            if let Ok(ws) = workspace.as_ref() {
+                if ws.provider == SnapshotProviderKind::AgentFs {
+                    if let Some(mount_root) = agentfs_mount_root_for_path(&ws.exec_path) {
+                        if let Err(err) = agentfs_unbind_pid(&mount_root, std::process::id()).await
+                        {
+                            tracing::warn!("AgentFS branch_unbind failed: {}", err);
+                        }
+                    }
+                }
+            }
+        }
+
+        workspace
+    };
 
     let (workspace, workspace_error) = match workspace {
         Ok(ws) => (Some(ws), None),
@@ -1596,11 +1655,6 @@ async fn run_command_in_agentfs_workspace(
     cleanup_token: &str,
     params: CommandRunParams<'_>,
 ) -> Result<CommandRunMetrics> {
-    use std::time::Duration;
-
-    use agentfs_proto::Response;
-    use ah_cli::transport::{ControlTransport, build_branch_bind_request, send_control_request};
-
     let log_path = params.log_path;
     let instance_start = params.instance_start;
     let temp_dir = params.temp_dir;
@@ -1622,6 +1676,86 @@ async fn run_command_in_agentfs_workspace(
     if command.is_empty() {
         return Err(anyhow!("missing command"));
     }
+
+    let (child, pid) = if let Some(lock) = ctx.agentfs_spawn_lock.as_ref() {
+        let _guard = lock.lock().await;
+
+        // Ensure the parent PID isn't bound to an unrelated branch at spawn time.
+        let _ = agentfs_unbind_pid(&mount_root, std::process::id()).await;
+
+        spawn_bound_agentfs_child(AgentfsSpawnRequest {
+            command,
+            workspace_path,
+            branch_id,
+            mount_root: &mount_root,
+            temp_dir,
+            log_path,
+            instance_start,
+            ctx,
+            instance_index: params.instance_index,
+        })
+        .await?
+    } else {
+        spawn_bound_agentfs_child(AgentfsSpawnRequest {
+            command,
+            workspace_path,
+            branch_id,
+            mount_root: &mount_root,
+            temp_dir,
+            log_path,
+            instance_start,
+            ctx,
+            instance_index: params.instance_index,
+        })
+        .await?
+    };
+
+    tracing::debug!(branch_id = %branch_id, pid, "AgentFS branch bound for instance process");
+
+    run_spawned_child_with_logging(
+        child,
+        pid,
+        log_path,
+        instance_start,
+        ctx,
+        params.instance_index,
+    )
+    .await
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+struct AgentfsSpawnRequest<'a> {
+    command: &'a [String],
+    workspace_path: &'a Path,
+    branch_id: &'a str,
+    mount_root: &'a Path,
+    temp_dir: Option<&'a Path>,
+    log_path: &'a Path,
+    instance_start: Instant,
+    ctx: &'a RunnerCtx,
+    instance_index: Option<usize>,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+async fn spawn_bound_agentfs_child(
+    req: AgentfsSpawnRequest<'_>,
+) -> Result<(tokio::process::Child, u32)> {
+    use std::time::Duration;
+
+    use agentfs_proto::Response;
+    use ah_cli::transport::{ControlTransport, build_branch_bind_request, send_control_request};
+
+    let AgentfsSpawnRequest {
+        command,
+        workspace_path,
+        branch_id,
+        mount_root,
+        temp_dir,
+        log_path,
+        instance_start,
+        ctx,
+        instance_index,
+    } = req;
 
     // To avoid any repo I/O before branch binding is applied, spawn a tiny shell shim that
     // SIGSTOPs itself immediately, then `cd`s to the workspace and `exec`s the target command.
@@ -1660,7 +1794,7 @@ async fn run_command_in_agentfs_workspace(
         running.insert(pid);
     }
 
-    if let Some(instance_index) = params.instance_index {
+    if let Some(instance_index) = instance_index {
         let mut progress = ctx.progress.lock().await;
         if let Some(p) = progress.get_mut(instance_index) {
             p.pid = Some(pid);
@@ -1669,7 +1803,7 @@ async fn run_command_in_agentfs_workspace(
 
     wait_for_linux_pid_stop(pid, Duration::from_secs(5)).await?;
 
-    let transport = ControlTransport::new(mount_root)?;
+    let transport = ControlTransport::new(mount_root.to_path_buf())?;
     match send_control_request(
         transport,
         build_branch_bind_request(branch_id.to_string(), Some(pid)),
@@ -1701,15 +1835,36 @@ async fn run_command_in_agentfs_workspace(
         ));
     }
 
-    run_spawned_child_with_logging(
-        child,
-        pid,
-        log_path,
-        instance_start,
-        ctx,
-        params.instance_index,
-    )
-    .await
+    let _ = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .await
+        .with_context(|| format!("Failed to touch log file {}", log_path.display()))?;
+
+    let _ = instance_start;
+
+    Ok((child, pid))
+}
+
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+async fn agentfs_unbind_pid(mount_root: &Path, pid: u32) -> Result<()> {
+    use agentfs_proto::Response;
+    use ah_cli::transport::{ControlTransport, send_control_request};
+
+    let transport = ControlTransport::new(mount_root.to_path_buf())?;
+    match send_control_request(transport, agentfs_proto::Request::branch_unbind(Some(pid))).await? {
+        Response::BranchUnbind(_) => Ok(()),
+        Response::Error(err) => Err(anyhow!(
+            "AgentFS branch_unbind failed: {} (errno={})",
+            String::from_utf8_lossy(&err.error),
+            err.code.unwrap_or_default()
+        )),
+        other => Err(anyhow!(
+            "unexpected response to AgentFS branch_unbind: {:?}",
+            other
+        )),
+    }
 }
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
