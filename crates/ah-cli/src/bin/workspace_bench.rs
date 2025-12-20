@@ -118,6 +118,15 @@ struct RunResult {
     fs_used_bytes_delta_after_cleanup: Option<i64>,
     fs_used_bytes_delta_before_cleanup_since_prime: Option<i64>,
     fs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
+    hostfs_root: Option<PathBuf>,
+    hostfs_used_bytes_before: Option<u64>,
+    hostfs_used_bytes_after_prime: Option<u64>,
+    hostfs_used_bytes_before_cleanup: Option<u64>,
+    hostfs_used_bytes_after_cleanup: Option<u64>,
+    hostfs_used_bytes_delta_before_cleanup: Option<i64>,
+    hostfs_used_bytes_delta_after_cleanup: Option<i64>,
+    hostfs_used_bytes_delta_before_cleanup_since_prime: Option<i64>,
+    hostfs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
     instance_results: Vec<InstanceResult>,
     cleanup_errors: Vec<String>,
 }
@@ -201,6 +210,8 @@ struct BenchmarkRun<'a> {
     started_at: chrono::DateTime<chrono::Utc>,
     git_head: Option<String>,
     fs_used_before: Option<u64>,
+    hostfs_root: Option<PathBuf>,
+    hostfs_used_before: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -291,6 +302,15 @@ async fn main() -> Result<()> {
 
     let git_head = git_rev_parse_head(&repo);
     let fs_used_before = statvfs_used_bytes(&repo);
+    let hostfs_root = if args.strategy == Strategy::Ah
+        && args.fs_snapshots == FsSnapshotsType::Agentfs
+        && !args.no_du
+    {
+        hostfs_root_for_disk_accounting()
+    } else {
+        None
+    };
+    let hostfs_used_before = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let provider: Option<Arc<dyn FsSnapshotProvider>> =
         if args.strategy == Strategy::Ah && args.fs_snapshots != FsSnapshotsType::Disable {
@@ -325,6 +345,8 @@ async fn main() -> Result<()> {
             started_at,
             git_head: git_head.clone(),
             fs_used_before,
+            hostfs_root: hostfs_root.clone(),
+            hostfs_used_before,
         }) => res,
         _ = &mut shutdown => {
             tracing::warn!("WorkspaceBench interrupted; terminating child processes");
@@ -369,6 +391,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let started_at = run.started_at;
     let git_head = run.git_head;
     let fs_used_before = run.fs_used_before;
+    let hostfs_root = run.hostfs_root;
+    let hostfs_used_before = run.hostfs_used_before;
 
     let prime_tmp_dir = ctx.tmp_root.join("prime");
 
@@ -383,6 +407,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     };
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
+    let hostfs_used_after_prime = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let mut cleanup_errors: Vec<String> = Vec::new();
     let mut instance_results: Vec<InstanceResult> = Vec::new();
@@ -480,12 +505,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_before_cleanup = statvfs_used_bytes(repo);
+    let hostfs_used_before_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     if !args.keep_workspaces {
         cleanup_errors.extend(execute_cleanup_plan(&cleanup_plan)?);
     }
 
     let fs_used_after_cleanup = statvfs_used_bytes(repo);
+    let hostfs_used_after_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -510,6 +537,32 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
         _ => None,
     };
+
+    let hostfs_used_delta_before_cleanup = match (hostfs_used_before, hostfs_used_before_cleanup) {
+        (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+        _ => None,
+    };
+
+    let hostfs_used_delta_after_cleanup = match (hostfs_used_before, hostfs_used_after_cleanup) {
+        (Some(before), Some(after_cleanup)) => Some(after_cleanup as i64 - before as i64),
+        _ => None,
+    };
+
+    let hostfs_used_delta_before_cleanup_since_prime =
+        match (hostfs_used_after_prime, hostfs_used_before_cleanup) {
+            (Some(after_prime), Some(before_cleanup)) => {
+                Some(before_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
+
+    let hostfs_used_delta_after_cleanup_since_prime =
+        match (hostfs_used_after_prime, hostfs_used_after_cleanup) {
+            (Some(after_prime), Some(after_cleanup)) => {
+                Some(after_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
 
     let run = RunResult {
         started_at_rfc3339: started_at.to_rfc3339(),
@@ -537,6 +590,17 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         fs_used_bytes_delta_after_cleanup: fs_used_delta_after_cleanup,
         fs_used_bytes_delta_before_cleanup_since_prime: fs_used_delta_before_cleanup_since_prime,
         fs_used_bytes_delta_after_cleanup_since_prime: fs_used_delta_after_cleanup_since_prime,
+        hostfs_root,
+        hostfs_used_bytes_before: hostfs_used_before,
+        hostfs_used_bytes_after_prime: hostfs_used_after_prime,
+        hostfs_used_bytes_before_cleanup: hostfs_used_before_cleanup,
+        hostfs_used_bytes_after_cleanup: hostfs_used_after_cleanup,
+        hostfs_used_bytes_delta_before_cleanup: hostfs_used_delta_before_cleanup,
+        hostfs_used_bytes_delta_after_cleanup: hostfs_used_delta_after_cleanup,
+        hostfs_used_bytes_delta_before_cleanup_since_prime:
+            hostfs_used_delta_before_cleanup_since_prime,
+        hostfs_used_bytes_delta_after_cleanup_since_prime:
+            hostfs_used_delta_after_cleanup_since_prime,
         instance_results,
         cleanup_errors,
     };
@@ -1942,6 +2006,37 @@ fn du_bytes(path: &Path) -> Option<u64> {
     parse_du_kib(&output.stdout).map(|kib| kib.saturating_mul(1024))
 }
 
+fn du_disk_used_bytes(path: &Path) -> Option<u64> {
+    let output = std::process::Command::new("du")
+        .args(["-s", "--block-size=1"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if output.status.success() {
+        return parse_du_bytes(&output.stdout);
+    }
+
+    // Portable fallback (e.g., macOS): du -sk returns KiB blocks.
+    let output = std::process::Command::new("du").arg("-sk").arg(path).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_du_kib(&output.stdout).map(|kib| kib.saturating_mul(1024))
+}
+
+fn hostfs_root_for_disk_accounting() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("AGENTFS_FUSE_HOSTFS_ROOT") {
+        let root = PathBuf::from(root);
+        if root.is_dir() {
+            return Some(root);
+        }
+    }
+
+    let cwd = std::env::current_dir().ok()?;
+    let root = cwd.join("tmp").join("agentfs-hostfs");
+    if root.is_dir() { Some(root) } else { None }
+}
+
 fn parse_du_bytes(stdout: &[u8]) -> Option<u64> {
     let s = String::from_utf8_lossy(stdout);
     let first = s.split_whitespace().next()?;
@@ -2088,6 +2183,31 @@ fn build_summary(run: &RunResult) -> String {
     if let Some(delta) = run.fs_used_bytes_delta_after_cleanup_since_prime {
         lines.push(format!(
             "fs_used_bytes_delta_after_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+
+    if let Some(root) = run.hostfs_root.as_ref() {
+        lines.push(format!("hostfs_root={}\n", root.display()));
+    }
+    if let Some(delta) = run.hostfs_used_bytes_delta_before_cleanup {
+        lines.push(format!(
+            "hostfs_used_bytes_delta_before_cleanup={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.hostfs_used_bytes_delta_after_cleanup {
+        lines.push(format!("hostfs_used_bytes_delta_after_cleanup={}\n", delta));
+    }
+    if let Some(delta) = run.hostfs_used_bytes_delta_before_cleanup_since_prime {
+        lines.push(format!(
+            "hostfs_used_bytes_delta_before_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.hostfs_used_bytes_delta_after_cleanup_since_prime {
+        lines.push(format!(
+            "hostfs_used_bytes_delta_after_cleanup_since_prime={}\n",
             delta
         ));
     }
