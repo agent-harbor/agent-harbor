@@ -81,6 +81,7 @@ Whole-run:
 To make results interpretable:
 
 - Always record the whole-filesystem `statvfs` delta.
+- For AgentFS (HostFS backstore), also record the HostFS root disk usage before/after (e.g., `du -s --block-size=1 "$REPO/tmp/agentfs-hostfs"`), since `statvfs` on the mount can report misleading values on some hosts.
 - If running on **ZFS** or **Btrfs**, prefer provider-native “exclusive bytes” reporting (future enhancement in the runner).
 
 ## How To Run
@@ -192,10 +193,10 @@ AGENTFS_FUSE_HOSTFS_ROOT="$PWD/tmp/agentfs-hostfs" \
   just start-ah-fs-snapshots-daemon
 ```
 
-## Known Limitations (as of 2025-12-19)
+## Known Limitations (as of 2025-12-20)
 
 - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; for meaningful disk usage numbers, the runner should also measure the underlying HostFS root (future work).
-- The AgentFS snapshots provider currently binds “branch selection” to the creating process; multi-instance runs from a single harness process can contend on the same build directory (observed `Blocking waiting for file lock on build directory`). Treat multi-instance AgentFS results as _not yet representative_ until the harness/provider is updated.
+- AgentFS branch bindings are per-process (TGID), but Linux FUSE request headers report the calling thread ID (TID). The FUSE host must map TID → TGID when registering processes; otherwise multithreaded workloads (e.g. `cargo`) can see a mixed branch view across threads.
 
 ## Output Artifacts
 
