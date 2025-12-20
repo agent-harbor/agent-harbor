@@ -750,20 +750,16 @@ impl AgentFsFuse {
         let client_pid = req.pid();
         let client_uid = req.uid();
         let client_gid = req.gid();
-        let (effective_pid, groups, used_pseudo, groups_hash) = if client_pid == 0 {
+        let (effective_pid, parent_pid, groups, used_pseudo, groups_hash) = if client_pid == 0 {
             let groups = vec![client_gid];
             let hash = Self::groups_hash(&groups);
             let pseudo = self.synthetic_pid_for_identity(client_uid, client_gid, hash);
-            (pseudo, groups, true, hash)
+            (pseudo, pseudo, groups, true, hash)
         } else {
-            let groups = Self::load_process_groups(client_pid, client_gid);
+            let (effective_pid, parent_pid, groups) =
+                Self::load_process_identity(client_pid, client_gid);
             let hash = Self::groups_hash(&groups);
-            (client_pid, groups, false, hash)
-        };
-        let parent_pid = if used_pseudo {
-            effective_pid
-        } else {
-            Self::load_process_parent_pid(client_pid).unwrap_or(effective_pid)
+            (effective_pid, parent_pid, groups, false, hash)
         };
         debug!(
             target: "agentfs::metadata",
@@ -822,56 +818,59 @@ impl AgentFsFuse {
         hasher.finish()
     }
 
-    fn load_process_groups(pid: u32, primary_gid: u32) -> Vec<u32> {
-        let status_path = format!("/proc/{pid}/status");
-        let mut groups = match std::fs::read_to_string(&status_path) {
-            Ok(contents) => contents
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("Groups:").map(|rest| {
-                        rest.split_whitespace()
-                            .filter_map(|g| g.parse::<u32>().ok())
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .unwrap_or_default(),
+    fn load_process_identity(fuse_pid: u32, primary_gid: u32) -> (u32, u32, Vec<u32>) {
+        let status_path = format!("/proc/{fuse_pid}/status");
+        let contents = match std::fs::read_to_string(&status_path) {
+            Ok(contents) => contents,
             Err(err) => {
                 warn!(
                     target: "agentfs::fuse",
-                    pid,
+                    pid = fuse_pid,
                     %status_path,
                     %err,
-                    "failed to read supplementary groups; falling back to primary gid"
+                    "failed to read process status; falling back to fuse pid identity"
                 );
-                Vec::new()
+                return (fuse_pid, fuse_pid, vec![primary_gid]);
             }
         };
-        debug!(
-            target: "agentfs::metadata",
-            pid,
-            primary_gid = primary_gid,
-            groups = ?groups,
-            "resolved process groups"
-        );
+
+        // Important: FUSE request headers use the thread ID (TID) for multithreaded processes.
+        // Use `Tgid` so all threads in the same process share a single branch binding.
+        let effective_pid = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("Tgid:").map(|rest| rest.trim().parse::<u32>().ok()))
+            .flatten()
+            .unwrap_or(fuse_pid);
+
+        let parent_pid = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:").map(|rest| rest.trim().parse::<u32>().ok()))
+            .flatten()
+            .map(|ppid| {
+                if ppid == 0 || ppid == effective_pid {
+                    effective_pid
+                } else {
+                    ppid
+                }
+            })
+            .unwrap_or(effective_pid);
+
+        let mut groups = contents
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Groups:").map(|rest| {
+                    rest.split_whitespace()
+                        .filter_map(|g| g.parse::<u32>().ok())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
 
         if groups.is_empty() || !groups.contains(&primary_gid) {
             groups.push(primary_gid);
         }
 
-        groups
-    }
-
-    fn load_process_parent_pid(pid: u32) -> Option<u32> {
-        let status_path = format!("/proc/{pid}/status");
-        let contents = std::fs::read_to_string(&status_path).ok()?;
-        let ppid = contents
-            .lines()
-            .find_map(|line| line.strip_prefix("PPid:").map(|rest| rest.trim().parse::<u32>().ok()))
-            .flatten()?;
-        if ppid == 0 || ppid == pid {
-            return Some(pid);
-        }
-        Some(ppid)
+        (effective_pid, parent_pid, groups)
     }
 
     fn fuse_ino_from_node(&self, node_id: u64) -> u64 {

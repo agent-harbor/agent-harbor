@@ -1,4 +1,4 @@
-1417
+1454
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -141,7 +141,9 @@ Harfang
 Headful
 Headscale
 Helicone
+Hesam
 Hgxtdr
+HostFS
 IFCHR
 INVAL
 IPBT
@@ -224,6 +226,7 @@ PGID
 PRIVS
 PSMODULEPATH
 PTRACER
+PYTHONPATH
 Palo
 Parnham
 Passthrough
@@ -252,6 +255,7 @@ Radi
 Rakefile
 Ramdisk
 Ratatui
+Recapio
 Reentrancy
 Replit
 Repomix
@@ -303,11 +307,14 @@ Statfs
 Statsig
 Subshell
 Subshells
+Substack
 Subvolume
 Suda
 TCGETS
 TEAMID
 TERMCAP
+TGID
+TID
 TIOCFLUSH
 TIOCGWINSZ
 TIOCSCTTY
@@ -318,6 +325,7 @@ TSAN
 TUIs
 Taplo
 Tauri
+Tgid
 Tilix
 Timestamping
 Tmuxinator
@@ -387,6 +395,8 @@ altkey
 altool
 amfi
 anotherword
+antigrind
+antipatterns
 apikey
 appex
 appleid
@@ -493,9 +503,11 @@ cmsghdr
 cntlm
 coalescer
 codegen
+codegolf
 codesign
 codexpolicy
 compadd
+compcert
 compdef
 compgen
 compiletests
@@ -509,6 +521,7 @@ controllen
 conv
 cooldown
 copyfile
+copyfirst
 copyup
 creat
 creds
@@ -582,6 +595,7 @@ dylibs
 dynamiclib
 eclecticlight
 egid
+eigenval
 electronjs
 elif
 emacsclient
@@ -602,6 +616,7 @@ erase
 errhandlingapi
 errno
 esac
+etime
 euid
 eventlist
 eventsource
@@ -624,6 +639,7 @@ fanotify
 fanout
 fasta
 fastloop
+fasttext
 façade
 fchdir
 fchflags
@@ -685,6 +701,7 @@ futimes
 gbac
 gcode
 gdbus
+georgizlatarev
 getattr
 getattrlist
 getattrlistbulk
@@ -825,12 +842,14 @@ lipo
 listfattr
 listpids
 listxattr
+litellm
 lldb
 llistxattr
 lmstudio
 loadSession
 lockdown
 lockfiles
+logits
 losetup
 lowerdir
 lremovexattr
@@ -940,6 +959,7 @@ nlink
 nmap
 noauto
 nocapture
+nocleanup
 nodev
 noexec
 nohup
@@ -975,6 +995,7 @@ opendir
 openhands
 openpt
 openpty
+optconsult
 optparse
 orhun
 osascript
@@ -991,9 +1012,13 @@ passwordless
 pasteable
 patchset
 pathlib
+paywalled
 permalinked
 pexpect
+pgrep
 pico
+pidfile
+pidfiles
 pidinfo
 pids
 pidstats
@@ -1033,6 +1058,7 @@ privkey
 privs
 productbuild
 progname
+promptfixable
 proptest
 prost
 proxyport
@@ -1083,6 +1109,7 @@ reflinks
 reflog
 reimplementation
 releasedir
+relu
 remarshals
 removexattr
 renameat
@@ -1095,6 +1122,7 @@ rescan
 resolv
 respawn
 retarget
+retryable
 returncode
 reventsp
 revid
@@ -1142,6 +1170,7 @@ seedable
 sendcontrol
 sendeof
 sendfile
+sendkey
 sendkeys
 sendline
 sendmsg
@@ -1166,12 +1195,15 @@ setxattr
 shellapi
 shellwords
 shlex
+shortloop
 shuf
 signtool
 silgen
 simonwillison
 simulable
+sitecustomize
 sixel
+skipdoc
 slirp
 smoketest
 smoketests
@@ -1198,6 +1230,7 @@ srwxrwx
 sshconfig
 sshfs
 ssize
+stabletests
 stackable
 starlark
 startswith
@@ -1274,6 +1307,7 @@ theevilbit
 thinked
 thiserror
 threading
+threadpid
 threadpool
 tilix
 timespec
@@ -1281,6 +1315,7 @@ tini
 tlsv
 tmpfs
 tmuxinator
+tokenextract
 toml
 toolu
 toomanyrequests
@@ -1310,6 +1345,7 @@ uniffi
 unikernels
 uninit
 unistd
+unittests
 unlimiteds
 unlinkat
 unmapping
@@ -1382,6 +1418,7 @@ wiremock
 wmctrl
 wmkdir
 wopen
+workspacebench
 worktree
 worktrees
 wrename
