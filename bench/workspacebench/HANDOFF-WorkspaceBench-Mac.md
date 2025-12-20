@@ -80,6 +80,24 @@ echo $! >"$OUT_DIR/runner.pid"
 tail -n 50 "$OUT_DIR/runner.log"
 ```
 
+If this host is headless (or terminal GUI dependencies aren’t available), set `CI=1` for the benchmark runs so terminal/kitty integration tests skip appropriately.
+
+Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
+
+## Recommended runner invocation (avoid “hangs”)
+
+Prefer running the built binary directly and logging to a file:
+
+```bash
+OUT_DIR="test-runs/workspacebench/<name>-$(date -u +%Y%m%d-%H%M%S)"
+mkdir -p "$OUT_DIR"
+CI=1 CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench <args...> \
+  >"$OUT_DIR/runner.log" 2>&1 &
+echo $! >"$OUT_DIR/runner.pid"
+tail -n 50 "$OUT_DIR/runner.log"
+```
+
 ## Run: Git Worktrees (baseline)
 
 ### 2-instance smoke
