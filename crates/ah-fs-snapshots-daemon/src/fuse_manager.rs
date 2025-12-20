@@ -482,6 +482,13 @@ fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
 fn build_fs_config(request: &AgentfsFuseMountRequest) -> Result<FsConfig, FuseError> {
     let mut config = FsConfig::default();
     config.cache.writeback_cache = request.writeback_cache;
+    // AgentFS exposes per-process branch views within a single FUSE mount. Kernel entry/attr
+    // caching can leak dentries/inodes across different branch bindings, causing spurious ENOENT
+    // and incorrect "file exists" results under concurrent multi-branch workloads (e.g. `cargo`).
+    // Disable FUSE-level caching to keep lookups authoritative per request.
+    config.cache.attr_ttl_ms = 0;
+    config.cache.entry_ttl_ms = 0;
+    config.cache.negative_ttl_ms = 0;
     config.backstore = backstore_from_request(&request.backstore)?;
     Ok(config)
 }
