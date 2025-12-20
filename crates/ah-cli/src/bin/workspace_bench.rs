@@ -382,10 +382,6 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         None
     };
 
-    if prime.is_some() {
-        remove_cargo_lock_files(repo).await;
-    }
-
     let fs_used_after_prime = statvfs_used_bytes(repo);
 
     let mut cleanup_errors: Vec<String> = Vec::new();
@@ -699,26 +695,6 @@ async fn prime_base_once(
         log_path,
         error,
     })
-}
-
-async fn remove_cargo_lock_files(repo: &Path) {
-    let candidates = [
-        repo.join("target").join(".cargo-lock"),
-        repo.join("target").join("debug").join(".cargo-lock"),
-        repo.join("target").join("release").join(".cargo-lock"),
-    ];
-
-    for path in &candidates {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {
-                tracing::info!("Removed {}", path.display());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!("Failed to remove {}: {}", path.display(), e);
-            }
-        }
-    }
 }
 
 async fn select_prime_packages(repo: &Path, fraction: f64) -> Result<(usize, Vec<String>)> {
