@@ -53,7 +53,7 @@ cargo test -j 1 \
 
 If this host is headless (or terminal GUI dependencies aren’t available), set `CI=1` for the benchmark runs so terminal/kitty integration tests skip appropriately.
 
-Also ensure you’re on `workspace-bench` branch (commit `b622d76d` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
+Also ensure you’re on `workspace-bench` branch and reasonably up to date, so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
 
 ## Recommended runner invocation (avoid “hangs”)
 
@@ -131,25 +131,28 @@ Same command with `--instances 5`.
 
 ## Disk usage caveat (AgentFS)
 
-On the Linux host, `statvfs()` deltas on the AgentFS mount reported `0`, so the runner currently cannot produce meaningful “filesystem used bytes” deltas for AgentFS.
+On the Linux host, `statvfs()` deltas on the AgentFS mount reported `0`. To still get meaningful disk deltas, `workspace_bench` also measures the underlying HostFS backing store root via `du` when `AGENTFS_FUSE_HOSTFS_ROOT` is set.
 
-If this happens on macOS too, note it in your report and also record disk usage from the underlying backing store (if you know where it lives) using:
+If this happens on macOS too, set `AGENTFS_FUSE_HOSTFS_ROOT` to the HostFS root you configured for the daemon (example: `$REPO/tmp/agentfs-hostfs`) and include the `hostfs_*` deltas from `summary.txt`. If you still need manual verification, also record:
 
 ```bash
 du -sk <backing-store-root>
 df -k <backing-store-root>
 ```
 
-## Known harness limitation (AgentFS multi-instance)
+## Known multi-instance pitfalls (AgentFS)
 
-On Linux, multi-instance AgentFS runs showed build-directory contention (`Blocking waiting for file lock on build directory`).
+If you hit failures or suspicious slowdowns, include the relevant `instances/instance-*.log` excerpts.
 
-The likely cause is that cargo’s `target/.cargo-lock` lives in the shared lower layer under **lazy** overlay materialization, so locks are shared across branches and the “parallel” builds effectively serialize.
+Two Linux issues we had to address on `workspace-bench`:
 
-If you see this, include:
+- Cargo build locking: cargo uses `target/.cargo-lock` for build directory exclusion. Inheriting it from a primed base snapshot can serialize “parallel” runs; `workspace_bench` mitigates by removing `target/.cargo-lock` after priming.
+- Artifact corruption: concurrent builds in different branches can corrupt artifacts if `target/` inode mappings are shared (rustc error: `memory map must have a non-zero length`). The AgentFS FUSE adapter mitigates by making inode mappings under `target/` branch-scoped.
+
+If you see either of these on macOS, include:
 
 - The `summary.txt`
-- The `instances/instance-*.log` excerpt showing the lock
+- The relevant `instances/instance-*.log` excerpt(s)
 
 ## What to send back
 
