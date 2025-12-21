@@ -208,14 +208,12 @@ AGENTFS_FUSE_HOSTFS_ROOT="$PWD/tmp/agentfs-hostfs" \
   just start-ah-fs-snapshots-daemon
 ```
 
-## Known Limitations (as of 2025-12-20)
+## Known Limitations (as of 2025-12-21)
 
-- `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; for meaningful disk usage numbers, the runner should also measure the underlying HostFS root (future work).
-- AgentFS branch bindings are per-process (TGID), but Linux FUSE request headers report the calling thread ID (TID). The FUSE host must map TID → TGID when registering processes; otherwise multithreaded workloads (e.g. `cargo`) can see a mixed branch view across threads.
-- **AgentFS + Cargo parallelism**: with the default **lazy** overlay materialization, branches share the lower-layer `target/.cargo-lock` inode. Cargo uses that lock for “build directory” exclusion, so parallel branches can end up _serializing_ with `Blocking waiting for file lock on build directory`. Mitigations to evaluate:
-  - delete `target/.cargo-lock` in the base repo _after priming and before branching_ so each branch creates its own lock file in the upper layer
-  - mount AgentFS with `--overlay-materialization clone-eager` (or `eager`) so each branch gets its own copy/reflink of `target/` including the lock file
-  - set a per-instance `CARGO_TARGET_DIR` (trades isolation for cache-sharing depending on how it’s configured)
+- **Disk deltas (AgentFS on some hosts)**: `statvfs()` on the AgentFS mount can report `0`. In that case, `workspace_bench` also measures the underlying HostFS backing store root via `du` when `AGENTFS_FUSE_HOSTFS_ROOT` is set.
+- **Avoid heavy `git` ops in an AgentFS mount (this Linux host)**: we observed an uninterruptible `D`-state process that could not be killed when running `git checkout` inside the AgentFS-mounted base repo; recovery required unmounting + daemon restart.
+- **Cargo build directory locking**: cargo uses `target/.cargo-lock` to serialize builds. When using overlay/lazy materialization, inheriting this lock file from a primed base snapshot can accidentally serialize “parallel” workspaces. Mitigation implemented in `workspace_bench`: remove `target/.cargo-lock` after priming so each workspace creates its own lock file.
+- **Parallel build correctness under `target/`**: AgentFS uses path-stable inode numbers for most paths, but Linux VFS caching is global per inode. Concurrent builds in different branches can corrupt build artifacts if `target/` inode mappings are shared. Mitigation implemented in the AgentFS FUSE adapter: make inode mappings under `target/` branch-scoped.
 
 ## Output Artifacts
 
