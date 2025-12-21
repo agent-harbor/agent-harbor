@@ -1,3 +1,5 @@
+<!-- cspell:ignore lockfix directio targetinodes -->
+
 ### M1. WorkspaceBench Runner — IN PROGRESS
 
 - **Deliverables**
@@ -46,6 +48,17 @@
     - Artifacts: `test-runs/workspacebench/stable-subset-agentfs-cow-ci1-prime0.5-i2-20251220-094813/`
   - [x] AgentFS + CoW, CI=1 stable subset (primed, instances=5):
     - Artifacts: `test-runs/workspacebench/stable-subset-agentfs-cow-ci1-prime0.5-i5-20251220-100208/`
+  - [x] AgentFS + CoW (direct-io + lock forwarding) regression (primed, instances=2):
+    - Fails 1/2 with rustc `memory map must have a non-zero length`
+    - Artifacts: `test-runs/workspacebench/stable-subset-agentfs-cow-lockfix-directio-ci1-prime0.5-i2-20251221-171201/`
+  - [x] AgentFS + CoW (direct-io + target inode isolation) stable subset (primed, instances=2):
+    - Artifacts: `test-runs/workspacebench/stable-subset-agentfs-cow-targetinodes-directio-ci1-prime0.5-i2-20251221-180246/`
+  - [x] AgentFS + CoW (direct-io + target inode isolation) stable subset (primed, instances=5):
+    - Artifacts: `test-runs/workspacebench/stable-subset-agentfs-cow-targetinodes-directio-ci1-prime0.5-i5-20251221-183020/`
+  - [x] Git-worktree baseline run (CI=1, primed, instances=2, stable subset):
+    - Artifacts: `test-runs/workspacebench/stable-subset-git-worktree-ci1-prime0.5-i2-20251221-185723/`
+  - [x] Git-worktree baseline run (CI=1, primed, instances=5, stable subset):
+    - Artifacts: `test-runs/workspacebench/stable-subset-git-worktree-ci1-prime0.5-i5-20251221-190133/`
   - [x] AgentFS thread/TID branch-binding repro:
     - Fails pre-fix: `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log`
     - Passes post-fix: `test-runs/workspacebench/agentfs-threadpid-repro-fixed-20251220-063320/instances/instance-0.log`
@@ -57,16 +70,20 @@
   - Full-workspace `cargo test` is not a stable workload on this host (there are environment-dependent tests and some historically-broken doctests), so the Linux headline runs use the stable subset documented in `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`.
   - **Latest Linux stable-subset results** (all with `CI=1`, `--prime-base --prime-fraction 0.5`):
 
-    | Run                                                          | Strategy              | Instances | Passed | Prime (ms) | Setup ms (min/med/max) | First test ms (min/med/max)     | Exit ms (min/med/max)           | Disk delta (physical)                              |
-    | ------------------------------------------------------------ | --------------------- | --------- | ------ | ---------- | ---------------------- | ------------------------------- | ------------------------------- | -------------------------------------------------- |
-    | `stable-subset-agentfs-cow-ci1-prime0.5-i2-20251220-094813`  | AgentFS + cow-overlay | 2         | 2/2    | 2,434      | 25 / 1,417 / 2,810     | 401,894 / 600,969 / 800,045     | 406,074 / 604,596 / 803,119     | HostFS `+2,565,942,784` bytes (`du -sh 36G → 38G`) |
-    | `stable-subset-agentfs-cow-ci1-prime0.5-i5-20251220-100208`  | AgentFS + cow-overlay | 5         | 5/5    | 2,485      | 25 / 5,556 / 11,095    | 416,975 / 1,237,475 / 2,055,844 | 422,634 / 1,241,755 / 2,058,954 | HostFS `+6,406,916,096` bytes (`du -sh 38G → 44G`) |
-    | `stable-subset-git-worktree-ci1-prime0.5-i2-20251220-103730` | git worktree          | 2         | 2/2    | 20,578     | 81 / 132 / 184         | 167,767 / 167,798 / 167,830     | 171,244 / 171,293 / 171,342     | FS `+2,485,518,336` bytes (from `statvfs`)         |
-    | `stable-subset-git-worktree-ci1-prime0.5-i5-20251220-104440` | git worktree          | 5         | 5/5    | 419        | 75 / 261 / 429         | 181,557 / 181,655 / 182,604     | 185,115 / 185,225 / 185,703     | FS `+5,997,592,576` bytes (from `statvfs`)         |
+    | Run                                                                               | Strategy              | Instances | Passed | Prime (ms) | Setup ms (min/med/max) | First test ms (min/med/max)       | Exit ms (min/med/max)             | Disk delta (physical)                       |
+    | --------------------------------------------------------------------------------- | --------------------- | --------- | ------ | ---------- | ---------------------- | --------------------------------- | --------------------------------- | ------------------------------------------- |
+    | `stable-subset-agentfs-cow-targetinodes-directio-ci1-prime0.5-i2-20251221-180246` | AgentFS + cow-overlay | 2         | 2/2    | 973,568    | 22 / 1,373 / 2,724     | 636,544 / 640,243 / 643,942       | 641,000 / 643,300 / 645,601       | HostFS `+1,273,750,528` bytes (runner `du`) |
+    | `stable-subset-agentfs-cow-targetinodes-directio-ci1-prime0.5-i5-20251221-183020` | AgentFS + cow-overlay | 5         | 5/5    | 2,401      | 39 / 5,460 / 11,010    | 1,543,707 / 1,559,800 / 1,559,800 | 1,548,786 / 1,565,206 / 1,570,864 | HostFS `+6,408,498,176` bytes (runner `du`) |
+    | `stable-subset-git-worktree-ci1-prime0.5-i2-20251221-185723`                      | git worktree          | 2         | 2/2    | 4,308      | 73 / 115 / 157         | 167,952 / 167,986 / 168,021       | 171,112 / 171,142 / 171,173       | FS `+2,864,185,344` bytes (from `statvfs`)  |
+    | `stable-subset-git-worktree-ci1-prime0.5-i5-20251221-190133`                      | git worktree          | 5         | 5/5    | 363        | 72 / 238 / 402         | 181,775 / 181,937 / 183,097       | 184,854 / 185,214 / 186,230       | FS `+6,849,560,576` bytes (from `statvfs`)  |
 
-  - **AgentFS parallelism caveat**: the AgentFS runs show `Blocking waiting for file lock on build directory` in `instances/*.log` (example: `test-runs/workspacebench/stable-subset-agentfs-cow-ci1-prime0.5-i5-20251220-100208/instances/instance-0.log`). This is consistent with cargo’s `target/.cargo-lock` living in the shared lower layer under lazy materialization, causing cross-branch lock contention and effectively serializing the 5 “parallel” builds.
+  - **AgentFS target inode isolation (fix)**:
+    - With path-stable inodes under `target/`, parallel branch builds could corrupt artifacts (rustc error: `memory map must have a non-zero length`), even with `AGENTFS_FUSE_DIRECT_IO=1` and remote lock forwarding.
+    - Fix: make `target/` inode mappings branch-scoped in `crates/agentfs-fuse-host/src/adapter.rs` (keyed by AgentFS branch id) to prevent the kernel from conflating inode metadata/pagecache across branches.
+    - Repro (pre-fix): `test-runs/workspacebench/stable-subset-agentfs-cow-lockfix-directio-ci1-prime0.5-i2-20251221-171201/instances/instance-1.log`
+    - Verified (post-fix): the `stable-subset-agentfs-cow-targetinodes-directio-*` runs pass for instances=2 and instances=5.
   - Caution: running `git checkout` in the AgentFS-mounted base repo produced a `D`-state process that could not be killed; recovery required lazy unmount + daemon restart.
-  - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; disk accounting should also measure the underlying HostFS root for meaningful numbers.
+  - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; disk accounting also measures the underlying HostFS root via `du` (runner uses `AGENTFS_FUSE_HOSTFS_ROOT` when set).
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
