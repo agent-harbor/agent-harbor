@@ -406,6 +406,23 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         None
     };
 
+    // Cargo uses `target/.cargo-lock` to serialize access to the build directory. When the
+    // repository is executed through an overlay filesystem (e.g. AgentFS cow-overlay), this lock
+    // file can be inherited from the base snapshot and cause unintended cross-workspace
+    // serialization. Removing it after priming ensures each workspace creates its own lock file.
+    if args.prime_base {
+        let lock_path = repo.join("target").join(".cargo-lock");
+        if let Err(err) = tokio::fs::remove_file(&lock_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    lock_path = %lock_path.display(),
+                    "Failed to remove cargo lock after priming: {}",
+                    err
+                );
+            }
+        }
+    }
+
     let fs_used_after_prime = statvfs_used_bytes(repo);
     let hostfs_used_after_prime = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 

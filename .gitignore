@@ -18,6 +18,7 @@ manual-tests/
 
 # Local AgentFS backstores (large, machine-specific)
 tmp/agentfs-hostfs/
+tmp/agentfs-hostfs-directio/
 tmp/agentsf-hostfs/
 
 # Debugger temp files
