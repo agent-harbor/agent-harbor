@@ -3,10 +3,12 @@
 
 [package]
 name = "ah-mux-core"
-version = "0.1.0"
-edition = "2021"
 description = "Low-level, AH-agnostic multiplexer trait and shared types for terminal multiplexers"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 thiserror = "1.0"

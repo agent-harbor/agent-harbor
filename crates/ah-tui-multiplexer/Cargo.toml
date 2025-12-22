@@ -3,10 +3,12 @@
 
 [package]
 name = "ah-tui-multiplexer"
-version = "0.1.0"
-edition = "2021"
 description = "agent-harbor specific multiplexer abstractions for TUI integration"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 ah-mux-core = { workspace = true }

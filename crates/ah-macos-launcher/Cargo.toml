@@ -3,10 +3,12 @@
 
 [package]
 name = "ah-macos-launcher"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
 description = "macOS sandbox launcher library and binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lib]
 name = "ah_macos_launcher"

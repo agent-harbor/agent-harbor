@@ -3,10 +3,12 @@
 
 [package]
 name = "ah-connectivity"
-version = "0.1.0"
-edition = "2021"
 description = "Connectivity core with path selection state machine (mock-capable)"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 ah-domain-types.workspace = true

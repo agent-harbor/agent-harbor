@@ -118,6 +118,14 @@ members = [
 exclude = ["vendor", "PoC", "tests/agentfs-daemon-backstore-integration"]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+# TODO: upgrade to "2024"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["Schelling Point Labs Inc."]
+repository = "https://github.com/agent-harbor/agent-harbor"
+
 [workspace.dependencies]
 
 # Own packages, re-imported for easier cross-use throughout the workspace

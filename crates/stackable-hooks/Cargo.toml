@@ -3,11 +3,12 @@
 
 [package]
 name = "stackable-hooks"
-version = "0.1.0"
-edition = "2021"
-license = "BSD-2-Clause"
 description = "Process-level interposition helpers with stackable hook dispatch"
-build = "build.rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [features]
 default = ["propagation-hooks"]

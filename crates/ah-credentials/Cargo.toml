@@ -3,11 +3,12 @@
 
 [package]
 name = "ah-credentials"
-version = "0.1.0"
-edition = "2021"
 description = "Library-first crate for secure multi-account credential storage and management"
-authors = ["Agent Harbor Team <team@agent-harbor.dev>"]
-license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 # Serialization

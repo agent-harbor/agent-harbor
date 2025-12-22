@@ -3,10 +3,11 @@
 
 [package]
 name = "ah-status-lint"
+description = "Linter for Agent Harbor status.org files"
 version = "0.1.0"
 edition = "2021"
-description = "Linter for Agent Harbor status.org files"
 license = "AGPL-3.0-only"
+authors = ["Schelling Point Labs Inc."]
 
 [[bin]]
 name = "ah-status-lint"
