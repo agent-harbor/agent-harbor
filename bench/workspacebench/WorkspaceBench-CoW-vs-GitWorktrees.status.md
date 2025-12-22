@@ -77,6 +77,10 @@
     | `stable-subset-git-worktree-ci1-prime0.5-i2-20251221-185723`                      | git worktree          | 2         | 2/2    | 4,308      | 73 / 115 / 157         | 167,952 / 167,986 / 168,021       | 171,112 / 171,142 / 171,173       | FS `+2,864,185,344` bytes (from `statvfs`)  |
     | `stable-subset-git-worktree-ci1-prime0.5-i5-20251221-190133`                      | git worktree          | 5         | 5/5    | 363        | 72 / 238 / 402         | 181,775 / 181,937 / 183,097       | 184,854 / 185,214 / 186,230       | FS `+6,849,560,576` bytes (from `statvfs`)  |
 
+  - **Priming interpretation (important)**:
+    - Git worktrees do **not** inherit a prebuilt `target/` from the base repo (it’s untracked output), so `--prime-base` primarily warms shared `~/.cargo` downloads and does not prevent each worktree from producing its own compiled outputs.
+    - Whole-run disk deltas include bytes written during priming; “warming more” inside one run usually increases the reported deltas even if the per-instance incremental work decreases. For a clearer CoW vs worktree story, we should record a post-prime baseline (or split “prime once” and “spawn N” into separate runs).
+
   - **AgentFS target inode isolation (fix)**:
     - With path-stable inodes under `target/`, parallel branch builds could corrupt artifacts (rustc error: `memory map must have a non-zero length`), even with `AGENTFS_FUSE_DIRECT_IO=1` and remote lock forwarding.
     - Fix: make `target/` inode mappings branch-scoped in `crates/agentfs-fuse-host/src/adapter.rs` (keyed by AgentFS branch id) to prevent the kernel from conflating inode metadata/pagecache across branches.
