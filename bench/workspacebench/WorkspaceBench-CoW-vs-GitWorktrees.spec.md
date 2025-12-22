@@ -75,6 +75,11 @@ Default priming behavior:
 
 This is intentionally “build-only” so the priming phase mainly creates build artifacts (instead of spending time running tests).
 
+Interpretation notes:
+
+- **Git worktrees don’t inherit `target/`**: `git worktree add` only checks out tracked files; it does not copy the untracked `target/` directory from the base checkout. So `--prime-base` mostly warms shared `~/.cargo` downloads and _does not_ give new worktrees a prebuilt `target/` unless you explicitly share artifacts (e.g. `CARGO_TARGET_DIR`, `sccache`, or copying `target/`).
+- **Priming cost is part of disk deltas**: whole-run disk deltas include bytes written during priming. If you “warm more” inside a single measured run, the reported deltas will usually increase even if the per-instance incremental work decreases. For a clearer “N instances from a warm base” story, record priming separately or add a post-prime baseline measurement.
+
 Per instance `i`:
 
 - `t_setup_ms`: `prepare_workspace_end - prepare_workspace_start`

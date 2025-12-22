@@ -53,6 +53,11 @@ cargo test -j 1 \
 
 If this host is headless (or terminal GUI dependencies aren’t available), set `CI=1` for the benchmark runs so terminal/kitty integration tests skip appropriately.
 
+Interpretation note (priming):
+
+- The runner’s `--prime-base` is intended to simulate “warm `target/`”. This is meaningful for CoW/snapshot strategies that branch from the primed base.
+- For `--strategy git-worktree`, `git worktree add` does not copy the untracked `target/` directory from the base checkout, so priming mostly warms shared `~/.cargo` downloads. If you want a “shared compiled artifacts” baseline, you need an explicit shared cache setup (e.g. `CARGO_TARGET_DIR` or `sccache`), which is a different benchmark.
+
 Also ensure you’re on `workspace-bench` branch and reasonably up to date, so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
 
 ## Recommended runner invocation (avoid “hangs”)
