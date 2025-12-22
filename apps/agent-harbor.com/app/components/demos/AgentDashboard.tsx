@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+'use client';
+
+import { motion } from 'motion/react';
+
 interface AgentStatus {
   id: string;
   name: string;
@@ -34,9 +38,18 @@ const agents: AgentStatus[] = [
 
 export default function AgentDashboard() {
   return (
-    <div className="bg-gray-900 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-square sm:aspect-video lg:aspect-square transform -rotate-1 hover:rotate-0 transition-transform duration-500 relative group hover:border-brand/30">
-      <div className="absolute inset-0 bg-brand/5 group-hover:bg-transparent transition-colors"></div>
-      <div className="p-6 h-full flex flex-col">
+    <motion.div
+      className="bg-gray-900 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-square sm:aspect-video lg:aspect-square relative"
+      initial={{ rotate: -1 }}
+      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.5 }}
+    >
+      <motion.div
+        className="absolute inset-0 bg-brand/5"
+        whileHover={{ backgroundColor: 'transparent' }}
+        transition={{ duration: 0.2 }}
+      />
+      <div className="p-6 h-full flex flex-col relative z-10">
         <div className="flex justify-between items-center mb-6">
           <h4 className="font-mono font-bold text-gray-500 uppercase text-xs tracking-wider">
             Agent Harbor
@@ -52,7 +65,7 @@ export default function AgentDashboard() {
           ))}
         </div>
       </div>
-    </div>
+    </motion.div>
   );
 }
 
@@ -89,11 +102,25 @@ function AgentCard({ agent }: { agent: AgentStatus }) {
         </div>
         {agent.progress !== undefined && (
           <div className="w-full bg-gray-950 h-1.5 mt-2 rounded-full overflow-hidden">
-            <div
-              className={`h-full ${
-                isCompleted ? 'bg-green-500' : 'bg-purple-500'
-              } ${isRunning ? 'animate-pulse' : ''}`}
+            <motion.div
+              className={`h-full ${isCompleted ? 'bg-green-500' : 'bg-purple-500'}`}
               style={{ width: `${agent.progress}%` }}
+              animate={
+                isRunning
+                  ? {
+                      opacity: [1, 0.5, 1],
+                    }
+                  : {}
+              }
+              transition={
+                isRunning
+                  ? {
+                      duration: 1.5,
+                      repeat: Infinity,
+                      ease: 'easeInOut',
+                    }
+                  : {}
+              }
             />
           </div>
         )}

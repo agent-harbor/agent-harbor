@@ -6,6 +6,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -69,15 +70,24 @@ export default function MultiOSValidation() {
   }, []);
 
   return (
-    <div className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square transform rotate-1 hover:rotate-0 transition-transform duration-500 font-mono text-[12px] hover:border-brand/30 flex flex-col leading-relaxed">
+    <motion.div
+      className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square font-mono text-[12px] flex flex-col leading-relaxed"
+      initial={{ rotate: 1 }}
+      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.5 }}
+    >
       <div className="flex justify-between items-center p-4 border-b border-gray-800/50">
         <div className="flex items-center gap-2 opacity-70">
           <span className="font-bold tracking-tighter text-gray-300 text-xs">validation-suite</span>
         </div>
-        <div className="text-gray-600 flex items-center gap-1 hover:text-gray-400 transition-colors cursor-pointer">
+        <motion.div
+          className="text-gray-600 flex items-center gap-1 cursor-pointer"
+          whileHover={{ color: '#9ca3af' }}
+          transition={{ duration: 0.2 }}
+        >
           <IconSettings />
           Settings
-        </div>
+        </motion.div>
       </div>
 
       <div className="p-4 flex flex-col h-full overflow-hidden">
@@ -96,7 +106,7 @@ export default function MultiOSValidation() {
           <span className="text-gray-400 font-bold">Queued</span> 0 jobs
         </span>
       </div>
-    </div>
+    </motion.div>
   );
 }
 
@@ -154,37 +164,61 @@ function TaskList({
 }) {
   return (
     <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-      {tasks.map((task, index) => (
-        <div
-          key={task.id}
-          className="opacity-0 animate-fadeIn"
-          style={{ animationDelay: `${index * 0.1}s` }}
-        >
-          <TaskCard task={task} />
-        </div>
-      ))}
+      <AnimatePresence mode="popLayout">
+        {tasks.map((task, index) => (
+          <motion.div
+            key={task.id}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.6, delay: index * 0.1, ease: 'easeInOut' }}
+          >
+            <TaskCard task={task} />
+          </motion.div>
+        ))}
+      </AnimatePresence>
     </div>
   );
 }
 
 function TaskCard({ task }: { task: Task }) {
   return (
-    <div
-      className={`relative border border-gray-800 rounded-lg p-4 bg-[#0d1117] hover:border-gray-700 transition-colors ${
+    <motion.div
+      className={`relative border border-gray-800 rounded-lg p-4 bg-[#0d1117] ${
         task.status === 'inactive' ? 'opacity-60' : ''
       }`}
+      whileHover={{ borderColor: '#374151' }}
+      transition={{ duration: 0.2 }}
     >
       <div className="absolute -top-2 left-2 bg-[#0d1117] px-1 text-gray-300 text-[10px] font-bold border-x border-gray-950 flex gap-2 items-center">
         {task.title}
       </div>
       <div className="flex justify-between items-start mb-3">
         <div className="text-gray-500 flex flex-wrap gap-2 items-center text-[9px]">
-          <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>
+          <motion.span
+            className="w-1.5 h-1.5 rounded-full bg-orange-500"
+            animate={{ opacity: [1, 0.5, 1] }}
+            transition={{
+              duration: 1.5,
+              repeat: Infinity,
+              ease: 'easeInOut',
+            }}
+          />
           <span className="text-gray-400">{task.os === 'macos' ? 'macOS-14' : 'ubuntu-22.04'}</span>
           <span className="text-gray-600">•</span>
           <span className="text-gray-400">{task.agent}</span>
         </div>
-        <div className="text-[9px] text-brand animate-pulse">{task.timeAgo}</div>
+        <motion.div
+          className="text-[9px] text-brand"
+          animate={{ opacity: [1, 0.5, 1] }}
+          transition={{
+            duration: 1.5,
+            repeat: Infinity,
+            ease: 'easeInOut',
+          }}
+        >
+          {task.timeAgo}
+        </motion.div>
       </div>
       <div className="space-y-1.5 pl-1">
         {task.steps.map((step, index) => (
@@ -194,6 +228,6 @@ function TaskCard({ task }: { task: Task }) {
           </div>
         ))}
       </div>
-    </div>
+    </motion.div>
   );
 }

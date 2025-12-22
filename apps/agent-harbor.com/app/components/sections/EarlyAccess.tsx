@@ -6,6 +6,7 @@
 'use client';
 
 import { FormEvent, useState } from 'react';
+import { motion } from 'motion/react';
 import { Dropdown } from '../ui/Dropdown';
 import { InfoIcon } from '../ui/InfoIcon';
 import { sanitizeFormData } from '../../utils/validation';
@@ -296,8 +297,12 @@ export default function EarlyAccess() {
           </p>
         </div>
 
-        <div className="bg-gray-900 border border-gray-800 rounded-2xl p-8 shadow-2xl relative overflow-visible group">
-          <div className="hidden sm:block absolute -top-24 -right-24 w-48 h-48 bg-brand/10 rounded-full blur-3xl group-hover:bg-brand/20 transition-all duration-700"></div>
+        <div className="bg-gray-900 border border-gray-800 rounded-2xl p-8 shadow-2xl relative overflow-visible">
+          <motion.div
+            className="hidden sm:block absolute -top-24 -right-24 w-48 h-48 bg-brand/10 rounded-full blur-3xl"
+            whileHover={{ backgroundColor: 'rgba(0, 255, 247, 0.2)' }}
+            transition={{ duration: 0.7 }}
+          />
 
           <form onSubmit={handleSubmit} className="space-y-6 relative z-10 font-mono" noValidate>
             {submitStatus.type && (
@@ -507,7 +512,7 @@ export default function EarlyAccess() {
                         }
                       />
                       {index === formData.codeProfileUrls.length - 1 && (
-                        <button
+                        <motion.button
                           type="button"
                           onClick={() => {
                             setFormData({
@@ -515,13 +520,15 @@ export default function EarlyAccess() {
                               codeProfileUrls: [...formData.codeProfileUrls, ''],
                             });
                           }}
-                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-xs sm:text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors whitespace-nowrap cursor-pointer"
+                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-xs sm:text-sm whitespace-nowrap cursor-pointer"
+                          whileHover={{ backgroundColor: '#374151', borderColor: '#4b5563' }}
+                          transition={{ duration: 0.2 }}
                         >
                           Add more
-                        </button>
+                        </motion.button>
                       )}
                       {formData.codeProfileUrls.length > 1 && (
-                        <button
+                        <motion.button
                           type="button"
                           onClick={() => {
                             const newUrls = formData.codeProfileUrls.filter(
@@ -529,7 +536,9 @@ export default function EarlyAccess() {
                             );
                             setFormData({ ...formData, codeProfileUrls: newUrls });
                           }}
-                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-sm hover:bg-gray-700 hover:border-gray-600 transition-colors cursor-pointer"
+                          className="shrink-0 px-2 sm:px-4 py-3 bg-gray-800 border border-gray-700 rounded-lg text-white font-mono text-sm cursor-pointer"
+                          whileHover={{ backgroundColor: '#374151', borderColor: '#4b5563' }}
+                          transition={{ duration: 0.2 }}
                           aria-label="Remove this field"
                         >
                           <svg
@@ -543,7 +552,7 @@ export default function EarlyAccess() {
                               clipRule="evenodd"
                             />
                           </svg>
-                        </button>
+                        </motion.button>
                       )}
                     </div>
                   );
@@ -652,13 +661,25 @@ export default function EarlyAccess() {
               )}
             </div>
 
-            <button
+            <motion.button
               type="submit"
               disabled={isSubmitting}
-              className="w-full bg-brand text-black font-mono font-bold text-lg py-4 rounded-lg hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.3)] hover:shadow-[0_0_30px_rgba(0,255,247,0.5)] mt-4 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              className="w-full bg-brand text-black font-mono font-bold text-lg py-4 rounded-lg mt-4 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              style={{
+                boxShadow: '0 0 20px rgba(0, 255, 247, 0.3)',
+              }}
+              whileHover={
+                !isSubmitting
+                  ? {
+                      backgroundColor: '#00e0d9',
+                      boxShadow: '0 0 30px rgba(0, 255, 247, 0.5)',
+                    }
+                  : {}
+              }
+              transition={{ duration: 0.2 }}
             >
               {isSubmitting ? 'Submitting...' : 'Submit'}
-            </button>
+            </motion.button>
           </form>
         </div>
       </div>

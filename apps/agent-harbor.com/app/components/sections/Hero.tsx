@@ -6,7 +6,10 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
 import { scrollToElement } from '../../lib/utils';
+
+const words = ['Claude', 'Gemini', 'Codex'];
 
 export default function Hero() {
   const [activeIndex, setActiveIndex] = useState(0);
@@ -38,10 +41,22 @@ export default function Hero() {
 
         <p className="text-lg text-white max-w-2xl leading-relaxed mb-16">
           Let{' '}
-          <span className="rotating-text text-brand">
-            <span className={`word ${activeIndex === 0 ? 'active' : ''}`}>Claude</span>
-            <span className={`word ${activeIndex === 1 ? 'active' : ''}`}>Gemini</span>
-            <span className={`word ${activeIndex === 2 ? 'active' : ''}`}>Codex</span>
+          <span className="text-brand inline-block relative">
+            <AnimatePresence mode="wait">
+              <motion.span
+                key={activeIndex}
+                initial={{ opacity: 0, scale: 1, y: -10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 1, y: -10 }}
+                transition={{
+                  duration: 1,
+                  ease: [0.68, -0.55, 0.265, 1.55],
+                }}
+                className="inline-block"
+              >
+                {words[activeIndex]}
+              </motion.span>
+            </AnimatePresence>
           </span>{' '}
           run <strong>for hours</strong>.
           <br />
@@ -68,12 +83,23 @@ export default function Hero() {
         */}
 
         <div className="flex flex-col sm:flex-row justify-start gap-4">
-          <button
+          <motion.button
             onClick={() => scrollToElement('early-access')}
-            className="px-8 py-3 rounded-lg bg-brand text-black font-mono font-bold hover:bg-brand-hover transition-all shadow-[0_0_20px_rgba(0,255,247,0.4)] hover:shadow-[0_0_30px_rgba(0,255,247,0.6)] transform hover:-translate-y-0.5 cursor-pointer"
+            className="px-8 py-3 rounded-lg bg-brand text-black font-mono font-bold cursor-pointer"
+            style={{
+              boxShadow: '0 0 20px rgba(0, 255, 247, 0.4)',
+            }}
+            whileHover={{
+              backgroundColor: '#00e0d9',
+              boxShadow: '0 0 30px rgba(0, 255, 247, 0.6)',
+              y: -2,
+            }}
+            transition={{
+              duration: 0.2,
+            }}
           >
             Be an early tester
-          </button>
+          </motion.button>
         </div>
       </div>
     </section>
