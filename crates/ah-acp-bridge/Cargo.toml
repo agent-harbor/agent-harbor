@@ -3,9 +3,12 @@
 
 [package]
 name = "ah-acp-bridge"
-version = "0.1.0"
-edition = "2021"
 description = "Shared translation helpers between ACP and Agent Harbor events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 agent-client-protocol = { workspace = true }

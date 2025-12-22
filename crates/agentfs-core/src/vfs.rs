@@ -2297,7 +2297,7 @@ impl FsCore {
             let process_branches = self.process_branches.lock().unwrap();
             process_branches
                 .iter()
-                .filter(|(_, &bid)| bid == branch_id)
+                .filter(|&(_, &bid)| bid == branch_id)
                 .map(|(&pid, _)| pid)
                 .collect()
         };

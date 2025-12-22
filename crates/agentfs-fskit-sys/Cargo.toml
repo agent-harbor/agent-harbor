@@ -3,10 +3,12 @@
 
 [package]
 name = "agentfs-fskit-sys"
-version = "0.1.0"
-edition = "2021"
 description = "C ABI bindings for AgentFS FSKit adapter"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lib]
 name = "agentfs_fskit_sys"

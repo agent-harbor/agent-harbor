@@ -3,11 +3,12 @@
 
 [package]
 name = "ah-snapshot-service"
-version = "0.1.0"
-edition = "2021"
 description = "Shared snapshot orchestration helpers for Agent Harbor"
-license = "MIT OR Apache-2.0"
-authors = ["Agent Harbor Team"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }

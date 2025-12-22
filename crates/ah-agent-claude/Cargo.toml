@@ -3,10 +3,12 @@
 
 [package]
 name = "ah-agent-claude"
-version = "0.1.0"
-edition = "2021"
 description = "Claude Code agent facade for Agent Harbor"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 # Re-export the monolith with claude feature enabled

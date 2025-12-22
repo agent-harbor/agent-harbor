@@ -3,12 +3,12 @@
 
 [package]
 name = "llm-api-proxy"
-version = "0.1.0"
-edition = "2021"
 description = "LLM API proxy library for Agent Harbor WebUI with API translation, routing, metrics, and scenario playback"
-authors = ["Agent Harbor Team"]
-license = "Apache-2.0"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 # Core async and HTTP

@@ -3,9 +3,12 @@
 
 [package]
 name = "agentfs-control-cli"
-version = "0.1.0"
-edition = "2021"
 description = "Lightweight CLI helper for talking to the AgentFS FUSE control file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }

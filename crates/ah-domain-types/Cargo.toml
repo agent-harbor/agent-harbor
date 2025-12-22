@@ -3,8 +3,11 @@
 
 [package]
 name = "ah-domain-types"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 schemars = { version = "0.8", features = ["chrono"] }

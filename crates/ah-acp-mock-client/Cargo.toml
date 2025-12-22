@@ -3,9 +3,11 @@
 
 [package]
 name = "ah-acp-mock-client"
-version = "0.1.0"
-edition = "2021"
-license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 ah-scenario-format = { path = "../ah-scenario-format" }
