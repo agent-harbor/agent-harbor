@@ -6,6 +6,17 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+
+const lineVariants = {
+  hidden: { opacity: 0 },
+  visible: { opacity: 1 },
+};
+
+const lineTransition = {
+  duration: 0.6,
+  ease: [0.4, 0, 0.2, 1] as const,
+};
 
 export default function SandboxDemo() {
   const [visibleLines, setVisibleLines] = useState(0);
@@ -13,44 +24,51 @@ export default function SandboxDemo() {
   const [typedCommand, setTypedCommand] = useState('');
 
   useEffect(() => {
+    const typeText = async (text: string, setter: (value: string) => void, delay: number) => {
+      for (let i = 0; i <= text.length; i++) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        setter(text.slice(0, i));
+      }
+    };
+
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+    const showLineAfterDelay = async (lineNumber: number, delay: number) => {
+      await wait(delay);
+      setVisibleLines(lineNumber);
+    };
+
     const sequence = async () => {
       // Type "ah" prompt (50ms per character)
-      const promptText = 'ah';
-      for (let i = 0; i <= promptText.length; i++) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-        setTypedPrompt(promptText.slice(0, i));
-      }
+      await typeText('ah', setTypedPrompt, 50);
 
       // Show line 1 after prompt is typed
       setVisibleLines(1);
 
-      // Wait and show remaining output lines with delays
-      await new Promise(resolve => setTimeout(resolve, 400));
-      setVisibleLines(2);
+      // Show remaining output lines with sequential delays
+      // Format: [delay in ms, line number]
+      const lineSequence: [number, number][] = [
+        [400, 2], // Wait 400ms, show line 2
+        [600, 3], // Wait 600ms, show line 3
+        [600, 4], // Wait 600ms, show line 4
+        [600, 5], // Wait 600ms, show line 5
+        [600, 6], // Wait 600ms, show line 6
+      ];
 
-      await new Promise(resolve => setTimeout(resolve, 600));
-      setVisibleLines(3);
-
-      await new Promise(resolve => setTimeout(resolve, 600));
-      setVisibleLines(4);
-
-      await new Promise(resolve => setTimeout(resolve, 600));
-      setVisibleLines(5);
-
-      await new Promise(resolve => setTimeout(resolve, 600));
-      setVisibleLines(6);
-
-      // Type out the command starting after prompt
-      const commandText =
-        "ah task --agent claude --prompt \"Create a new file 'hello.py' that prints 'Hello, Agent Harbor!'\"";
-      await new Promise(resolve => setTimeout(resolve, 200));
-      for (let i = 0; i <= commandText.length; i++) {
-        await new Promise(resolve => setTimeout(resolve, 30));
-        setTypedCommand(commandText.slice(0, i));
+      for (const [delay, lineNumber] of lineSequence) {
+        await showLineAfterDelay(lineNumber, delay);
       }
 
+      // Type out the command starting after prompt
+      await wait(200);
+      await typeText(
+        "ah task --agent claude --prompt \"Create a new file 'hello.py' that prints 'Hello, Agent Harbor!'\"",
+        setTypedCommand,
+        30,
+      );
+
       // Wait before looping
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      await wait(2000);
       setVisibleLines(0);
       setTypedPrompt('');
       setTypedCommand('');
@@ -63,7 +81,12 @@ export default function SandboxDemo() {
   }, []);
 
   return (
-    <div className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square transform rotate-1 hover:rotate-0 transition-transform duration-500 font-mono text-[15px] hover:border-brand/30 flex flex-col leading-relaxed">
+    <motion.div
+      className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square font-mono text-[15px] flex flex-col leading-relaxed"
+      initial={{ rotate: 1 }}
+      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.5 }}
+    >
       <div className="bg-gray-950 px-4 py-3 flex items-center gap-2 border-b border-gray-800">
         <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
         <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
@@ -74,63 +97,120 @@ export default function SandboxDemo() {
       <div className="p-4 flex flex-col h-full overflow-hidden bg-[#0d1117] text-gray-300">
         <div className="font-mono text-[15px] space-y-1">
           {/* Line 1: ah prompt */}
-          {typedPrompt.length > 0 && (
-            <p className="flex gap-2">
-              <span className="text-purple-400">➜</span>
-              <span className="text-gray-300">{typedPrompt}</span>
-            </p>
-          )}
+          <AnimatePresence>
+            {typedPrompt.length > 0 && (
+              <motion.p
+                key="prompt"
+                className="flex gap-2"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={lineTransition}
+              >
+                <span className="text-purple-400">➜</span>
+                <span className="text-gray-300">{typedPrompt}</span>
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           {/* Line 2: Starting copy-on-write */}
-          {visibleLines >= 2 && (
-            <p
-              className="text-gray-500 opacity-0 animate-fadeIn"
-              style={{ animationDelay: '0.1s' }}
-            >
-              Starting copy-on-write environment...
-            </p>
-          )}
+          <AnimatePresence>
+            {visibleLines >= 2 && (
+              <motion.p
+                key="line2"
+                className="text-gray-500"
+                variants={lineVariants}
+                initial="hidden"
+                animate="visible"
+                exit="hidden"
+                transition={{ ...lineTransition, delay: 0.1 }}
+              >
+                Starting copy-on-write environment...
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           {/* Line 3: Replicating configs */}
-          {visibleLines >= 3 && (
-            <p
-              className="text-gray-500 opacity-0 animate-fadeIn"
-              style={{ animationDelay: '0.2s' }}
-            >
-              Replicating local configs... Done (12ms)
-            </p>
-          )}
+          <AnimatePresence>
+            {visibleLines >= 3 && (
+              <motion.p
+                key="line3"
+                className="text-gray-500"
+                variants={lineVariants}
+                initial="hidden"
+                animate="visible"
+                exit="hidden"
+                transition={{ ...lineTransition, delay: 0.2 }}
+              >
+                Replicating local configs... Done (12ms)
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           {/* Line 4: Snapshot created */}
-          {visibleLines >= 4 && (
-            <p
-              className="text-gray-500 opacity-0 animate-fadeIn"
-              style={{ animationDelay: '0.3s' }}
-            >
-              Snapshot 0d8F2A created.
-            </p>
-          )}
+          <AnimatePresence>
+            {visibleLines >= 4 && (
+              <motion.p
+                key="line4"
+                className="text-gray-500"
+                variants={lineVariants}
+                initial="hidden"
+                animate="visible"
+                exit="hidden"
+                transition={{ ...lineTransition, delay: 0.3 }}
+              >
+                Snapshot 0d8F2A created.
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           {/* Line 5: Ready for autonomous */}
-          {visibleLines >= 5 && (
-            <p
-              className="text-brand animate-pulse opacity-0 animate-fadeIn"
-              style={{ animationDelay: '0.4s' }}
-            >
-              Ready for autonomous execution.
-            </p>
-          )}
+          <AnimatePresence>
+            {visibleLines >= 5 && (
+              <motion.p
+                key="line5"
+                className="text-brand"
+                variants={lineVariants}
+                initial="hidden"
+                animate="visible"
+                exit="hidden"
+                transition={{
+                  ...lineTransition,
+                  delay: 0.4,
+                }}
+              >
+                <motion.span
+                  animate={{ opacity: [1, 0.5, 1] }}
+                  transition={{
+                    duration: 1.5,
+                    repeat: Infinity,
+                    ease: 'easeInOut',
+                    repeatDelay: 0.5,
+                  }}
+                >
+                  Ready for autonomous execution.
+                </motion.span>
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           {/* Line 6: ah task command prompt */}
-          {visibleLines >= 6 && (
-            <p
-              className="flex gap-2 pt-1 opacity-0 animate-fadeIn"
-              style={{ animationDelay: '0.5s' }}
-            >
-              <span className="text-purple-400">➜</span>
-              <span className="text-gray-300">{typedCommand}</span>
-            </p>
-          )}
+          <AnimatePresence>
+            {visibleLines >= 6 && (
+              <motion.p
+                key="line6"
+                className="flex gap-2 pt-1"
+                variants={lineVariants}
+                initial="hidden"
+                animate="visible"
+                exit="hidden"
+                transition={{ ...lineTransition, delay: 0.5 }}
+              >
+                <span className="text-purple-400">➜</span>
+                <span className="text-gray-300">{typedCommand}</span>
+              </motion.p>
+            )}
+          </AnimatePresence>
 
           <div className="text-gray-400 pl-4 border-l border-gray-800 ml-1"></div>
         </div>
@@ -144,10 +224,18 @@ export default function SandboxDemo() {
           <span className="text-gray-400 font-bold">Snapshot</span> Active
         </span>
         <span className="ml-auto flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
+          <motion.span
+            className="w-1.5 h-1.5 rounded-full bg-green-500"
+            animate={{ opacity: [1, 0.5, 1] }}
+            transition={{
+              duration: 1,
+              repeat: Infinity,
+              ease: 'easeInOut',
+            }}
+          ></motion.span>
           Online
         </span> */}
       </div>
-    </div>
+    </motion.div>
   );
 }
