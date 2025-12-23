@@ -346,10 +346,22 @@
   - [x] AgentFS 5-instance warm-base HostFs no-du run (rerun, ok=no due to agentfs-core test failure):
     - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-061507/summary.txt`
     - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-061507/run.json`
+  - [x] Warm-base prime (shared for full-suite reruns, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251223-085853/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251223-085853/run.json`
+  - [x] Git worktree 5-instance full-suite warm-base no-du run (rerun, ok=no due to agentfs-daemon-backstore-integration failure):
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-090033/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-090033/run.json`
+  - [ ] AgentFS 5-instance warm-base HostFs no-du run failed (interpose fallback /target .cargo-lock):
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-092133/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-092133/run.json`
+  - [x] AgentFS 5-instance warm-base HostFs no-du run (post /target fallback fix; ok=no due to fsevents interpose test timeout):
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-093530/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-093530/run.json`
 
 - **Implementation Status**
-  - Completed: baseline Git worktree 2-instance small run with primed base; mac daemon start recipe validated; AgentFS 2-instance small run succeeded with per-instance branch binding; warm-base prime + matched Git/AgentFS runs captured (including /tmp reruns with shared interpose socket); 5-instance small run captured; 2-instance full-suite warm-base run captured for Git + AgentFS; interpose log-on 2-instance run captured; 2-instance disk-savings verification completed (AgentFS vs Git); HostFs backstore disk-usage passes captured for AgentFS + Git; HostFs backstore write confirmed via node smoke; rustc wrapper env capture logged; interpose auto-propagation enabled and fclonefileat/backstore unlink fixes validated via 1-instance HostFs no-run success; harness fix for child output draining + process group cleanup applied; Git 5-instance full-suite run completed after harness fix (ok=no); tokio child wait now handled via background channel to avoid `async fn resumed after completion` panic; Git + AgentFS 5-instance HostFs reruns captured (ok=no).
-  - Pending: add summary table for Mac runs; complete AgentFS 5-instance full-suite run on HostFs backstore with passing tests; rerun HostFs disk-usage passes once 5-instance AgentFS timing runs complete; investigate remaining interpose fd-based fstat errors (noise only).
+  - Completed: baseline Git worktree 2-instance small run with primed base; mac daemon start recipe validated; AgentFS 2-instance small run succeeded with per-instance branch binding; warm-base prime + matched Git/AgentFS runs captured (including /tmp reruns with shared interpose socket); 5-instance small run captured; 2-instance full-suite warm-base run captured for Git + AgentFS; interpose log-on 2-instance run captured; 2-instance disk-savings verification completed (AgentFS vs Git); HostFs backstore disk-usage passes captured for AgentFS + Git; HostFs backstore write confirmed via node smoke; rustc wrapper env capture logged; interpose auto-propagation enabled and fclonefileat/backstore unlink fixes validated via 1-instance HostFs no-run success; harness fix for child output draining + process group cleanup applied; Git 5-instance full-suite run completed after harness fix (ok=no); tokio child wait now handled via background channel to avoid `async fn resumed after completion` panic; Git + AgentFS 5-instance HostFs reruns captured with disk deltas (ok=no).
+  - Pending: add summary table for Mac runs; get passing Git + AgentFS 5-instance HostFs no-du runs (agentfs-daemon-backstore-integration failure + fsevents interpose timeout); rerun HostFs disk-usage passes (`--du-backstore`) after passing runs to validate disk claim; investigate remaining interpose fd-based fstat errors (noise only).
 
 - **Implementation Details**
   - AgentFS macOS harness global lock can be bypassed with `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1` (lock file becomes per-harness).
@@ -358,6 +370,7 @@
   - AgentFS interpose now enables stackable-hooks auto-propagation so DYLD injection survives cargo-spawned children without a wrapper.
   - Interpose fallback: unlink now removes files directly from the HostFs backstore when no VFS node exists.
   - Interpose fclonefileat now maps `/target/...` paths to backstore root (repo-relative fallback) so build-script clonefile succeeds under chroot-like paths.
+  - Interpose fallback open now maps missing absolute paths (ex: `/target/...`) to the repo root when `fd_open` rejects writes, preventing `.cargo-lock` ENOENT failures.
   - Optional per-instance target dir toggle: `AH_WS_BENCH_TARGET_DIR_PER_INSTANCE=1` sets `CARGO_TARGET_DIR` under each instance temp dir.
   - `workspace_bench` now auto-creates a shared AgentFS interpose runtime/socket on macOS if none is provided in the environment.
   - Branch/Snapshot ID generation now uses atomic counters (`crates/agentfs-core/src/types.rs`) to avoid collisions under concurrent branch creation.
@@ -409,6 +422,7 @@
   - RUSTC_WRAPPER env capture shows `DYLD_INSERT_LIBRARIES` is empty for rustc invocations (`/tmp/agentfs-rustc-wrapper-env.log`), implying cargo strips DYLD for child processes; this likely explains empty backstore deltas and lack of build-time speedup in AgentFS runs.
   - Rustc launched directly under AgentFS loads the interpose shim (run `20251222-185507`), so DYLD injection works for rustc when it is the top-level command.
   - Rustc compile under interpose currently fails: relative output attempted to create `/target/...` temp dir and failed (`20251222-185615`), and absolute output failed at link step with missing object files and unsupported interpose requests (`mkdir`, `unlinkat`, `fdopendir`) in `20251222-185806`.
+  - Latest 5-instance HostFs no-du deltas (ok=no): Git fs delta before cleanup 61,048,016,896 bytes (~56.86 GiB), after cleanup 276,942,848 bytes (~264.11 MiB). AgentFS fs delta 93,773,824 bytes (~89.43 MiB) with backstore apparent delta 2,863,104 bytes (~2.73 MiB). AgentFS cleanup delta did not drop (likely failure/cleanup path), so treat these as directional until ok=yes reruns.
 
 - **Key Source Files**
   - `crates/ah-cli/src/bin/workspace_bench.rs`
