@@ -1012,9 +1012,9 @@ impl AgentFsProvider {
             client.branch_create(&base_snapshot.id, Some(branch_name.clone()))
         })?;
 
-        // Note: Process binding should happen when the actual process is spawned,
-        // not during workspace preparation. The interposition mechanism will
-        // handle binding based on environment variables and daemon state.
+        // Bind the current process so in-process interpose uses the correct branch.
+        let pid = std::process::id();
+        with_agentfs_client(&harness, |client| client.branch_bind(&branch.id, Some(pid)))?;
 
         let cleanup_token = format!("agentfs:{}:{}", branch.id, generate_unique_id());
         let session = AgentFsSession {
