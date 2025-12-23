@@ -1715,6 +1715,7 @@ mod runtime {
     use std::ffi::{CString, OsString};
     use std::path::{Path, PathBuf};
     use std::process::Child;
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
@@ -1815,6 +1816,13 @@ mod runtime {
 
     impl AgentFsHarness {
         pub fn start(repo: &Path) -> Result<Self> {
+            // Serialize harness startup to avoid concurrent interpose mounts clobbering the socket.
+            static START_MUTEX: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+            let _start_guard = START_MUTEX
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .map_err(|_| anyhow!("AgentFS start mutex poisoned"))?;
+
             let client = DaemonClient::new();
             let harness_lock = acquire_global_lock()?;
             let mut lock_slot = Some(harness_lock);
