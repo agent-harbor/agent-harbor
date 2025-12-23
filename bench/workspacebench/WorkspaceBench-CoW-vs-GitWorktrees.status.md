@@ -101,6 +101,10 @@
     | AgentFS (cow-overlay) i=5 | 69 / 240 / 368         | 10,541 / 10,549 / 10,551    | 14,550 / 14,753 / 14,754    | +147,968 / +147,968                     | +627,200 / +627,200                            |
     | git worktree i=5          | 72 / 230 / 399         | 180,715 / 181,191 / 181,676 | 184,191 / 184,943 / 185,229 | +5,686,219,264 / +533,301,248           | +14,004,157,952 / +1,340,539,904               |
 
+    Interpretation:
+    - This is “real disk” proof: ZFS `used` is physical bytes, and with a warm base the AgentFS CoW run adds ~145 KiB while git worktrees add ~5.30 GiB for the same workload/commit.
+    - Prefer the **before cleanup** delta for “N live workspaces” footprint; ZFS `used` can lag after deletes (and `zfs_root/root` includes unrelated host writes), so for publishable runs prefer a dedicated dataset for the backstore.
+
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
