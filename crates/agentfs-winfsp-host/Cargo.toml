@@ -14,10 +14,10 @@ agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
-serde_json.workspace = true
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

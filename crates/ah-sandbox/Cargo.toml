@@ -15,12 +15,12 @@ default = []
 linux = []
 
 [dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true }
 async-trait = "0.1"
-serde.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dependencies.ah-core]
 path = "../ah-core"

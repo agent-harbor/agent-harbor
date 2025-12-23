@@ -49,22 +49,22 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 ah-workflows = { workspace = true }
-anyhow.workspace = true
+anyhow = { workspace = true }
 async-stream = "0.3"
-async-trait.workspace = true
+async-trait = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fst = "0.4"
-futures.workspace = true
+futures = { workspace = true }
 interprocess = { version = "2.0", features = ["tokio"] }
 regex = "1.0"
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = "3.0"
-thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 ureq = { version = "2.0", features = ["json"] }
 url = "2.5"
 uuid = { version = "1.0", features = ["v4"] }

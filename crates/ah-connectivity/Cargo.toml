@@ -11,11 +11,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-ah-domain-types.workspace = true
-ah-logging.workspace = true
-ah-ssh-bridge.workspace = true
-anyhow.workspace = true
-chrono.workspace = true
+ah-domain-types = { workspace = true }
+ah-logging = { workspace = true }
+ah-ssh-bridge = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
 pin-project-lite = "0.2"
 quinn = { version = "0.11", default-features = false, features = [
   "rustls",
@@ -23,9 +23,9 @@ quinn = { version = "0.11", default-features = false, features = [
 ] }
 rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
 rustls-pemfile = "2.1"
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = [
   "rt-multi-thread",
   "macros",
@@ -33,15 +33,15 @@ tokio = { workspace = true, features = [
   "net",
   "io-util",
 ] }
-tracing.workspace = true
+tracing = { workspace = true }
 x509-parser = "0.16"
 
 [dev-dependencies]
-assert_cmd.workspace = true
+assert_cmd = { workspace = true }
 futures = "0.3"
-predicates.workspace = true
+predicates = { workspace = true }
 rcgen = "0.13"
-tempfile.workspace = true
+tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "rt-multi-thread",
   "macros",

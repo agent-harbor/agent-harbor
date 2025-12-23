@@ -34,7 +34,7 @@ tokio = { version = "1.0", features = [
   "time",
   "macros",
 ] }
-tracing.workspace = true
+tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [build-dependencies]

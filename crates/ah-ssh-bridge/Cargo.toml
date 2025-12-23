@@ -11,13 +11,13 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-ah-domain-types.workspace = true
-anyhow.workspace = true
-chrono.workspace = true
-thiserror.workspace = true
+ah-domain-types = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
-tracing.workspace = true
+tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json.workspace = true
-tempfile.workspace = true
+serde_json = { workspace = true }
+tempfile = { workspace = true }

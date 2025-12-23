@@ -10,11 +10,11 @@ description = "Browser automation worker binary for Agent Harbor cloud agents"
 
 [dependencies]
 agent-browser-profiles = { path = "../../crates/agent-browser-profiles" }
-chrono.workspace = true
+chrono = { workspace = true }
 cloud-automation-core = { path = "../../crates/cloud-automation-core" }
 cloud-providers = { path = "../../crates/cloud-providers" }
-serde.workspace = true
-serde_json.workspace = true
-tempfile.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
