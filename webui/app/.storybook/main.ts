@@ -28,6 +28,7 @@ const config: StorybookConfig = {
     config.plugins.push(solidSvg({ defaultAsComponent: false }));
     return config;
   },
+  staticDirs: ['../public'],
 };
 
 export default config;
