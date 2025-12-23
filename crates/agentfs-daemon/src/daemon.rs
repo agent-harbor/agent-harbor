@@ -338,6 +338,19 @@ impl AgentFsDaemon {
 
         // Initialize FsCore with the configuration
         let core = Arc::new(Mutex::new(FsCore::new(config)?));
+        if let Ok(core_guard) = core.lock() {
+            if let Some(info) = core_guard.get_backstore_info() {
+                info!(
+                    component = COMPONENT,
+                    root = %info.root_path.display(),
+                    supports_native_snapshots = info.supports_native_snapshots,
+                    mount_point = ?info.mount_point,
+                    "AgentFS backstore initialized"
+                );
+            } else {
+                info!(component = COMPONENT, "AgentFS backstore not configured");
+            }
+        }
 
         // Create watch service
         let watch_service = Arc::new(WatchService::new());
@@ -1897,10 +1910,15 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             "unused-session",
                         ) {
                             Ok(fd) => {
-                                // For now, send a simple success response with the fd number
-                                // TODO: Implement proper SCM_RIGHTS
                                 let response = Response::fd_open(fd as u32);
-                                send_response(&mut stream, &response);
+                                if let Err(err) = send_response_with_fd(&mut stream, &response, fd)
+                                {
+                                    let response = Response::error(
+                                        format!("fd_open send failed: {}", err),
+                                        Some(5),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
                                 // Close our copy of the fd
                                 unsafe {
                                     libc::close(fd);
@@ -2492,6 +2510,148 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             }
                         }
                     }
+                    Request::Rename((_version, rename_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let old_path = String::from_utf8_lossy(&rename_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&rename_req.new_path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().rename(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::rename();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("rename failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Renameat((_version, renameat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let old_path = String::from_utf8_lossy(&renameat_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&renameat_req.new_path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().rename(
+                            &pid,
+                            old_path.as_ref(),
+                            new_path.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                let response = Response::renameat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("renameat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::RenameatxNp((_version, renameatx_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let old_path = String::from_utf8_lossy(&renameatx_req.old_path).to_string();
+                        let new_path = String::from_utf8_lossy(&renameatx_req.new_path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().renameatx_np(
+                            &pid,
+                            renameatx_req.old_dirfd,
+                            old_path.as_ref(),
+                            renameatx_req.new_dirfd,
+                            new_path.as_ref(),
+                            renameatx_req.flags,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::renameatx_np();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("renameatx_np failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Unlink((_version, unlink_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&unlink_req.path).to_string();
+                        match daemon
+                            .lock()
+                            .unwrap()
+                            .core
+                            .lock()
+                            .unwrap()
+                            .unlink(&pid, path.as_ref())
+                        {
+                            Ok(()) => {
+                                let response = Response::unlink();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("unlink failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Unlinkat((_version, unlinkat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&unlinkat_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().unlinkat(
+                            &pid,
+                            path.as_ref(),
+                            unlinkat_req.flags,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::unlinkat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("unlinkat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkdir((_version, mkdir_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkdir_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkdir(
+                            &pid,
+                            path.as_ref(),
+                            mkdir_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkdir();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("mkdir failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkdirat((_version, mkdirat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkdirat_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkdirat(
+                            &pid,
+                            path.as_ref(),
+                            mkdirat_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkdirat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("mkdirat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
                     Request::Futimens((_version, futimens_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let handle_id = HandleId(futimens_req.fd as u64);
@@ -2933,4 +3093,76 @@ fn send_response(stream: &mut UnixStream, response: &Response) {
     let _ = stream.write_all(&len_bytes);
     let _ = stream.write_all(&encoded);
     let _ = stream.flush();
+}
+
+fn send_response_with_fd(
+    stream: &mut UnixStream,
+    response: &Response,
+    fd: RawFd,
+) -> Result<(), String> {
+    let encoded = encode_ssz_message(&response);
+    let len_bytes = (encoded.len() as u32).to_le_bytes();
+    let mut payload = Vec::with_capacity(len_bytes.len() + encoded.len());
+    payload.extend_from_slice(&len_bytes);
+    payload.extend_from_slice(&encoded);
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    #[cfg(target_os = "linux")]
+    {
+        msg.msg_controllen = cmsg_buf.len() as usize;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        msg.msg_controllen = cmsg_buf.len() as libc::c_uint;
+    }
+
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    if cmsg.is_null() {
+        return Err("failed to get control message header".to_string());
+    }
+
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            (*cmsg).cmsg_len = std::mem::size_of::<libc::cmsghdr>() + std::mem::size_of::<RawFd>();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint);
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        *(libc::CMSG_DATA(cmsg) as *mut RawFd) = fd;
+    }
+
+    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    if sent < 0 {
+        return Err(format!(
+            "sendmsg failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let sent = sent as usize;
+    if sent < payload.len() {
+        stream
+            .write_all(&payload[sent..])
+            .map_err(|e| format!("write response payload: {}", e))?;
+    }
+
+    stream.flush().map_err(|e| format!("flush response payload: {}", e))?;
+
+    Ok(())
 }

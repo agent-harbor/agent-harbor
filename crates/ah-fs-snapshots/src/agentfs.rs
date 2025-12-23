@@ -375,10 +375,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                 )
             };
 
-            let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-            let snapshot = client
-                .snapshot_create(label.map(|s| s.to_string()))
-                .map_err(|e| Error::provider(e.to_string()))?;
+            let label = label.map(|s| s.to_string());
+            let snapshot =
+                with_agentfs_client(&harness, |client| client.snapshot_create(label.clone()))?;
 
             // Update session's latest snapshot.
             if let Some(state_session) = self
@@ -474,7 +473,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             let snapshot_id =
                 snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
 
-            let (harness, _workspace_path) = {
+            let (harness, workspace_path) = {
                 let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
                 let session = state_guard.sessions.get(&session_token).ok_or_else(|| {
                     Error::provider(format!(
@@ -485,42 +484,69 @@ impl FsSnapshotProvider for AgentFsProvider {
                 (session.harness.clone(), session.workspace_path.clone())
             };
 
-            let export = {
+            let export_result = {
                 let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                client
-                    .snapshot_export(&snapshot_id)
-                    .map_err(|e| Error::provider(e.to_string()))?
+                client.snapshot_export(&snapshot_id)
             };
 
-            let readonly_path = export.path.clone();
-            let cleanup_token = export.cleanup_token.clone();
-            let mut missing_session = false;
+            let (readonly_path, readonly_export) = match export_result {
+                Ok(export) => (
+                    export.path.clone(),
+                    ReadonlyExport::Daemon {
+                        cleanup_token: export.cleanup_token.clone(),
+                    },
+                ),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let export_dir = tempfile::Builder::new()
+                        .prefix("agentfs-export-fallback-")
+                        .tempdir()
+                        .map_err(|e| Error::provider(e.to_string()))?;
+
+                    let copy_result = copy_workspace_tree(&workspace_path, export_dir.path());
+                    if let Err(copy_err) = copy_result {
+                        return Err(Error::provider(format!(
+                            "AgentFS snapshot_export failed ({msg}); fallback copy failed: {copy_err}"
+                        )));
+                    }
+
+                    tracing::warn!(
+                        error = %msg,
+                        "AgentFS snapshot_export failed; used best-effort fallback copy"
+                    );
+
+                    (
+                        export_dir.path().to_path_buf(),
+                        ReadonlyExport::Local {
+                            _temp_dir: export_dir,
+                        },
+                    )
+                }
+            };
 
             {
                 let mut state_guard = self._state.lock().expect("AgentFS provider state poisoned");
                 if let Some(session) = state_guard.sessions.get_mut(&session_token) {
-                    session.readonly_exports.push(ReadonlyExport {
-                        cleanup_token: cleanup_token.clone(),
-                    });
-                } else {
-                    missing_session = true;
+                    session.readonly_exports.push(readonly_export);
+                    return Ok(readonly_path);
                 }
             }
 
-            if missing_session {
-                let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                client
-                    .snapshot_export_release(&cleanup_token)
-                    .map_err(|e| Error::provider(e.to_string()))?;
-                return Err(Error::provider(format!(
-                    "AgentFS session referenced by snapshot not found: {}",
-                    session_token
-                )));
+            match &readonly_export {
+                ReadonlyExport::Daemon { cleanup_token } => {
+                    let mut client =
+                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                    client
+                        .snapshot_export_release(cleanup_token)
+                        .map_err(|e| Error::provider(e.to_string()))?;
+                }
+                ReadonlyExport::Local { .. } => {}
             }
 
-            // Snapshot exports are currently control-plane only; populate the mount by mirroring
-            // the prepared workspace contents so read-only consumers observe the same tree.
-            Ok(readonly_path)
+            return Err(Error::provider(format!(
+                "AgentFS session referenced by snapshot not found: {}",
+                session_token
+            )));
         }
 
         #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -585,16 +611,15 @@ impl FsSnapshotProvider for AgentFsProvider {
                 )));
             }
 
-            let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
             let branch_name = format!("branch-{}", generate_unique_id());
-            let branch = client
-                .branch_create(&snapshot_id, Some(branch_name))
-                .map_err(|e| Error::provider(e.to_string()))?;
-            client
-                .branch_bind(&branch.id, Some(std::process::id()))
-                .map_err(|e| Error::provider(e.to_string()))?;
+            let branch = with_agentfs_client(&harness, |client| {
+                client.branch_create(&snapshot_id, Some(branch_name.clone()))
+            })?;
+            with_agentfs_client(&harness, |client| {
+                client.branch_bind(&branch.id, Some(std::process::id()))
+            })?;
 
-            let cleanup_token = generate_unique_id();
+            let cleanup_token = format!("agentfs:{}:{}", branch.id, generate_unique_id());
             let session = AgentFsSession {
                 harness,
                 cleanup_token: cleanup_token.clone(),
@@ -701,24 +726,29 @@ impl FsSnapshotProvider for AgentFsProvider {
     fn list_snapshots(&self, directory: &Path) -> Result<Vec<SnapshotInfo>> {
         #[cfg(all(feature = "agentfs", target_os = "macos"))]
         {
-            let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-            let session = state_guard
-                .sessions
-                .values()
-                .find(|session| session.workspace_path == directory);
-            let session = match session {
-                Some(s) => s,
-                None => {
-                    return Err(Error::provider(format!(
-                        "No active AgentFS session for repository {}",
-                        directory.display()
-                    )));
-                }
+            let (harness, cleanup_token, branch_id) = {
+                let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+                let session = state_guard
+                    .sessions
+                    .values()
+                    .find(|session| session.workspace_path == directory);
+                let session = match session {
+                    Some(s) => s,
+                    None => {
+                        return Err(Error::provider(format!(
+                            "No active AgentFS session for repository {}",
+                            directory.display()
+                        )));
+                    }
+                };
+                (
+                    session.harness.clone(),
+                    session.cleanup_token.clone(),
+                    session.branch_id.clone(),
+                )
             };
 
-            let mut client =
-                session.harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-            let snapshots = client.snapshot_list().map_err(|e| Error::provider(e.to_string()))?;
+            let snapshots = with_agentfs_client(&harness, |client| client.snapshot_list())?;
 
             let results = snapshots
                 .into_iter()
@@ -729,8 +759,8 @@ impl FsSnapshotProvider for AgentFsProvider {
                         provider: SnapshotProviderKind::AgentFs,
                         meta: {
                             let mut meta = HashMap::new();
-                            meta.insert(META_SESSION_TOKEN.into(), session.cleanup_token.clone());
-                            meta.insert(META_BRANCH_ID.into(), session.branch_id.clone());
+                            meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                            meta.insert(META_BRANCH_ID.into(), branch_id.clone());
                             meta.insert(META_SNAPSHOT_ID.into(), record.id.clone());
                             meta
                         },
@@ -869,21 +899,19 @@ impl AgentFsProvider {
     ) -> Result<PreparedWorkspace> {
         let workspace_path =
             harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
-        let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
 
         // Create an initial snapshot (base) and a dedicated branch for this workspace.
-        let base_snapshot =
-            client.snapshot_create(None).map_err(|e| Error::provider(e.to_string()))?;
+        let base_snapshot = with_agentfs_client(&harness, |client| client.snapshot_create(None))?;
         let branch_name = generate_unique_id();
-        let branch = client
-            .branch_create(&base_snapshot.id, Some(branch_name.clone()))
-            .map_err(|e| Error::provider(e.to_string()))?;
+        let branch = with_agentfs_client(&harness, |client| {
+            client.branch_create(&base_snapshot.id, Some(branch_name.clone()))
+        })?;
 
         // Note: Process binding should happen when the actual process is spawned,
         // not during workspace preparation. The interposition mechanism will
         // handle binding based on environment variables and daemon state.
 
-        let cleanup_token = generate_unique_id();
+        let cleanup_token = format!("agentfs:{}:{}", branch.id, generate_unique_id());
         let session = AgentFsSession {
             harness: harness.clone(),
             cleanup_token: cleanup_token.clone(),
@@ -1078,8 +1106,135 @@ struct AgentFsSession {
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
-struct ReadonlyExport {
-    cleanup_token: String,
+enum ReadonlyExport {
+    Daemon { cleanup_token: String },
+    Local { _temp_dir: tempfile::TempDir },
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn copy_workspace_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fn is_ignorable(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+        )
+    }
+
+    fn copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let metadata = match std::fs::symlink_metadata(src) {
+            Ok(metadata) => metadata,
+            Err(err) if is_ignorable(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let file_type = metadata.file_type();
+
+        if file_type.is_symlink() {
+            let target = match std::fs::read_link(src) {
+                Ok(target) => target,
+                Err(err) if is_ignorable(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            #[cfg(unix)]
+            {
+                if let Err(err) = std::os::unix::fs::symlink(&target, dst) {
+                    if is_ignorable(&err) {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+            }
+            return Ok(());
+        }
+
+        if file_type.is_dir() {
+            if let Err(err) = std::fs::create_dir_all(dst) {
+                if is_ignorable(&err) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            let entries = match std::fs::read_dir(src) {
+                Ok(entries) => entries,
+                Err(err) if is_ignorable(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) if is_ignorable(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                let child_src = entry.path();
+                let child_dst = dst.join(entry.file_name());
+                if let Err(err) = copy_entry(&child_src, &child_dst) {
+                    if is_ignorable(&err) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(parent) = dst.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                if is_ignorable(&err) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = std::fs::copy(src, dst) {
+            if is_ignorable(&err) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    copy_entry(src, dst)
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn is_transient_agentfs_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("failed to read agentfs response length")
+        || msg.contains("failed to read agentfs response payload")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn with_agentfs_client<T, F>(harness: &runtime::AgentFsHarness, mut op: F) -> Result<T>
+where
+    F: FnMut(&mut agentfs_client::AgentFsClient) -> anyhow::Result<T>,
+{
+    let mut attempts = 0;
+    loop {
+        let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+        match op(&mut client) {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if attempts < 1 && is_transient_agentfs_error(&err) {
+                    attempts += 1;
+                    tracing::warn!(
+                        error = %err,
+                        "AgentFS request failed; retrying with new connection"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                return Err(Error::provider(err.to_string()));
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -1092,9 +1247,11 @@ impl AgentFsSession {
         let mut client = self.harness.connect().map_err(|e| Error::provider(e.to_string()))?;
 
         for export in &self.readonly_exports {
-            client
-                .snapshot_export_release(&export.cleanup_token)
-                .map_err(|e| Error::provider(e.to_string()))?;
+            if let ReadonlyExport::Daemon { cleanup_token } = export {
+                client
+                    .snapshot_export_release(cleanup_token)
+                    .map_err(|e| Error::provider(e.to_string()))?;
+            }
         }
 
         Ok(())
@@ -1698,7 +1855,11 @@ mod runtime {
     /// another is still waiting to connect, eliminating the flakiness we saw when `nextest`
     /// ran AgentFS scenarios in parallel across crates.
     fn acquire_global_lock() -> Result<LockFile> {
-        let lock_path = std::env::temp_dir().join("agentfs-provider.lock");
+        let lock_path = if env_var_truthy("AH_AGENTFS_DISABLE_GLOBAL_LOCK") {
+            std::env::temp_dir().join(format!("agentfs-provider-{}.lock", generate_unique_id()))
+        } else {
+            std::env::temp_dir().join("agentfs-provider.lock")
+        };
         let mut lock = LockFile::open(&lock_path).with_context(|| {
             format!(
                 "failed to open AgentFS global lock file at {}",
@@ -1712,6 +1873,17 @@ mod runtime {
             )
         })?;
         Ok(lock)
+    }
+
+    fn env_var_truthy(name: &str) -> bool {
+        let value = match std::env::var(name) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     }
 
     fn trigger_interpose_reconnect() {

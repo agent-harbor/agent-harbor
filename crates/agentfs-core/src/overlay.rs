@@ -11,7 +11,7 @@ use crate::{Attributes, DirEntry, LowerFs};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Host filesystem implementation of LowerFs trait
 /// This provides access to the underlying host filesystem for overlay operations.
@@ -28,12 +28,22 @@ impl HostLowerFs {
         }
         Ok(Self { root })
     }
+
+    fn to_host_path(&self, abs_path: &Path) -> PathBuf {
+        if abs_path.is_absolute() {
+            if let Ok(rel) = abs_path.strip_prefix(&self.root) {
+                return self.root.join(rel);
+            }
+            return self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        }
+        self.root.join(abs_path)
+    }
 }
 
 impl LowerFs for HostLowerFs {
     fn stat(&self, abs_path: &Path) -> FsResult<Attributes> {
         // Convert overlay path to host path
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         let metadata = std::fs::metadata(&host_path)?;
         let to_parts = |time: std::io::Result<std::time::SystemTime>| {
             let ts = time.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -94,13 +104,13 @@ impl LowerFs for HostLowerFs {
     }
 
     fn open_ro(&self, abs_path: &Path) -> FsResult<Box<dyn Read + Send>> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         let file = std::fs::File::open(&host_path)?;
         Ok(Box::new(file))
     }
 
     fn readdir(&self, abs_dir: &Path) -> FsResult<Vec<DirEntry>> {
-        let host_path = self.root.join(abs_dir.strip_prefix("/").unwrap_or(abs_dir));
+        let host_path = self.to_host_path(abs_dir);
         let entries = std::fs::read_dir(&host_path)?;
 
         let mut result = Vec::new();
@@ -121,7 +131,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn readlink(&self, abs_path: &Path) -> FsResult<std::path::PathBuf> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         Ok(std::fs::read_link(&host_path)?)
     }
 

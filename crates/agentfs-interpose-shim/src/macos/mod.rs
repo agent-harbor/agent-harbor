@@ -7,9 +7,10 @@
 use libc::{c_int, c_void};
 use once_cell::sync::{Lazy, OnceCell};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1097,6 +1098,99 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     })
 }
 
+fn resolve_backstore_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT").map(PathBuf::from)?;
+    let repo_root = std::env::var_os("AGENTFS_REPO_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())?;
+
+    let rel = path
+        .strip_prefix(&repo_root)
+        .map(Path::to_path_buf)
+        .or_else(|_| {
+            let repo_root_canon = repo_root.canonicalize().unwrap_or(repo_root.clone());
+            path.strip_prefix(&repo_root_canon).map(Path::to_path_buf)
+        })
+        .ok()
+        .or_else(|| {
+            if path.exists() {
+                return None;
+            }
+            let rel = path.strip_prefix("/").ok()?;
+            let candidate = repo_root.join(rel);
+            if candidate.exists() || candidate.parent().is_some_and(|parent| parent.exists()) {
+                Some(rel.to_path_buf())
+            } else {
+                None
+            }
+        })?;
+
+    Some(backstore_root.join(rel))
+}
+
+fn resolve_backstore_exec_path(path: &CStr) -> Option<CString> {
+    let path_str = path.to_str().ok()?;
+    let path_buf = PathBuf::from(path_str);
+    let candidate = resolve_backstore_path(&path_buf)?;
+    if candidate.exists() {
+        log_message(&format!(
+            "redirecting exec path {} -> {}",
+            path_str,
+            candidate.display()
+        ));
+        return CString::new(candidate.as_os_str().as_bytes()).ok();
+    }
+
+    if let Some(file_name) = path_buf.file_name().and_then(|n| n.to_str()) {
+        if file_name == "build-script-build" {
+            log_message(&format!(
+                "exec path {} missing in backstore (expected {})",
+                path_str,
+                candidate.display()
+            ));
+            if let Some(parent) = candidate.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with("build_script_build-") {
+                            let alt_path = entry.path();
+                            log_message(&format!(
+                                "redirecting exec path {} -> {}",
+                                path_str,
+                                alt_path.display()
+                            ));
+                            return CString::new(alt_path.as_os_str().as_bytes()).ok();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_repo_fallback_path(path: &CStr) -> Option<CString> {
+    let path_str = path.to_str().ok()?;
+    let path_buf = PathBuf::from(path_str);
+    if !path_buf.is_absolute() || path_buf.exists() {
+        return None;
+    }
+
+    let repo_root = std::env::var_os("AGENTFS_REPO_ROOT").map(PathBuf::from)?;
+    let rel = path_buf.strip_prefix("/").ok()?;
+    let candidate = repo_root.join(rel);
+    if candidate.exists() || candidate.parent().is_some_and(|parent| parent.exists()) {
+        CString::new(candidate.as_os_str().as_bytes()).ok()
+    } else {
+        None
+    }
+}
+
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -1159,6 +1253,7 @@ fn initialize() {
     }
 
     if !is_enabled() {
+        stackable_hooks::disable_auto_propagation();
         return;
     }
 
@@ -1186,6 +1281,7 @@ fn initialize() {
                 "process '{}' not present in allowlist; skipping handshake",
                 exe.display()
             ));
+            stackable_hooks::disable_auto_propagation();
             return;
         }
     }
@@ -1201,6 +1297,7 @@ fn initialize() {
             std::process::exit(1);
         } else {
             log_message(&format!("{ENV_SOCKET} not set; skipping handshake"));
+            stackable_hooks::disable_auto_propagation();
             return;
         }
     };
@@ -1216,6 +1313,7 @@ fn initialize() {
                 log_message("STREAM already set in ctor");
             }
 
+            stackable_hooks::enable_auto_propagation();
             stackable_hooks::enable_hooks();
         }
         Err(err) => {
@@ -1228,6 +1326,7 @@ fn initialize() {
                 );
                 std::process::exit(1);
             }
+            stackable_hooks::disable_auto_propagation();
         }
     }
 }
@@ -1341,97 +1440,6 @@ fn decode_ssz<T: Decode>(data: &[u8]) -> Result<T, String> {
     T::from_ssz_bytes(data).map_err(|e| format!("SSZ decode error: {:?}", e))
 }
 
-fn read_exact_with_timeout(
-    stream: &mut UnixStream,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    use std::os::fd::AsRawFd;
-    use std::time::Instant;
-
-    let fd = stream.as_raw_fd();
-    let mut offset = 0;
-    let deadline = Instant::now() + timeout;
-
-    while offset < buf.len() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "read timeout"));
-        }
-
-        let remaining_ms = (deadline - now).as_millis() as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-
-        let poll_result = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
-        if poll_result < 0 {
-            return Err(Error::last_os_error());
-        }
-        if poll_result == 0 {
-            return Err(Error::new(ErrorKind::TimedOut, "read timeout"));
-        }
-
-        let bytes_read = stream.read(&mut buf[offset..])?;
-        if bytes_read == 0 {
-            return Err(Error::new(ErrorKind::UnexpectedEof, "connection closed"));
-        }
-        offset += bytes_read;
-    }
-
-    Ok(())
-}
-
-fn write_all_with_timeout(
-    stream: &mut UnixStream,
-    buf: &[u8],
-    timeout: Duration,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    use std::os::fd::AsRawFd;
-    use std::time::Instant;
-
-    let fd = stream.as_raw_fd();
-    let mut offset = 0;
-    let deadline = Instant::now() + timeout;
-
-    while offset < buf.len() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "write timeout"));
-        }
-
-        let remaining_ms = (deadline - now).as_millis() as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-
-        let poll_result = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
-        if poll_result < 0 {
-            return Err(Error::last_os_error());
-        }
-        if poll_result == 0 {
-            return Err(Error::new(ErrorKind::TimedOut, "write timeout"));
-        }
-
-        let bytes_written = stream.write(&buf[offset..])?;
-        if bytes_written == 0 {
-            return Err(Error::new(
-                ErrorKind::WriteZero,
-                "failed to write to socket",
-            ));
-        }
-        offset += bytes_written;
-    }
-
-    Ok(())
-}
-
 fn send_request<F, T>(request: Request, extract_response: F) -> Result<T, String>
 where
     F: Fn(Response) -> Option<T>,
@@ -1455,33 +1463,28 @@ where
     let ssz_bytes = encode_ssz(&request);
     let ssz_len = ssz_bytes.len() as u32;
 
-    // Send request
-    {
-        let mut stream_guard = stream_arc.lock().unwrap();
-        write_all_with_timeout(
-            &mut stream_guard,
-            &ssz_len.to_le_bytes(),
-            Duration::from_millis(50),
-        )
-        .map_err(|e| format!("send request failed: {}", e))?;
-        write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(200))
-            .map_err(|e| format!("send request failed: {}", e))?;
-    }
-
-    // Read response
+    // Send request + read response with a single lock to keep request/response pairs aligned.
     let mut len_buf = [0u8; 4];
     let mut msg_buf: Vec<u8>;
-    {
-        let mut stream_guard = stream_arc.lock().unwrap();
-        read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(50))
-            .map_err(|e| format!("read response length failed: {}", e))?;
+    let mut stream_guard = stream_arc.lock().unwrap();
+    // Blocking IO respects the read/write timeouts configured during handshake.
+    stream_guard
+        .write_all(&ssz_len.to_le_bytes())
+        .map_err(|e| format!("send request failed: {}", e))?;
+    stream_guard
+        .write_all(&ssz_bytes)
+        .map_err(|e| format!("send request failed: {}", e))?;
 
-        let msg_len = u32::from_le_bytes(len_buf) as usize;
-        msg_buf = vec![0u8; msg_len];
+    stream_guard
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read response length failed: {}", e))?;
 
-        read_exact_with_timeout(&mut stream_guard, &mut msg_buf, Duration::from_millis(200))
-            .map_err(|e| format!("read response failed: {}", e))?;
-    }
+    let msg_len = u32::from_le_bytes(len_buf) as usize;
+    msg_buf = vec![0u8; msg_len];
+
+    stream_guard
+        .read_exact(&mut msg_buf)
+        .map_err(|e| format!("read response failed: {}", e))?;
 
     // Decode the response
     match decode_ssz::<Response>(&msg_buf) {
@@ -1605,12 +1608,13 @@ fn attempt_handshake(
         exe_name_owned.clone(),
     );
 
+    let handshake_timeout = Duration::from_secs(10);
     let mut builder = ClientConfig::builder("agentfs-interpose-shim", env!("CARGO_PKG_VERSION"))
         .feature("handshake")
         .feature("allowlist")
         .process(process_config)
-        .read_timeout(Duration::from_secs(2))
-        .write_timeout(Duration::from_secs(2));
+        .read_timeout(handshake_timeout)
+        .write_timeout(handshake_timeout);
 
     if allow.matched_entry.is_some() || allow.raw_entries.is_some() {
         builder = builder.allowlist(AllowlistConfig::new(
@@ -1661,7 +1665,11 @@ fn attempt_handshake(
         socket_display
     ));
 
-    Ok(client.into_stream())
+    let stream = client.into_stream();
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -1801,28 +1809,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_open request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_open request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
 
         // Decode the response
         let dir_handle = match decode_ssz::<Response>(&msg_buf) {
@@ -1876,28 +1878,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_read request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read dir_read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read dir_read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_read request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read dir_read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read dir_read response: {e}"))?;
 
         // Decode the response
         let entries = match decode_ssz::<Response>(&msg_buf) {
@@ -1953,28 +1949,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_close request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read dir_close response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read dir_close response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_close request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read dir_close response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read dir_close response: {e}"))?;
 
         // Decode the response
         match decode_ssz::<Response>(&msg_buf) {
@@ -2028,28 +2018,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send readlink request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send readlink request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
 
         // Decode the response
         let link_target = match decode_ssz::<Response>(&msg_buf) {
@@ -2075,6 +2059,75 @@ mod interpose {
         };
 
         Ok(link_target)
+    }
+
+    fn recv_fd_open_response(stream: &mut UnixStream) -> Result<(Response, Option<RawFd>), String> {
+        use libc::{
+            CMSG_DATA, CMSG_FIRSTHDR, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, c_uint, iovec, msghdr,
+        };
+
+        let previous_timeout =
+            stream.read_timeout().map_err(|e| format!("read timeout query failed: {e}"))?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| format!("read timeout clear failed: {e}"))?;
+        let result = (|| -> Result<(Response, Option<RawFd>), String> {
+            let mut len_buf = [0u8; 4];
+            let mut iov = iovec {
+                iov_base: len_buf.as_mut_ptr() as *mut c_void,
+                iov_len: len_buf.len(),
+            };
+
+            let mut msg: msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+
+            let cmsg_space = unsafe { CMSG_SPACE(std::mem::size_of::<RawFd>() as c_uint) } as usize;
+            let mut cmsg_buf = vec![0u8; cmsg_space];
+            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+            msg.msg_controllen = cmsg_buf.len() as c_uint;
+
+            let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg as *mut _, 0) };
+            if received < 0 {
+                return Err(format!(
+                    "recvmsg failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if received == 0 {
+                return Err("recvmsg returned 0 bytes".to_string());
+            }
+
+            let mut received_fd: Option<RawFd> = None;
+            unsafe {
+                let cmsg = CMSG_FIRSTHDR(&msg);
+                if !cmsg.is_null()
+                    && (*cmsg).cmsg_level == SOL_SOCKET
+                    && (*cmsg).cmsg_type == SCM_RIGHTS
+                {
+                    received_fd = Some(*(CMSG_DATA(cmsg) as *mut RawFd));
+                }
+            }
+
+            let received_len = received as usize;
+            if received_len < len_buf.len() {
+                stream
+                    .read_exact(&mut len_buf[received_len..])
+                    .map_err(|e| format!("read response length: {e}"))?;
+            }
+
+            let msg_len = u32::from_le_bytes(len_buf) as usize;
+            let mut msg_buf = vec![0u8; msg_len];
+            stream.read_exact(&mut msg_buf).map_err(|e| format!("read response: {e}"))?;
+
+            let response = decode_ssz::<Response>(&msg_buf)
+                .map_err(|e| format!("decode response failed: {:?}", e))?;
+
+            Ok((response, received_fd))
+        })();
+
+        let _ = stream.set_read_timeout(previous_timeout);
+        result
     }
 
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
@@ -2112,64 +2165,42 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send fd_open request: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send fd_open request: {e}"))?;
 
-        // Read response (for now, simple response with fd number)
-        // TODO: Implement proper SCM_RIGHTS
-        let mut len_buf = [0u8; 4];
-        let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read response: {e}"))?;
-        }
+        let (response, received_fd) = recv_fd_open_response(&mut *stream_guard)?;
 
-        // Decode the response
-        let fd = match decode_ssz::<Response>(&msg_buf) {
-            Ok(response) => match response {
-                Response::FdOpen(fd_response) => {
-                    let fd = fd_response.fd as RawFd;
-                    log_message(&format!("received fd {} from daemon", fd));
-                    fd
+        match response {
+            Response::FdOpen(fd_response) => {
+                if let Some(fd) = received_fd {
+                    log_message(&format!("received fd {} from daemon via SCM_RIGHTS", fd));
+                    return Ok(fd);
                 }
-                Response::Error(err) => {
-                    return Err(format!(
-                        "daemon error: {}",
-                        String::from_utf8_lossy(&err.error)
-                    ));
+
+                let fd = fd_response.fd as RawFd;
+                log_message(&format!("received fd {} from daemon", fd));
+
+                if fd < 0 {
+                    return Err("invalid file descriptor received".to_string());
                 }
-                _ => {
-                    return Err("unexpected response type".to_string());
+
+                // Duplicate the file descriptor to avoid issues with the received fd
+                let dup_fd = unsafe { libc::dup(fd) };
+                if dup_fd < 0 {
+                    return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
                 }
-            },
-            Err(e) => {
-                return Err(format!("decode response failed: {:?}", e));
+
+                Ok(dup_fd as RawFd)
             }
-        };
-
-        if fd < 0 {
-            return Err("invalid file descriptor received".to_string());
+            Response::Error(err) => Err(format!(
+                "daemon error: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            _ => Err("unexpected response type".to_string()),
         }
-
-        // Duplicate the file descriptor to avoid issues with the received fd
-        let dup_fd = unsafe { libc::dup(fd) };
-        if dup_fd < 0 {
-            return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
-        }
-
-        Ok(dup_fd as RawFd)
     }
 
     /// Send file descriptor via SCM_RIGHTS (for testing/debugging)
@@ -2262,7 +2293,35 @@ mod interpose {
                         // re-entering via call_next! would re-trigger our hook (or other shims) and
                         // risk wrong modes or recursion. Raw syscall matches libc’s behavior and
                         // preserves the requested mode.
-                        let result = libc::syscall(SYS_OPEN, path, flags, mode as libc::c_uint) as c_int;
+                        let mut fallback_path = c_path;
+                        let mut _fallback_storage: Option<CString> = None;
+                        let mut result =
+                            libc::syscall(SYS_OPEN, path, flags, mode as libc::c_uint) as c_int;
+                        if result < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::ENOENT) {
+                                if let Some(mapped) = resolve_repo_fallback_path(c_path) {
+                                    _fallback_storage = Some(mapped);
+                                    fallback_path = _fallback_storage
+                                        .as_ref()
+                                        .expect("fallback path storage set")
+                                        .as_c_str();
+                                    result = libc::syscall(
+                                        SYS_OPEN,
+                                        fallback_path.as_ptr(),
+                                        flags,
+                                        mode as libc::c_uint,
+                                    ) as c_int;
+                                    if result >= 0 {
+                                        log_message(&format!(
+                                            "fallback open mapped {} -> {}",
+                                            c_path.to_string_lossy(),
+                                            fallback_path.to_string_lossy()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         if result >= 0 && (flags & libc::O_CREAT) != 0 {
                             // Capture the created file's mode to diagnose permission issues
                             let mut created_stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -2279,18 +2338,18 @@ mod interpose {
                         }
                         log_message(&format!(
                             "fallback open({}) returned {}",
-                            c_path.to_string_lossy(),
+                            fallback_path.to_string_lossy(),
                             result
                         ));
                         if result < 0 {
                             log_message(&format!(
                                 "fallback errno after open({}): {}",
-                                c_path.to_string_lossy(),
+                                fallback_path.to_string_lossy(),
                                 std::io::Error::last_os_error()
                             ));
                         }
                         if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                            if let Ok(path_str) = c_path.to_str() {
+                            if let Ok(path_str) = fallback_path.to_str() {
                                 with_dirfd_mapping(|mapping| {
                                     let path_buf = PathBuf::from(path_str);
                                     let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
@@ -2316,10 +2375,126 @@ mod interpose {
 
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
-            // For now, fall back to original - openat forwarding needs more complex path resolution
-            // Same rationale as open(): we bypass hooks after a daemon refusal to avoid
-            // reentrancy and to preserve libc-compatible flags/mode handling.
-            libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int
+            let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
+                0o644
+            } else {
+                mode
+            };
+
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            let resolved_cstring = match CString::new(resolved_path.as_os_str().as_bytes()) {
+                Ok(path) => path,
+                Err(_) => {
+                    return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
+                }
+            };
+
+            match send_fd_open_request(resolved_cstring.as_c_str(), flags, mode) {
+                Ok(fd) => {
+                    if (flags & libc::O_DIRECTORY) != 0 {
+                        let canonical_path =
+                            resolved_path.canonicalize().unwrap_or(resolved_path.clone());
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(fd, canonical_path);
+                        });
+                    }
+                    log_message(&format!(
+                        "fd_open succeeded for openat, returning fd {}",
+                        fd
+                    ));
+                    fd as c_int
+                }
+                Err(err) => {
+                    log_message(&format!("fd_open failed for openat: {}, falling back to original", err));
+                    let result =
+                        libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
+                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                        let canonical_path =
+                            resolved_path.canonicalize().unwrap_or(resolved_path);
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(result, canonical_path);
+                        });
+                    }
+                    result
+                }
+            }
+        }
+    }
+
+    /// Interposed execve function
+    stackable_hooks::hook! {
+        unsafe fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int => my_execve {
+            if path.is_null() {
+                return stackable_hooks::call_next!(path, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing execve({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(mapped.as_ptr(), argv, envp);
+            }
+
+            stackable_hooks::call_next!(path, argv, envp)
+        }
+    }
+
+    /// Interposed posix_spawn function
+    stackable_hooks::hook! {
+        unsafe fn posix_spawn(
+            pid: *mut libc::pid_t,
+            path: *const c_char,
+            file_actions: *const libc::posix_spawn_file_actions_t,
+            attrp: *const libc::posix_spawnattr_t,
+            argv: *const *const c_char,
+            envp: *const *const c_char
+        ) -> c_int => my_posix_spawn {
+            if path.is_null() {
+                return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing posix_spawn({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+
+            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+        }
+    }
+
+    /// Interposed posix_spawnp function
+    stackable_hooks::hook! {
+        unsafe fn posix_spawnp(
+            pid: *mut libc::pid_t,
+            path: *const c_char,
+            file_actions: *const libc::posix_spawn_file_actions_t,
+            attrp: *const libc::posix_spawnattr_t,
+            argv: *const *const c_char,
+            envp: *const *const c_char
+        ) -> c_int => my_posix_spawnp {
+            if path.is_null() {
+                return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing posix_spawnp({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+
+            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
         }
     }
 
@@ -3671,12 +3846,14 @@ mod interpose {
         new_path: &CStr,
         flags: c_int,
     ) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_resolved_path = resolve_at_path(old_dirfd, old_path);
+        let new_resolved_path = resolve_at_path(new_dirfd, new_path);
+        let old_path_str = old_resolved_path.to_string_lossy().into_owned();
+        let new_path_str = new_resolved_path.to_string_lossy().into_owned();
         let request = Request::renameatx_np(
-            old_dirfd as u32,
+            libc::AT_FDCWD as u32,
             old_path_str,
-            new_dirfd as u32,
+            libc::AT_FDCWD as u32,
             new_path_str,
             flags as u32,
         );
@@ -5340,6 +5517,27 @@ mod interpose {
             log_message(&format!("interposing fclonefileat({}, {}, {}, flags={})",
                 from_fd, to_fd, c_to.to_string_lossy(), flags));
 
+            let resolved_dest = resolve_at_path(to_fd, c_to);
+            if let Some(mapped_dest) = resolve_backstore_path(&resolved_dest) {
+                if let Some(parent) = mapped_dest.parent() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        log_message(&format!(
+                            "fclonefileat: failed to create parent dirs for {}: {}",
+                            mapped_dest.display(),
+                            err
+                        ));
+                    }
+                }
+                if let Ok(mapped_cstring) = CString::new(mapped_dest.as_os_str().as_bytes()) {
+                    return stackable_hooks::call_next!(
+                        from_fd,
+                        libc::AT_FDCWD,
+                        mapped_cstring.as_ptr(),
+                        flags
+                    );
+                }
+            }
+
             let request = FclonefileatRequest {
                 src_dirfd: from_fd as u32,
                 src_path: Vec::new(), // Empty path for fd-based operation
@@ -5780,6 +5978,9 @@ mod interpose {
             msg_flags: 0,
         };
 
+        let mut len_buf = [0u8; 4];
+        let mut msg_buf: Vec<u8>;
+        let mut stream_guard = stream_arc.lock().unwrap();
         unsafe {
             // Allocate space for ancillary data
             let cmsg_space = CMSG_SPACE(std::mem::size_of::<c_int>() as c_uint) as usize;
@@ -5797,11 +5998,8 @@ mod interpose {
             }
 
             // Send the message with ancillary data
-            let send_result = {
-                let stream_guard = stream_arc.lock().unwrap();
-                let stream_fd = stream_guard.as_raw_fd();
-                libc::sendmsg(stream_fd, &msg as *const _, 0)
-            };
+            let stream_fd = stream_guard.as_raw_fd();
+            let send_result = libc::sendmsg(stream_fd, &msg as *const _, 0);
 
             if send_result == -1 {
                 return Err(format!(
@@ -5811,12 +6009,29 @@ mod interpose {
             }
         }
 
-        // Now send the SSZ payload
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_bytes)
-                .map_err(|e| format!("write SSZ payload: {}", e))?;
+        // Now send the SSZ payload and read the response to keep the stream aligned.
+        stream_guard
+            .write_all(&ssz_bytes)
+            .map_err(|e| format!("write SSZ payload: {}", e))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
+
+        match decode_ssz::<Response>(&msg_buf) {
+            Ok(Response::Error(err)) => {
+                return Err(format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("decode response failed: {:?}", e)),
         }
 
         Ok(())

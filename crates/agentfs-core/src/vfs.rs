@@ -3,13 +3,17 @@
 
 //! Virtual filesystem implementation for AgentFS Core
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::io::RawFd;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::{IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{FsError, FsResult};
@@ -42,6 +46,25 @@ macro_rules! mode_constant {
     ($expr:expr) => {
         $expr
     };
+}
+
+static BACKSTORE_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+static BACKSTORE_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+const BACKSTORE_TRACE_LIMIT: usize = 5;
+
+fn backstore_trace_enabled() -> bool {
+    *BACKSTORE_TRACE_ENABLED.get_or_init(|| {
+        std::env::var("AGENTFS_TRACE_BACKSTORE")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn backstore_trace_allowed() -> bool {
+    if !backstore_trace_enabled() {
+        return false;
+    }
+    BACKSTORE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < BACKSTORE_TRACE_LIMIT
 }
 
 // Directory file descriptor mapping for *at functions
@@ -598,6 +621,24 @@ impl FsCore {
     /// Returns false if the branch is sealed (Eager/CloneEager), true otherwise.
     fn should_fallback_to_lower(&self, pid: &PID) -> bool {
         self.is_overlay_enabled() && !self.is_branch_sealed_for_pid(pid)
+    }
+
+    fn normalize_overlay_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        if !self.is_overlay_enabled() {
+            return Cow::Borrowed(path);
+        }
+        if let Some(lower_root) = &self.config.overlay.lower_root {
+            if path.is_absolute() {
+                if let Ok(rel) = path.strip_prefix(lower_root) {
+                    let mut normalized = PathBuf::from("/");
+                    if !rel.as_os_str().is_empty() {
+                        normalized.push(rel);
+                    }
+                    return Cow::Owned(normalized);
+                }
+            }
+        }
+        Cow::Borrowed(path)
     }
 
     /// Check if a path has an upper entry in the current branch
@@ -1167,6 +1208,8 @@ impl FsCore {
     /// Resolve a path to a node ID and parent information (read-only)
     /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
     fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        let path = self.normalize_overlay_path(path);
+        let path = path.as_ref();
         let current_branch = self.branch_for_process(pid);
         let branches = self.branches.lock().unwrap();
         let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
@@ -1701,6 +1744,19 @@ impl FsCore {
                 Ok((attrs, Some(node_id)))
             }
             Err(FsError::NotFound) => {
+                if self.config.interpose.enabled {
+                    if let Some(backstore) = &self.backstore {
+                        let overlay_path = self.normalize_overlay_path(path);
+                        let overlay_path = overlay_path.as_ref();
+                        let upper_path = backstore
+                            .root_path()
+                            .join(overlay_path.strip_prefix("/").unwrap_or(overlay_path));
+                        if let Ok(metadata) = std::fs::metadata(&upper_path) {
+                            let attrs = Self::attributes_from_metadata(&metadata);
+                            return Ok((attrs, None));
+                        }
+                    }
+                }
                 // Fall back to lower layer only if:
                 // 1. Overlay is enabled
                 // 2. The branch is NOT sealed (i.e., Lazy mode allows lower fallback)
@@ -1773,6 +1829,71 @@ impl FsCore {
             },
             mode_bits: node.mode,
         })
+    }
+
+    fn attributes_from_metadata(metadata: &std::fs::Metadata) -> Attributes {
+        let to_parts = |time: std::io::Result<std::time::SystemTime>| {
+            let ts = time.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            match ts.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                Ok(dur) => (dur.as_secs() as i64, dur.subsec_nanos()),
+                Err(_) => (0, 0),
+            }
+        };
+
+        let file_type = metadata.file_type();
+        let len = metadata.len();
+        let (atime_sec, atime_nsec) = to_parts(metadata.accessed());
+        let (mtime_sec, mtime_nsec) = to_parts(metadata.modified());
+        let (created_sec, created_nsec) = to_parts(metadata.created());
+        let times = FileTimes {
+            atime: atime_sec,
+            atime_nsec,
+            mtime: mtime_sec,
+            mtime_nsec,
+            ctime: created_sec,
+            ctime_nsec: created_nsec,
+            birthtime: created_sec,
+            birthtime_nsec: created_nsec,
+        };
+
+        #[cfg(unix)]
+        let mode_bits = metadata.permissions().mode() & 0o7777;
+        #[cfg(not(unix))]
+        let mode_bits = 0o777;
+
+        #[cfg(unix)]
+        let (uid, gid, nlink) = (metadata.uid(), metadata.gid(), metadata.nlink() as u32);
+        #[cfg(not(unix))]
+        let (uid, gid, nlink) = (0, 0, 1);
+
+        let perm_bits = mode_bits & 0o777;
+
+        Attributes {
+            len,
+            times,
+            uid,
+            gid,
+            is_dir: file_type.is_dir(),
+            is_symlink: file_type.is_symlink(),
+            special_kind: None,
+            nlink,
+            mode_user: FileMode {
+                read: (perm_bits & 0o400) != 0,
+                write: (perm_bits & 0o200) != 0,
+                exec: (perm_bits & 0o100) != 0,
+            },
+            mode_group: FileMode {
+                read: (perm_bits & 0o040) != 0,
+                write: (perm_bits & 0o020) != 0,
+                exec: (perm_bits & 0o010) != 0,
+            },
+            mode_other: FileMode {
+                read: (perm_bits & 0o004) != 0,
+                write: (perm_bits & 0o002) != 0,
+                exec: (perm_bits & 0o001) != 0,
+            },
+            mode_bits,
+        }
     }
 
     // Snapshot operations
@@ -1857,6 +1978,11 @@ impl FsCore {
         dfs(&mut nodes, root_id);
     }
 
+    fn is_permission_denied(err: &FsError) -> bool {
+        matches!(err, FsError::AccessDenied | FsError::OperationNotPermitted)
+            || matches!(err, FsError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+
     pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)> {
         let snapshots = self.snapshots.lock().unwrap();
         snapshots.values().map(|s| (s.id, s.name.clone())).collect()
@@ -1911,6 +2037,12 @@ impl FsCore {
                             }
                         }
                         Err(FsError::NotFound) => {}
+                        Err(err) if Self::is_permission_denied(&err) => {
+                            debug!(
+                                path = %lower_view_path.display(),
+                                "Skipping lower readdir due to permission error"
+                            );
+                        }
                         Err(err) => return Err(err),
                     }
                 }
@@ -2006,6 +2138,7 @@ impl FsCore {
         let attrs = match lower_fs.stat(view_path.as_deref().unwrap_or(absolute_path)) {
             Ok(attrs) => attrs,
             Err(FsError::NotFound) => return Ok(()),
+            Err(err) if Self::is_permission_denied(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
 
@@ -2021,6 +2154,7 @@ impl FsCore {
                     }
                 }
                 Err(FsError::NotFound) => {}
+                Err(err) if Self::is_permission_denied(&err) => return Ok(()),
                 Err(err) => return Err(err),
             }
             return Ok(());
@@ -2032,7 +2166,12 @@ impl FsCore {
             }
             #[cfg(unix)]
             {
-                let target = lower_fs.readlink(view_path.as_deref().unwrap_or(absolute_path))?;
+                let target = match lower_fs.readlink(view_path.as_deref().unwrap_or(absolute_path))
+                {
+                    Ok(target) => target,
+                    Err(err) if Self::is_permission_denied(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
                 std::os::unix::fs::symlink(target, destination)?;
                 return Ok(());
             }
@@ -2045,7 +2184,11 @@ impl FsCore {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut reader = lower_fs.open_ro(view_path.as_deref().unwrap_or(absolute_path))?;
+        let mut reader = match lower_fs.open_ro(view_path.as_deref().unwrap_or(absolute_path)) {
+            Ok(reader) => reader,
+            Err(err) if Self::is_permission_denied(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         let mut writer = File::create(destination)?;
         std::io::copy(&mut reader, &mut writer)?;
         Ok(())
@@ -3294,8 +3437,6 @@ impl FsCore {
     /// - Returns a file descriptor to the upper file for direct I/O
     /// - Falls back to FORWARDING_UNAVAILABLE error if conditions aren't met
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<RawFd, String> {
-        use std::os::unix::io::AsRawFd;
-
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
@@ -3307,44 +3448,44 @@ impl FsCore {
         let read = !has_write || has_rdwr; // Read access if not write-only, or read-write
         let write = has_write || has_rdwr; // Write access if write-only or read-write
         let create = (flags & (libc::O_CREAT as u32)) != 0;
+        let truncate = (flags & (libc::O_TRUNC as u32)) != 0;
+        let append = (flags & (libc::O_APPEND as u32)) != 0;
 
-        // Support file creation and writing for interpose mode
-        // For now, implement basic file creation
-
-        if !read {
+        if write || create || truncate || append {
             return Err("Write operations not yet supported".to_string());
         }
 
         let pid_struct = PID(pid);
+        let overlay_path = self.normalize_overlay_path(path);
+        let overlay_path = overlay_path.as_ref();
+
+        let backstore = self
+            .backstore
+            .as_ref()
+            .ok_or_else(|| "No backstore configured for interpose mode".to_string())?;
+        let upper_path = backstore
+            .root_path()
+            .join(overlay_path.strip_prefix("/").unwrap_or(overlay_path));
+
+        let open_upper = |upper_path: &Path| -> Result<RawFd, String> {
+            let mut opts = StdOpenOptions::new();
+            opts.read(read).write(write).create(create).truncate(truncate).append(append);
+            let file =
+                opts.open(upper_path).map_err(|e| format!("Failed to open upper file: {}", e))?;
+            Ok(file.into_raw_fd())
+        };
+
+        if upper_path.exists() {
+            return open_upper(&upper_path);
+        }
 
         // Check if path exists in upper layer
-        match self.resolve_path(&pid_struct, path) {
-            Ok(_) => {
-                // File exists in upper layer, use normal open
-                let opts = OpenOptions {
-                    read: true,
-                    write: false,
-                    create: false,
-                    truncate: false,
-                    append: false,
-                    share: vec![],
-                    stream: None,
-                };
-
-                match self.open(&pid_struct, path, &opts) {
-                    Ok(_handle_id) => {
-                        // Get the file descriptor from the handle
-                        // For now, this is a simplified implementation
-                        // In a real implementation, we'd need to track file descriptors per handle
-                        Err("Upper layer files not yet supported for fd_open".to_string())
-                    }
-                    Err(e) => Err(format!("Failed to open upper file: {:?}", e)),
-                }
-            }
+        match self.resolve_path(&pid_struct, overlay_path) {
+            Ok(_) => open_upper(&upper_path),
             Err(FsError::NotFound) => {
                 // Check if file exists in lower layer
                 if let Some(lower_fs) = &self.lower_fs {
-                    match lower_fs.stat(path) {
+                    match lower_fs.stat(overlay_path) {
                         Ok(attrs) => {
                             // File exists in lower layer, check size limits
                             if attrs.len > self.config.interpose.max_copy_bytes {
@@ -3366,13 +3507,69 @@ impl FsCore {
                             }
 
                             // Create upper entry with copy-up
-                            if let Some(backstore) = &self.backstore {
-                                // Create the upper file path
-                                let upper_path = backstore
-                                    .root_path()
-                                    .join(path.strip_prefix("/").unwrap_or(path));
+                            // Ensure parent directories exist
+                            if let Some(parent) = upper_path.parent() {
+                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                    return Err(format!(
+                                        "Failed to create parent directories: {}",
+                                        e
+                                    ));
+                                }
+                            }
 
-                                // Ensure parent directories exist
+                            // Get the lower file path
+                            let lower_root = self
+                                .config
+                                .overlay
+                                .lower_root
+                                .as_ref()
+                                .ok_or("No lower root configured")?;
+                            let lower_path = lower_root
+                                .join(overlay_path.strip_prefix("/").unwrap_or(overlay_path));
+
+                            // Try reflink first, then copy
+                            let copy_result = if backstore_supports_reflink {
+                                backstore.reflink(&lower_path, &upper_path)
+                            } else {
+                                // Fallback to copy
+                                match std::fs::copy(&lower_path, &upper_path) {
+                                    Ok(_) => Ok(()),
+                                    Err(e) => Err(FsError::Io(e)),
+                                }
+                            };
+
+                            match copy_result {
+                                Ok(()) => {
+                                    if backstore_trace_allowed() {
+                                        debug!(
+                                            target: "agentfs::backstore",
+                                            path = %overlay_path.display(),
+                                            upper = %upper_path.display(),
+                                            reflink = backstore_supports_reflink,
+                                            "fd_open copy-up complete"
+                                        );
+                                    }
+                                    open_upper(&upper_path)
+                                }
+                                Err(e) => Err(format!("Failed to copy-up file: {:?}", e)),
+                            }
+                        }
+                        Err(_) => {
+                            // File not found in lower filesystem
+                            if create {
+                                // Create a new file in the upper layer if the parent exists.
+                                let parent_path = overlay_path.parent().unwrap_or(Path::new("/"));
+                                let parent_exists_in_upper =
+                                    upper_path.parent().map(|p| p.exists()).unwrap_or(true);
+                                if !parent_exists_in_upper {
+                                    if let Some(lower_fs) = &self.lower_fs {
+                                        if lower_fs.stat(parent_path).is_err() {
+                                            return Err(
+                                                "Parent directory does not exist".to_string()
+                                            );
+                                        }
+                                    }
+                                }
                                 if let Some(parent) = upper_path.parent() {
                                     if let Err(e) = std::fs::create_dir_all(parent) {
                                         return Err(format!(
@@ -3382,123 +3579,7 @@ impl FsCore {
                                     }
                                 }
 
-                                // Get the lower file path
-                                let lower_root = self
-                                    .config
-                                    .overlay
-                                    .lower_root
-                                    .as_ref()
-                                    .ok_or("No lower root configured")?;
-                                let lower_path =
-                                    lower_root.join(path.strip_prefix("/").unwrap_or(path));
-
-                                // Try reflink first, then copy
-                                let copy_result = if backstore_supports_reflink {
-                                    backstore.reflink(&lower_path, &upper_path)
-                                } else {
-                                    // Fallback to copy
-                                    match std::fs::copy(&lower_path, &upper_path) {
-                                        Ok(_) => Ok(()),
-                                        Err(e) => Err(FsError::Io(e)),
-                                    }
-                                };
-
-                                match copy_result {
-                                    Ok(()) => {
-                                        // Now open the upper file and return its file descriptor
-                                        match std::fs::File::open(&upper_path) {
-                                            Ok(file) => Ok(file.as_raw_fd()),
-                                            Err(e) => {
-                                                Err(format!("Failed to open upper file: {}", e))
-                                            }
-                                        }
-                                    }
-                                    Err(e) => Err(format!("Failed to copy-up file: {:?}", e)),
-                                }
-                            } else {
-                                Err("No backstore configured for interpose mode".to_string())
-                            }
-                        }
-                        Err(_) => {
-                            // File not found in lower filesystem
-                            if create {
-                                // Create a new file in the overlay
-                                let parent_path = path.parent().unwrap_or(Path::new("/"));
-                                let file_name = path.file_name().ok_or("Invalid file name")?;
-
-                                // Resolve parent directory
-                                let (parent_node_id, _) = match self
-                                    .resolve_path(&pid_struct, parent_path)
-                                {
-                                    Ok(info) => info,
-                                    Err(FsError::NotFound) => {
-                                        // Parent doesn't exist, create it
-                                        return Err("Parent directory does not exist".to_string());
-                                    }
-                                    Err(e) => {
-                                        return Err(format!("Failed to resolve parent: {:?}", e));
-                                    }
-                                };
-
-                                // Create the file node
-                                let file_node_id = self.allocate_node_id();
-                                let (now_sec, now_nsec) = Self::current_time_components();
-
-                                let file_node = Node {
-                                    id: file_node_id,
-                                    kind: NodeKind::File {
-                                        streams: HashMap::new(),
-                                    },
-                                    times: FileTimes {
-                                        atime: now_sec,
-                                        atime_nsec: now_nsec,
-                                        mtime: now_sec,
-                                        mtime_nsec: now_nsec,
-                                        ctime: now_sec,
-                                        ctime_nsec: now_nsec,
-                                        birthtime: now_sec,
-                                        birthtime_nsec: now_nsec,
-                                    },
-                                    mode: 0o644,
-                                    uid: self.config.security.default_uid,
-                                    gid: self.config.security.default_gid,
-                                    special_kind: None,
-                                    xattrs: HashMap::new(),
-                                    acls: HashMap::new(),
-                                    flags: 0,
-                                    nlink: 1,
-                                };
-
-                                // Add to nodes
-                                self.nodes.lock().unwrap().insert(file_node_id, file_node);
-
-                                // Add to parent directory
-                                {
-                                    let mut nodes = self.nodes.lock().unwrap();
-                                    if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
-                                        if let NodeKind::Directory { children } =
-                                            &mut parent_node.kind
-                                        {
-                                            children.insert(
-                                                file_name.to_string_lossy().to_string(),
-                                                file_node_id,
-                                            );
-                                        } else {
-                                            return Err("Parent is not a directory".to_string());
-                                        }
-                                    } else {
-                                        return Err("Parent node not found".to_string());
-                                    }
-                                }
-
-                                // For create without write, return a dummy fd
-                                if !write {
-                                    return Ok(999);
-                                }
-
-                                // For write, we need to create a handle
-                                // For now, return error for write
-                                Err("Write not yet supported for new files".to_string())
+                                open_upper(&upper_path)
                             } else {
                                 Err("File not found in lower filesystem".to_string())
                             }
@@ -5466,7 +5547,29 @@ impl FsCore {
     }
 
     pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
-        let (node_id, parent_info) = self.resolve_path(pid, path)?;
+        let (node_id, parent_info) = match self.resolve_path(pid, path) {
+            Ok(result) => result,
+            Err(FsError::NotFound) => {
+                if self.config.interpose.enabled {
+                    if let Some(backstore) = &self.backstore {
+                        let overlay_path = self.normalize_overlay_path(path);
+                        let overlay_path = overlay_path.as_ref();
+                        let upper_path = backstore
+                            .root_path()
+                            .join(overlay_path.strip_prefix("/").unwrap_or(overlay_path));
+                        if upper_path.exists() {
+                            if upper_path.is_dir() {
+                                return Err(FsError::IsADirectory);
+                            }
+                            std::fs::remove_file(&upper_path)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                return Err(FsError::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
 
         let Some((parent_id, name)) = parent_info else {
             return Err(FsError::InvalidArgument); // Can't unlink root
@@ -5575,37 +5678,39 @@ impl FsCore {
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 // Get the node directly to check if it's a symlink
-                let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                if let NodeKind::Symlink { target } = &node.kind {
-                    // For symlinks, return symlink-specific attributes
-                    let attrs = Attributes {
-                        len: target.len() as u64,
-                        times: node.times,
-                        uid: node.uid,
-                        gid: node.gid,
-                        is_dir: false,
-                        is_symlink: true,
-                        special_kind: node.special_kind.clone(),
-                        nlink: node.nlink,
-                        mode_user: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IRUSR)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWUSR)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXUSR)) != 0,
-                        },
-                        mode_group: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IRGRP)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWGRP)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXGRP)) != 0,
-                        },
-                        mode_other: FileMode {
-                            read: (node.mode & mode_constant!(libc::S_IROTH)) != 0,
-                            write: (node.mode & mode_constant!(libc::S_IWOTH)) != 0,
-                            exec: (node.mode & mode_constant!(libc::S_IXOTH)) != 0,
-                        },
-                        mode_bits: node.mode,
-                    };
-                    return self.attributes_to_stat_data(attrs, Some(node_id), Some(path));
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    if let NodeKind::Symlink { target } = &node.kind {
+                        // For symlinks, return symlink-specific attributes.
+                        let attrs = Attributes {
+                            len: target.len() as u64,
+                            times: node.times,
+                            uid: node.uid,
+                            gid: node.gid,
+                            is_dir: false,
+                            is_symlink: true,
+                            special_kind: node.special_kind.clone(),
+                            nlink: node.nlink,
+                            mode_user: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IRUSR)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWUSR)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXUSR)) != 0,
+                            },
+                            mode_group: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IRGRP)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWGRP)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXGRP)) != 0,
+                            },
+                            mode_other: FileMode {
+                                read: (node.mode & mode_constant!(libc::S_IROTH)) != 0,
+                                write: (node.mode & mode_constant!(libc::S_IWOTH)) != 0,
+                                exec: (node.mode & mode_constant!(libc::S_IXOTH)) != 0,
+                            },
+                            mode_bits: node.mode,
+                        };
+                        return self.attributes_to_stat_data(attrs, Some(node_id), Some(path));
+                    }
                 }
                 // Not a symlink, fall through to stat-style handling below
                 let attrs = self.get_node_attributes(node_id)?;

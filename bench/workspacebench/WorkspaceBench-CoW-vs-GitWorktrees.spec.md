@@ -82,6 +82,7 @@ To make results interpretable:
 
 - Always record the whole-filesystem `statvfs` delta.
 - If running on **ZFS** or **Btrfs**, prefer provider-native “exclusive bytes” reporting (future enhancement in the runner).
+- For AgentFS HostFs backstores, you can pass `--du-backstore <PATH>` (alias `--backstore-root`) to record apparent bytes on the backstore root before/after the run.
 
 ## How To Run
 
