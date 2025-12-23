@@ -10,6 +10,13 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+zfs = ["ah-fs-snapshots/zfs"]
+btrfs = ["ah-fs-snapshots/btrfs"]
+git = ["ah-fs-snapshots/git"]
+agentfs = ["ah-fs-snapshots/agentfs"]
+
 [dependencies]
 # Axum web framework
 axum = { version = "0.7", features = [
@@ -20,6 +27,7 @@ axum = { version = "0.7", features = [
   "ws",
 ] }
 axum-extra = { version = "0.9", features = ["typed-header"] }
+hyper = "1.5"
 tower = "0.5"
 tower-http = { version = "0.6", features = [
   "cors",
@@ -28,7 +36,6 @@ tower-http = { version = "0.6", features = [
   "request-id",
   "util",
 ] }
-hyper = "1.5"
 
 # Async runtime
 tokio = { workspace = true }
@@ -46,30 +53,28 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Authentication
+base64 = { workspace = true }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
-base64 = { workspace = true }
 
 # Database
 ah-local-db = { workspace = true }
 rusqlite = { workspace = true }
 
 # API contracts
-ah-rest-api-contract = { workspace = true }
+ah-acp-bridge = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
-ah-acp-bridge = { workspace = true }
 ah-snapshot-service = { workspace = true }
 
 # Core functionality
 ah-core = { workspace = true }
+ah-fs-snapshots = { workspace = true }
 ah-logging = { workspace = true }
 ah-repo = { workspace = true }
-ah-fs-snapshots = { workspace = true }
-
-
 # Platform-specific dependencies
 
 # OpenAPI
@@ -81,8 +86,8 @@ tower_governor = "0.4"
 
 # SSE streaming
 futures = { workspace = true }
-tokio-stream = { version = "0.1", features = ["sync"] }
 ssz = { package = "ethereum_ssz", version = "0.8" }
+tokio-stream = { version = "0.1", features = ["sync"] }
 
 # URL handling
 url = { workspace = true }
@@ -111,21 +116,14 @@ serde_yaml = { workspace = true }
 
 # ACP runtime (vendored)
 agent-client-protocol = { workspace = true }
+proptest = "1.4"
 tokio-tungstenite = "0.23"
 tungstenite = "0.23"
-proptest = "1.4"
-
-[features]
-default = []
-zfs = ["ah-fs-snapshots/zfs"]
-btrfs = ["ah-fs-snapshots/btrfs"]
-git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
 
 [dev-dependencies]
-tempfile = { workspace = true }
-mockall = { workspace = true }
 ah-rest-client = { workspace = true }
+mockall = { workspace = true }
 serde_yaml = { workspace = true }
-tracing-test = "0.2"
 serial_test = "3"
+tempfile = { workspace = true }
+tracing-test = "0.2"

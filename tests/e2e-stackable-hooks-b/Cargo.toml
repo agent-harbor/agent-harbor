@@ -14,7 +14,7 @@ name = "shim_library_b"
 crate-type = ["cdylib"]
 
 [dependencies]
-stackable-hooks = { workspace = true }
-libc = "0.2"
 ctor = "0.2"
+libc = "0.2"
+stackable-hooks = { workspace = true }
 tracing = { workspace = true }

@@ -10,42 +10,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-serde.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
-async-trait = "0.1"
-tempfile.workspace = true
-libc = "0.2"
-ssz = { package = "ethereum_ssz", version = "0.8" }
-fslock = "0.2"
-
-agentfs-daemon = { workspace = true, optional = true }
-agentfs-interpose-e2e-tests = { workspace = true, optional = true }
-agentfs-proto = { workspace = true, optional = true }
-chrono = { workspace = true, features = ["serde"] }
-dirs = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-agentfs-interpose-e2e-tests = { workspace = true }
-agentfs-client = { workspace = true }
-
-[dev-dependencies]
-regex = "1.10"
-libc = "0.2"
-ah-repo = { workspace = true }
-ah-logging = { workspace = true, features = ["test-utils"] }
-serial_test = { version = "3", features = ["file_locks"] }
-fs-snapshots-test-harness = { workspace = true, features = [
-  "git",
-  "zfs",
-  "btrfs",
-  "agentfs",
-] }
-
 [features]
 default = ["git", "zfs", "btrfs", "agentfs"]
 zfs = []
@@ -57,8 +21,44 @@ agentfs = [
   "dep:agentfs-interpose-e2e-tests",
 ]
 
+[dependencies]
+anyhow.workspace = true
+async-trait = "0.1"
+fslock = "0.2"
+libc = "0.2"
+serde.workspace = true
+ssz = { package = "ethereum_ssz", version = "0.8" }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+agentfs-daemon = { workspace = true, optional = true }
+agentfs-interpose-e2e-tests = { workspace = true, optional = true }
+agentfs-proto = { workspace = true, optional = true }
+ah-fs-snapshots-daemon = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+dirs = { workspace = true }
+
 [dependencies.ah-core]
 path = "../ah-core"
 
 [dependencies.ah-fs-snapshots-traits]
 path = "../ah-fs-snapshots-traits"
+
+[dev-dependencies]
+ah-logging = { workspace = true, features = ["test-utils"] }
+ah-repo = { workspace = true }
+fs-snapshots-test-harness = { workspace = true, features = [
+  "git",
+  "zfs",
+  "btrfs",
+  "agentfs",
+] }
+libc = "0.2"
+regex = "1.10"
+serial_test = { version = "3", features = ["file_locks"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+agentfs-client = { workspace = true }
+agentfs-interpose-e2e-tests = { workspace = true }

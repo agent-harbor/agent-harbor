@@ -10,19 +10,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-ah-mux-core = { workspace = true }
-thiserror = "1.0"
-tokio = { workspace = true, features = ["process", "io-util"] }
-regex = "1.0"
-serde = { workspace = true, features = ["derive"] }
-serde_json = "1.0"
-async-trait = "0.1"
-tempfile = "3.0"
-crossterm = { workspace = true }
-tracing = { workspace = true }
-serial_test = { version = "3", features = ["file_locks"] }
-
 [features]
 default = [
   "tmux",
@@ -51,13 +38,26 @@ vim = []
 neovim = []
 emacs = []
 
+[dependencies]
+ah-mux-core = { workspace = true }
+async-trait = "0.1"
+crossterm = { workspace = true }
+regex = "1.0"
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0"
+serial_test = { version = "3", features = ["file_locks"] }
+tempfile = "3.0"
+thiserror = "1.0"
+tokio = { workspace = true, features = ["process", "io-util"] }
+tracing = { workspace = true }
+
 [dev-dependencies]
-tokio-test = "0.4"
+anyhow = "1.0"
 expectrl = { version = "0.3", features = ["async"] }
 futures-lite = "1.13"
-vt100 = { workspace = true }
 insta = { version = "1.40", features = ["json"] }
-anyhow = "1.0"
-serde_json = "1.0"
-tracing-subscriber = { workspace = true }
 libc = "0.2"
+serde_json = "1.0"
+tokio-test = "0.4"
+tracing-subscriber = { workspace = true }
+vt100 = { workspace = true }

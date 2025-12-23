@@ -9,25 +9,27 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "agentfs-daemon"
 path = "src/bin/agentfs-daemon.rs"
-
-[lib]
-doctest = false
 
 [dependencies]
 agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-logging = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
 anyhow = { workspace = true }
-tracing = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
 log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ssz = { package = "ethereum_ssz", version = "0.8" }
+ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+tempfile = "3.0"
+thiserror = { workspace = true }
 tokio = { version = "1.0", features = [
   "net",
   "io-util",
@@ -35,9 +37,17 @@ tokio = { version = "1.0", features = [
   "macros",
   "rt-multi-thread",
 ] }
-ssz = { package = "ethereum_ssz", version = "0.8" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
-tempfile = "3.0"
+tracing = { workspace = true }
+
+[build-dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+] }
+
+[dev-dependencies]
+agentfs-client = { workspace = true }
+agentfs-interpose-e2e-tests = { workspace = true }
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -45,13 +55,3 @@ agentfs-backstore-macos = { workspace = true }
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 scopeguard = "1.2"
-
-[dev-dependencies]
-agentfs-client = { workspace = true }
-agentfs-interpose-e2e-tests = { workspace = true }
-
-[build-dependencies]
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = [
-  "fmt",
-] }

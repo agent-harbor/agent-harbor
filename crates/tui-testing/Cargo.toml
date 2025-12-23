@@ -20,21 +20,21 @@ path = "src/tools/test_guest.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["full", "process", "net", "io-util"] }
-tracing = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+crossterm = "0.29"
+expectrl = { version = "0.3", features = ["async"] }
+futures = "0.3"
+futures-lite = "1.13"
+insta = { version = "1.40", features = ["json"] }
+nix = { version = "0.27", features = ["signal"] }
+regex = "1.0"
+tempfile = "3.0"
 thiserror = { workspace = true }
 tmq = "0.5"
-async-trait = { workspace = true }
-tempfile = "3.0"
-expectrl = { version = "0.3", features = ["async"] }
-nix = { version = "0.27", features = ["signal"] }
-futures-lite = "1.13"
-futures = "0.3"
+tokio = { workspace = true, features = ["full", "process", "net", "io-util"] }
+tracing = { workspace = true }
 vt100 = { workspace = true }
-insta = { version = "1.40", features = ["json"] }
-regex = "1.0"
-crossterm = "0.29"
-clap = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

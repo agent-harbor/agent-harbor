@@ -9,17 +9,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-anyhow = "1.0"
-clap = { version = "4.0", features = ["derive"] }
-libc = "0.2"
-nix = { version = "0.27", features = ["ptrace", "process", "mount", "sched"] }
-sandbox-core = { workspace = true }
-sandbox-fs = { workspace = true }
-tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
-tracing = "0.1"
-tracing-subscriber = "0.3"
-
 [[bin]]
 name = "ptrace_tester"
 path = "src/ptrace_tester.rs"
@@ -35,3 +24,14 @@ path = "src/test_orchestrator.rs"
 [[bin]]
 name = "mount_test"
 path = "src/mount_test.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+libc = "0.2"
+nix = { version = "0.27", features = ["ptrace", "process", "mount", "sched"] }
+sandbox-core = { workspace = true }
+sandbox-fs = { workspace = true }
+tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

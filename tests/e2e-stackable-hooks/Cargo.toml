@@ -9,13 +9,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-stackable-hooks = { workspace = true }
-libc = "0.2"
-ctor = "0.2"
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-
 [[bin]]
 name = "test-program"
 path = "src/bin/test_program.rs"
@@ -27,3 +20,10 @@ path = "src/bin/call_real_demo.rs"
 [[bin]]
 name = "propagation-test"
 path = "src/bin/propagation_test.rs"
+
+[dependencies]
+ctor = "0.2"
+libc = "0.2"
+stackable-hooks = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

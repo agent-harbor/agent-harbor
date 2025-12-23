@@ -14,47 +14,54 @@ repository.workspace = true
 name = "ah"
 path = "src/main.rs"
 
+[features]
+default = ["git", "agentfs"]
+zfs = ["ah-fs-snapshots/zfs"]
+btrfs = ["ah-fs-snapshots/btrfs"]
+git = ["ah-fs-snapshots/git"]
+agentfs = ["ah-fs-snapshots/agentfs"]
+
 [dependencies]
+anyhow = { workspace = true }
 # Workspace dependencies
 clap = { workspace = true, features = ["derive"] }
+ratatui = "0.29"
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-ratatui = "0.29"
 
 # AH core dependencies
-ah-core = { workspace = true }
-ah-domain-types = { workspace = true, features = ["clap"] }
-ah-logging = { workspace = true }
-ah-repo = { workspace = true }
-ah-local-db = { workspace = true }
-config-core = { workspace = true }
-ah-config-types = { workspace = true }
-ah-agents = { workspace = true }
-ah-credentials = { workspace = true }
-ah-recorder = { workspace = true }
-ah-snapshot-service = { workspace = true }
-vt100 = { workspace = true }
-crossterm = { workspace = true }
-tempfile = { workspace = true }
-dirs = { workspace = true }
-schemars = "0.8"
-ureq = "2.9"
-which = "6.0"
-futures-util = "0.3"
-async-trait = "0.1"
-tokio-tungstenite = "0.24"
-tokio-stream = "0.1"
-ah-rest-api-contract = { workspace = true }
-ah-acp-bridge = { workspace = true }
 agent-client-protocol = { workspace = true }
-url = { workspace = true }
-tokio-util = { version = "0.7", features = ["compat"] }
+ah-acp-bridge = { workspace = true }
+ah-agents = { workspace = true }
+ah-config-types = { workspace = true }
+ah-core = { workspace = true }
+ah-credentials = { workspace = true }
+ah-domain-types = { workspace = true, features = ["clap"] }
+ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
+ah-recorder = { workspace = true }
+ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-snapshot-service = { workspace = true }
+async-trait = "0.1"
+config-core = { workspace = true }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+futures-util = "0.3"
+schemars = "0.8"
 shell-words = "1.1"
+tempfile = { workspace = true }
+tokio-stream = "0.1"
+tokio-tungstenite = "0.24"
+tokio-util = { version = "0.7", features = ["compat"] }
+ureq = "2.9"
+url = { workspace = true }
+vt100 = { workspace = true }
+which = "6.0"
 
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }
@@ -75,13 +82,12 @@ ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 
 # UI and TUI dependencies
-ah-tui = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-tui = { workspace = true }
 ah-workflows = { workspace = true }
-tui-testing = { workspace = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 sandbox-core = { workspace = true, features = [
   "cgroups",
@@ -90,11 +96,37 @@ sandbox-core = { workspace = true, features = [
   "devices",
 ] }
 sandbox-seccomp = { workspace = true }
-
+tui-testing = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }
 scopeguard = "1.2.0"
+
+[dev-dependencies]
+ah-credentials-tests = { path = "../ah-credentials-tests" }
+ah-scenario-format = { workspace = true }
+assert_cmd = "2.0"
+async-trait = "0.1"
+# T15.3 Schema validation tests - agentfs-proto already in main dependencies
+ethereum_ssz = { workspace = true }
+serde_yaml = "0.9"
+serial_test = "3"
+tempdir = "0.3"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tui-testing = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ah-fs-snapshots-btrfs = { workspace = true }
+ah-fs-snapshots-git = { workspace = true }
+ah-fs-snapshots-zfs = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }
+ah-macos-launcher = { workspace = true }
+ah-sandbox-macos = { workspace = true }
+signal-hook = "0.3"
 
 # Multiplexer support
 
@@ -102,19 +134,8 @@ scopeguard = "1.2.0"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "ioctl"] }
 libc = "0.2"
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-ah-fs-snapshots-zfs = { workspace = true }
-ah-fs-snapshots-btrfs = { workspace = true }
-ah-fs-snapshots-git = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-ah-sandbox-macos = { workspace = true }
-ah-macos-launcher = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
-signal-hook = "0.3"
+nix = { workspace = true, features = ["fs", "ioctl"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = [
@@ -123,25 +144,3 @@ winapi = { version = "0.3", features = [
   "winioctl",
   "errhandlingapi",
 ] }
-
-[features]
-default = ["git", "agentfs"]
-zfs = ["ah-fs-snapshots/zfs"]
-btrfs = ["ah-fs-snapshots/btrfs"]
-git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tempfile = { workspace = true }
-tempdir = "0.3"
-tui-testing = { workspace = true }
-ah-scenario-format = { workspace = true }
-assert_cmd = "2.0"
-tokio-util = { version = "0.7", features = ["compat"] }
-serial_test = "3"
-serde_yaml = "0.9"
-# T15.3 Schema validation tests - agentfs-proto already in main dependencies
-ethereum_ssz = { workspace = true }
-async-trait = "0.1"
-ah-credentials-tests = { path = "../ah-credentials-tests" }

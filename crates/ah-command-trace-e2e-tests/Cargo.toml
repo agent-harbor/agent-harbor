@@ -28,11 +28,25 @@ path = "src/bin/mixed_output.rs"
 name = "fork_writer"
 path = "src/bin/fork_writer.rs"
 
+# Linux-specific dependencies
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", features = ["process", "signal"] }
+
+# macOS-specific dependencies
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [[bin]]
 name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
 
 [dependencies]
+ah-command-trace-proto = { workspace = true }
+ah-command-trace-server = { workspace = true }
+anyhow = "1.0"
+futures = "0.3"
+libc = "0.2"
+portable-pty = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
@@ -45,26 +59,13 @@ tokio = { version = "1.0", features = [
   "time",
   "macros",
 ] }
-futures = "0.3"
-libc = "0.2"
-ah-command-trace-proto = { workspace = true }
-ah-command-trace-server = { workspace = true }
-portable-pty = "0.8"
-anyhow = "1.0"
-
-# macOS-specific dependencies
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.10"
-
-# Linux-specific dependencies
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.29", features = ["process", "signal"] }
 
 [build-dependencies]
 # Used to locate the shim library during build
 
 [dev-dependencies]
 ah-core = { workspace = true }
+tempfile = "3"
 tokio = { version = "1.0", features = [
   "net",
   "rt-multi-thread",
@@ -73,4 +74,3 @@ tokio = { version = "1.0", features = [
   "time",
   "process",
 ] }
-tempfile = "3"

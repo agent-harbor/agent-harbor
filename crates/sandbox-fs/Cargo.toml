@@ -10,13 +10,13 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+nix = { version = "0.27", features = ["mount", "fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-nix = { version = "0.27", features = ["mount", "fs"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

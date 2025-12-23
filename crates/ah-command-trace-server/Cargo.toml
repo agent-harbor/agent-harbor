@@ -10,6 +10,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-command-trace-proto = { workspace = true }
+# SSZ serialization (matching agentfs-proto)
+ethereum_ssz = "0.8"
+futures = "0.3"
+tempfile = "3"
+thiserror = "1.0"
 tokio = { version = "1.0", features = [
   "net",
   "io-util",
@@ -17,10 +23,4 @@ tokio = { version = "1.0", features = [
   "rt-multi-thread",
   "macros",
 ] }
-futures = "0.3"
-thiserror = "1.0"
-ah-command-trace-proto = { workspace = true }
-tempfile = "3"
-# SSZ serialization (matching agentfs-proto)
-ethereum_ssz = "0.8"
 tracing = "0.1"

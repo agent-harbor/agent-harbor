@@ -9,21 +9,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-anyhow = { workspace = true }
-clap = { workspace = true }
-
-# Sandbox crates
-sandbox-core = { workspace = true, features = ["cgroups", "net", "devices"] }
-sandbox-fs = { workspace = true }
-sandbox-devices = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [[bin]]
 name = "qemu_vm_tester"
 path = "src/qemu_vm_tester.rs"
@@ -35,3 +20,18 @@ path = "src/kvm_device_tester.rs"
 [[bin]]
 name = "vm_test_orchestrator"
 path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Sandbox crates
+sandbox-core = { workspace = true, features = ["cgroups", "net", "devices"] }
+sandbox-devices = { workspace = true }
+sandbox-fs = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

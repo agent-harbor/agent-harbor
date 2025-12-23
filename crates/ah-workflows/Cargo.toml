@@ -10,11 +10,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-thiserror = "1.0"
-tokio = { version = "1.0", features = ["process", "io-util"] }
+ah-repo = { workspace = true }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
-ah-repo = { workspace = true }
+thiserror = "1.0"
+tokio = { version = "1.0", features = ["process", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.0"

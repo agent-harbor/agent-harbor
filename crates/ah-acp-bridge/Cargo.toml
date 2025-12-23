@@ -12,10 +12,10 @@ repository.workspace = true
 
 [dependencies]
 agent-client-protocol = { workspace = true }
-ah-rest-api-contract = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-dirs = { workspace = true }
-chrono = { workspace = true }

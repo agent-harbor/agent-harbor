@@ -10,9 +10,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+agentfs-daemon = { workspace = true }
+agentfs-proto = { workspace = true }
 ah-logging.workspace = true
 anyhow.workspace = true
 libc.workspace = true
-agentfs-daemon = { workspace = true }
-agentfs-proto = { workspace = true }
 tracing.workspace = true

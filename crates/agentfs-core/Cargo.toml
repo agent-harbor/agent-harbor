@@ -9,20 +9,20 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-anyhow = { workspace = true }
-tracing = { workspace = true }
-libc = { workspace = true }
-hex = { workspace = true }
-agentfs-proto = { workspace = true }
-
 [features]
 default = ["events"]
 events = []
 
+[dependencies]
+agentfs-proto = { workspace = true }
+anyhow = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
 [dev-dependencies]
-tempfile = { workspace = true }
 mockall = { workspace = true }
+tempfile = { workspace = true }
