@@ -10,31 +10,35 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "inspect_ahr"
+path = "../../tests/tools/inspect_ahr.rs"
+
 [dependencies]
 # Workspace dependencies
 anyhow = { workspace = true }
-thiserror = { workspace = true }
+chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = "0.3"
-chrono = { workspace = true }
 
 # Agent Harbor workspace crates
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 
 # Recording-specific dependencies
-portable-pty = "0.8"
-nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
-libc = { workspace = true }
-vt100 = { workspace = true }
 brotli = "7.0"
 byteorder = "1.5"
-ratatui = { workspace = true }
 crossterm = { workspace = true }
+libc = { workspace = true }
+nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
+portable-pty = "0.8"
+ratatui = { workspace = true }
 tui-textarea = { workspace = true }
+vt100 = { workspace = true }
 
 # SSZ serialization for IPC
 ethereum_ssz = { workspace = true }
@@ -43,10 +47,6 @@ ethereum_ssz_derive = { workspace = true }
 # Aliases for SSZ crates (matching daemon pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
-
-[[bin]]
-name = "inspect_ahr"
-path = "../../tests/tools/inspect_ahr.rs"
 
 [dev-dependencies]
 tempfile = { workspace = true }

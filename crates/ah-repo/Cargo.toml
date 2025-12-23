@@ -10,17 +10,18 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait = "0.1"
+chrono = "0.4"
+dirs = "5.0"
+futures = "0.3"
+regex = "1.10"
+tempfile = "3.8"
 thiserror = "1.0"
 tokio = { version = "1.0", features = ["process", "io-util", "fs"] }
-async-trait = "0.1"
 tracing = "0.1"
-regex = "1.10"
-dirs = "5.0"
-chrono = "0.4"
-tempfile = "3.8"
-futures = "0.3"
 
 [dev-dependencies]
+futures = "0.3"
 tempfile = "3.0"
 tokio = { version = "1.0", features = [
   "rt",
@@ -30,4 +31,3 @@ tokio = { version = "1.0", features = [
   "rt-multi-thread",
   "test-util",
 ] }
-futures = "0.3"

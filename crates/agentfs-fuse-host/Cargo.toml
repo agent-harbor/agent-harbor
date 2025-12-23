@@ -9,26 +9,25 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-agentfs-core = { workspace = true }
-agentfs-proto = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-clap = { workspace = true }
-tracing-subscriber = { workspace = true }
-crossbeam-queue = "0.3"
-
-serde_json = { workspace = true }
-libc = "0.2"
-# SSZ serialization (matching agentfs-proto)
-ethereum_ssz = "0.8"
-ethereum_ssz_derive = "0.8"
-
 [features]
 default = []
 # Enable Linux FUSE support by turning on the optional, Linux-only `fuser` dep
 fuse = ["dep:fuser"]
+
+[dependencies]
+agentfs-core = { workspace = true }
+agentfs-proto = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+crossbeam-queue = "0.3"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+ethereum_ssz = "0.8"
+ethereum_ssz_derive = "0.8"
+libc = "0.2"
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

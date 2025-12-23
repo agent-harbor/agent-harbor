@@ -9,21 +9,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-anyhow = { workspace = true }
-clap = { workspace = true }
-
-# Sandbox crates
-sandbox-core = { workspace = true, features = ["cgroups", "net", "devices"] }
-sandbox-fs = { workspace = true }
-sandbox-devices = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [[bin]]
 name = "podman_container_tester"
 path = "src/podman_container_tester.rs"
@@ -39,3 +24,18 @@ path = "src/docker_socket_tester.rs"
 [[bin]]
 name = "container_test_orchestrator"
 path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Sandbox crates
+sandbox-core = { workspace = true, features = ["cgroups", "net", "devices"] }
+sandbox-devices = { workspace = true }
+sandbox-fs = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

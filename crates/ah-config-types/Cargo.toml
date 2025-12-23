@@ -13,8 +13,8 @@ repository.workspace = true
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-mux-core = { workspace = true }
-serde.workspace = true
 schemars = { version = "0.8", features = ["preserve_order"] }
+serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

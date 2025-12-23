@@ -12,16 +12,16 @@ repository.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+blake3 = "1.5"
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+libc = { workspace = true }
+rand = { version = "0.8", features = ["std", "small_rng"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-rand = { version = "0.8", features = ["std", "small_rng"] }
 walkdir = "2.5"
-blake3 = "1.5"
-libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

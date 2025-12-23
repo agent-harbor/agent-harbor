@@ -10,17 +10,17 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-serde.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
-async-trait = "0.1"
-
 [features]
 default = []
 linux = []
+
+[dependencies]
+anyhow.workspace = true
+async-trait = "0.1"
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dependencies.ah-core]
 path = "../ah-core"

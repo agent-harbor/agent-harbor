@@ -10,19 +10,19 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-access-pointd.workspace = true
+ah-container-runtime.workspace = true
+ah-domain-types.workspace = true
+ah-fleetctl.workspace = true
+ah-followerd.workspace = true
+ah-harness-local.workspace = true
 anyhow.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
-assert_cmd.workspace = true
-predicates.workspace = true
-ah-domain-types.workspace = true
-ah-harness-local.workspace = true
-ah-fleetctl.workspace = true
-ah-followerd.workspace = true
-ah-access-pointd.workspace = true
-ah-container-runtime.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

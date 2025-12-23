@@ -11,8 +11,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
-tokio = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-recorder = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }

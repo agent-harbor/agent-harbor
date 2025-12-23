@@ -14,11 +14,15 @@ repository.workspace = true
 name = "agentfs_fskit_bridge"
 crate-type = ["staticlib"]
 
+[features]
+# Feature to enable linking against the sys crate (disabled by default for testing)
+link-sys = []
+
 [dependencies]
-libc = "0.2"
-thiserror = "1.0"
-serde_json = "1.0"
 hex = "0.4"
+libc = "0.2"
+serde_json = "1.0"
+thiserror = "1.0"
 
 [dependencies.agentfs-core]
 path = "../agentfs-core"
@@ -33,7 +37,3 @@ path = "../agentfs-fskit-sys"
 cc = "1.0"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[features]
-# Feature to enable linking against the sys crate (disabled by default for testing)
-link-sys = []

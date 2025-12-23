@@ -11,9 +11,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Core async and HTTP
-tokio = { version = "1.0", features = ["full"] }
 axum = "0.8"
+hyper = "1.0"
 reqwest = { version = "0.12", features = [
   "json",
   "stream",
@@ -22,9 +21,10 @@ reqwest = { version = "0.12", features = [
   "charset",
   "gzip",
 ] }
+# Core async and HTTP
+tokio = { version = "1.0", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
-hyper = "1.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -32,30 +32,30 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 
 # Error handling
-thiserror = "2.0"
 anyhow = "1.0"
+thiserror = "2.0"
 
 # Logging and tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # LLM API clients
-async-openai = "0.29"
 anthropic-ai-sdk = "0.2"
+async-openai = "0.29"
 
 # Configuration
 config = "0.15"
 
 # Additional utilities
-futures = "0.3"
-uuid = { version = "1.0", features = ["v4", "serde"] }
-regex = "1.10"
+ah-scenario-format = { workspace = true }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
-ah-scenario-format = { workspace = true }
+futures = "0.3"
+regex = "1.10"
+uuid = { version = "1.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
-tokio-test = "0.4"
 pretty_assertions = "1.4"
 tempfile = "3.0"
+tokio-test = "0.4"

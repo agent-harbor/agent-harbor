@@ -54,6 +54,6 @@ rand = { version = "0.8", features = ["std"] }
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]
+config-core = { path = "../config-core" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
-config-core = { path = "../config-core" }

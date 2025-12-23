@@ -10,42 +10,6 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
-chrono = { version = "0.4", features = ["serde"] }
-ah-repo = { workspace = true }
-ah-workflows = { workspace = true }
-ah-local-db = { workspace = true }
-ah-domain-types = { workspace = true }
-ah-rest-api-contract = { workspace = true }
-ah-rest-client = { workspace = true }
-ah-mux-core = { workspace = true }
-ah-mux = { workspace = true }
-ah-tui-multiplexer = { workspace = true }
-ureq = { version = "2.0", features = ["json"] }
-tempfile = "3.0"
-regex = "1.0"
-uuid = { version = "1.0", features = ["v4"] }
-which = "8.0"
-async-trait.workspace = true
-futures.workspace = true
-async-stream = "0.3"
-url = "2.5"
-interprocess = { version = "2.0", features = ["tokio"] }
-ethereum_ssz = { workspace = true }
-ethereum_ssz_derive = { workspace = true }
-fst = "0.4"
-
-# Aliases for SSZ crates (matching recorder pattern)
-ssz = { package = "ethereum_ssz", version = "0.8" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
-tokio-util = { version = "0.7.17", features = ["codec"] }
-
 [features]
 default = [
   "tmux",
@@ -74,6 +38,42 @@ vim = ["ah-mux/vim"]
 neovim = ["ah-mux/neovim"]
 emacs = ["ah-mux/emacs"]
 iterm2 = ["ah-mux/iterm2"]
+
+[dependencies]
+ah-domain-types = { workspace = true }
+ah-local-db = { workspace = true }
+ah-mux = { workspace = true }
+ah-mux-core = { workspace = true }
+ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-client = { workspace = true }
+ah-tui-multiplexer = { workspace = true }
+ah-workflows = { workspace = true }
+anyhow.workspace = true
+async-stream = "0.3"
+async-trait.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+fst = "0.4"
+futures.workspace = true
+interprocess = { version = "2.0", features = ["tokio"] }
+regex = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3.0"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ureq = { version = "2.0", features = ["json"] }
+url = "2.5"
+uuid = { version = "1.0", features = ["v4"] }
+which = "8.0"
+
+# Aliases for SSZ crates (matching recorder pattern)
+ssz = { package = "ethereum_ssz", version = "0.8" }
+ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+tokio-util = { version = "0.7.17", features = ["codec"] }
 
 [dev-dependencies]
 mockall = "0.12"

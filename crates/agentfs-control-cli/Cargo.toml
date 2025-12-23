@@ -11,10 +11,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+agentfs-proto = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-agentfs-proto = { workspace = true }
-ssz = { package = "ethereum_ssz", version = "0.8" }
-nix = { workspace = true, features = ["fs"] }
 libc = { workspace = true }
+nix = { workspace = true, features = ["fs"] }
+ssz = { package = "ethereum_ssz", version = "0.8" }
 tracing = { workspace = true }

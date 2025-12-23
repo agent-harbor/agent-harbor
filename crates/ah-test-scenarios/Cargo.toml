@@ -11,7 +11,7 @@ repository.workspace = true
 
 [dependencies]
 ah-rest-api-contract = { workspace = true }
+anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }

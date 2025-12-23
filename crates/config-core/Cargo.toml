@@ -11,23 +11,23 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
-schemars = { version = "0.8", features = ["preserve_order"] }
+ah-config-types = { workspace = true }
+anyhow.workspace = true
+config = "0.14"
 jsonschema = { version = "0.17", default-features = false, features = [
   "draft202012",
 ] }
-toml.workspace = true
-config = "0.14"
-anyhow.workspace = true
-thiserror.workspace = true
+schemars = { version = "0.8", features = ["preserve_order"] }
+serde.workspace = true
+serde_json.workspace = true
 serde_path_to_error = "0.1"
-ah-config-types = { workspace = true }
-
-[dev-dependencies]
-tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
 
 [build-dependencies]
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
