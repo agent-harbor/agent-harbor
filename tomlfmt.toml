@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Trailing comma in arrays
+always_trailing_comma = false
+
+# Trailing comma when multi-line
+multiline_trailing_comma = true
+
+# The maximum length in bytes of the string of an array object
+max_array_line_len = 80
+
+# Number of spaces to indent
+indent_count = 2
+
+# Space around equal sign
+space_around_eq = true
+
+# Remove all the spacing inside the array
+compact_arrays = false
+
+# Remove all the spacing inside the object
+compact_inline_tables = false
+trailing_newline = true
+
+# Is it ok to have blank lines inside of a table
+# this option needs to be true for the --grouped flag
+key_value_newlines = true
+allowed_blank_lines = 1
+
+# Windows style line endings
+crlf = false
+
+# The user specified ordering of tables in a document.
+# All unspecified tables will come after these.
+table_order = []

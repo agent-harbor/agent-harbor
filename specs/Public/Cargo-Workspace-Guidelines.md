@@ -96,6 +96,9 @@ The pre-commit hook will reject commits with unsorted `Cargo.toml` files.
 
 ### 7) Root Layout Example
 
+> [!NOTE]
+> [`cargo-sort`](https://crates.io/crates/cargo-sort) is employed to enforce a consistent order of the dependencies
+
 ```toml
 [workspace]
 members = [

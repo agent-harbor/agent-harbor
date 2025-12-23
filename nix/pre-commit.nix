@@ -1,4 +1,4 @@
-{ inputs, ... }:
+{ inputs, lib, ... }:
 {
   imports = [
     inputs.git-hooks.flakeModule
@@ -215,6 +215,17 @@
               entry = "yarn run -T commitlint --edit";
               language = "system";
               stages = [ "commit-msg" ];
+            };
+
+            # Enforce order of dependencies in `Cargo.toml`
+            cargo-sort = {
+              enable = true;
+              name = "cargo-sort";
+              entry = "${lib.getExe pkgs.cargo-sort} --grouped --workspace .";
+
+              files = "Cargo\\.toml";
+              pass_filenames = false;
+              types = [ "file" ];
             };
           };
 
