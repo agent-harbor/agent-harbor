@@ -56,7 +56,13 @@ If this host is headless (or terminal GUI dependencies aren’t available), set 
 Interpretation note (priming):
 
 - The runner’s `--prime-base` is intended to simulate “warm `target/`”. This is meaningful for CoW/snapshot strategies that branch from the primed base.
+- When the benchmark command includes `-p/--package`, the prime step always includes those packages even if `--prime-fraction` is below 1.0.
 - For `--strategy git-worktree`, `git worktree add` does not copy the untracked `target/` directory from the base checkout, so priming mostly warms shared `~/.cargo` downloads. If you want a “shared compiled artifacts” baseline, you need an explicit shared cache setup (e.g. `CARGO_TARGET_DIR` or `sccache`), which is a different benchmark.
+
+Optional: split priming from measured runs:
+
+- Run a single `--prime-only` pass to warm the base repo.
+- Then run the 2- and 5-instance benchmarks without `--prime-base` so the measured deltas reflect only post-prime work.
 
 Also ensure you’re on `workspace-bench` branch and reasonably up to date, so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
 

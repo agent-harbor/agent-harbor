@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -88,6 +88,12 @@ struct Args {
     #[arg(long, default_value_t = false)]
     prime_base: bool,
 
+    /// Run the prime step and exit without creating any workspaces.
+    ///
+    /// Implies --prime-base. The command after `--` is ignored in this mode.
+    #[arg(long, default_value_t = false)]
+    prime_only: bool,
+
     /// Fraction of workspace packages to include in the prime step (only used with --prime-base).
     #[arg(long, default_value_t = 0.5)]
     prime_fraction: f64,
@@ -107,6 +113,7 @@ struct RunResult {
     working_copy: Option<String>,
     instances: usize,
     prime: Option<PrimeResult>,
+    prime_only: bool,
     command: Vec<String>,
     out_dir: PathBuf,
     tmp_root: PathBuf,
@@ -118,6 +125,19 @@ struct RunResult {
     fs_used_bytes_delta_after_cleanup: Option<i64>,
     fs_used_bytes_delta_before_cleanup_since_prime: Option<i64>,
     fs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
+    zfs_dataset: Option<String>,
+    zfs_used_bytes_before: Option<u64>,
+    zfs_used_bytes_after_prime: Option<u64>,
+    zfs_used_bytes_before_cleanup: Option<u64>,
+    zfs_used_bytes_after_cleanup: Option<u64>,
+    zfs_used_bytes_delta_before_cleanup: Option<i64>,
+    zfs_used_bytes_delta_after_cleanup: Option<i64>,
+    zfs_used_bytes_delta_before_cleanup_since_prime: Option<i64>,
+    zfs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
+    zfs_logicalused_bytes_before: Option<u64>,
+    zfs_logicalused_bytes_after_prime: Option<u64>,
+    zfs_logicalused_bytes_before_cleanup: Option<u64>,
+    zfs_logicalused_bytes_after_cleanup: Option<u64>,
     hostfs_root: Option<PathBuf>,
     hostfs_used_bytes_before: Option<u64>,
     hostfs_used_bytes_after_prime: Option<u64>,
@@ -202,6 +222,7 @@ struct RunnerCtx {
 
 struct BenchmarkRun<'a> {
     args: &'a Args,
+    instances: usize,
     repo: &'a Path,
     out_dir: &'a Path,
     ctx: RunnerCtx,
@@ -210,6 +231,9 @@ struct BenchmarkRun<'a> {
     started_at: chrono::DateTime<chrono::Utc>,
     git_head: Option<String>,
     fs_used_before: Option<u64>,
+    zfs_dataset: Option<String>,
+    zfs_used_bytes_before: Option<u64>,
+    zfs_logicalused_bytes_before: Option<u64>,
     hostfs_root: Option<PathBuf>,
     hostfs_used_before: Option<u64>,
 }
@@ -244,13 +268,17 @@ async fn main() -> Result<()> {
         .clone()
         .unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
 
-    if args.instances == 0 {
-        return Err(anyhow!("--instances must be >= 1"));
+    if !args.prime_only && args.instances == 0 {
+        return Err(anyhow!(
+            "--instances must be >= 1 (use --prime-only to skip instances)"
+        ));
     }
+
+    let instances = if args.prime_only { 0 } else { args.instances };
 
     if args.strategy == Strategy::Ah
         && args.fs_snapshots == FsSnapshotsType::Disable
-        && args.instances > 1
+        && instances > 1
     {
         return Err(anyhow!(
             "--fs-snapshots disable implies in-place execution; cannot run in-place with --instances > 1"
@@ -281,9 +309,9 @@ async fn main() -> Result<()> {
     let running_process_groups = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let progress = Arc::new(Mutex::new(vec![
         InstanceRuntimeProgress::default();
-        args.instances
+        instances
     ]));
-    let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
+    let cleanup_tokens = Arc::new(Mutex::new(vec![None; instances]));
     let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
     let agentfs_spawn_lock =
         if args.strategy == Strategy::Ah && args.fs_snapshots == FsSnapshotsType::Agentfs {
@@ -302,6 +330,12 @@ async fn main() -> Result<()> {
 
     let git_head = git_rev_parse_head(&repo);
     let fs_used_before = statvfs_used_bytes(&repo);
+    let zfs_dataset = zfs_dataset_for_path(&out_dir);
+    let (zfs_used_bytes_before, zfs_logicalused_bytes_before) = zfs_dataset
+        .as_deref()
+        .and_then(zfs_used_bytes)
+        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
+        .unwrap_or((None, None));
     let hostfs_root = if args.strategy == Strategy::Ah
         && args.fs_snapshots == FsSnapshotsType::Agentfs
         && !args.no_du
@@ -312,24 +346,30 @@ async fn main() -> Result<()> {
     };
     let hostfs_used_before = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
-    let provider: Option<Arc<dyn FsSnapshotProvider>> =
-        if args.strategy == Strategy::Ah && args.fs_snapshots != FsSnapshotsType::Disable {
-            Some(Arc::from(provider_from_args(
-                args.fs_snapshots.clone(),
-                &repo,
-            )?))
-        } else {
-            None
-        };
+    let provider: Option<Arc<dyn FsSnapshotProvider>> = if !args.prime_only
+        && args.strategy == Strategy::Ah
+        && args.fs_snapshots != FsSnapshotsType::Disable
+    {
+        Some(Arc::from(provider_from_args(
+            args.fs_snapshots.clone(),
+            &repo,
+        )?))
+    } else {
+        None
+    };
 
     let git_worktree_lock = Arc::new(Mutex::new(()));
     let bench_start = Instant::now();
 
-    let heartbeat_handle = tokio::spawn(heartbeat_loop(
-        progress.clone(),
-        bench_start,
-        args.instances,
-    ));
+    let heartbeat_handle = if instances > 0 {
+        Some(tokio::spawn(heartbeat_loop(
+            progress.clone(),
+            bench_start,
+            instances,
+        )))
+    } else {
+        None
+    };
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -337,6 +377,7 @@ async fn main() -> Result<()> {
     let result: Result<()> = tokio::select! {
         res = run_benchmark(BenchmarkRun{
             args: &args,
+            instances,
             repo: repo.as_path(),
             out_dir: out_dir.as_path(),
             ctx: ctx.clone(),
@@ -345,6 +386,9 @@ async fn main() -> Result<()> {
             started_at,
             git_head: git_head.clone(),
             fs_used_before,
+            zfs_dataset: zfs_dataset.clone(),
+            zfs_used_bytes_before,
+            zfs_logicalused_bytes_before,
             hostfs_root: hostfs_root.clone(),
             hostfs_used_before,
         }) => res,
@@ -375,14 +419,17 @@ async fn main() -> Result<()> {
         }
     };
 
-    heartbeat_handle.abort();
-    let _ = heartbeat_handle.await;
+    if let Some(handle) = heartbeat_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
 
     result
 }
 
 async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let args = run.args;
+    let instances = run.instances;
     let repo = run.repo;
     let out_dir = run.out_dir;
     let ctx = run.ctx;
@@ -391,16 +438,29 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let started_at = run.started_at;
     let git_head = run.git_head;
     let fs_used_before = run.fs_used_before;
+    let zfs_dataset = run.zfs_dataset;
+    let zfs_used_before = run.zfs_used_bytes_before;
+    let zfs_logicalused_before = run.zfs_logicalused_bytes_before;
     let hostfs_root = run.hostfs_root;
     let hostfs_used_before = run.hostfs_used_before;
 
     let prime_tmp_dir = ctx.tmp_root.join("prime");
 
-    let prime = if args.prime_base {
+    let prime_packages = prime_packages_from_command(&args.command);
+    let prime_args = prime_args_from_command(&args.command);
+    let prime = if args.prime_base || args.prime_only {
         Some(
-            prime_base_once(repo, out_dir, args.prime_fraction, &ctx, &prime_tmp_dir)
-                .await
-                .context("Prime step failed")?,
+            prime_base_once(
+                repo,
+                out_dir,
+                args.prime_fraction,
+                &prime_packages,
+                &prime_args,
+                &ctx,
+                &prime_tmp_dir,
+            )
+            .await
+            .context("Prime step failed")?,
         )
     } else {
         None
@@ -410,7 +470,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     // repository is executed through an overlay filesystem (e.g. AgentFS cow-overlay), this lock
     // file can be inherited from the base snapshot and cause unintended cross-workspace
     // serialization. Removing it after priming ensures each workspace creates its own lock file.
-    if args.prime_base {
+    if args.prime_base || args.prime_only {
         let lock_path = repo.join("target").join(".cargo-lock");
         if let Err(err) = tokio::fs::remove_file(&lock_path).await {
             if err.kind() != std::io::ErrorKind::NotFound {
@@ -424,46 +484,95 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
+    let (zfs_used_after_prime, zfs_logicalused_after_prime) = zfs_dataset
+        .as_deref()
+        .and_then(zfs_used_bytes)
+        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
+        .unwrap_or((None, None));
     let hostfs_used_after_prime = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let mut cleanup_errors: Vec<String> = Vec::new();
     let mut instance_results: Vec<InstanceResult> = Vec::new();
     let mut cleanup_plan: CleanupPlan = CleanupPlan::None;
 
-    match args.strategy {
-        Strategy::Ah => {
-            if args.fs_snapshots == FsSnapshotsType::Disable {
-                // In-place mode is only supported with a single instance (validated earlier).
-                instance_results.push(
-                    run_instance_in_place(0, repo, out_dir, &args.command, args.no_du, ctx.clone())
+    if !args.prime_only {
+        match args.strategy {
+            Strategy::Ah => {
+                if args.fs_snapshots == FsSnapshotsType::Disable {
+                    // In-place mode is only supported with a single instance (validated earlier).
+                    instance_results.push(
+                        run_instance_in_place(
+                            0,
+                            repo,
+                            out_dir,
+                            &args.command,
+                            args.no_du,
+                            ctx.clone(),
+                        )
                         .await,
-                );
-            } else {
-                let provider = provider
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Missing provider for --strategy ah"))?
-                    .clone();
+                    );
+                } else {
+                    let provider = provider
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Missing provider for --strategy ah"))?
+                        .clone();
 
-                let tasks = (0..args.instances)
+                    let tasks = (0..instances)
+                        .map(|index| {
+                            let paths = InstancePaths {
+                                repo: repo.to_path_buf(),
+                                out_dir: out_dir.to_path_buf(),
+                            };
+                            let command = args.command.clone();
+                            let provider = provider.clone();
+                            let working_copy = args.working_copy;
+                            let no_du = args.no_du;
+                            let ctx = ctx.clone();
+                            async move {
+                                run_instance_ah(
+                                    index,
+                                    &paths,
+                                    &command,
+                                    provider,
+                                    working_copy,
+                                    no_du,
+                                    ctx,
+                                )
+                                .await
+                            }
+                        })
+                        .collect::<Vec<_>>();
+
+                    let results = futures_util::future::join_all(tasks).await;
+                    for r in results {
+                        instance_results.push(r);
+                    }
+
+                    cleanup_plan = CleanupPlan::Ah {
+                        provider,
+                        tokens: instance_results
+                            .iter()
+                            .filter_map(|r| r.cleanup_token.clone())
+                            .collect(),
+                    };
+                }
+            }
+            Strategy::GitWorktree => {
+                tokio::fs::create_dir_all(out_dir.join("worktrees")).await.with_context(|| {
+                    format!("Failed to create worktrees dir under {}", out_dir.display())
+                })?;
+
+                let tasks = (0..instances)
                     .map(|index| {
-                        let paths = InstancePaths {
-                            repo: repo.to_path_buf(),
-                            out_dir: out_dir.to_path_buf(),
-                        };
+                        let repo = repo.to_path_buf();
+                        let out_dir = out_dir.to_path_buf();
                         let command = args.command.clone();
-                        let provider = provider.clone();
-                        let working_copy = args.working_copy;
                         let no_du = args.no_du;
+                        let lock = git_worktree_lock.clone();
                         let ctx = ctx.clone();
                         async move {
-                            run_instance_ah(
-                                index,
-                                &paths,
-                                &command,
-                                provider,
-                                working_copy,
-                                no_du,
-                                ctx,
+                            run_instance_git_worktree(
+                                index, &repo, &out_dir, &command, lock, no_du, ctx,
                             )
                             .await
                         }
@@ -475,53 +584,23 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                     instance_results.push(r);
                 }
 
-                cleanup_plan = CleanupPlan::Ah {
-                    provider,
-                    tokens: instance_results
+                cleanup_plan = CleanupPlan::GitWorktree {
+                    repo: repo.to_path_buf(),
+                    paths: instance_results
                         .iter()
-                        .filter_map(|r| r.cleanup_token.clone())
+                        .filter_map(|r| r.cleanup_token.as_ref().map(PathBuf::from))
                         .collect(),
                 };
             }
         }
-        Strategy::GitWorktree => {
-            tokio::fs::create_dir_all(out_dir.join("worktrees")).await.with_context(|| {
-                format!("Failed to create worktrees dir under {}", out_dir.display())
-            })?;
-
-            let tasks = (0..args.instances)
-                .map(|index| {
-                    let repo = repo.to_path_buf();
-                    let out_dir = out_dir.to_path_buf();
-                    let command = args.command.clone();
-                    let no_du = args.no_du;
-                    let lock = git_worktree_lock.clone();
-                    let ctx = ctx.clone();
-                    async move {
-                        run_instance_git_worktree(
-                            index, &repo, &out_dir, &command, lock, no_du, ctx,
-                        )
-                        .await
-                    }
-                })
-                .collect::<Vec<_>>();
-
-            let results = futures_util::future::join_all(tasks).await;
-            for r in results {
-                instance_results.push(r);
-            }
-
-            cleanup_plan = CleanupPlan::GitWorktree {
-                repo: repo.to_path_buf(),
-                paths: instance_results
-                    .iter()
-                    .filter_map(|r| r.cleanup_token.as_ref().map(PathBuf::from))
-                    .collect(),
-            };
-        }
     }
 
     let fs_used_before_cleanup = statvfs_used_bytes(repo);
+    let (zfs_used_before_cleanup, zfs_logicalused_before_cleanup) = zfs_dataset
+        .as_deref()
+        .and_then(zfs_used_bytes)
+        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
+        .unwrap_or((None, None));
     let hostfs_used_before_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     if !args.keep_workspaces {
@@ -529,6 +608,11 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_after_cleanup = statvfs_used_bytes(repo);
+    let (zfs_used_after_cleanup, zfs_logicalused_after_cleanup) = zfs_dataset
+        .as_deref()
+        .and_then(zfs_used_bytes)
+        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
+        .unwrap_or((None, None));
     let hostfs_used_after_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
@@ -554,6 +638,32 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
         _ => None,
     };
+
+    let zfs_used_delta_before_cleanup = match (zfs_used_before, zfs_used_before_cleanup) {
+        (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+        _ => None,
+    };
+
+    let zfs_used_delta_after_cleanup = match (zfs_used_before, zfs_used_after_cleanup) {
+        (Some(before), Some(after_cleanup)) => Some(after_cleanup as i64 - before as i64),
+        _ => None,
+    };
+
+    let zfs_used_delta_before_cleanup_since_prime =
+        match (zfs_used_after_prime, zfs_used_before_cleanup) {
+            (Some(after_prime), Some(before_cleanup)) => {
+                Some(before_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
+
+    let zfs_used_delta_after_cleanup_since_prime =
+        match (zfs_used_after_prime, zfs_used_after_cleanup) {
+            (Some(after_prime), Some(after_cleanup)) => {
+                Some(after_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
 
     let hostfs_used_delta_before_cleanup = match (hostfs_used_before, hostfs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -594,8 +704,9 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
             Strategy::Ah => Some(working_copy_config_str(args.working_copy).to_string()),
             Strategy::GitWorktree => None,
         },
-        instances: args.instances,
+        instances,
         prime,
+        prime_only: args.prime_only,
         command: args.command.clone(),
         out_dir: out_dir.to_path_buf(),
         tmp_root: ctx.tmp_root.clone(),
@@ -607,6 +718,19 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         fs_used_bytes_delta_after_cleanup: fs_used_delta_after_cleanup,
         fs_used_bytes_delta_before_cleanup_since_prime: fs_used_delta_before_cleanup_since_prime,
         fs_used_bytes_delta_after_cleanup_since_prime: fs_used_delta_after_cleanup_since_prime,
+        zfs_dataset,
+        zfs_used_bytes_before: zfs_used_before,
+        zfs_used_bytes_after_prime: zfs_used_after_prime,
+        zfs_used_bytes_before_cleanup: zfs_used_before_cleanup,
+        zfs_used_bytes_after_cleanup: zfs_used_after_cleanup,
+        zfs_used_bytes_delta_before_cleanup: zfs_used_delta_before_cleanup,
+        zfs_used_bytes_delta_after_cleanup: zfs_used_delta_after_cleanup,
+        zfs_used_bytes_delta_before_cleanup_since_prime: zfs_used_delta_before_cleanup_since_prime,
+        zfs_used_bytes_delta_after_cleanup_since_prime: zfs_used_delta_after_cleanup_since_prime,
+        zfs_logicalused_bytes_before: zfs_logicalused_before,
+        zfs_logicalused_bytes_after_prime: zfs_logicalused_after_prime,
+        zfs_logicalused_bytes_before_cleanup: zfs_logicalused_before_cleanup,
+        zfs_logicalused_bytes_after_cleanup: zfs_logicalused_after_cleanup,
         hostfs_root,
         hostfs_used_bytes_before: hostfs_used_before,
         hostfs_used_bytes_after_prime: hostfs_used_after_prime,
@@ -722,31 +846,45 @@ async fn prime_base_once(
     repo: &Path,
     out_dir: &Path,
     fraction: f64,
+    include_packages: &[String],
+    prime_args: &[String],
     ctx: &RunnerCtx,
     temp_dir: &Path,
 ) -> Result<PrimeResult> {
     let started = Instant::now();
     let log_path = out_dir.join("prime.log");
+    let extra_log_path = out_dir.join("prime-extra.log");
 
     tokio::fs::create_dir_all(temp_dir)
         .await
         .with_context(|| format!("Failed to create prime tmp dir {}", temp_dir.display()))?;
 
-    let (candidates, selected_packages) = select_prime_packages(repo, fraction)
+    let (candidates, selected_packages) = select_prime_packages(repo, fraction, include_packages)
         .await
         .context("Failed to select prime packages")?;
 
-    let mut cmd: Vec<String> = vec![
-        "cargo".to_string(),
-        "test".to_string(),
-        "--no-run".to_string(),
-        "-j".to_string(),
-        "1".to_string(),
-    ];
-    for pkg in &selected_packages {
-        cmd.push("-p".to_string());
-        cmd.push(pkg.clone());
-    }
+    let (main_packages, extra_packages) = if include_packages.is_empty() {
+        (selected_packages.clone(), Vec::new())
+    } else {
+        let include_set: HashSet<String> = include_packages.iter().cloned().collect();
+        let mut main = Vec::new();
+        let mut extra = Vec::new();
+        for pkg in &selected_packages {
+            if include_set.contains(pkg) {
+                main.push(pkg.clone());
+            } else {
+                extra.push(pkg.clone());
+            }
+        }
+        if main.is_empty() {
+            (selected_packages.clone(), Vec::new())
+        } else {
+            (main, extra)
+        }
+    };
+
+    // Prime command packages first to avoid feature unification with extra packages.
+    let cmd = build_prime_command(&main_packages, prime_args);
 
     let run = run_command_in_workspace(
         &cmd,
@@ -759,10 +897,53 @@ async fn prime_base_once(
     )
     .await;
 
-    let (exit_code, success, error) = match run {
+    let (mut exit_code, mut success, mut error) = match run {
         Ok(r) => (r.exit_code, r.success, None),
         Err(e) => (None, false, Some(e.to_string())),
     };
+
+    if success && !extra_packages.is_empty() {
+        let extra_cmd = build_prime_command(&extra_packages, prime_args);
+        let extra_run = run_command_in_workspace(
+            &extra_cmd,
+            repo,
+            &extra_log_path,
+            Instant::now(),
+            Some(temp_dir),
+            ctx,
+            None,
+        )
+        .await;
+
+        match extra_run {
+            Ok(r) => {
+                if !r.success {
+                    exit_code = r.exit_code;
+                    success = false;
+                    error = Some(format!(
+                        "Prime step failed while building extra packages (see {} for details)",
+                        extra_log_path.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                exit_code = None;
+                success = false;
+                error = Some(format!(
+                    "Prime step failed while building extra packages: {}",
+                    e
+                ));
+            }
+        }
+
+        if let Err(err) = append_prime_log(&log_path, &extra_log_path, &extra_cmd).await {
+            tracing::warn!(
+                extra_log = %extra_log_path.display(),
+                ?err,
+                "Failed to append extra prime log"
+            );
+        }
+    }
 
     Ok(PrimeResult {
         fraction,
@@ -778,8 +959,13 @@ async fn prime_base_once(
     })
 }
 
-async fn select_prime_packages(repo: &Path, fraction: f64) -> Result<(usize, Vec<String>)> {
+async fn select_prime_packages(
+    repo: &Path,
+    fraction: f64,
+    include_packages: &[String],
+) -> Result<(usize, Vec<String>)> {
     let names = cargo_workspace_member_names(repo).await?;
+    let name_set = names.iter().cloned().collect::<HashSet<_>>();
     let candidates: Vec<String> =
         names.into_iter().filter(|name| is_prime_candidate(name)).collect();
 
@@ -791,10 +977,26 @@ async fn select_prime_packages(repo: &Path, fraction: f64) -> Result<(usize, Vec
     sorted.sort();
     let candidates_count = sorted.len();
 
-    let target = ((sorted.len() as f64) * fraction).round() as usize;
-    let target = target.clamp(1, sorted.len());
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for name in include_packages {
+        if name_set.contains(name) && seen.insert(name.clone()) {
+            selected.push(name.clone());
+        }
+    }
 
-    let selected = sorted.into_iter().take(target).collect::<Vec<_>>();
+    let target = ((sorted.len() as f64) * fraction).round() as usize;
+    let target = target.clamp(1, sorted.len()).max(selected.len());
+
+    for name in sorted {
+        if selected.len() >= target {
+            break;
+        }
+        if seen.insert(name.clone()) {
+            selected.push(name);
+        }
+    }
+
     Ok((candidates_count, selected))
 }
 
@@ -870,6 +1072,116 @@ async fn cargo_workspace_member_names(repo: &Path) -> Result<Vec<String>> {
     }
 
     Ok(names)
+}
+
+fn prime_packages_from_command(command: &[String]) -> Vec<String> {
+    let Some(first) = command.first() else {
+        return Vec::new();
+    };
+    if first != "cargo" {
+        return Vec::new();
+    }
+
+    let mut packages = Vec::new();
+    let mut iter = command.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-p" || arg == "--package" {
+            if let Some(pkg) = iter.next() {
+                packages.push(pkg.clone());
+            }
+            continue;
+        }
+        if let Some(pkg) = arg.strip_prefix("--package=") {
+            packages.push(pkg.to_string());
+        }
+    }
+
+    packages
+}
+
+fn prime_args_from_command(command: &[String]) -> Vec<String> {
+    let mut iter = command.iter();
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    if first != "cargo" {
+        return Vec::new();
+    }
+    let Some(subcommand) = iter.next() else {
+        return Vec::new();
+    };
+    if subcommand != "test" {
+        return Vec::new();
+    }
+
+    let mut args = Vec::new();
+    let mut skip_next = false;
+    for arg in iter {
+        if arg == "--" {
+            break;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "-p" || arg == "--package" || arg == "-j" || arg == "--jobs" || arg == "--exclude"
+        {
+            skip_next = true;
+            continue;
+        }
+        if arg == "--workspace" || arg == "--all" || arg == "--no-run" {
+            continue;
+        }
+        if arg.starts_with("--package=") || arg.starts_with("--jobs=") {
+            continue;
+        }
+        if arg.starts_with("-j") && arg.len() > 2 {
+            continue;
+        }
+        args.push(arg.clone());
+    }
+
+    args
+}
+
+fn build_prime_command(packages: &[String], extra_args: &[String]) -> Vec<String> {
+    let mut cmd: Vec<String> = vec![
+        "cargo".to_string(),
+        "test".to_string(),
+        "--no-run".to_string(),
+        "-j".to_string(),
+        "1".to_string(),
+    ];
+    cmd.extend(extra_args.iter().cloned());
+    for pkg in packages {
+        cmd.push("-p".to_string());
+        cmd.push(pkg.clone());
+    }
+    cmd
+}
+
+async fn append_prime_log(primary: &Path, extra: &Path, extra_cmd: &[String]) -> Result<()> {
+    if tokio::fs::metadata(extra).await.is_err() {
+        return Ok(());
+    }
+
+    let mut dst = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(primary)
+        .await
+        .with_context(|| format!("Failed to open prime log {}", primary.display()))?;
+    dst.write_all(b"\n==== prime extra command ====\n").await?;
+    dst.write_all(format!("{:?}\n", extra_cmd).as_bytes()).await?;
+    let mut src = tokio::fs::File::open(extra)
+        .await
+        .with_context(|| format!("Failed to open extra prime log {}", extra.display()))?;
+    io::copy(&mut src, &mut dst).await?;
+    dst.write_all(b"\n==== end prime extra ====\n").await?;
+    Ok(())
 }
 
 fn execute_cleanup_plan(plan: &CleanupPlan) -> Result<Vec<String>> {
@@ -2144,6 +2456,40 @@ fn statvfs_used_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+fn zfs_dataset_for_path(path: &Path) -> Option<String> {
+    let output = std::process::Command::new("df").args(["-P", "-T"]).arg(path).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split_whitespace();
+    let filesystem = parts.next()?;
+    let fstype = parts.next()?;
+    if fstype != "zfs" {
+        return None;
+    }
+    Some(filesystem.to_string())
+}
+
+fn zfs_used_bytes(dataset: &str) -> Option<(u64, u64)> {
+    let output = std::process::Command::new("zfs")
+        .args(["list", "-Hp", "-o", "used,logicalused"])
+        .arg(dataset)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut parts = stdout.split_whitespace();
+    let used = parts.next()?.parse::<u64>().ok()?;
+    let logicalused = parts.next()?.parse::<u64>().ok()?;
+    Some((used, logicalused))
+}
+
 #[cfg(target_os = "linux")]
 fn install_linux_parent_death_signal() -> Result<()> {
     // Ensure we are terminated if our parent (e.g. `cargo run`) is killed, so we don't
@@ -2184,6 +2530,7 @@ fn build_summary(run: &RunResult) -> String {
     } else {
         lines.push("prime=disabled\n".to_string());
     }
+    lines.push(format!("prime_only={}\n", run.prime_only));
 
     if let Some(delta) = run.fs_used_bytes_delta_before_cleanup {
         lines.push(format!("fs_used_bytes_delta_before_cleanup={}\n", delta));
@@ -2200,6 +2547,28 @@ fn build_summary(run: &RunResult) -> String {
     if let Some(delta) = run.fs_used_bytes_delta_after_cleanup_since_prime {
         lines.push(format!(
             "fs_used_bytes_delta_after_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+
+    if let Some(dataset) = run.zfs_dataset.as_ref() {
+        lines.push(format!("zfs_dataset={}\n", dataset));
+    }
+    if let Some(delta) = run.zfs_used_bytes_delta_before_cleanup {
+        lines.push(format!("zfs_used_bytes_delta_before_cleanup={}\n", delta));
+    }
+    if let Some(delta) = run.zfs_used_bytes_delta_after_cleanup {
+        lines.push(format!("zfs_used_bytes_delta_after_cleanup={}\n", delta));
+    }
+    if let Some(delta) = run.zfs_used_bytes_delta_before_cleanup_since_prime {
+        lines.push(format!(
+            "zfs_used_bytes_delta_before_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.zfs_used_bytes_delta_after_cleanup_since_prime {
+        lines.push(format!(
+            "zfs_used_bytes_delta_after_cleanup_since_prime={}\n",
             delta
         ));
     }
