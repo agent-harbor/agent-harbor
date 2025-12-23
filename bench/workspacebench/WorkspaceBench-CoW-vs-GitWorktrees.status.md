@@ -15,8 +15,8 @@
   - [x] `cargo run -p ah-cli --bin workspace_bench -- --strategy ah --fs-snapshots git --working-copy worktree --instances 2 --prime-base -- cargo test -j 1` (artifacts: `test-runs/workspacebench/20251219-051137/`)
 
 - **Implementation Status**
-  - Completed: spec/plan/status docs scaffold; runner compiles; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`); harness now drains stdout/stderr briefly after child exit and kills the child process group to avoid hangs from spawned daemons; tokio child wait now handled via background channel to avoid `async fn resumed after completion` panic.
-  - Pending: run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
+  - Completed: spec/plan/status docs scaffold; runner compiles; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`); harness now drains stdout/stderr briefly after child exit and kills the child process group to avoid hangs from spawned daemons; tokio child wait now handled via background channel to avoid `async fn resumed after completion` panic; Mac 5-instance HostFs no-du runs captured (ok=no) with disk deltas (Git 61,048,016,896 bytes vs AgentFS 93,773,824 bytes; backstore delta 2,863,104 bytes).
+  - Pending: rerun Mac 5-instance HostFs no-du runs to get ok=yes and follow with disk-usage pass (`--du-backstore`) to confirm disk claim; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS
 
