@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tokio::sync::Mutex;
 
 use ah_cli::tui::FsSnapshotsType;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots_traits::SnapshotProviderKind;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 
@@ -81,6 +82,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_du: bool,
 
+    /// Record `du` on an AgentFS backstore root (apparent bytes).
+    #[arg(long = "du-backstore", alias = "backstore-root")]
+    du_backstore: Option<PathBuf>,
+
     /// Prime the base repo once (simulates a developer with a partially-warm `target/`).
     ///
     /// Priming runs `cargo test --no-run` for a subset of workspace packages in the base repo
@@ -118,6 +123,12 @@ struct RunResult {
     fs_used_bytes_delta_after_cleanup: Option<i64>,
     fs_used_bytes_delta_before_cleanup_since_prime: Option<i64>,
     fs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
+    backstore_path: Option<PathBuf>,
+    backstore_apparent_bytes_before: Option<u64>,
+    backstore_apparent_bytes_before_cleanup: Option<u64>,
+    backstore_apparent_bytes_after_cleanup: Option<u64>,
+    backstore_apparent_bytes_delta_before_cleanup: Option<i64>,
+    backstore_apparent_bytes_delta_after_cleanup: Option<i64>,
     instance_results: Vec<InstanceResult>,
     cleanup_errors: Vec<String>,
 }
@@ -187,6 +198,8 @@ struct RunnerCtx {
     running_process_groups: Arc<Mutex<HashSet<u32>>>,
     progress: Arc<Mutex<Vec<InstanceRuntimeProgress>>>,
     cleanup_tokens: Arc<Mutex<Vec<Option<String>>>>,
+    agentfs_branch_ids: Arc<Mutex<Vec<Option<String>>>>,
+    agentfs_interpose_shim: Option<PathBuf>,
     tmp_root: PathBuf,
 }
 
@@ -200,6 +213,8 @@ struct BenchmarkRun<'a> {
     started_at: chrono::DateTime<chrono::Utc>,
     git_head: Option<String>,
     fs_used_before: Option<u64>,
+    backstore_path: Option<PathBuf>,
+    backstore_bytes_before: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -231,6 +246,25 @@ async fn main() -> Result<()> {
         .repo
         .clone()
         .unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
+
+    let backstore_path = if let Some(path) = args.du_backstore.clone() {
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .context("Failed to resolve current directory")?
+                .join(path)
+        };
+        if !resolved.exists() {
+            return Err(anyhow!(
+                "--du-backstore path does not exist: {}",
+                resolved.display()
+            ));
+        }
+        Some(resolved)
+    } else {
+        None
+    };
 
     if args.instances == 0 {
         return Err(anyhow!("--instances must be >= 1"));
@@ -273,16 +307,30 @@ async fn main() -> Result<()> {
     ]));
     let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
     let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
+    let agentfs_branch_ids = Arc::new(Mutex::new(vec![None; args.instances]));
+
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    let agentfs_interpose_shim =
+        if args.strategy == Strategy::Ah && args.fs_snapshots == FsSnapshotsType::Agentfs {
+            Some(ensure_agentfs_interpose_env(&repo, &tmp_root)?)
+        } else {
+            None
+        };
+    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+    let agentfs_interpose_shim: Option<PathBuf> = None;
 
     let ctx = RunnerCtx {
         running_process_groups: running_process_groups.clone(),
         progress: progress.clone(),
         cleanup_tokens: cleanup_tokens.clone(),
+        agentfs_branch_ids: agentfs_branch_ids.clone(),
+        agentfs_interpose_shim,
         tmp_root,
     };
 
     let git_head = git_rev_parse_head(&repo);
     let fs_used_before = statvfs_used_bytes(&repo);
+    let backstore_bytes_before = backstore_path.as_ref().and_then(|path| du_bytes(path));
 
     let provider: Option<Arc<dyn FsSnapshotProvider>> =
         if args.strategy == Strategy::Ah && args.fs_snapshots != FsSnapshotsType::Disable {
@@ -317,6 +365,8 @@ async fn main() -> Result<()> {
             started_at,
             git_head: git_head.clone(),
             fs_used_before,
+            backstore_path: backstore_path.clone(),
+            backstore_bytes_before,
         }) => res,
         _ = &mut shutdown => {
             tracing::warn!("WorkspaceBench interrupted; terminating child processes");
@@ -361,6 +411,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let started_at = run.started_at;
     let git_head = run.git_head;
     let fs_used_before = run.fs_used_before;
+    let backstore_path = run.backstore_path;
+    let backstore_bytes_before = run.backstore_bytes_before;
 
     let prime_tmp_dir = ctx.tmp_root.join("prime");
 
@@ -472,12 +524,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_before_cleanup = statvfs_used_bytes(repo);
+    let backstore_bytes_before_cleanup = backstore_path.as_ref().and_then(|path| du_bytes(path));
 
     if !args.keep_workspaces {
         cleanup_errors.extend(execute_cleanup_plan(&cleanup_plan)?);
     }
 
     let fs_used_after_cleanup = statvfs_used_bytes(repo);
+    let backstore_bytes_after_cleanup = backstore_path.as_ref().and_then(|path| du_bytes(path));
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -502,6 +556,18 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
         _ => None,
     };
+
+    let backstore_bytes_delta_before_cleanup =
+        match (backstore_bytes_before, backstore_bytes_before_cleanup) {
+            (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+            _ => None,
+        };
+
+    let backstore_bytes_delta_after_cleanup =
+        match (backstore_bytes_before, backstore_bytes_after_cleanup) {
+            (Some(before), Some(after_cleanup)) => Some(after_cleanup as i64 - before as i64),
+            _ => None,
+        };
 
     let run = RunResult {
         started_at_rfc3339: started_at.to_rfc3339(),
@@ -529,6 +595,12 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         fs_used_bytes_delta_after_cleanup: fs_used_delta_after_cleanup,
         fs_used_bytes_delta_before_cleanup_since_prime: fs_used_delta_before_cleanup_since_prime,
         fs_used_bytes_delta_after_cleanup_since_prime: fs_used_delta_after_cleanup_since_prime,
+        backstore_path,
+        backstore_apparent_bytes_before: backstore_bytes_before,
+        backstore_apparent_bytes_before_cleanup: backstore_bytes_before_cleanup,
+        backstore_apparent_bytes_after_cleanup: backstore_bytes_after_cleanup,
+        backstore_apparent_bytes_delta_before_cleanup: backstore_bytes_delta_before_cleanup,
+        backstore_apparent_bytes_delta_after_cleanup: backstore_bytes_delta_after_cleanup,
         instance_results,
         cleanup_errors,
     };
@@ -665,6 +737,7 @@ async fn prime_base_once(
         &log_path,
         Instant::now(),
         Some(temp_dir),
+        &[],
         ctx,
         None,
     )
@@ -932,6 +1005,7 @@ async fn run_instance_in_place(
         &log_path,
         instance_start,
         Some(&temp_dir),
+        &[],
         &ctx,
         Some(index),
     )
@@ -1081,6 +1155,17 @@ async fn run_instance_ah(
             *slot = Some(token.clone());
         }
     }
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    if let Some(ws) = &workspace {
+        if ws.provider == SnapshotProviderKind::AgentFs {
+            if let Some(branch_id) = agentfs_branch_id_from_cleanup_token(&ws.cleanup_token) {
+                let mut ids = ctx.agentfs_branch_ids.lock().await;
+                if let Some(slot) = ids.get_mut(index) {
+                    *slot = Some(branch_id.to_string());
+                }
+            }
+        }
+    }
 
     let workspace_bytes_before = if no_du || workspace.is_none() {
         None
@@ -1120,6 +1205,7 @@ async fn run_instance_ah(
                 &log_path,
                 instance_start,
                 Some(&temp_dir),
+                &[],
                 &ctx,
                 Some(index),
             )
@@ -1127,16 +1213,59 @@ async fn run_instance_ah(
         };
 
         #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
-        let run = run_command_in_workspace(
-            command,
-            &ws.exec_path,
-            &log_path,
-            instance_start,
-            Some(&temp_dir),
-            &ctx,
-            Some(index),
-        )
-        .await;
+        let run = {
+            let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            if ws.provider == SnapshotProviderKind::AgentFs {
+                if let Some(branch_id) = {
+                    let ids = ctx.agentfs_branch_ids.lock().await;
+                    ids.get(index).and_then(|id| id.clone())
+                } {
+                    extra_env.push((
+                        OsString::from("AGENTFS_BRANCH_ID"),
+                        OsString::from(branch_id),
+                    ));
+                }
+                if let Some(shim) = ctx.agentfs_interpose_shim.as_ref() {
+                    let shim_str = shim.to_string_lossy();
+                    let mut value = OsString::from(shim.as_os_str());
+                    if let Some(existing) = std::env::var_os("DYLD_INSERT_LIBRARIES") {
+                        let existing_str = existing.to_string_lossy();
+                        if !existing_str.split(':').any(|entry| entry == shim_str) {
+                            value.push(":");
+                            value.push(existing);
+                        } else {
+                            value = existing;
+                        }
+                    }
+                    extra_env.push((OsString::from("DYLD_INSERT_LIBRARIES"), value));
+                }
+                if std::env::var_os("AH_WS_BENCH_TMPDIR_IN_TARGET").is_some() {
+                    let tmp_override = ws.exec_path.join("target");
+                    if tmp_override.exists() {
+                        let tmp_os = OsString::from(tmp_override.as_os_str());
+                        extra_env.push((OsString::from("TMPDIR"), tmp_os.clone()));
+                        extra_env.push((OsString::from("TMP"), tmp_os.clone()));
+                        extra_env.push((OsString::from("TEMP"), tmp_os));
+                    }
+                }
+                extra_env.push((
+                    OsString::from("AGENTFS_REPO_ROOT"),
+                    OsString::from(paths.repo.as_os_str()),
+                ));
+            }
+            run_command_in_workspace(
+                command,
+                &ws.exec_path,
+                &log_path,
+                instance_start,
+                Some(&temp_dir),
+                &extra_env,
+                &ctx,
+                Some(index),
+            )
+            .await
+        };
 
         run.map_err(|e| e.to_string())
     } else {
@@ -1308,6 +1437,7 @@ async fn run_instance_git_worktree(
             &log_path,
             instance_start,
             Some(&temp_dir),
+            &[],
             &ctx,
             Some(index),
         )
@@ -1430,6 +1560,7 @@ async fn run_command_in_workspace(
     log_path: &Path,
     instance_start: Instant,
     temp_dir: Option<&Path>,
+    extra_env: &[(OsString, OsString)],
     ctx: &RunnerCtx,
     instance_index: Option<usize>,
 ) -> Result<CommandRunMetrics> {
@@ -1446,6 +1577,9 @@ async fn run_command_in_workspace(
 
     if let Some(temp_dir) = temp_dir {
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
     }
 
     configure_spawned_process(&mut cmd);
@@ -1497,6 +1631,16 @@ async fn run_spawned_child_with_logging(
         let mut stderr_lines = BufReader::new(stderr).lines();
         let mut stdout_done = false;
         let mut stderr_done = false;
+        // Wait in a separate task so we never poll a completed Child::wait future.
+        let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            let _ = exit_tx.send(status);
+        });
+        let mut exit_code: Option<i32> = None;
+        let mut success = false;
+        let mut t_exit_ms: Option<u128> = None;
+        let mut drain_deadline: Option<Instant> = None;
 
         let cargo_start_ms = instance_start.elapsed().as_millis();
 
@@ -1505,7 +1649,31 @@ async fn run_spawned_child_with_logging(
         let mut last_flush_at = Instant::now();
 
         while !(stdout_done && stderr_done) {
+            if let Some(deadline) = drain_deadline {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            let drain_sleep = drain_deadline.map(|deadline| {
+                tokio::time::sleep(deadline.saturating_duration_since(Instant::now()))
+            });
+
             tokio::select! {
+                status = &mut exit_rx, if exit_code.is_none() => {
+                    let status = status.context("child wait channel dropped")??;
+                    exit_code = status.code();
+                    success = status.success();
+                    t_exit_ms = Some(instance_start.elapsed().as_millis());
+                    #[cfg(unix)]
+                    {
+                        let pid = child_pid as libc::pid_t;
+                        let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+                        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                    if !(stdout_done && stderr_done) {
+                        drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(2));
+                    }
+                }
                 line = stdout_lines.next_line(), if !stdout_done => {
                     match line? {
                         Some(text) => {
@@ -1554,6 +1722,13 @@ async fn run_spawned_child_with_logging(
                         None => stderr_done = true,
                     }
                 }
+                _ = async {
+                    if let Some(sleep) = drain_sleep {
+                        sleep.await;
+                    }
+                }, if drain_deadline.is_some() => {
+                    break;
+                }
             }
 
             if last_flush_at.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1562,13 +1737,16 @@ async fn run_spawned_child_with_logging(
             }
         }
 
-        let status = child.wait().await?;
-        let exit_code = status.code();
-        let success = status.success();
+        if exit_code.is_none() {
+            let status = exit_rx.await.context("child wait channel dropped")??;
+            exit_code = status.code();
+            success = status.success();
+            t_exit_ms = Some(instance_start.elapsed().as_millis());
+        }
 
         log.flush().await?;
 
-        let t_exit_ms = instance_start.elapsed().as_millis();
+        let t_exit_ms = t_exit_ms.unwrap_or_else(|| instance_start.elapsed().as_millis());
 
         Ok(CommandRunMetrics {
             t_first_output_ms: first_output_ms,
@@ -1723,7 +1901,7 @@ fn agentfs_mount_root_for_path(start_path: &Path) -> Option<PathBuf> {
     }
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 fn agentfs_branch_id_from_cleanup_token(token: &str) -> Option<&str> {
     let mut parts = token.splitn(3, ':');
     match (parts.next(), parts.next(), parts.next()) {
@@ -1938,6 +2116,21 @@ fn build_summary(run: &RunResult) -> String {
             delta
         ));
     }
+    if let Some(path) = &run.backstore_path {
+        lines.push(format!("backstore_path={}\n", path.display()));
+    }
+    if let Some(delta) = run.backstore_apparent_bytes_delta_before_cleanup {
+        lines.push(format!(
+            "backstore_apparent_bytes_delta_before_cleanup={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.backstore_apparent_bytes_delta_after_cleanup {
+        lines.push(format!(
+            "backstore_apparent_bytes_delta_after_cleanup={}\n",
+            delta
+        ));
+    }
 
     lines.push(format!(
         "{:<10} {:>10} {:>12} {:>10} {:>8} {:>14}\n",
@@ -1995,6 +2188,74 @@ async fn create_short_tmp_root(
         .await
         .with_context(|| format!("Failed to create tmp dir {}", fallback.display()))?;
     Ok(fallback)
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn ensure_agentfs_interpose_env(repo: &Path, tmp_root: &Path) -> Result<PathBuf> {
+    let socket_env = std::env::var_os("AGENTFS_INTERPOSE_SOCKET").filter(|val| !val.is_empty());
+    let runtime_env =
+        std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR").filter(|val| !val.is_empty());
+
+    let (socket_path, runtime_dir) = match (socket_env, runtime_env) {
+        (Some(socket), Some(runtime)) => (PathBuf::from(socket), PathBuf::from(runtime)),
+        (Some(socket), None) => {
+            let socket_path = PathBuf::from(socket);
+            let runtime_dir = socket_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| tmp_root.join("agentfs-interpose"));
+            (socket_path, runtime_dir)
+        }
+        (None, Some(runtime)) => {
+            let runtime_dir = PathBuf::from(runtime);
+            let socket_path = runtime_dir.join("agentfs.sock");
+            (socket_path, runtime_dir)
+        }
+        (None, None) => {
+            let runtime_dir = tmp_root.join("agentfs-interpose");
+            let socket_path = runtime_dir.join("agentfs.sock");
+            (socket_path, runtime_dir)
+        }
+    };
+
+    std::fs::create_dir_all(&runtime_dir).with_context(|| {
+        format!(
+            "Failed to create AgentFS runtime dir {}",
+            runtime_dir.display()
+        )
+    })?;
+    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &socket_path);
+    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &runtime_dir);
+
+    resolve_agentfs_interpose_shim(repo)
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn resolve_agentfs_interpose_shim(repo: &Path) -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("AH_WS_BENCH_INTERPOSE_SHIM") {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        return Err(anyhow!(
+            "AH_WS_BENCH_INTERPOSE_SHIM points to missing file: {}",
+            candidate.display()
+        ));
+    }
+
+    let candidate = repo.join("target/debug/libagentfs_interpose_shim.dylib");
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+
+    let candidate = repo.join("target/release/libagentfs_interpose_shim.dylib");
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+
+    Err(anyhow!(
+        "agentfs interpose shim not found; build with `cargo build -p agentfs-interpose-shim` or set AH_WS_BENCH_INTERPOSE_SHIM"
+    ))
 }
 
 fn working_copy_config_str(mode: WorkingCopyMode) -> &'static str {
