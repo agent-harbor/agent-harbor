@@ -5,7 +5,10 @@
 
 import type { Preview } from 'storybook-solidjs-vite';
 
+import { create } from 'storybook/theming';
+
 import '../src/app.css';
+import theme from './theme';
 
 const preview: Preview = {
   parameters: {
@@ -14,6 +17,13 @@ const preview: Preview = {
         color: /(background|color)$/i,
         date: /Date$/i,
       },
+    },
+    layout: 'centered',
+    docs: {
+      theme: create({
+        ...theme,
+        appBorderRadius: 8,
+      }),
     },
   },
   tags: ['autodocs'],
