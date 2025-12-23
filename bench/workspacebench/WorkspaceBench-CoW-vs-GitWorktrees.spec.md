@@ -170,6 +170,16 @@ cargo run -p ah-cli --bin workspace_bench -- \
 
 Repeat the same commands with `--instances 5` to match the headline benchmark.
 
+### Repro script (ZFS “real disk” proof)
+
+If you are on a ZFS-backed Linux host and already have an AgentFS mount running, use:
+
+```bash
+bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
+```
+
+This runs (in order): prime-only (`--prime-fraction 0.5`) → AgentFS CoW `i=5` → git worktrees `i=5`, and prints the ZFS `used` deltas plus the output directories containing `run.json` and `summary.txt`.
+
 ## Optional: Launch Real Codex / Claude Agents in Git Worktrees
 
 If you want the “5 parallel agents” to be literal LLM agents (instead of just `cargo test` processes), you can:
