@@ -10,8 +10,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use tracing::{debug, error};
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(not(target_os = "linux"))]
+use tracing::debug;
+use tracing::error;
 
 // Note: we use libc::clonefile directly on macOS in platform-specific sections.
 
@@ -337,7 +339,7 @@ pub struct HostFsBackend {
     next_id: Mutex<u64>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
-    file_handles: Mutex<HashMap<ContentId, Arc<Mutex<File>>>>,
+    file_handles: Mutex<HashMap<ContentId, Weak<Mutex<File>>>>,
 }
 
 impl HostFsBackend {
@@ -366,15 +368,16 @@ impl HostFsBackend {
     fn insert_handle(&self, id: ContentId, file: File) -> Arc<Mutex<File>> {
         let mut handles = self.file_handles.lock().unwrap();
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+        handles.insert(id, Arc::downgrade(&arc));
         arc
     }
 
     fn get_or_open_handle(&self, id: ContentId) -> FsResult<Arc<Mutex<File>>> {
         let mut handles = self.file_handles.lock().unwrap();
-        if let Some(handle) = handles.get(&id) {
-            return Ok(handle.clone());
+        if let Some(handle) = handles.get(&id).and_then(|weak| weak.upgrade()) {
+            return Ok(handle);
         }
+        handles.remove(&id);
 
         let path = self.content_path(id);
         let file = OpenOptions::new()
@@ -384,7 +387,7 @@ impl HostFsBackend {
             .open(&path)
             .map_err(io_to_fs_error)?;
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+        handles.insert(id, Arc::downgrade(&arc));
         Ok(arc)
     }
 
@@ -690,9 +693,49 @@ impl StorageBackend for HostFsBackend {
 
 impl HostFsBackend {
     fn reflink(&self, from_path: &Path, to_path: &Path) -> FsResult<()> {
-        // Simple copy for now - in real implementation would use platform-specific reflink
-        fs::copy(from_path, to_path)?;
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            let src_file = std::fs::File::open(from_path)?;
+            let dst_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(to_path)?;
+
+            const FICLONE: libc::c_ulong = 0x40049409;
+            let result =
+                unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().into())
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let from_cstr = CString::new(from_path.as_os_str().as_bytes())
+                .map_err(|_| FsError::InvalidArgument)?;
+            let to_cstr = CString::new(to_path.as_os_str().as_bytes())
+                .map_err(|_| FsError::InvalidArgument)?;
+
+            let result = unsafe { libc::clonefile(from_cstr.as_ptr(), to_cstr.as_ptr(), 0) };
+            if result == 0 {
+                return Ok(());
+            }
+            let errno = unsafe { *libc::__error() };
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(FsError::Unsupported)
+        }
     }
 }
 
@@ -748,52 +791,62 @@ impl Backstore for HostFsBackstore {
     }
 
     fn supports_native_reflink(&self) -> bool {
+        if !self.prefer_native_snapshots {
+            return false;
+        }
         // Detect if the underlying filesystem supports native reflink operations
         // For now, check if we're on macOS and the path looks like an APFS volume
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
         {
-            use std::path::Path;
-            use std::process::Command;
-
-            // Try to find the mount point for this path by walking up the directory tree
-            let mut current_path = self.root.as_path();
-            while let Some(parent) = current_path.parent() {
-                debug!("Checking potential mount point: {}", parent.display());
-                if let Ok(output) =
-                    Command::new("diskutil").args(["info", &parent.to_string_lossy()]).output()
-                {
-                    let output_str = String::from_utf8_lossy(&output.stdout);
-                    debug!(
-                        "diskutil output contains 'apfs': {}",
-                        output_str.contains("apfs")
-                    );
-                    if output_str.contains("File System:") && output_str.contains("apfs") {
-                        debug!("APFS detected at {}, returning true", parent.display());
-                        return true;
-                    }
-                }
-                current_path = parent;
-                // Stop at root to avoid infinite loop
-                if parent == Path::new("/") {
-                    break;
-                }
-            }
-
-            // Also check the mount command to see if our path is on an APFS volume
-            if let Ok(output) = Command::new("mount").output() {
-                let mount_info = String::from_utf8_lossy(&output.stdout);
-                for line in mount_info.lines() {
-                    if line.contains("apfs") && line.contains(&*self.root.to_string_lossy()) {
-                        debug!("Found APFS mount containing our path");
-                        return true;
-                    }
-                }
-            }
+            crate::vfs::FsCore::can_reflink(&self.root)
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                use std::path::Path;
+                use std::process::Command;
 
-        // Default fallback: no native reflink support
-        debug!("No APFS detected, returning false");
-        false
+                // Try to find the mount point for this path by walking up the directory tree
+                let mut current_path = self.root.as_path();
+                while let Some(parent) = current_path.parent() {
+                    debug!("Checking potential mount point: {}", parent.display());
+                    if let Ok(output) =
+                        Command::new("diskutil").args(["info", &parent.to_string_lossy()]).output()
+                    {
+                        let output_str = String::from_utf8_lossy(&output.stdout);
+                        debug!(
+                            "diskutil output contains 'apfs': {}",
+                            output_str.contains("apfs")
+                        );
+                        if output_str.contains("File System:") && output_str.contains("apfs") {
+                            debug!("APFS detected at {}, returning true", parent.display());
+                            return true;
+                        }
+                    }
+                    current_path = parent;
+                    // Stop at root to avoid infinite loop
+                    if parent == Path::new("/") {
+                        break;
+                    }
+                }
+
+                // Also check the mount command to see if our path is on an APFS volume
+                if let Ok(output) = Command::new("mount").output() {
+                    let mount_info = String::from_utf8_lossy(&output.stdout);
+                    for line in mount_info.lines() {
+                        if line.contains("apfs") && line.contains(&*self.root.to_string_lossy()) {
+                            debug!("Found APFS mount containing our path");
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Default fallback: no native reflink support
+            debug!("No APFS detected, returning false");
+            false
+        }
     }
 
     fn reflink(&self, from_path: &Path, to_path: &Path) -> FsResult<()> {
@@ -842,7 +895,46 @@ impl Backstore for HostFsBackstore {
                     }
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                // Use FICLONE ioctl on Linux reflink-capable filesystems.
+                use std::os::unix::io::AsRawFd;
+
+                if let Some(parent) = to_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+
+                let src_file = std::fs::File::open(from_path)?;
+                let dst_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(to_path)?;
+
+                const FICLONE: libc::c_ulong = 0x40049409;
+                let result =
+                    unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+
+                if result == 0 {
+                    return Ok(());
+                }
+
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EINVAL) => {
+                        fs::copy(from_path, to_path)?;
+                        Ok(())
+                    }
+                    Some(libc::ENOSPC) => {
+                        fs::copy(from_path, to_path)?;
+                        Ok(())
+                    }
+                    Some(libc::ENOENT) => Err(FsError::NotFound),
+                    Some(libc::EEXIST) => Err(FsError::AlreadyExists),
+                    _ => Err(FsError::Io(err)),
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 // On other platforms, fall back to copy for now
                 std::fs::copy(from_path, to_path)?;

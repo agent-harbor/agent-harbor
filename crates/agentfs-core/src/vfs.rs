@@ -2292,17 +2292,6 @@ impl FsCore {
                     }
                 };
 
-                // For CloneEager, check if reflink is required but unavailable
-                if mode == MaterializationMode::CloneEager {
-                    if let Some(backstore) = &self.backstore {
-                        let backstore_path = backstore.root_path();
-                        let reflink_supported = Self::can_reflink(&backstore_path);
-                        if !reflink_supported && self.config.overlay.require_clone_support {
-                            return Err(FsError::Unsupported);
-                        }
-                    }
-                }
-
                 // Populate the VFS tree with files from lower layer
                 let mut count = 0;
                 self.populate_vfs_from_lower(
@@ -2313,10 +2302,19 @@ impl FsCore {
                 )?;
 
                 // Also write to backstore if configured (for persistence)
+                let mut used_reflink = false;
                 if let Some(backstore) = &self.backstore {
                     let backstore_path = backstore.root_path();
-                    let use_reflink = mode == MaterializationMode::CloneEager
-                        && Self::can_reflink(&backstore_path);
+                    let use_reflink = if mode == MaterializationMode::CloneEager {
+                        let reflink_supported = Self::can_reflink(&backstore_path);
+                        if !reflink_supported && self.config.overlay.require_clone_support {
+                            return Err(FsError::Unsupported);
+                        }
+                        reflink_supported
+                    } else {
+                        false
+                    };
+                    used_reflink = use_reflink;
 
                     let mut _backstore_count = 0;
                     self.materialize_directory_recursive(
@@ -2329,7 +2327,7 @@ impl FsCore {
                     )?;
                 }
 
-                Ok((count, mode == MaterializationMode::CloneEager))
+                Ok((count, used_reflink))
             }
         }
     }
@@ -5528,6 +5526,17 @@ impl FsCore {
         Ok((node_id.0, parent_id))
     }
 
+    /// Check whether a path is currently backed by clean (shared) streams.
+    pub fn is_path_clean(&self, pid: &PID, path: &Path) -> FsResult<bool> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        match &node.kind {
+            NodeKind::File { streams } => Ok(streams.values().all(|stream| stream.is_clean())),
+            NodeKind::Directory { .. } | NodeKind::Symlink { .. } => Ok(true),
+        }
+    }
+
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
         let (node_id, _) = self.resolve_path(pid, path)?;
@@ -6319,8 +6328,13 @@ impl FsCore {
 
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
-        // Resolve the source file
         let (node_id, _) = self.resolve_path(pid, old_path)?;
+        self.link_node(pid, node_id.0, new_path)
+    }
+
+    /// Create a hard link to an existing node id.
+    pub fn link_node(&self, pid: &PID, node_id_u64: u64, new_path: &Path) -> FsResult<()> {
+        let node_id = NodeId(node_id_u64);
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
