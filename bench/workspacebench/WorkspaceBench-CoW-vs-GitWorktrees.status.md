@@ -1,4 +1,4 @@
-<!-- cspell:ignore lockfix directio targetinodes -->
+<!-- cspell:ignore lockfix directio targetinodes logicalused -->
 
 ### M1. WorkspaceBench Runner — IN PROGRESS
 
@@ -89,10 +89,18 @@
     - Verified (post-fix): the `stable-subset-agentfs-cow-targetinodes-directio-*` runs pass for instances=2 and instances=5.
   - Caution: running `git checkout` in the AgentFS-mounted base repo produced a `D`-state process that could not be killed; recovery required lazy unmount + daemon restart.
   - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; disk accounting also measures the underlying HostFS root via `du` (runner uses `AGENTFS_FUSE_HOSTFS_ROOT` when set).
-  - **ZFS dataset accounting (runner `zfs_*` fields, `--no-du`)**:
-    - Prime-only: `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/agentfs-prime/`
-    - AgentFS + cow-overlay (i=5): `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/agentfs-i5/` → `zfs_used_bytes_delta_before_cleanup=142336` (dataset `zfs_root/root`)
-    - git worktree (i=5): `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/git-i5/` → `zfs_used_bytes_delta_before_cleanup=6856018944` (dataset `zfs_root/root`)
+  - **ZFS dataset accounting (runner `zfs_*` fields, `--no-du`)** (split prime-only; commit `97fa2167`; dataset `zfs_root/root`):
+    - Run root: `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/`
+    - Prime-only (AgentFS base, `--prime-fraction 0.5`): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/agentfs-prime0.5/`
+    - Warm-base (AgentFS + cow-overlay, i=5): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/agentfs-i5/`
+    - Baseline (git worktree, i=5): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/git-i5-97fa2167/`
+
+    | Run                       | Setup ms (min/med/max) | First test ms (min/med/max) | Exit ms (min/med/max)       | ZFS used Δ bytes (before/after cleanup) | ZFS logicalused Δ bytes (before/after cleanup) |
+    | ------------------------- | ---------------------- | --------------------------- | --------------------------- | --------------------------------------- | ---------------------------------------------- |
+    | AgentFS prime-only 0.5    | -                      | -                           | -                           | +6,189,737,472 / +6,189,737,472         | +15,381,707,264 / +15,381,707,264              |
+    | AgentFS (cow-overlay) i=5 | 69 / 240 / 368         | 10,541 / 10,549 / 10,551    | 14,550 / 14,753 / 14,754    | +147,968 / +147,968                     | +627,200 / +627,200                            |
+    | git worktree i=5          | 72 / 230 / 399         | 180,715 / 181,191 / 181,676 | 184,191 / 184,943 / 185,229 | +5,686,219,264 / +533,301,248           | +14,004,157,952 / +1,340,539,904               |
+
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
