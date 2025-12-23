@@ -102,6 +102,15 @@ If a daemon is required on this host, start it the same way as on Linux:
 just start-ah-fs-snapshots-daemon
 ```
 
+Optional (disk-usage validation): use a HostFs backstore so upper-layer bytes are on disk and not just in memory.
+
+```bash
+AGENTFS_BACKSTORE_MODE=HostFs \
+AGENTFS_BACKSTORE_ROOT="/tmp/agentfs-backstore-wsbench" \
+AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=false \
+  just start-ah-fs-snapshots-daemon
+```
+
 If you hit FUSE permission errors, consult the Linux notes in:
 
 - `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`

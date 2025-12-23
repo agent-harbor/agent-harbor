@@ -1,0 +1,418 @@
+### M1. WorkspaceBench Mac Smoke — IN PROGRESS
+
+- **Deliverables**
+  - Mac system profile captured (macOS 15.1, Apple M4 Pro 14 cores, 24 GB RAM, APFS)
+  - Git worktree 2-instance small run artifacts + summary
+  - AgentFS 2-instance small run artifacts + summary (success)
+  - Mac-only notes on AgentFS global lock + interpose behavior + mitigation
+  - Documented deviation: smaller workload (`cargo test -p ah-fs-snapshots-traits`) instead of full suite
+
+- **Verification**
+  - [x] Built runner and AgentFS binaries:
+    - `cargo build -p ah-cli --features agentfs --bin workspace_bench`
+    - `cargo build -p agentfs-interpose-shim`
+    - `cargo build -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon --features agentfs`
+    - `cargo build -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemonctl --features agentfs`
+  - [x] Started snapshots daemon manually (`target/debug/ah-fs-snapshots-daemon`)
+  - [x] Git worktree 2-instance small run:
+    - `test-runs/workspacebench/git-2-small-20251220-060352/summary.txt`
+  - [x] AgentFS 2-instance small run attempts captured:
+    - `test-runs/workspacebench/agentfs-2-small-20251220-061720/summary.txt`
+    - `test-runs/workspacebench/agentfs-2-small-20251220-061720/run.json`
+    - `test-runs/workspacebench/agentfs-2-small-20251220-062436/runner.log`
+  - [x] Successful AgentFS 2-instance small run on macOS:
+    - `test-runs/workspacebench/20251220-075121/summary.txt`
+    - `test-runs/workspacebench/20251220-075121/run.json`
+    - `test-runs/workspacebench/agentfs-2-small-20251220-075121/runner.log`
+  - [x] Warm-base prime (shared for Git + AgentFS runs):
+    - `test-runs/workspacebench/warm-base-20251220-084909/summary.txt`
+    - `test-runs/workspacebench/warm-base-20251220-084909/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs):
+    - `test-runs/workspacebench/warm-base-20251220-092236/summary.txt`
+    - `test-runs/workspacebench/warm-base-20251220-092236/run.json`
+  - [x] Git worktree 2-instance warm-base run:
+    - `test-runs/workspacebench/git-2-warm-20251220-084909/summary.txt`
+    - `test-runs/workspacebench/git-2-warm-20251220-084909/run.json`
+  - [x] Git worktree 2-instance warm-base run:
+    - `test-runs/workspacebench/git-2-warm-20251220-092236/summary.txt`
+    - `test-runs/workspacebench/git-2-warm-20251220-092236/run.json`
+  - [x] AgentFS 2-instance warm-base run:
+    - `test-runs/workspacebench/agentfs-2-warm-20251220-084909/summary.txt`
+    - `test-runs/workspacebench/agentfs-2-warm-20251220-084909/run.json`
+  - [x] AgentFS 2-instance warm-base run:
+    - `test-runs/workspacebench/agentfs-2-warm-20251220-092236/summary.txt`
+    - `test-runs/workspacebench/agentfs-2-warm-20251220-092236/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-121513/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-121513/run.json`
+  - [x] Git worktree 2-instance warm-base run (/tmp out dir):
+    - `/tmp/workspacebench/git-2-warm-20251221-121513/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-121513/run.json`
+  - [x] AgentFS 2-instance warm-base run (/tmp out dir, shared interpose socket):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-121513-r6/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-121513-r6/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-123104/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-123104/run.json`
+  - [x] Git worktree 2-instance warm-base run (/tmp out dir):
+    - `/tmp/workspacebench/git-2-warm-20251221-123104/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-123104/run.json`
+  - [x] AgentFS 2-instance warm-base run (/tmp out dir, shared interpose socket):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-123104/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-123104/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-140141/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-140141/run.json`
+  - [x] Git worktree 2-instance warm-base run (interpose log off experiment):
+    - `/tmp/workspacebench/git-2-warm-20251221-140141/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-140141/run.json`
+  - [x] AgentFS 2-instance warm-base run (interpose log off, shared socket):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140141/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140141/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-140428/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-140428/run.json`
+  - [x] Git worktree 2-instance warm-base run (per-instance target dir):
+    - `/tmp/workspacebench/git-2-warm-20251221-140428/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-140428/run.json`
+  - [x] AgentFS 2-instance warm-base run (per-instance target dir, shared socket):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140428/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140428/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-140733/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-140733/run.json`
+  - [x] Git worktree 2-instance warm-base run (auto interpose runtime/socket):
+    - `/tmp/workspacebench/git-2-warm-20251221-140733/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-140733/run.json`
+  - [x] AgentFS 2-instance warm-base run (auto interpose runtime/socket):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140733/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-140733/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, 5-instance small, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-142458/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-142458/run.json`
+  - [x] Git worktree 5-instance warm-base run (/tmp out dir):
+    - `/tmp/workspacebench/git-5-warm-20251221-142458/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-20251221-142458/run.json`
+  - [x] AgentFS 5-instance warm-base run (/tmp out dir, auto interpose runtime/socket):
+    - `/tmp/workspacebench/agentfs-5-warm-20251221-142458/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-20251221-142458/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS full-suite runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-152939/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-152939/run.json`
+  - [x] Git worktree 2-instance full-suite warm-base run (runner hung until stray agentfs-daemon processes were killed):
+    - `/tmp/workspacebench/git-2-full-20251221-152939/summary.txt`
+    - `/tmp/workspacebench/git-2-full-20251221-152939/run.json`
+  - [x] AgentFS 2-instance full-suite warm-base run (/tmp out dir):
+    - `/tmp/workspacebench/agentfs-2-full-20251221-152939/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-full-20251221-152939/run.json`
+  - [x] Warm-base prime (shared for Git + AgentFS runs, interpose log on, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251221-233047/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251221-233047/run.json`
+  - [x] Git worktree 2-instance warm-base run (interpose log on baseline, /tmp out dir):
+    - `/tmp/workspacebench/git-2-warm-20251221-233047/summary.txt`
+    - `/tmp/workspacebench/git-2-warm-20251221-233047/run.json`
+  - [x] AgentFS 2-instance warm-base run (interpose log on, /tmp out dir):
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-233047/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-warm-20251221-233047/run.json`
+  - [x] Warm-base prime (shared for AgentFS profiling runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-023110/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-023110/run.json`
+  - [x] AgentFS 5-instance warm-base profiling run (iteration 1, `sample` capture):
+    - `/tmp/workspacebench/agentfs-5-warm-prof1-20251222-023110/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-prof1-20251222-023110/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-prof1-20251222-023110/sample-workspace_bench.txt`
+  - [x] AgentFS 5-instance warm-base profiling run (iteration 2, `sample` capture):
+    - `/tmp/workspacebench/agentfs-5-warm-prof2-20251222-023110/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-prof2-20251222-023110/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-prof2-20251222-023110/sample-workspace_bench.txt`
+  - [x] Warm-base prime (shared for AgentFS profiling runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-024500/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-024500/run.json`
+  - [x] AgentFS 5-instance warm-base profiling run (iteration A1, 90s `sample` capture):
+    - `/tmp/workspacebench/agentfs-5-warm-profA1-20251222-024500/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profA1-20251222-024500/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profA1-20251222-024500/sample-workspace_bench.txt`
+  - [x] AgentFS 5-instance warm-base profiling run (iteration A2, 90s `sample` capture):
+    - `/tmp/workspacebench/agentfs-5-warm-profA2-20251222-024500/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profA2-20251222-024500/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profA2-20251222-024500/sample-workspace_bench.txt`
+  - [x] Warm-base prime (shared for AgentFS daemon profiling runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-030115/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-030115/run.json`
+  - [x] AgentFS 5-instance warm-base daemon profiling run (iteration D1, 90s `sample` on `ah-fs-snapshots-daemon`):
+    - `/tmp/workspacebench/agentfs-5-warm-profD1-20251222-030115/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profD1-20251222-030115/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profD1-20251222-030115/sample-daemon.txt`
+  - [x] AgentFS 5-instance warm-base daemon profiling run (iteration D2, 90s `sample` on `ah-fs-snapshots-daemon`):
+    - `/tmp/workspacebench/agentfs-5-warm-profD2-20251222-030115/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profD2-20251222-030115/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profD2-20251222-030115/sample-daemon.txt`
+  - [x] Warm-base prime (shared for AgentFS timing-log runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-030752/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-030752/run.json`
+  - [x] AgentFS 5-instance warm-base timing-log run (iteration T1, `AH_AGENTFS_TIMING=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-timing1-20251222-030752/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-timing1-20251222-030752/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-timing1-20251222-030752/runner.log`
+  - [x] AgentFS 5-instance warm-base timing-log run (iteration T2, `AH_AGENTFS_TIMING=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-timing2-20251222-030752/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-timing2-20251222-030752/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-timing2-20251222-030752/runner.log`
+  - [x] Warm-base prime (shared for AgentFS timing-log runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-032015/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-032015/run.json`
+  - [x] AgentFS 5-instance warm-base timing-log run (iteration C1, deeper provider timings):
+    - `/tmp/workspacebench/agentfs-5-warm-timingC1-20251222-032015/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-timingC1-20251222-032015/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-timingC1-20251222-032015/runner.log`
+  - [x] AgentFS 5-instance warm-base timing-log run (iteration C2, deeper provider timings):
+    - `/tmp/workspacebench/agentfs-5-warm-timingC2-20251222-032015/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-timingC2-20251222-032015/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-timingC2-20251222-032015/runner.log`
+  - [x] Warm-base prime (shared for agentfs-daemon profiling runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-032817/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-032817/run.json`
+  - [x] AgentFS 5-instance warm-base agentfs-daemon profiling run (iteration F1, 90s `sample` on `agentfs-daemon`):
+    - `/tmp/workspacebench/agentfs-5-warm-profF1-20251222-032817/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profF1-20251222-032817/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profF1-20251222-032817/sample-agentfs-daemon.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profF1-20251222-032817/daemon_sample.log`
+  - [x] AgentFS 5-instance warm-base agentfs-daemon profiling run (iteration F2, 90s `sample` on `agentfs-daemon`):
+    - `/tmp/workspacebench/agentfs-5-warm-profF2-20251222-032817/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profF2-20251222-032817/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-profF2-20251222-032817/sample-agentfs-daemon.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-profF2-20251222-032817/daemon_sample.log`
+  - [x] Warm-base prime (shared for wsbench timing runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-034917/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-034917/run.json`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration W1, `AH_WS_BENCH_TIMING=1`, `AH_AGENTFS_TIMING=1`, `AH_ENABLE_AGENTFS_PROVIDER=1`, `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming1-20251222-034917-r3/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming1-20251222-034917-r3/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming1-20251222-034917-r3/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration W2, `AH_WS_BENCH_TIMING=1`, `AH_AGENTFS_TIMING=1`, `AH_ENABLE_AGENTFS_PROVIDER=1`, `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming2-20251222-034917-r3/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming2-20251222-034917-r3/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming2-20251222-034917-r3/runner.log`
+  - [x] Warm-base prime (shared for du timing confirmation runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-052220/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-052220/run.json`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration DU1, `AH_WS_BENCH_TIMING=1`, `AH_AGENTFS_TIMING=1`, `AH_ENABLE_AGENTFS_PROVIDER=1`, `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-052220/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-052220/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-052220/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration DU2, `AH_WS_BENCH_TIMING=1`, `AH_AGENTFS_TIMING=1`, `AH_ENABLE_AGENTFS_PROVIDER=1`, `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-052220/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-052220/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-052220/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration NODU1, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-052220/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-052220/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-052220/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration NODU2, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-052220/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-052220/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-052220/runner.log`
+  - [x] Warm-base prime (shared for du spawn_blocking runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-053657/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-053657/run.json`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration DU1b, du in spawn_blocking):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-053657/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-053657/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du1-20251222-053657/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration DU2b, du in spawn_blocking):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-053657/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-053657/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-du2-20251222-053657/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration NODU1b, du in spawn_blocking, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-053657/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-053657/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu1-20251222-053657/runner.log`
+  - [x] AgentFS 5-instance warm-base wsbench timing run (iteration NODU2b, du in spawn_blocking, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-053657/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-053657/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-wsbtiming-nodu2-20251222-053657/runner.log`
+  - [x] Warm-base prime (shared for headline no-du runs, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-062448/run.json`
+  - [x] AgentFS 5-instance warm-base headline run (iteration H1, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu1-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu1-20251222-062448/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu1-20251222-062448/runner.log`
+  - [x] AgentFS 5-instance warm-base headline run (iteration H2, `--no-du`):
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu2-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu2-20251222-062448/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-headline-nodu2-20251222-062448/runner.log`
+  - [x] Git worktree 5-instance warm-base headline run (iteration G1, `--no-du`, same warm base as H1/H2):
+    - `/tmp/workspacebench/git-5-warm-headline-nodu1-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-headline-nodu1-20251222-062448/run.json`
+    - `/tmp/workspacebench/git-5-warm-headline-nodu1-20251222-062448/runner.log`
+  - [x] Git worktree 5-instance warm-base headline run (iteration G2, `--no-du`, same warm base as H1/H2):
+    - `/tmp/workspacebench/git-5-warm-headline-nodu2-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-headline-nodu2-20251222-062448/run.json`
+    - `/tmp/workspacebench/git-5-warm-headline-nodu2-20251222-062448/runner.log`
+  - [x] Git worktree 5-instance warm-base disk-usage pass (du enabled, timing not comparable):
+    - `/tmp/workspacebench/git-5-warm-disk-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-disk-20251222-062448/run.json`
+    - `/tmp/workspacebench/git-5-warm-disk-20251222-062448/runner.log`
+  - [x] AgentFS 5-instance warm-base disk-usage pass (du enabled, timing not comparable):
+    - `/tmp/workspacebench/agentfs-5-warm-disk-20251222-062448/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-disk-20251222-062448/run.json`
+    - `/tmp/workspacebench/agentfs-5-warm-disk-20251222-062448/runner.log`
+  - [x] Disk baseline snapshot before disk-savings verification (repo/target/df):
+    - `/tmp/workspacebench/disk-baseline-20251222-120631.txt`
+  - [x] AgentFS 2-instance disk-savings verification run (`--no-du`, `--keep-workspaces`, shared interpose runtime):
+    - `/tmp/workspacebench/agentfs-2-disk-verify-20251222-122325/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-disk-verify-20251222-122325/run.json`
+  - [x] Post-run disk snapshot for AgentFS disk-savings run:
+    - `/tmp/workspacebench/disk-agentfs-post-20251222-122325.txt`
+  - [x] Git worktree 2-instance disk-savings verification run (`--no-du`, `--keep-workspaces`):
+    - `/tmp/workspacebench/git-2-disk-verify-20251222-122416/summary.txt`
+    - `/tmp/workspacebench/git-2-disk-verify-20251222-122416/run.json`
+  - [x] Post-run disk snapshot for Git disk-savings run (includes per-worktree `du`):
+    - `/tmp/workspacebench/disk-git-post-20251222-122416.txt`
+  - [x] HostFs backstore baseline snapshot (repo/target/backstore/df):
+    - `/tmp/workspacebench/disk-hostfs-baseline-20251222-124338.txt`
+  - [x] AgentFS 2-instance HostFs backstore disk-usage pass (`--no-du`, `--du-backstore`):
+    - `/tmp/workspacebench/agentfs-2-disk-hostfs-20251222-124415/summary.txt`
+    - `/tmp/workspacebench/agentfs-2-disk-hostfs-20251222-124415/run.json`
+  - [x] Git worktree 2-instance HostFs backstore disk-usage pass (`--no-du`, `--du-backstore`):
+    - `/tmp/workspacebench/git-2-disk-hostfs-20251222-124608/summary.txt`
+    - `/tmp/workspacebench/git-2-disk-hostfs-20251222-124608/run.json`
+  - [x] Warm-base prime (shared for HostFs 5-instance rerun, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251222-181850/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251222-181850/run.json`
+  - [x] Git worktree 5-instance warm-base HostFs no-du run:
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251222-182207/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251222-182207/run.json`
+  - [x] Git worktree 5-instance warm-base HostFs disk-usage pass (`--du-backstore`):
+    - `/tmp/workspacebench/git-5-warm-hostfs-disk-20251222-182249/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-hostfs-disk-20251222-182249/run.json`
+  - [x] AgentFS 5-instance warm-base HostFs disk-usage pass (`--du-backstore`):
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-disk-20251222-182400/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-disk-20251222-182400/run.json`
+  - [x] AgentFS 1-instance HostFs backstore smoke (node write, interpose log on):
+    - `test-runs/workspacebench/20251222-184718/summary.txt`
+    - `test-runs/workspacebench/20251222-184718/run.json`
+    - `test-runs/workspacebench/20251222-184718/instances/instance-0.log`
+  - [x] AgentFS 1-instance cargo no-run with interpose log (single PID observed):
+    - `test-runs/workspacebench/20251222-184845/summary.txt`
+    - `test-runs/workspacebench/20251222-184845/run.json`
+    - `test-runs/workspacebench/20251222-184845/instances/instance-0.log`
+  - [x] Rustc wrapper env capture for DYLD stripping check:
+    - `/tmp/agentfs-rustc-wrapper-env.log`
+  - [x] AgentFS 1-instance rustc version run (interpose loaded for rustc):
+    - `test-runs/workspacebench/20251222-185507/summary.txt`
+    - `test-runs/workspacebench/20251222-185507/run.json`
+    - `test-runs/workspacebench/20251222-185507/instances/instance-0.log`
+  - [x] AgentFS 1-instance rustc compile (relative output) failed due to `/target` temp dir:
+    - `test-runs/workspacebench/20251222-185615/summary.txt`
+    - `test-runs/workspacebench/20251222-185615/run.json`
+    - `test-runs/workspacebench/20251222-185615/instances/instance-0.log`
+  - [x] AgentFS 1-instance rustc compile (absolute output) failed with missing object files:
+    - `test-runs/workspacebench/20251222-185806/summary.txt`
+    - `test-runs/workspacebench/20251222-185806/run.json`
+    - `test-runs/workspacebench/20251222-185806/instances/instance-0.log`
+  - [x] AgentFS 1-instance HostFs backstore no-run succeeds with auto-propagation + fclonefileat mapping:
+    - `/tmp/workspacebench/agentfs-1-autoprop-20251223-010943/summary.txt`
+    - `/tmp/workspacebench/agentfs-1-autoprop-20251223-010943/run.json`
+  - [x] Warm-base prime (fresh HostFs backstore root):
+    - `/tmp/workspacebench/warm-base-20251223-011255/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251223-011255/run.json`
+  - [ ] Git 5-instance warm-base full-suite no-du run timed out (~15m):
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-011415/runner.log`
+  - [ ] Git 5-instance warm-base full-suite no-du run timed out (~30m):
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-013031/runner.log`
+  - [x] Git worktree 2-instance hang fixcheck (agentfs-daemon-backstore-integration):
+    - `/tmp/workspacebench/git-2-small-fixcheck-20251223-041802/summary.txt`
+    - `/tmp/workspacebench/git-2-small-fixcheck-20251223-041802/run.json`
+  - [x] Warm-base prime (shared for full-suite reruns, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251223-041957/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251223-041957/run.json`
+  - [x] Git worktree 5-instance full-suite warm-base no-du run (completed after harness fix):
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-042040/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-042040/run.json`
+  - [x] AgentFS 5-instance warm-base HostFs no-du run failed (daemon not ready due to invalid env):
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-044305/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-044305/run.json`
+  - [ ] AgentFS 5-instance warm-base HostFs no-du run started after daemon restart, panicked in harness:
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-045015/runner.log`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-045015/run.json` (expected after cleanup)
+  - [x] Warm-base prime (shared for full-suite reruns, /tmp out dir):
+    - `/tmp/workspacebench/warm-base-20251223-055504/summary.txt`
+    - `/tmp/workspacebench/warm-base-20251223-055504/run.json`
+  - [x] Git worktree 5-instance full-suite warm-base no-du run (rerun):
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-055537/summary.txt`
+    - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251223-055537/run.json`
+  - [x] AgentFS 5-instance warm-base HostFs no-du run (rerun, ok=no due to agentfs-core test failure):
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-061507/summary.txt`
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-061507/run.json`
+
+- **Implementation Status**
+  - Completed: baseline Git worktree 2-instance small run with primed base; mac daemon start recipe validated; AgentFS 2-instance small run succeeded with per-instance branch binding; warm-base prime + matched Git/AgentFS runs captured (including /tmp reruns with shared interpose socket); 5-instance small run captured; 2-instance full-suite warm-base run captured for Git + AgentFS; interpose log-on 2-instance run captured; 2-instance disk-savings verification completed (AgentFS vs Git); HostFs backstore disk-usage passes captured for AgentFS + Git; HostFs backstore write confirmed via node smoke; rustc wrapper env capture logged; interpose auto-propagation enabled and fclonefileat/backstore unlink fixes validated via 1-instance HostFs no-run success; harness fix for child output draining + process group cleanup applied; Git 5-instance full-suite run completed after harness fix (ok=no); tokio child wait now handled via background channel to avoid `async fn resumed after completion` panic; Git + AgentFS 5-instance HostFs reruns captured (ok=no).
+  - Pending: add summary table for Mac runs; complete AgentFS 5-instance full-suite run on HostFs backstore with passing tests; rerun HostFs disk-usage passes once 5-instance AgentFS timing runs complete; investigate remaining interpose fd-based fstat errors (noise only).
+
+- **Implementation Details**
+  - AgentFS macOS harness global lock can be bypassed with `AH_AGENTFS_DISABLE_GLOBAL_LOCK=1` (lock file becomes per-harness).
+  - macOS AgentFS cleanup tokens now include `agentfs:<branch_id>:...`; `workspace_bench` sets `AGENTFS_BRANCH_ID` per spawned child to avoid cross-branch contention in parallel runs.
+  - `workspace_bench` now injects `DYLD_INSERT_LIBRARIES` for AgentFS child processes by locating `libagentfs_interpose_shim.dylib` (override via `AH_WS_BENCH_INTERPOSE_SHIM`).
+  - AgentFS interpose now enables stackable-hooks auto-propagation so DYLD injection survives cargo-spawned children without a wrapper.
+  - Interpose fallback: unlink now removes files directly from the HostFs backstore when no VFS node exists.
+  - Interpose fclonefileat now maps `/target/...` paths to backstore root (repo-relative fallback) so build-script clonefile succeeds under chroot-like paths.
+  - Optional per-instance target dir toggle: `AH_WS_BENCH_TARGET_DIR_PER_INSTANCE=1` sets `CARGO_TARGET_DIR` under each instance temp dir.
+  - `workspace_bench` now auto-creates a shared AgentFS interpose runtime/socket on macOS if none is provided in the environment.
+  - Branch/Snapshot ID generation now uses atomic counters (`crates/agentfs-core/src/types.rs`) to avoid collisions under concurrent branch creation.
+  - Successful multi-instance AgentFS runs require a shared interpose socket/runtime:
+    - `AGENTFS_INTERPOSE_RUNTIME_DIR=/tmp/agentfs-wsbench-<id>`
+    - `AGENTFS_INTERPOSE_SOCKET=/tmp/agentfs-wsbench-<id>/agentfs.sock`
+  - The snapshots daemon must be started with `AGENTFS_INTERPOSE_DAEMON_BIN=/Users/georgizlatarev/agent-harbor/target/debug/agentfs-daemon` or the interpose mount will fail.
+  - The successful 2-instance AgentFS run used `AGENTFS_INTERPOSE_SOCKET`/`AGENTFS_INTERPOSE_RUNTIME_DIR` hints to reuse the existing interpose daemon.
+  - Per-instance target dir runs are for timing diagnostics only; disk usage deltas are not comparable to CoW vs worktree results.
+  - Full-workspace `cargo test` attempts in /tmp worktrees took >10 minutes (cold build); kept using `-p ah-fs-snapshots-traits` for mac runs.
+  - Warm-base runs used a priming-only `workspace_bench` invocation (`/usr/bin/true`) followed by Git/AgentFS runs with `prime=disabled` to ensure the same base state.
+  - Full-suite Git worktree run left orphaned `agentfs-daemon` test processes; `workspace_bench` only completed after killing the stray daemons (tests failed, ok=no).
+  - `workspace_bench` now records child exit early, drains stdout/stderr for 2s, then SIGTERM/SIGKILLs the child process group to avoid hangs when tests spawn long-lived daemons.
+  - After the drain/kill change, an AgentFS 5-instance run panicked with `async fn resumed after completion` in `tokio::process` and left the harness process running (`/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251223-045015`, PID 72856).
+  - Active processes after the panic: `workspace_bench` PID 72856, `agentfs-daemon` PID 72867, `ah-fs-snapshots-daemon` PID 72811.
+  - AgentFS provider errors can stem from invalid `AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS` values: `0` is rejected (expects `true`/`false`), causing interpose daemon readiness failures.
+  - Snapshots daemon restarted for HostFs backstore at `/tmp/agentfs-backstore-wsbench-hostfs-20251223-045001` with `AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=false`.
+  - AgentFS harness emits `AgentFsHarness: reconnect symbol not found in interpose shim` warning at startup on the latest run.
+  - Interpose log-on run used `AGENTFS_INTERPOSE_LOG=1` for the AgentFS harness (run id `20251221-233047`).
+  - Profiling runs used macOS `sample` (20s, 10ms interval) on `workspace_bench` during 5-instance AgentFS warm-base runs (iteration ids `20251222-023110`).
+  - Attempted `spindump` during profiling run `20251222-024500`, but macOS requires root to sample live processes; used `sample` only.
+  - 90s `sample` captures show stacks in `AgentFsProvider::prepare_writable_workspace` → `AgentFsHarness::start` → `DaemonClient::mount_agentfs_interpose_*` and `wait_for_socket`.
+  - Added `AH_AGENTFS_TIMING=1` logs to capture interpose mount, socket readiness, and daemon connection durations in `AgentFsHarness::start`.
+  - `sample` runs on `ah-fs-snapshots-daemon` show the daemon mostly parked (no obvious hot paths), suggesting contention is likely outside the snapshots daemon process.
+  - Added deeper `AH_AGENTFS_TIMING=1` logs inside `AgentFsProvider::prepare_agentfs_workspace` (workspace path, client connect, snapshot/branch creation, env binding).
+  - Provider timing logs report near-zero durations for snapshot/branch steps, despite large `setup_ms` variance in summaries (suggesting delays occur elsewhere, e.g., task scheduling or external waits).
+  - `sample` runs on `agentfs-daemon` show the process blocked in `accept` during most samples (no obvious hot path).
+  - Added `AH_WS_BENCH_TIMING=1` logs in `workspace_bench` to record instance start time, spawn_blocking queue delay, and spawn_blocking work duration.
+  - Wsbench timing runs W1/W2 show `queue_delay_ms=0` and `work_ms` in the ~0.4-4s range for all instances, while `setup_ms` is staggered in ~12-13s steps (suggesting post-spawn_blocking blocking, likely synchronous `du_bytes`, is serializing setup).
+  - Wsbench timing attempts without `AH_ENABLE_AGENTFS_PROVIDER=1` failed immediately (`/tmp/workspacebench/agentfs-5-warm-wsbtiming1-20251222-034917-r1`), and with the global lock enabled the run stalled in provisioning until tool timeout (`/tmp/workspacebench/agentfs-5-warm-wsbtiming1-20251222-034917-r2`).
+  - DU1/DU2 runs show `du_before_ms` and `du_after_ms` consistently ~13-16s per call, serialized across instances, aligning with the ~12-15s setup_ms staggering.
+  - NODU1/NODU2 runs collapse `setup_ms` to ~1-4s and `first_test_ms` to ~2-4s across all instances, confirming `du_bytes` dominates setup time on macOS for this workload.
+  - With `du_bytes` moved into spawn_blocking (DU1b/DU2b), `setup_ms` no longer staggers; instances report ~1-2.5s setup while `du_before_ms` still takes ~15-16s but occurs off the async runtime.
+  - NODU1b/NODU2b remain ~1-3.8s setup with tight clustering, matching the de-staggered DU runs.
+  - Headline no-du runs H1/H2 show setup_ms ~1.2-2.8s and first_test_ms ~1.6-3.2s across 5 instances, reflecting the real warm-base provisioning/test-start latency without du overhead.
+  - Git worktree headline no-du runs G1/G2 (same warm base as H1/H2) show setup_ms ~0.3-1.5s but first_test_ms ~18-24s, indicating cold builds in separate worktrees despite a warm base.
+  - Git disk-usage pass captured per-worktree `du` sizes (~155 MB) and FS deltas; timing in that pass is not comparable to no-du runs.
+  - AgentFS disk-usage pass reports per-workspace `du` size ~114,985,455,616 bytes (~107 GB apparent); treat as unreliable for CoW, consistent with earlier du anomalies.
+  - Disk-savings verification (2 instances, same warm base, `--no-du`, `--keep-workspaces`):
+    - Baseline → AgentFS repo delta: +13,840 KiB; Git worktrees total: 303,312 KiB (151,656 KiB each), implying ~22× lower disk growth with AgentFS (delta is an upper bound given base noise).
+    - AgentFS interpose daemon still runs with default InMemory backstore (no `--backstore-mode` in args), so disk deltas are expected to be near-zero aside from base churn.
+  - AgentFS daemon now accepts `AGENTFS_BACKSTORE_MODE`, `AGENTFS_BACKSTORE_ROOT`, and `AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=0` to force HostFs backstore without native snapshot attempts (enables on-disk upper-layer accounting).
+  - `workspace_bench` now supports `--du-backstore <PATH>` (alias `--backstore-root`) to record backstore apparent-byte deltas alongside `statvfs`.
+  - HostFs backstore disk-usage passes reported `backstore_apparent_bytes_delta_* = 0`, and `/tmp/agentfs-backstore-wsbench-hostfs-20251222-123933` stayed empty (`du -sk` = 0), so on-disk upper-layer bytes still are not observable (needs follow-up).
+  - Fixed `FsCore::lstat` deadlock by releasing the `nodes` lock before calling `get_node_attributes`, resolving the macOS interpose hang on hostfs reruns.
+  - HostFs 5-instance rerun still reports `backstore_apparent_bytes_delta_* = 0`; backstore root `/tmp/agentfs-backstore-wsbench-hostfs-20251222-170410` remains empty and AgentFS workspace `du` stays ~115 GB apparent.
+  - AgentFS node smoke run with `AGENTFS_INTERPOSE_LOG=1` created `/tmp/agentfs-backstore-wsbench-hostfs-20251222-170410/target/agentfs-backstore-node.txt`, confirming HostFs backstore writes work when interpose is active.
+  - AgentFS cargo `--no-run` with `AGENTFS_INTERPOSE_LOG=1` shows only one interpose PID (cargo) in `instances/instance-0.log`; no rustc/test child PIDs observed.
+  - RUSTC_WRAPPER env capture shows `DYLD_INSERT_LIBRARIES` is empty for rustc invocations (`/tmp/agentfs-rustc-wrapper-env.log`), implying cargo strips DYLD for child processes; this likely explains empty backstore deltas and lack of build-time speedup in AgentFS runs.
+  - Rustc launched directly under AgentFS loads the interpose shim (run `20251222-185507`), so DYLD injection works for rustc when it is the top-level command.
+  - Rustc compile under interpose currently fails: relative output attempted to create `/target/...` temp dir and failed (`20251222-185615`), and absolute output failed at link step with missing object files and unsupported interpose requests (`mkdir`, `unlinkat`, `fdopendir`) in `20251222-185806`.
+
+- **Key Source Files**
+  - `crates/ah-cli/src/bin/workspace_bench.rs`
+  - `crates/ah-fs-snapshots/src/agentfs.rs`
+  - `crates/agentfs-interpose-shim/src/macos/mod.rs`
+  - `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`
+  - `bench/workspacebench/HANDOFF-WorkspaceBench-Mac.md`
