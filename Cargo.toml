@@ -130,7 +130,6 @@ repository = "https://github.com/agent-harbor/agent-harbor"
 
 # Own packages, re-imported for easier cross-use throughout the workspace
 ah-cli = { path = "./crates/ah-cli" }
-# Agent abstraction layer (monolith + facades)
 ah-agents = { path = "./crates/ah-agents" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
@@ -163,7 +162,6 @@ ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 config-core = { path = "./crates/config-core" }
-# Sandbox crates
 sandbox-core = { path = "./crates/sandbox-core" }
 sandbox-fs = { path = "./crates/sandbox-fs" }
 sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
@@ -172,7 +170,6 @@ sandbox-net = { path = "./crates/sandbox-net" }
 sandbox-devices = { path = "./crates/sandbox-devices" }
 sandbox-proto = { path = "./crates/sandbox-proto" }
 sbx-helper = { path = "./crates/sbx-helper" }
-# AgentFS crates
 agentfs-core = { path = "./crates/agentfs-core" }
 agentfs-proto = { path = "./crates/agentfs-proto" }
 agentfs-control-cli = { path = "./crates/agentfs-control-cli" }
@@ -183,12 +180,7 @@ agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 agentfs-fskit-host = { path = "./crates/agentfs-fskit-host" }
 agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
 agentfs-ffi = { path = "./crates/agentfs-ffi" }
-# REST API and TUI
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
-
-# Third-party shared versions
-assert_cmd = "2.0"
-predicates = "3.1"
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-rest-server = { path = "./crates/ah-rest-server" }
@@ -205,11 +197,8 @@ ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-tui = { path = "./crates/ah-tui" }
 tui-testing = { path = "./crates/tui-testing" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
-# Recording and replay
 ah-recorder = { path = "./crates/ah-recorder" }
-# LLM API proxy
 llm-api-proxy = { path = "./crates/llm-api-proxy" }
-# Integration tests
 sandbox-integration = { path = "./tests/sandbox-integration" }
 cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
 overlay-enforcement = { path = "./tests/overlay-enforcement" }
@@ -229,7 +218,6 @@ e2e-auto-propagation-shim = { path = "./tests/e2e-auto-propagation-shim" }
 agentfs-interpose-shim = { path = "./crates/agentfs-interpose-shim" }
 agentfs-interpose-e2e-tests = { path = "./crates/agentfs-interpose-e2e-tests" }
 agentfs-daemon = { path = "./crates/agentfs-daemon" }
-# Command trace shim
 ah-command-trace-proto = { path = "./crates/ah-command-trace-proto" }
 ah-command-trace-server = { path = "./crates/ah-command-trace-server" }
 ah-command-trace-shim = { path = "./crates/ah-command-trace-shim" }
@@ -242,100 +230,56 @@ agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
 cloud-providers = { path = "./crates/cloud-providers" }
 
-# Core async runtime
 tokio = { version = "1.47", features = ["full"] }
-
-# Serialization
+async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 toml = "0.8"
-
-# Command trace shim dependencies
-ctor = "0.2"
-scopeguard = "1.2"
-
-# CLI parsing
 clap = { version = "4.5", features = ["derive", "env"] }
-
-# Database
-rusqlite = { version = "0.37", features = ["bundled"] }
-
-# Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 log = "0.4"
-
-# Error handling
 anyhow = "1.0"
 thiserror = "1.0"
-
-# System interfaces
 nix = "0.30"
 libc = "0.2"
-
-# Async traits
-async-trait = "0.1"
-
-# Testing
 tempfile = "3.0"
 mockall = "0.13"
-
-# HTTP client for connectivity checks
+assert_cmd = "2.0"
+predicates = "3.1"
+ctor = "0.2"
+scopeguard = "1.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
 ureq = { version = "2.0", features = ["json"] }
-
-# VCS repository abstraction
 chrono = { version = "0.4", features = ["serde"] }
-
-# SSZ serialization for daemon
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
-
-# HTTP client for REST API
 reqwest = { version = "0.12", features = ["json", "stream"] }
-
-# URL parsing
 url = "2.5"
-
-# Base64 encoding
 base64 = "0.22"
-
-# Hex encoding
 hex = "0.4"
-
-# Directory utilities
 dirs = "5.0"
-
-# SSE client
 eventsource-client = "0.13"
-
-# Terminal UI
+validator = { version = "0.20", features = ["derive"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+futures = "0.3"
 ratatui = "0.29"
 crossterm = "0.28"
+agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
+
+# WARN: needs to be synced between `ratatui` and `vt100`,
+#       the latter of which we maintain a fork of, to align with the former
+unicode-width = "=0.2.0"
+
+# Git dependencies
+agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
+  "unstable",
+] }
 tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
   "search",
 ] }
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
-
-# ACP runtime
-agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
-  "unstable",
-] }
-agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
-
-# Validation
-validator = { version = "0.20", features = ["derive"] }
-
-# UUID generation
-uuid = { version = "1.18", features = ["v4", "serde"] }
-
-# Futures utilities
-futures = "0.3"
-
-# Unicode width calculation
-# WARN: needs to be synced between `ratatui` and `vt100`,
-#       the latter of which we maintain a fork of, to align with the former
-unicode-width = "=0.2.0"
 
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]
