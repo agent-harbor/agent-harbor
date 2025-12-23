@@ -15,10 +15,10 @@ default = []
 clap = ["dep:clap"]
 
 [dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true }
 async-trait = "0.1"
 clap = { workspace = true, optional = true }
-serde.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
