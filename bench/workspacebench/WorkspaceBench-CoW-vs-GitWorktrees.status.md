@@ -6,6 +6,7 @@
   - Benchmark spec + plan docs
   - `workspace_bench` runner binary (Rust)
   - Background-run helper script under `bench/workspacebench/`
+  - Prime-only mode to split priming from measured runs
   - Git-provider dry run producing `run.json` + per-instance logs
   - Base priming phase (`--prime-base`) + “before cleanup” disk accounting
   - Deterministic git identity for tests that create commits
@@ -26,8 +27,8 @@
     - Artifacts: `test-runs/workspacebench/stable-subset-git-worktree-ci1-prime0.5-i5-20251220-104440/`
 
 - **Implementation Status**
-  - Completed: spec/plan/status docs scaffold; runner compiles; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`)
-  - Pending: run provider matrix on a host with ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
+  - Completed: spec/plan/status docs scaffold; runner compiles; `--prime-only` mode added to split priming from measured runs (summary includes `prime_only`); prime selection always includes packages from the benchmark command’s `-p/--package` flags; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`); prime now builds the command packages in a dedicated cargo invocation to avoid feature-unified artifacts (extra packages are primed separately, appended to prime log).
+  - Pending: run provider matrix on a host with ZFS/Btrfs; add provider-native disk accounting (Btrfs pending; ZFS dataset accounting now recorded in `run.json`); produce final results table for README/demo
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS
 
@@ -88,11 +89,19 @@
     - Verified (post-fix): the `stable-subset-agentfs-cow-targetinodes-directio-*` runs pass for instances=2 and instances=5.
   - Caution: running `git checkout` in the AgentFS-mounted base repo produced a `D`-state process that could not be killed; recovery required lazy unmount + daemon restart.
   - `statvfs()` disk deltas on the AgentFS mount reported `0` on this host; disk accounting also measures the underlying HostFS root via `du` (runner uses `AGENTFS_FUSE_HOSTFS_ROOT` when set).
+  - **ZFS dataset accounting (runner `zfs_*` fields, `--no-du`)**:
+    - Prime-only: `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/agentfs-prime/`
+    - AgentFS + cow-overlay (i=5): `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/agentfs-i5/` → `zfs_used_bytes_delta_before_cleanup=142336` (dataset `zfs_root/root`)
+    - git worktree (i=5): `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/git-i5/` → `zfs_used_bytes_delta_before_cleanup=6856018944` (dataset `zfs_root/root`)
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
     - Fix: `crates/agentfs-fuse-host/src/adapter.rs` now maps `pid` → `Tgid` from `/proc/<pid>/status` before registering the process, so all threads share one branch binding.
     - Repro (after fix): `test-runs/workspacebench/agentfs-threadpid-repro-fixed-20251220-063320/instances/instance-0.log` shows `reader_ok True`.
+  - **Additional ENOENT source (hardlink creation) + fix**:
+    - Cargo uses hardlinks to create stable build-script names under `target/debug/build/*` (`build_script_build-*` → `build-script-build`). When a branch view contained only one hardlink name, AgentFS's FUSE `link` implementation could resolve the source inode to a path that didn’t exist in that branch and return ENOENT.
+    - Fix: `crates/agentfs-core/src/vfs.rs` adds `link_node()` and `crates/agentfs-fuse-host/src/adapter.rs` uses it so `link` operates on the inode’s node id directly.
+    - Verified: new stable-subset runs on AgentFS pass for `--instances 5` (see `/tmp/wsbench-cow-vs-worktree-20251223-074912/runs2/agentfs-i5/`).
   - **Daemon mount pitfall (this host)**: `fuser` implicitly adds `allow_other` when `auto_unmount` is enabled; since `/etc/fuse.conf` does not enable `user_allow_other`, mounts must run with `AGENTFS_FUSE_AUTO_UNMOUNT=0` (documented in the spec).
 
 - **Key Source Files**

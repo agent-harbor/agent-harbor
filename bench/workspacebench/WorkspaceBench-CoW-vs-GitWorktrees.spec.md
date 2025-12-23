@@ -72,13 +72,42 @@ Default priming behavior:
 
 - Runs `cargo test --no-run -j 1` for a subset of workspace packages
 - Subset size is controlled by `--prime-fraction` (default: `0.5`)
+- If the benchmark command includes `-p/--package`, those packages are always included in the prime set; `--prime-fraction` controls the additional packages.
+- When `-p/--package` is present, the runner primes those packages in a dedicated `cargo test --no-run` invocation (using the command’s cargo flags, minus `-p`/`--package`) before priming any extra packages. This avoids feature-unified artifacts that would otherwise force rebuilds in warm-base runs.
 
 This is intentionally “build-only” so the priming phase mainly creates build artifacts (instead of spending time running tests).
 
 Interpretation notes:
 
 - **Git worktrees don’t inherit `target/`**: `git worktree add` only checks out tracked files; it does not copy the untracked `target/` directory from the base checkout. So `--prime-base` mostly warms shared `~/.cargo` downloads and _does not_ give new worktrees a prebuilt `target/` unless you explicitly share artifacts (e.g. `CARGO_TARGET_DIR`, `sccache`, or copying `target/`).
-- **Priming cost is part of disk deltas**: whole-run disk deltas include bytes written during priming. If you “warm more” inside a single measured run, the reported deltas will usually increase even if the per-instance incremental work decreases. For a clearer “N instances from a warm base” story, record priming separately or add a post-prime baseline measurement.
+- **Priming cost is part of disk deltas**: whole-run disk deltas include bytes written during priming. If you “warm more” inside a single measured run, the reported deltas will usually increase even if the per-instance incremental work decreases. For a clearer “N instances from a warm base” story, record priming separately or add a post-prime baseline measurement (see below).
+
+### Split priming from measured runs (recommended)
+
+Use `--prime-only` to run the priming step once, then run the actual benchmark without `--prime-base`.
+This keeps the measured run focused on “N instances from a warm base.”
+
+Prime-only (writes `prime.log`, `run.json`, `summary.txt`):
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- \
+  --prime-only \
+  --prime-fraction 0.5 \
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+```
+
+Measured run (warm base already primed; no priming during the run):
+
+```bash
+cargo run -p ah-cli --bin workspace_bench -- \
+  --instances 5 \
+  -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1
+```
+
+Notes:
+
+- `--prime-only` implies `--prime-base`; the command after `--` is ignored for execution but still used to pick `-p/--package` priming targets.
+- Disk deltas in the measured run now reflect post-prime changes only.
 
 Per instance `i`:
 
@@ -102,7 +131,8 @@ To make results interpretable:
 
 - Always record the whole-filesystem `statvfs` delta.
 - For AgentFS (HostFS backstore), also record the HostFS root disk usage before/after (e.g., `du -s --block-size=1 "$REPO/tmp/agentfs-hostfs"`), since `statvfs` on the mount can report misleading values on some hosts.
-- If running on **ZFS** or **Btrfs**, prefer provider-native “exclusive bytes” reporting (future enhancement in the runner).
+- If running on **ZFS**, `workspace_bench` records dataset-level `zfs_*` stats in `run.json` (dataset determined from `--out-dir` via `df -PT`, values from `zfs list -Hp`).
+- If running on **Btrfs**, prefer `btrfs filesystem du` (runner support TODO).
 
 ## How To Run
 
