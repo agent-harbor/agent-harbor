@@ -816,7 +816,6 @@ fn handle_client_after_handshake(
                         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
                         let port_name =
                             String::from_utf8_lossy(&port_reg_req.port_name).to_string();
-                        let _daemon = daemon.lock().unwrap();
 
                         // Create CFMessagePort remote connection
                         #[cfg(target_os = "macos")]

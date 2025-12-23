@@ -1167,6 +1167,29 @@ async fn run_instance_ah(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(ws) = &workspace {
+        let repo = paths.repo.clone();
+        let exec_path = ws.exec_path.clone();
+        match tokio::task::spawn_blocking(move || ensure_interpose_test_helper(&repo, &exec_path))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to ensure agentfs interpose test helper in workspace"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to run interpose test helper copy task"
+                );
+            }
+        }
+    }
+
     let workspace_bytes_before = if no_du || workspace.is_none() {
         None
     } else {
@@ -1412,6 +1435,29 @@ async fn run_instance_git_worktree(
         let mut tokens = ctx.cleanup_tokens.lock().await;
         if let Some(slot) = tokens.get_mut(index) {
             *slot = Some(worktree_path.to_string_lossy().to_string());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if !setup_failed {
+        let repo = repo.to_path_buf();
+        let exec_path = workspace_exec_path.clone();
+        match tokio::task::spawn_blocking(move || ensure_interpose_test_helper(&repo, &exec_path))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to ensure agentfs interpose test helper in git worktree"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to run interpose test helper copy task for git worktree"
+                );
+            }
         }
     }
 
@@ -1965,6 +2011,32 @@ fn du_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     parse_du_kib(&output.stdout).map(|kib| kib.saturating_mul(1024))
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_interpose_test_helper(repo: &Path, workspace_exec_path: &Path) -> Result<(), String> {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let source = repo.join("target").join(&profile).join("agentfs-interpose-test-helper");
+    if !source.exists() {
+        return Ok(());
+    }
+
+    let dest_dir = workspace_exec_path.join("target").join(&profile);
+    let dest = dest_dir.join("agentfs-interpose-test-helper");
+    if dest.exists() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("create helper dir {}: {}", dest_dir.display(), e))?;
+    std::fs::copy(&source, &dest)
+        .map_err(|e| format!("copy helper to {}: {}", dest.display(), e))?;
+    let perms = std::fs::metadata(&source)
+        .map_err(|e| format!("stat helper {}: {}", source.display(), e))?
+        .permissions();
+    std::fs::set_permissions(&dest, perms)
+        .map_err(|e| format!("chmod helper {}: {}", dest.display(), e))?;
+    Ok(())
 }
 
 fn parse_du_bytes(stdout: &[u8]) -> Option<u64> {

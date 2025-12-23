@@ -970,12 +970,30 @@ fn create_fsevents_message_port() -> Result<(), String> {
         return Err("Failed to create CFMessagePort".to_string());
     }
 
-    // Send port name to daemon via control socket
-    send_port_name_to_daemon(port_name)?;
-
     *port_guard = Some(OwnedMessagePort::new(port));
 
     log_message(&format!("Created FSEvents message port: {}", port_name));
+    Ok(())
+}
+
+fn ensure_fsevents_port_registered() -> Result<(), String> {
+    if FSEVENTS_PORT_REGISTERED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    if let Err(err) = send_port_name_to_daemon(&FSEVENTS_PORT_NAME) {
+        FSEVENTS_PORT_REGISTERED.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(err);
+    }
+
     Ok(())
 }
 
@@ -1231,6 +1249,10 @@ static FSEVENTS_PORT_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     format!("com.agentfs.ipc.fsevents.{}.{:x}", pid, timestamp)
 });
 
+/// Tracks whether we've registered the per-process port with the daemon.
+static FSEVENTS_PORT_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 // Directory handles are now managed by FsCore directly
 
 #[cfg(test)]
@@ -1266,6 +1288,14 @@ fn initialize() {
             PathBuf::from("<unknown>")
         }
     };
+
+    if let Some(basename) = exe.file_name().and_then(OsStr::to_str) {
+        if basename.eq_ignore_ascii_case("agentfs-daemon") {
+            log_message("agentfs-daemon detected; skipping interpose initialization");
+            stackable_hooks::disable_auto_propagation();
+            return;
+        }
+    }
 
     let allow = AllowDecision::from_env(&exe);
     if !allow.allowed {
@@ -5701,6 +5731,9 @@ mod interpose {
             // Add the message port source to this run loop/mode
             if let Err(e) = add_port_to_run_loop(run_loop, run_loop_mode) {
                 log_message(&format!("Failed to add message port to run loop: {}", e));
+            }
+            if let Err(e) = ensure_fsevents_port_registered() {
+                log_message(&format!("Failed to register FSEvents port: {}", e));
             }
 
             // Call the original function
