@@ -11,7 +11,7 @@ use crate::{Attributes, DirEntry, LowerFs};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Host filesystem implementation of LowerFs trait
 /// This provides access to the underlying host filesystem for overlay operations.
@@ -28,18 +28,27 @@ impl HostLowerFs {
         }
         Ok(Self { root })
     }
+
+    fn to_host_path(&self, abs_path: &Path) -> PathBuf {
+        if abs_path.is_absolute() {
+            if let Ok(rel) = abs_path.strip_prefix(&self.root) {
+                return self.root.join(rel);
+            }
+            return self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        }
+        self.root.join(abs_path)
+    }
 }
 
 impl LowerFs for HostLowerFs {
     fn stat(&self, abs_path: &Path) -> FsResult<Attributes> {
         // Convert overlay path to host path
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
-        // Use symlink_metadata (lstat) to get symlink info without following
+        let host_path = self.to_host_path(abs_path);
+        // Use symlink_metadata (lstat) to get symlink info without following.
         // This is important for:
         // 1. Correctly detecting symlinks (is_symlink = true)
         // 2. Not failing on broken symlinks (metadata() would return NotFound)
         let metadata = std::fs::symlink_metadata(&host_path).map_err(|e| {
-            // Convert io::ErrorKind::NotFound to FsError::NotFound for proper error handling
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
             } else {
@@ -105,7 +114,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn open_ro(&self, abs_path: &Path) -> FsResult<Box<dyn Read + Send>> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         let file = std::fs::File::open(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
@@ -117,7 +126,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn readdir(&self, abs_dir: &Path) -> FsResult<Vec<DirEntry>> {
-        let host_path = self.root.join(abs_dir.strip_prefix("/").unwrap_or(abs_dir));
+        let host_path = self.to_host_path(abs_dir);
         let entries = std::fs::read_dir(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
@@ -144,7 +153,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn readlink(&self, abs_path: &Path) -> FsResult<std::path::PathBuf> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         std::fs::read_link(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound

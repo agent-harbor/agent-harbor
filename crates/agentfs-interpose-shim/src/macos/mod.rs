@@ -1280,6 +1280,7 @@ fn initialize() {
     }
 
     if !is_enabled() {
+        stackable_hooks::disable_auto_propagation();
         return;
     }
 
@@ -1307,6 +1308,7 @@ fn initialize() {
                 "process '{}' not present in allowlist; skipping handshake",
                 exe.display()
             ));
+            stackable_hooks::disable_auto_propagation();
             return;
         }
     }
@@ -1322,6 +1324,7 @@ fn initialize() {
             std::process::exit(1);
         } else {
             log_message(&format!("{ENV_SOCKET} not set; skipping handshake"));
+            stackable_hooks::disable_auto_propagation();
             return;
         }
     };
@@ -1343,6 +1346,7 @@ fn initialize() {
             EVER_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
             log_message("EVER_CONNECTED set to true - shim is now fully active");
 
+            stackable_hooks::enable_auto_propagation();
             stackable_hooks::enable_hooks();
         }
         Err(err) => {
@@ -1355,6 +1359,7 @@ fn initialize() {
                 );
                 std::process::exit(1);
             }
+            stackable_hooks::disable_auto_propagation();
         }
     }
 }
@@ -1586,12 +1591,14 @@ where
     let ssz_bytes = encode_ssz(&request);
     let ssz_len = ssz_bytes.len() as u32;
 
-    // Send request.
+    // Send request + read response with a single lock to keep request/response pairs aligned.
     // Timeouts are intentionally generous (500ms/1000ms) to accommodate daemon latency
     // under load while still catching genuine communication failures. The daemon runs
     // asynchronously and may be processing other requests, so we need to allow time for
     // it to respond. Too-aggressive timeouts (e.g., 50ms) cause spurious failures that
     // manifest as "cat: memory exhausted" when mmap-based I/O falls back to malloc.
+    let mut len_buf = [0u8; 4];
+    let mut msg_buf: Vec<u8>;
     {
         let mut stream_guard = stream_arc.lock().unwrap();
         write_all_with_timeout(
@@ -1602,13 +1609,7 @@ where
         .map_err(|e| format!("send request failed: {}", e))?;
         write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
             .map_err(|e| format!("send request failed: {}", e))?;
-    }
 
-    // Read response
-    let mut len_buf = [0u8; 4];
-    let mut msg_buf: Vec<u8>;
-    {
-        let mut stream_guard = stream_arc.lock().unwrap();
         read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(500))
             .map_err(|e| format!("read response length failed: {}", e))?;
 
