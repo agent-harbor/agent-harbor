@@ -2078,10 +2078,13 @@ mod runtime {
     /// another is still waiting to connect, eliminating the flakiness we saw when `nextest`
     /// ran AgentFS scenarios in parallel across crates.
     fn acquire_global_lock() -> Result<LockFile> {
+        let lock_root = std::env::var_os("AH_AGENTFS_LOCK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let lock_path = if env_var_truthy("AH_AGENTFS_DISABLE_GLOBAL_LOCK") {
-            std::env::temp_dir().join(format!("agentfs-provider-{}.lock", generate_unique_id()))
+            lock_root.join(format!("agentfs-provider-{}.lock", generate_unique_id()))
         } else {
-            std::env::temp_dir().join("agentfs-provider.lock")
+            lock_root.join("agentfs-provider.lock")
         };
         let mut lock = LockFile::open(&lock_path).with_context(|| {
             format!(
