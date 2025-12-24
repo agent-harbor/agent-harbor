@@ -2450,26 +2450,40 @@ mod interpose {
         Ok(())
     }
 
+    fn sanitize_open_mode(flags: c_int, mode: mode_t) -> mode_t {
+        if (flags & libc::O_CREAT) == 0 {
+            return mode;
+        }
+
+        let mut perm_bits = if mode == 0 { 0o644 } else { mode as u32 };
+        // Strip any non-permission bits (file type, etc.).
+        perm_bits &= 0o777;
+        if perm_bits == 0 {
+            perm_bits = 0o644;
+        }
+        // Ensure owner can read/write files created via fallback open.
+        if perm_bits & 0o600 == 0 {
+            perm_bits |= 0o600;
+        }
+
+        perm_bits as mode_t
+    }
+
     /// Interposed open function (fd_open + fd tracking)
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
-        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
-            if path.is_null() {
-                return -1;
-            }
+	        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
+	            if path.is_null() {
+	                return -1;
+	            }
 
-            let c_path = unsafe { CStr::from_ptr(path) };
-            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-            // still receive a zeroed mode. Default to a sane create mask to mirror libc semantics
-            // when O_CREAT is present but the provided mode is zero.
-            let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
-                0o644
-            } else {
-                mode
-            };
+	            let c_path = unsafe { CStr::from_ptr(path) };
+	            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
+	            // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
+	            let mode = sanitize_open_mode(flags, mode);
 
-            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
+	            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
 
             // Send fd_open request to daemon - NO FALLBACK on errors
             match send_fd_open_request(c_path, flags, mode) {
@@ -2508,17 +2522,17 @@ mod interpose {
     ///
     /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
-        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
-            if path.is_null() {
-                return -1;
-            }
+	        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
+	            if path.is_null() {
+	                return -1;
+	            }
 
             let c_path = unsafe { CStr::from_ptr(path) };
-
+            let mode = sanitize_open_mode(flags, mode);
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
-            // Resolve the path using dirfd
-            let resolved_path = resolve_at_path(dirfd, c_path);
+	            // Resolve the path using dirfd
+	            let resolved_path = resolve_at_path(dirfd, c_path);
             let resolved_cpath = match CString::new(resolved_path.to_string_lossy().into_owned()) {
                 Ok(cstr) => cstr,
                 Err(_) => {
