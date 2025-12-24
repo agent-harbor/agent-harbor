@@ -94,6 +94,8 @@
     - Prime-only (AgentFS base, `--prime-fraction 0.5`): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/agentfs-prime0.5/`
     - Warm-base (AgentFS + cow-overlay, i=5): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/agentfs-i5/`
     - Baseline (git worktree, i=5): `/tmp/wsbench-cow-vs-worktree-20251223-103235/runs3/git-i5-97fa2167/`
+    - Repro script check (2025-12-24): `/tmp/wsbench-cow-vs-worktree-20251224-011923/`
+      - `prime_only_used_delta=8665088`, `agentfs_used_delta=158208`, `git_worktree_used_delta=6769581568` (`git/agentfs_ratio=42789.12`)
 
     | Run                       | Setup ms (min/med/max) | First test ms (min/med/max) | Exit ms (min/med/max)       | ZFS used Δ bytes (before/after cleanup) | ZFS logicalused Δ bytes (before/after cleanup) |
     | ------------------------- | ---------------------- | --------------------------- | --------------------------- | --------------------------------------- | ---------------------------------------------- |
