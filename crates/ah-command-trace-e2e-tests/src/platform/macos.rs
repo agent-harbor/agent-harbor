@@ -21,13 +21,14 @@ pub async fn inject_shim_and_run(
     let _ = writeln!(io::stderr(), "Command: {} {:?}", command, args);
 
     // Set all environment variables directly on the command
-    let output = std::process::Command::new(command)
+    let output = tokio::process::Command::new(command)
         .args(args)
         .env("DYLD_INSERT_LIBRARIES", shim_path_str.as_ref())
         .env("AH_CMDTRACE_ENABLED", "1")
         .env("AH_CMDTRACE_SOCKET", socket_path)
         .env("AH_CMDTRACE_LOG", "1")
-        .output()?;
+        .output()
+        .await?;
 
     let _ = writeln!(io::stderr(), "Command output: {:?}", output);
 
