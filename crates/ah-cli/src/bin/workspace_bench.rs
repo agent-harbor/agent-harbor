@@ -2641,7 +2641,26 @@ async fn create_short_tmp_root(
     let pid = std::process::id();
 
     #[cfg(unix)]
-    let candidate = PathBuf::from("/tmp").join(format!("ah-wsbench-{run_id}-{pid}"));
+    let candidate = {
+        use std::os::unix::fs::MetadataExt;
+
+        fn same_device(a: &Path, b: &Path) -> bool {
+            let a_dev = std::fs::metadata(a).ok().map(|m| m.dev());
+            let b_dev = std::fs::metadata(b).ok().map(|m| m.dev());
+            matches!((a_dev, b_dev), (Some(a), Some(b)) if a == b)
+        }
+
+        // Prefer `/tmp` for short paths (avoids long socket paths on some systems),
+        // but keep all benchmark workspaces on the same filesystem as `--out-dir` so
+        // ZFS/Btrfs accounting remains correct and we avoid accidentally writing to
+        // a small tmpfs-backed `/tmp`.
+        let root = if same_device(Path::new("/tmp"), out_dir) {
+            PathBuf::from("/tmp")
+        } else {
+            out_dir.join("tmp")
+        };
+        root.join(format!("ah-wsbench-{run_id}-{pid}"))
+    };
     #[cfg(not(unix))]
     let candidate = std::env::temp_dir().join(format!("ah-wsbench-{run_id}-{pid}"));
 
