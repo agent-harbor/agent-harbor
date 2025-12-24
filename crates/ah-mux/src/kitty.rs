@@ -356,10 +356,9 @@ impl KittyMultiplexer {
         if !kitty_exists {
             warn!("Kitty is not installed or not in PATH");
             config_errors.push("Kitty is not installed or not in PATH.".to_string());
-            // If kitty is not installed, no point checking further configuration
-            return Err(MuxError::ConfigurationError(config_errors.join("\n")));
+        } else {
+            debug!("Kitty is installed and in PATH");
         }
-        debug!("Kitty is installed and in PATH");
 
         // Check remote control configuration
         debug!("Checking kitty default configuration for remote control");
