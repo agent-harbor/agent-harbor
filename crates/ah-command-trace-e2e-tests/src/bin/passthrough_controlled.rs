@@ -18,6 +18,19 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+fn apply_startup_qos() {
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_startup_qos() {}
+
 fn bind_control_socket(control_path: &Path) -> std::io::Result<UnixListener> {
     if let Some(parent) = control_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -43,6 +56,8 @@ fn bind_control_socket(control_path: &Path) -> std::io::Result<UnixListener> {
 }
 
 fn main() -> std::io::Result<()> {
+    apply_startup_qos();
+
     let control_path =
         std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
 
