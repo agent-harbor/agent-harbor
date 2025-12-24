@@ -1,4 +1,4 @@
-<!-- cspell:ignore lockfix directio targetinodes logicalused -->
+<!-- cspell:ignore lockfix directio targetinodes logicalused syncfs -->
 
 ### M1. WorkspaceBench Runner — IN PROGRESS
 
@@ -25,10 +25,20 @@
     - Artifacts: `test-runs/workspacebench/stable-subset-git-worktree-ci1-prime0.5-i2-20251220-103730/`
   - [x] Git-worktree baseline run (CI=1, primed, instances=5, stable subset):
     - Artifacts: `test-runs/workspacebench/stable-subset-git-worktree-ci1-prime0.5-i5-20251220-104440/`
+  - [x] ZFS provider matrix smoke run (instances=1): `WSBENCH_INSTANCES=1 bench/workspacebench/repro_zfs_provider_matrix.sh`
+    - Artifacts: `/tmp/wsbench-matrix-20251224-083922/`
 
 - **Implementation Status**
-  - Completed: spec/plan/status docs scaffold; runner compiles; `--prime-only` mode added to split priming from measured runs (summary includes `prime_only`); prime selection always includes packages from the benchmark command’s `-p/--package` flags; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`); prime now builds the command packages in a dedicated cargo invocation to avoid feature-unified artifacts (extra packages are primed separately, appended to prime log).
-  - Pending: run provider matrix on a host with ZFS/Btrfs; add provider-native disk accounting (Btrfs pending; ZFS dataset accounting now recorded in `run.json`); produce final results table for README/demo
+  - Completed: spec/plan/status docs scaffold; runner compiles; `--prime-only` mode added to split priming from measured runs (summary includes `prime_only`); prime selection always includes packages from the benchmark command’s `-p/--package` flags; Git dry-runs produced `run.json` + per-instance logs under `test-runs/workspacebench/`; fixed Git snapshot provider worktree cleanup token mismatch (was leaving worktrees behind under `~/.cache/ah/git-worktrees`); prime now builds the command packages in a dedicated cargo invocation to avoid feature-unified artifacts (extra packages are primed separately, appended to prime log); Linux/ZFS: flush primed artifacts with `syncfs()` before snapshot/clone workspace provisioning (avoids corrupted binaries / `Exec format error` in clones).
+  - Pending: run provider matrix on a host with Btrfs; add provider-native disk accounting for Btrfs; produce final results table for README/demo
+
+  - **ZFS provider matrix (instances=1, `--prime-fraction 0.001`)** (artifacts: `/tmp/wsbench-matrix-20251224-083922/`)
+    - `ah-agentfs-cow`: `zfs_used_delta=21,587,968` bytes; `first_test_ms_median=1,959`
+    - `ah-auto-on-agentfs`: `zfs_used_delta=21,626,880` bytes; `first_test_ms_median=1,916` (auto → `AgentFs`)
+    - `ah-zfs-cow`: `zfs_used_delta=8,335,360` bytes; `first_test_ms_median=627`
+    - `ah-auto-on-hostfs`: `zfs_used_delta=8,370,688` bytes; `first_test_ms_median=600` (auto → `Zfs`)
+    - `ah-git-worktree`: `zfs_used_delta=1,302,394,880` bytes; `first_test_ms_median=163,692`
+    - `manual-git-worktree`: `zfs_used_delta=1,211,723,776` bytes; `first_test_ms_median=163,978`
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS
 
