@@ -2364,10 +2364,8 @@ fn prewarm_passthrough_controlled(
     profile: &str,
     profile_args: &[String],
 ) -> Result<(), String> {
-    let helper_bin = workspace_exec_path
-        .join("target")
-        .join(profile)
-        .join("passthrough_controlled");
+    let helper_bin =
+        workspace_exec_path.join("target").join(profile).join("passthrough_controlled");
 
     if !helper_bin.exists() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());

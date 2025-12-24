@@ -21,10 +21,8 @@ use std::{
 #[cfg(target_os = "macos")]
 fn apply_startup_qos() {
     unsafe {
-        let _ = libc::pthread_set_qos_class_self_np(
-            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-            0,
-        );
+        let _ =
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
 }
 

@@ -121,11 +121,10 @@ pub async fn execute_test_scenario_disabled(
     args: &[&str],
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
     // Run without shim injection, explicitly disabling it
-    let output = tokio::process::Command::new(command)
+    let output = std::process::Command::new(command)
         .args(args)
         .env("AH_CMDTRACE_ENABLED", "0")
-        .output()
-        .await?;
+        .output()?;
 
     Ok(output)
 }

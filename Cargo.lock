@@ -549,12 +549,9 @@ dependencies = [
  "ah-core",
  "anyhow",
  "core-foundation 0.10.1",
- "futures",
  "libc",
  "nix 0.29.0",
  "portable-pty",
- "serde",
- "serde_json",
  "tempfile",
  "tokio",
 ]

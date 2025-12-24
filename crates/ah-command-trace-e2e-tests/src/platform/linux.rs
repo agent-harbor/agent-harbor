@@ -16,7 +16,7 @@ pub async fn inject_shim_and_run(
     let shim_path_str = shim_path.to_string_lossy();
 
     // Set all environment variables directly on the command
-    let mut cmd = tokio::process::Command::new(command);
+    let mut cmd = std::process::Command::new(command);
     cmd.args(args)
         .env("LD_PRELOAD", shim_path_str.as_ref())
         .env("AH_CMDTRACE_ENABLED", "1")
@@ -27,7 +27,7 @@ pub async fn inject_shim_and_run(
         cmd.env("AH_SHELL_TEST_LOG", progress_log);
     }
 
-    let output = cmd.output().await?;
+    let output = cmd.output()?;
 
     Ok(output)
 }

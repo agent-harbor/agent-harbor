@@ -9,8 +9,11 @@ use agent_client_protocol::{
     ClientRequest, Error, Id, MessageHandler, StreamMessage, StreamMessageContent,
     StreamMessageDirection,
 };
-use futures::io::{empty, sink};
+use futures::io::{AsyncRead, sink};
 use serde_json::{Value, json};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::LocalSet;
 
@@ -26,12 +29,25 @@ struct NotifyMsg {
     params: Option<AgentNotification>,
 }
 
+struct PendingReader;
+
+impl AsyncRead for PendingReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Pending
+    }
+}
+
 impl Notifier {
     /// Create a Send-safe notifier backed by a dedicated current-thread runtime.
     pub fn new_threaded() -> Self {
         let (tx, mut rx) = mpsc::channel::<NotifyMsg>(64);
         let (outgoing_tx, _) = broadcast::channel::<Value>(64);
         let outgoing_tx_main = outgoing_tx.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -43,7 +59,7 @@ impl Notifier {
                 local
                     .run_until(async move {
                         // Incoming stream never yields; we only use the notify path.
-                        let pending = empty();
+                        let pending = PendingReader;
                         let sink = sink();
                         let (conn, io_task) =
                             AgentSideConnection::new(NullAgent, sink, pending, |fut| {
@@ -69,6 +85,8 @@ impl Notifier {
                             let _ = io_task.await;
                         });
 
+                        let _ = ready_tx.send(());
+
                         // Drain notification channel
                         while let Some(msg) = rx.recv().await {
                             let _ = conn.notify(msg.method.clone(), msg.params.clone());
@@ -80,6 +98,10 @@ impl Notifier {
                     .await;
             });
         });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("notifier background runtime ready");
 
         Self {
             tx: Some(tx),

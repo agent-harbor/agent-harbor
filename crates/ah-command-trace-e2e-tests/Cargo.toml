@@ -41,14 +41,17 @@ name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
 
 [dependencies]
+libc = "0.2"
+
+[build-dependencies]
+# Used to locate the shim library during build
+
+[dev-dependencies]
+ah-core = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
 anyhow = "1.0"
-futures = "0.3"
-libc = "0.2"
 portable-pty = "0.8"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 tempfile = "3"
 tokio = { version = "1.0", features = [
   "net",
@@ -58,19 +61,4 @@ tokio = { version = "1.0", features = [
   "rt-multi-thread",
   "time",
   "macros",
-] }
-
-[build-dependencies]
-# Used to locate the shim library during build
-
-[dev-dependencies]
-ah-core = { workspace = true }
-tempfile = "3"
-tokio = { version = "1.0", features = [
-  "net",
-  "rt-multi-thread",
-  "macros",
-  "io-util",
-  "time",
-  "process",
 ] }
