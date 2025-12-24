@@ -789,7 +789,7 @@ mod platform {
         gid: u32,
     ) -> Result<(), InterposeError> {
         let start = Instant::now();
-        while start.elapsed() < timeout {
+        loop {
             if path.exists() {
                 if let Err(err) = set_owner_mode(path, uid, gid, false) {
                     warn!(error = %err, path = %path.display(), "failed to adjust socket perms");
@@ -799,6 +799,10 @@ mod platform {
 
             if shutdown.is_cancelled() {
                 return Err(InterposeError::Cancelled);
+            }
+
+            if start.elapsed() >= timeout {
+                break;
             }
 
             sleep(Duration::from_millis(200)).await;

@@ -1248,6 +1248,34 @@ async fn run_instance_ah(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if command_runs_rust_tests(command) {
+        if let Some(ws) = &workspace {
+            let exec_path = ws.exec_path.clone();
+            let temp_dir = temp_dir.clone();
+            let (profile, profile_args) = cargo_build_profile_from_command(command);
+            match tokio::task::spawn_blocking(move || {
+                prewarm_passthrough_controlled(&exec_path, &temp_dir, &profile, &profile_args)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to prewarm passthrough_controlled helper binary"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to run passthrough_controlled prewarm task"
+                    );
+                }
+            }
+        }
+    }
+
     let workspace_bytes_before = if no_du || workspace.is_none() {
         None
     } else {
@@ -2326,6 +2354,105 @@ fn ensure_stackable_hooks_test_artifacts(
             .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
     }
 
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn prewarm_passthrough_controlled(
+    workspace_exec_path: &Path,
+    temp_dir: &Path,
+    profile: &str,
+    profile_args: &[String],
+) -> Result<(), String> {
+    let helper_bin = workspace_exec_path
+        .join("target")
+        .join(profile)
+        .join("passthrough_controlled");
+
+    if !helper_bin.exists() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.current_dir(workspace_exec_path)
+            .env("CARGO_TERM_COLOR", "never")
+            .args(["build", "-j", "1"])
+            .args(profile_args)
+            .args([
+                "-p",
+                "ah-command-trace-e2e-tests",
+                "--bin",
+                "passthrough_controlled",
+            ]);
+        let output = cmd.output().map_err(|e| format!("spawn cargo build: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo build passthrough_controlled failed (status={})",
+                output.status
+            ));
+        }
+    }
+    if !helper_bin.exists() {
+        return Err(format!(
+            "passthrough_controlled missing after cargo build: {}",
+            helper_bin.display()
+        ));
+    }
+
+    let socket_path = temp_dir.join("wsbench-prewarm-passthrough.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    let mut child = std::process::Command::new(&helper_bin)
+        .current_dir(workspace_exec_path)
+        .env("CONTROL_SOCKET", &socket_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn passthrough_controlled: {e}"))?;
+
+    let start = std::time::Instant::now();
+    while !socket_path.exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if !socket_path.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("passthrough_controlled did not create control socket in time".to_string());
+    }
+
+    use std::io::Write as _;
+    let connect_start = std::time::Instant::now();
+    let mut connected = None;
+    while connected.is_none() && connect_start.elapsed() < std::time::Duration::from_secs(2) {
+        match std::os::unix::net::UnixStream::connect(&socket_path) {
+            Ok(stream) => connected = Some(stream),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+    let Some(mut stream) = connected else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("passthrough_controlled prewarm failed to connect".to_string());
+    };
+    let _ = stream.write_all(b"EXIT\n");
+    let _ = stream.flush();
+
+    let wait_start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if wait_start.elapsed() > std::time::Duration::from_secs(5) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("passthrough_controlled did not exit after prewarm".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = std::fs::remove_file(&socket_path);
     Ok(())
 }
 
