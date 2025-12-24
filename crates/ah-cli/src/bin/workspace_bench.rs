@@ -19,6 +19,28 @@ use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use ah_fs_snapshots_traits::SnapshotProviderKind;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 
+#[cfg(target_os = "linux")]
+fn syncfs_path(path: &Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open {} for syncfs", path.display()))?;
+    let rc = unsafe { libc::syncfs(file.as_raw_fd()) };
+    if rc != 0 {
+        return Err(anyhow!(
+            "syncfs({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn syncfs_path(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 enum CleanupPlan {
     None,
     Ah {
@@ -480,6 +502,22 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                     err
                 );
             }
+        }
+    }
+
+    // ZFS snapshots/clones can observe recently-written Cargo artifacts before they are durable at a
+    // TXG boundary, which can yield corrupted (all-zero) executables in clones (observed as
+    // `Exec format error (os error 8)` when running tests). syncfs() ensures the primed artifacts
+    // are durable before we snapshot/clone for workspace provisioning.
+    if (args.prime_base || args.prime_only)
+        && args.strategy == Strategy::Ah
+        && matches!(
+            args.fs_snapshots,
+            FsSnapshotsType::Zfs | FsSnapshotsType::Auto
+        )
+    {
+        if let Err(err) = syncfs_path(repo) {
+            tracing::warn!(repo = %repo.display(), "syncfs after priming failed: {}", err);
         }
     }
 
