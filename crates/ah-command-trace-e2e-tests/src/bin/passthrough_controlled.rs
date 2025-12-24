@@ -14,14 +14,39 @@
 use std::{
     io::{BufRead, Read, Write},
     os::unix::net::UnixListener,
+    path::Path,
     time::Duration,
 };
+
+fn bind_control_socket(control_path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = control_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut attempts = 0;
+    loop {
+        match UnixListener::bind(control_path) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if attempts < 100
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::AddrInUse
+                    ) =>
+            {
+                attempts += 1;
+                let _ = std::fs::remove_file(control_path);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 fn main() -> std::io::Result<()> {
     let control_path =
         std::env::var("CONTROL_SOCKET").expect("CONTROL_SOCKET must be set by the test harness");
 
-    let listener = UnixListener::bind(control_path)?;
+    let listener = bind_control_socket(Path::new(&control_path))?;
     for stream in listener.incoming() {
         let mut ctrl = stream?;
         let mut line = String::new();
