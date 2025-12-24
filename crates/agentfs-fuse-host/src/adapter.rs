@@ -348,6 +348,16 @@ struct PassthroughHandle {
     writable: bool,
 }
 
+#[cfg(target_os = "linux")]
+struct PassthroughOpenRequest<'a> {
+    pid: &'a PID,
+    ino: u64,
+    user_path: &'a Path,
+    handle_id: HandleId,
+    options: &'a OpenOptions,
+    open_flags: u32,
+}
+
 // Linux-only passthrough metrics (used for abi-7-40 passthrough feature)
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -2037,13 +2047,17 @@ impl AgentFsFuse {
     #[cfg(target_os = "linux")]
     fn try_passthrough_open(
         &mut self,
-        ino: u64,
-        user_path: &Path,
-        handle_id: HandleId,
-        options: &OpenOptions,
-        open_flags: u32,
+        req: PassthroughOpenRequest<'_>,
         reply: ReplyOpen,
     ) -> Result<(), ReplyOpen> {
+        let PassthroughOpenRequest {
+            pid,
+            ino,
+            user_path,
+            handle_id,
+            options,
+            open_flags,
+        } = req;
         self.passthrough_metrics.record_attempt();
         if !self.passthrough_active() {
             debug!(
@@ -2056,6 +2070,48 @@ impl AgentFsFuse {
             );
             self.passthrough_metrics.record_not_ready();
             return Err(reply);
+        }
+
+        // Passthrough is only safe for shared read-only streams. If the stream is already
+        // branch-local (dirty) or the caller requested write access, fall back to the normal FUSE
+        // data path so AgentFS can perform copy-up and enforce branch isolation.
+        if options.write || options.append || options.truncate || options.create {
+            debug!(
+                target: "agentfs::fuse",
+                ino,
+                fh = handle_id.0,
+                path = %user_path.display(),
+                reason = "write_intent",
+                "passthrough skipped (write intent)"
+            );
+            return Err(reply);
+        }
+
+        match self.core.is_path_clean(pid, user_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    reason = "dirty",
+                    "passthrough skipped (dirty branch-local stream)"
+                );
+                return Err(reply);
+            }
+            Err(err) => {
+                debug!(
+                    target: "agentfs::fuse",
+                    ino,
+                    fh = handle_id.0,
+                    path = %user_path.display(),
+                    ?err,
+                    reason = "clean_check_failed",
+                    "passthrough skipped (clean check failed)"
+                );
+                return Err(reply);
+            }
         }
 
         let requires_data_path = options.read || options.write || options.append;
@@ -3238,11 +3294,14 @@ impl fuser::Filesystem for AgentFsFuse {
                 self.track_handle(ino, handle_id.0, &client_pid);
                 let reply = if self.passthrough_active() {
                     match self.try_passthrough_open(
-                        ino,
-                        self.path_from_bytes(&canonical_path),
-                        handle_id,
-                        &options,
-                        open_flags,
+                        PassthroughOpenRequest {
+                            pid: &client_pid,
+                            ino,
+                            user_path: self.path_from_bytes(&canonical_path),
+                            handle_id,
+                            options: &options,
+                            open_flags,
+                        },
                         reply,
                     ) {
                         Ok(()) => return,
