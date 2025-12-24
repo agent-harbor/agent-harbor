@@ -2462,9 +2462,7 @@ mod interpose {
             perm_bits = 0o644;
         }
         // Ensure owner can read/write files created via fallback open.
-        if perm_bits & 0o600 == 0 {
-            perm_bits |= 0o600;
-        }
+        perm_bits |= 0o600;
 
         perm_bits as mode_t
     }
