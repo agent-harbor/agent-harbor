@@ -27,6 +27,10 @@ Outputs:
     - agentfs-iN/       (run.json, summary.txt, instance logs)
     - git-iN/           (run.json, summary.txt, instance logs)
 
+Printed results:
+  - ZFS used deltas (physical bytes) for prime-only / AgentFS i=N / git i=N
+  - Setup + first-test + exit time summaries (min/median/max) for AgentFS and git runs
+
 Example:
   WSBENCH_AGENTFS_MOUNT="/run/user/$(id -u)/agentfs-wsbench" \
     bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
@@ -174,6 +178,59 @@ ratio = (git / agentfs) if agentfs else float("inf")
 print(f"git/agentfs_ratio={ratio:.2f}")
 print(f"agentfs_kib={agentfs/1024:.1f}")
 print(f"git_gib={git/1024**3:.3f}")
+PY
+
+echo
+echo "=== Timings (ms, min/median/max) ==="
+
+python3 - <<PY
+import json
+from pathlib import Path
+
+def stats(instance_results, field):
+    vals = [r.get(field) for r in instance_results]
+    vals = [v for v in vals if v is not None]
+    vals.sort()
+    if not vals:
+        return None
+    return (vals[0], vals[len(vals) // 2], vals[-1])
+
+def fmt(s):
+    return "-" if s is None else f"{s[0]}/{s[1]}/{s[2]}"
+
+def load(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+agentfs_run = load(Path("$RUN_AGENTFS") / "run.json")
+git_run = load(Path("$RUN_GIT") / "run.json")
+
+agentfs_instances = agentfs_run.get("instance_results", [])
+git_instances = git_run.get("instance_results", [])
+
+a_setup = stats(agentfs_instances, "t_setup_ms")
+a_first_test = stats(agentfs_instances, "t_first_test_ms")
+a_first_test_since_cargo = stats(agentfs_instances, "t_first_test_since_cargo_ms")
+a_exit = stats(agentfs_instances, "t_exit_ms")
+
+g_setup = stats(git_instances, "t_setup_ms")
+g_first_test = stats(git_instances, "t_first_test_ms")
+g_first_test_since_cargo = stats(git_instances, "t_first_test_since_cargo_ms")
+g_exit = stats(git_instances, "t_exit_ms")
+
+print(f"agentfs_setup_ms_min_med_max={fmt(a_setup)}")
+print(f"agentfs_first_test_ms_min_med_max={fmt(a_first_test)}")
+print(f"agentfs_first_test_since_cargo_ms_min_med_max={fmt(a_first_test_since_cargo)}")
+print(f"agentfs_exit_ms_min_med_max={fmt(a_exit)}")
+print(f"git_worktree_setup_ms_min_med_max={fmt(g_setup)}")
+print(f"git_worktree_first_test_ms_min_med_max={fmt(g_first_test)}")
+print(f"git_worktree_first_test_since_cargo_ms_min_med_max={fmt(g_first_test_since_cargo)}")
+print(f"git_worktree_exit_ms_min_med_max={fmt(g_exit)}")
+
+if a_first_test is not None and g_first_test is not None and a_first_test[1] != 0:
+    print(f"first_test_ms_git/agentfs_ratio={g_first_test[1] / a_first_test[1]:.2f}")
+if a_exit is not None and g_exit is not None and a_exit[1] != 0:
+    print(f"exit_ms_git/agentfs_ratio={g_exit[1] / a_exit[1]:.2f}")
 PY
 
 echo
