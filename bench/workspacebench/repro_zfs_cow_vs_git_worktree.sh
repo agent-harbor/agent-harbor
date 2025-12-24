@@ -49,7 +49,8 @@ need zfs
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 RUNNER="$REPO_ROOT/target/debug/workspace_bench"
 
-COMMIT="${WSBENCH_COMMIT:-$(git -C "$REPO_ROOT" rev-parse HEAD)}"
+COMMIT_RAW="${WSBENCH_COMMIT:-HEAD}"
+COMMIT="$(git -C "$REPO_ROOT" rev-parse "$COMMIT_RAW")"
 COMMIT_SHORT="${COMMIT:0:12}"
 INSTANCES="${WSBENCH_INSTANCES:-5}"
 PRIME_FRACTION="${WSBENCH_PRIME_FRACTION:-0.5}"
