@@ -1,3 +1,5 @@
+<!-- cspell:ignore syncfs -->
+
 # WorkspaceBench: CoW vs Git Worktrees
 
 ## Goal
@@ -191,6 +193,22 @@ This script:
 - Creates a dedicated ZFS dataset for the entire experiment (isolates `zfs list used` from unrelated writes).
 - Starts an AgentFS mount with a HostFS backstore root inside that dataset.
 - Runs 5 trials and prints median/p95 for disk + timing metrics.
+
+### Repro script (ZFS provider matrix)
+
+If you want to validate the full provider matrix (AH: AgentFS/ZFS/Git/Auto/Disable + manual git worktrees baseline) and print comparable ZFS `used` deltas and timing medians, use:
+
+```bash
+# Fast smoke run:
+WSBENCH_INSTANCES=1 bench/workspacebench/repro_zfs_provider_matrix.sh
+
+# More realistic, slower run:
+WSBENCH_INSTANCES=5 bench/workspacebench/repro_zfs_provider_matrix.sh
+```
+
+Notes:
+
+- On Linux/ZFS, `workspace_bench` flushes primed artifacts with `syncfs()` before creating any snapshot/clone workspaces to avoid corrupted (all-zero) binaries in clones (`Exec format error (os error 8)`).
 
 ## Optional: Launch Real Codex / Claude Agents in Git Worktrees
 
