@@ -814,7 +814,7 @@ async fn wait_for_control(
     shutdown: &CancellationToken,
 ) -> Result<(), FuseError> {
     let start = Instant::now();
-    while start.elapsed() < timeout {
+    loop {
         if control_path.exists() {
             return Ok(());
         }
@@ -828,6 +828,10 @@ async fn wait_for_control(
 
         if shutdown.is_cancelled() {
             return Err(FuseError::Cancelled);
+        }
+
+        if start.elapsed() >= timeout {
+            break;
         }
 
         sleep(Duration::from_millis(200)).await;
