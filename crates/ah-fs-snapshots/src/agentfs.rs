@@ -1726,7 +1726,7 @@ mod runtime {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: unsafe { geteuid() },
                 gid: unsafe { getegid() },
-                mount_timeout_ms: 5_000,
+                mount_timeout_ms: 15_000,
             };
 
             let status = match hints {
@@ -1742,15 +1742,16 @@ mod runtime {
             let socket_path =
                 PathBuf::from(String::from_utf8_lossy(&status.socket_path).into_owned());
 
-            wait_for_socket(&socket_path, Duration::from_secs(3)).with_context(|| {
-                format!(
-                    "agentfs-daemon did not expose socket {}",
-                    socket_path.display()
-                )
-            })?;
+            if let Err(err) = wait_for_socket(&socket_path, Duration::from_secs(3)) {
+                tracing::warn!(
+                    socket = %socket_path.display(),
+                    error = %err,
+                    "AgentFS socket not visible yet; continuing with connect retries"
+                );
+            }
 
-            // Allow up to ~12s for heavily loaded CI environments (120 * 100ms sleeps).
-            const MAX_ATTEMPTS: usize = 120;
+            // Allow up to ~30s for heavily loaded environments (300 * 100ms sleeps).
+            const MAX_ATTEMPTS: usize = 300;
             let mut attempts = 0;
             let harness = loop {
                 match Self::connect_to_socket(&socket_path, repo) {
@@ -1759,7 +1760,8 @@ mod runtime {
                         attempts += 1;
                         if attempts >= MAX_ATTEMPTS {
                             return Err(anyhow!(
-                                "failed to connect to managed AgentFS daemon after retries: {}",
+                                "failed to connect to managed AgentFS daemon after retries (socket {}): {}",
+                                socket_path.display(),
                                 err
                             ));
                         }

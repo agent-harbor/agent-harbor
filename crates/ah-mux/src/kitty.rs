@@ -65,11 +65,19 @@ impl Default for KittyMultiplexer {
 
 impl KittyMultiplexer {
     pub fn new() -> Result<Self, MuxError> {
-        // Run configuration checks to ensure kitty is properly set up
-        // This validates that kitty is installed, remote control is enabled,
-        // and layout splitting is configured before creating the instance
         let kitty = Self::default();
-        kitty.check_configuration()?;
+        match kitty.check_kitty_installed() {
+            Ok(true) => {
+                // Validate configuration only when kitty is present.
+                kitty.check_configuration()?;
+            }
+            Ok(false) => {
+                debug!("kitty not installed; skipping configuration checks");
+            }
+            Err(err) => {
+                warn!(error = %err, "kitty install check failed; skipping configuration checks");
+            }
+        }
 
         Ok(kitty)
     }
