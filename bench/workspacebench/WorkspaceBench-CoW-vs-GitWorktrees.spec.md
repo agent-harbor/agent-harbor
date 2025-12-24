@@ -180,6 +180,18 @@ bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
 
 This runs (in order): prime-only (`--prime-fraction 0.5`) → AgentFS CoW `i=5` → git worktrees `i=5`, and prints the ZFS `used` deltas plus the output directories containing `run.json` and `summary.txt`.
 
+If you want **publishable** numbers (minimal host-write noise + variance reporting), use:
+
+```bash
+bench/workspacebench/repro_zfs_publishable_trials.sh
+```
+
+This script:
+
+- Creates a dedicated ZFS dataset for the entire experiment (isolates `zfs list used` from unrelated writes).
+- Starts an AgentFS mount with a HostFS backstore root inside that dataset.
+- Runs 5 trials and prints median/p95 for disk + timing metrics.
+
 ## Optional: Launch Real Codex / Claude Agents in Git Worktrees
 
 If you want the “5 parallel agents” to be literal LLM agents (instead of just `cargo test` processes), you can:
