@@ -108,6 +108,18 @@
     - This is “real disk” proof: ZFS `used` is physical bytes, and with a warm base the AgentFS CoW run adds ~145 KiB while git worktrees add ~5.30 GiB for the same workload/commit.
     - Prefer the **before cleanup** delta for “N live workspaces” footprint; ZFS `used` can lag after deletes (and `zfs_root/root` includes unrelated host writes), so for publishable runs prefer a dedicated dataset for the backstore.
 
+    Publishable (isolated dataset, multi-trial):
+    - Script: `bench/workspacebench/repro_zfs_publishable_trials.sh` (creates a dedicated ZFS dataset, starts an AgentFS mount with HostFS backstore inside it, and verifies workspace temp roots are also on the dataset).
+    - Run (5 trials): dataset `zfs_root/root/wsbench-20251224-052546-0846d645fbee` mounted at `/tmp/wsbench-zfs-20251224-052546/`
+    - Warm base: `--prime-only --prime-fraction 0.001` (effectively primes only the command packages from `-p ...` flags).
+    - Disk metric used: `zfs_used_bytes_before_cleanup - baseline_used_after_prime` (avoids negative deltas from ZFS “used” lag after deletes).
+    - Results (median / p95):
+      - AgentFS used Δ since prime: `101096960` / `101821440` bytes (~96.4 / 99.5 MiB)
+      - git worktree used Δ since prime: `7099416064` / `7112990720` bytes (~6.61 / 6.62 GiB)
+      - AgentFS first_test_ms: `9639` / `9837`
+      - git worktree first_test_ms: `181731` / `181915`
+      - Ratios (git / AgentFS): disk `70.22x`, first_test `18.85x`
+
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
