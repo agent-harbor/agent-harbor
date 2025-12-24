@@ -554,9 +554,11 @@ async fn supervisor_loop(
             break;
         }
 
-        runtime
-            .persist_config(&fs_config)
-            .unwrap_or_else(|e| warn!(error = %e, "failed to rewrite FsConfig before mount"));
+        if !runtime.config_path.exists() {
+            runtime
+                .persist_config(&fs_config)
+                .unwrap_or_else(|e| warn!(error = %e, "failed to rewrite FsConfig before mount"));
+        }
 
         match spawn_agentfs_host(&host_bin, &request, &mount_point, &runtime).await {
             Ok(mut child) => {
@@ -791,17 +793,20 @@ fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Err
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        let bytes = path.as_os_str().as_bytes();
-        if let Ok(c_path) = CString::new(bytes) {
-            unsafe {
-                let res = libc::chown(c_path.as_ptr(), uid, gid);
-                if res != 0 {
-                    let err = std::io::Error::last_os_error();
-                    warn!(error = %err, path = %path.display(), "failed to chown mountpoint");
+        let current_euid = unsafe { libc::geteuid() };
+        if current_euid == 0 {
+            let bytes = path.as_os_str().as_bytes();
+            if let Ok(c_path) = CString::new(bytes) {
+                unsafe {
+                    let res = libc::chown(c_path.as_ptr(), uid, gid);
+                    if res != 0 {
+                        let err = std::io::Error::last_os_error();
+                        warn!(error = %err, path = %path.display(), "failed to chown mountpoint");
+                    }
                 }
+            } else {
+                warn!(path = %path.display(), "mountpoint path contains interior null bytes; skipping chown");
             }
-        } else {
-            warn!(path = %path.display(), "mountpoint path contains interior null bytes; skipping chown");
         }
     }
     Ok(())
