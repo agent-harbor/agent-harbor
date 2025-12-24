@@ -132,6 +132,7 @@
   - [x] `AGENTFS_FUSE_PASSTHROUGH=1` with kernel >= 6.9: kernel accepts `FUSE_PASSTHROUGH` (logged as “Passthrough capability negotiated with kernel”).
   - [x] Passthrough attempts are visible in logs (metrics snapshot logged on disable/drop).
     - Provider-matrix run: `/tmp/wsbench-matrix-20251224-101211/agentfs-fuse-host.log` shows `open_backing` failing with EPERM and a metrics snapshot (`attempts=15282`, `ioctl_failed=1`, `successes=0`).
+  - [x] Perf harness baseline (no passthrough): `logs/fuse-performance-20251224-124404/summary.json` still fails thresholds (seq_write ≈ 0.31×, seq_read ≈ 0.32×, metadata ≈ 0.29×, concurrent_write ≈ 0.33×).
   - [ ] Verify `open_backing` succeeds (requires privileged FUSE connection; see notes below), then rerun warm-base WorkspaceBench and compare `first_test_ms`.
   - [ ] Update/extend `just test-fuse-performance` to exercise **clean shared** reads (current suite mostly creates/reads new dirty files, so it doesn’t meaningfully test passthrough gating).
 
