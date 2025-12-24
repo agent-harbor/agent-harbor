@@ -2280,6 +2280,25 @@ mod interpose {
         Ok(())
     }
 
+    fn sanitize_open_mode(flags: c_int, mode: mode_t) -> mode_t {
+        if (flags & libc::O_CREAT) == 0 {
+            return mode;
+        }
+
+        let mut perm_bits = if mode == 0 { 0o644 } else { mode as u32 };
+        // Strip any non-permission bits (file type, etc.).
+        perm_bits &= 0o777;
+        if perm_bits == 0 {
+            perm_bits = 0o644;
+        }
+        // Ensure owner can read/write files created via fallback open.
+        if perm_bits & 0o600 == 0 {
+            perm_bits |= 0o600;
+        }
+
+        perm_bits as mode_t
+    }
+
     /// Interposed open function (fd_open + fd tracking)
     stackable_hooks::hook! {
             unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
@@ -2289,13 +2308,8 @@ mod interpose {
 
                 let c_path = unsafe { CStr::from_ptr(path) };
     // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-    // still receive a zeroed mode. Default to a sane create mask to mirror libc semantics
-    // when O_CREAT is present but the provided mode is zero.
-    let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
-        0o644
-    } else {
-        mode
-    };
+    // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
+    let mode = sanitize_open_mode(flags, mode);
 
                 log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
 
@@ -2402,14 +2416,8 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
-
+            let mode = sanitize_open_mode(flags, mode);
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
-
-            let mode = if (flags & libc::O_CREAT) != 0 && mode == 0 {
-                0o644
-            } else {
-                mode
-            };
 
             let resolved_path = resolve_at_path(dirfd, c_path);
             let resolved_cstring = match CString::new(resolved_path.as_os_str().as_bytes()) {
