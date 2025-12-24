@@ -61,6 +61,7 @@
   - Notes: post-write inode diverged after truncate; base inode 52642 stayed, branch inode 163856 (size +1, 2025-12-23).
   - Notes: wsbench 2-instance run 20251223-034212 completed; instances ok; no `memory map must have a non-zero length` errors (2025-12-23).
   - Notes: wsbench 5-instance run 20251223-035447 completed; instances ok; no `memory map must have a non-zero length` errors (2025-12-23).
+  - Notes: publishable ZFS trials reruns (2025-12-24, commit `0846d645fbee`, prime fractions `0.01`, `0.1`, and `0.5`) show ~`18x` first-test speedup and `~5e1x..1e3x` incremental ZFS `used` delta (git/AgentFS) since post-prime baseline; details + artifacts in `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.status.md`.
 
 ### M3. Selective FUSE Caching for Shared Clean Paths — DONE
 

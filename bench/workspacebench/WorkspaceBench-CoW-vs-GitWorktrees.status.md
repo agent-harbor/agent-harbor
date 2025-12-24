@@ -130,6 +130,33 @@
       - git worktree first_test_ms: `181731` / `181915`
       - Ratios (git / AgentFS): disk `70.22x`, first_test `18.85x`
 
+    Publishable reruns (2025-12-24, commit `0846d645fbee`, 5 trials each; artifacts under each mountpoint):
+    - Prime fraction `0.001`: dataset `zfs_root/root/wsbench-20251224-135318-0846d645fbee` mounted at `/tmp/wsbench-zfs-20251224-135318/` (`baseline_used_bytes_after_prime=1749609472`)
+      - AgentFS used Δ since prime (median/p95): `22458880` / `23179264` bytes
+      - git worktree used Δ since prime (median/p95): `6039021056` / `6377815040` bytes
+      - first_test_ms AgentFS vs git (median/p95): `9680` / `9874` vs `180100` / `180754` (ratio `18.61x`)
+      - Disk ratio (git/AgentFS): `268.89x` (total-at-peak incl. prime baseline: `4.40x`)
+    - Prime fraction `0.01`: dataset `zfs_root/root/wsbench-20251224-173733-0846d645fbee` mounted at `/tmp/wsbench-zfs-20251224-173733/` (`baseline_used_bytes_after_prime=1664243200`)
+      - AgentFS used Δ since prime (median/p95): `107819008` / `108550656` bytes
+      - git worktree used Δ since prime (median/p95): `6123671552` / `6194722816` bytes
+      - first_test_ms AgentFS vs git (median/p95): `9695` / `9915` vs `179747` / `180302` (ratio `18.54x`)
+      - Disk ratio (git/AgentFS): `56.80x` (per-trial range `56.42x..57.45x`; total-at-peak incl. prime baseline: `4.40x`)
+    - Prime fraction `0.1`: dataset `zfs_root/root/wsbench-20251224-142149-0846d645fbee` mounted at `/tmp/wsbench-zfs-20251224-142149/` (`baseline_used_bytes_after_prime=2098429440`)
+      - AgentFS used Δ since prime (median/p95): `14348800` / `15084544` bytes
+      - git worktree used Δ since prime (median/p95): `6012141056` / `6101022208` bytes
+      - first_test_ms AgentFS vs git (median/p95): `9796` / `9832` vs `179952` / `180044` (ratio `18.37x`)
+      - Disk ratio (git/AgentFS): `419.00x` (per-trial range `394.81x..437.65x`; total-at-peak incl. prime baseline: `3.84x`)
+    - Prime fraction `0.5`: dataset `zfs_root/root/wsbench-20251224-144750-0846d645fbee` mounted at `/tmp/wsbench-zfs-20251224-144750/` (`baseline_used_bytes_after_prime=8232144896`)
+      - AgentFS used Δ since prime (median/p95): `4737024` / `5478400` bytes
+      - git worktree used Δ since prime (median/p95): `5945951744` / `6020894720` bytes
+      - first_test_ms AgentFS vs git (median/p95): `10148` / `10411` vs `179655` / `179887` (ratio `17.70x`)
+      - Disk ratio (git/AgentFS): `1255.21x` (per-trial range `1085.34x..1489.48x`; total-at-peak incl. prime baseline: `1.72x`)
+
+    Notes:
+    - The “disk ratio” above is **incremental physical bytes since the post-prime baseline**. With heavier priming, the AgentFS incremental delta gets very small (MiB), so the ratio can look enormous even though total disk at peak (including the warmed base) is only a few ×.
+    - The “total-at-peak incl. warm base” ratio can _decrease_ as you prime more because it is roughly: `(baseline_used_after_prime + git_delta) / (baseline_used_after_prime + agentfs_delta)`. Priming increases `baseline_used_after_prime` (often by GiB), which compresses the total ratio toward `1.0x` even if AgentFS is saving more on the incremental `delta` (e.g., prime `0.1` → AgentFS Δ ~14 MiB vs prime `0.5` → AgentFS Δ ~5 MiB).
+    - With `n=5`, reported p95 is the max (nearest-rank).
+
   - **Root cause for the “ENOENT build-script-build” failures** (fixed):
     - AgentFS FUSE receives request `pid` as a Linux thread ID (TID). The host previously registered/process-mapped branches by that raw `pid`, while `branch_bind` binds by the process TGID. Multithreaded processes (e.g. `cargo`, `rustc`) ended up with a mixed branch view across threads, leading to missing build artifacts and cross-instance lock contention.
     - Repro (before fix): `test-runs/workspacebench/agentfs-threadpid-repro-20251220-061502/instances/instance-0.log` shows `reader_ok False FileNotFoundError(...)` inside a single process with two threads.
