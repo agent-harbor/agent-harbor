@@ -200,6 +200,7 @@ struct RunnerCtx {
     cleanup_tokens: Arc<Mutex<Vec<Option<String>>>>,
     agentfs_branch_ids: Arc<Mutex<Vec<Option<String>>>>,
     agentfs_interpose_shim: Option<PathBuf>,
+    python_shim_dir: Option<PathBuf>,
     tmp_root: PathBuf,
 }
 
@@ -325,6 +326,7 @@ async fn main() -> Result<()> {
         cleanup_tokens: cleanup_tokens.clone(),
         agentfs_branch_ids: agentfs_branch_ids.clone(),
         agentfs_interpose_shim,
+        python_shim_dir: ensure_python_shim_dir(&tmp_root)?,
         tmp_root,
     };
 
@@ -425,6 +427,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     } else {
         None
     };
+
+    #[cfg(target_os = "macos")]
+    if command_runs_rust_tests(&args.command) {
+        let tmp_dir = ctx.tmp_root.join("stackable-hooks-prebuild");
+        prebuild_stackable_hooks_test_artifacts(repo, out_dir, &args.command, &ctx, &tmp_dir)
+            .await
+            .context("Failed to prebuild stackable-hooks test artifacts")?;
+    }
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
 
@@ -1190,6 +1200,54 @@ async fn run_instance_ah(
         }
     }
 
+    if let Some(ws) = &workspace {
+        let repo = paths.repo.clone();
+        let exec_path = ws.exec_path.clone();
+        match tokio::task::spawn_blocking(move || ensure_nix_env_script(&repo, &exec_path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to ensure nix-env.sh override in workspace"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to run nix-env.sh copy task for workspace"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if command_runs_rust_tests(command) {
+        if let Some(ws) = &workspace {
+            let repo = paths.repo.clone();
+            let exec_path = ws.exec_path.clone();
+            let (profile, _profile_args) = cargo_build_profile_from_command(command);
+            match tokio::task::spawn_blocking(move || {
+                ensure_stackable_hooks_test_artifacts(&repo, &exec_path, &profile)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to ensure stackable-hooks test artifacts in workspace"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to run stackable-hooks artifact copy task"
+                    );
+                }
+            }
+        }
+    }
+
     let workspace_bytes_before = if no_du || workspace.is_none() {
         None
     } else {
@@ -1461,6 +1519,52 @@ async fn run_instance_git_worktree(
         }
     }
 
+    if !setup_failed {
+        let repo = repo.to_path_buf();
+        let exec_path = workspace_exec_path.clone();
+        match tokio::task::spawn_blocking(move || ensure_nix_env_script(&repo, &exec_path)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to ensure nix-env.sh override in git worktree"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to run nix-env.sh copy task for git worktree"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if !setup_failed && command_runs_rust_tests(command) {
+        let repo = repo.to_path_buf();
+        let exec_path = workspace_exec_path.clone();
+        let (profile, _profile_args) = cargo_build_profile_from_command(command);
+        match tokio::task::spawn_blocking(move || {
+            ensure_stackable_hooks_test_artifacts(&repo, &exec_path, &profile)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to ensure stackable-hooks test artifacts in git worktree"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to run stackable-hooks artifact copy task for git worktree"
+                );
+            }
+        }
+    }
+
     let workspace_bytes_before = if no_du || setup_failed {
         None
     } else {
@@ -1620,6 +1724,19 @@ async fn run_command_in_workspace(
         .env("CARGO_TERM_COLOR", "never")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if std::env::var_os("IN_NIX_SHELL").is_none() {
+        cmd.env("AH_SKIP_NIX_DEV_SHELL", "1");
+    }
+
+    if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
+        let mut path = OsString::from(shim_dir.as_os_str());
+        path.push(":");
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
 
     if let Some(temp_dir) = temp_dir {
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
@@ -2013,6 +2130,51 @@ fn du_bytes(path: &Path) -> Option<u64> {
     parse_du_kib(&output.stdout).map(|kib| kib.saturating_mul(1024))
 }
 
+fn command_runs_rust_tests(command: &[String]) -> bool {
+    match (
+        command.first().map(String::as_str),
+        command.get(1).map(String::as_str),
+    ) {
+        (Some("cargo"), Some("test")) => true,
+        (Some("cargo"), Some("nextest")) => true,
+        (Some("cargo-nextest"), _) => true,
+        _ => false,
+    }
+}
+
+fn cargo_build_profile_from_command(command: &[String]) -> (String, Vec<String>) {
+    let mut profile: Option<String> = None;
+    let mut release = false;
+    let mut it = command.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--release" || arg == "-r" {
+            release = true;
+        } else if let Some(name) = arg.strip_prefix("--profile=") {
+            profile = Some(name.to_string());
+        } else if arg == "--profile" {
+            if let Some(name) = it.next() {
+                profile = Some(name.clone());
+            }
+        }
+    }
+
+    let Some(profile) = profile else {
+        if release {
+            return ("release".to_string(), vec!["--release".to_string()]);
+        }
+        return ("debug".to_string(), Vec::new());
+    };
+
+    if profile == "release" {
+        return ("release".to_string(), vec!["--release".to_string()]);
+    }
+
+    (
+        profile.clone(),
+        vec!["--profile".to_string(), profile.to_string()],
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_interpose_test_helper(repo: &Path, workspace_exec_path: &Path) -> Result<(), String> {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
@@ -2039,6 +2201,159 @@ fn ensure_interpose_test_helper(repo: &Path, workspace_exec_path: &Path) -> Resu
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn stackable_hooks_test_artifact_names() -> [&'static str; 7] {
+    [
+        "libauto_propagation_shim.dylib",
+        "libcall_real_shim.dylib",
+        "libshim_library_a.dylib",
+        "libshim_library_b.dylib",
+        "call_real_demo",
+        "propagation-test",
+        "test-program",
+    ]
+}
+
+#[cfg(target_os = "macos")]
+async fn prebuild_stackable_hooks_test_artifacts(
+    repo: &Path,
+    out_dir: &Path,
+    command: &[String],
+    ctx: &RunnerCtx,
+    temp_dir: &Path,
+) -> Result<()> {
+    if !repo.join("tests").join("e2e-stackable-hooks").exists() {
+        return Ok(());
+    }
+
+    let (profile, profile_args) = cargo_build_profile_from_command(command);
+    let target_dir = repo.join("target").join(&profile);
+    let all_present = stackable_hooks_test_artifact_names()
+        .iter()
+        .all(|name| target_dir.join(name).exists());
+    if all_present {
+        return Ok(());
+    }
+
+    tokio::fs::create_dir_all(temp_dir)
+        .await
+        .with_context(|| format!("Failed to create prebuild tmp dir {}", temp_dir.display()))?;
+
+    let mut profile_args_str = String::new();
+    for arg in &profile_args {
+        if !profile_args_str.is_empty() {
+            profile_args_str.push(' ');
+        }
+        profile_args_str.push_str(arg);
+    }
+
+    let script = format!(
+        "set -euo pipefail\n\
+cargo build -j 1 {profile_args} -p e2e-call-real-shim -p e2e-shim-a -p e2e-stackable-hooks-b -p e2e-auto-propagation-shim\n\
+cargo build -j 1 {profile_args} -p e2e-stackable-hooks --bins\n",
+        profile_args = profile_args_str
+    );
+    let command = vec!["bash".to_string(), "-lc".to_string(), script];
+    let log_path = out_dir.join("stackable-hooks-prebuild.log");
+    run_command_in_workspace(
+        &command,
+        repo,
+        &log_path,
+        Instant::now(),
+        Some(temp_dir),
+        &[],
+        ctx,
+        None,
+    )
+    .await?;
+
+    let mut missing = Vec::new();
+    for name in stackable_hooks_test_artifact_names() {
+        let path = target_dir.join(name);
+        if !path.exists() {
+            missing.push(path);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(anyhow!(
+            "Stackable-hooks test artifacts missing after prebuild (see {}): {}",
+            log_path.display(),
+            missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_stackable_hooks_test_artifacts(
+    repo: &Path,
+    workspace_exec_path: &Path,
+    profile: &str,
+) -> Result<(), String> {
+    let source_dir = repo.join("target").join(profile);
+    if !source_dir.exists() {
+        return Err(format!(
+            "source stackable-hooks artifact dir missing: {}",
+            source_dir.display()
+        ));
+    }
+
+    let dest_dir = workspace_exec_path.join("target").join(profile);
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("create target dir {}: {}", dest_dir.display(), e))?;
+
+    for name in stackable_hooks_test_artifact_names() {
+        let source = source_dir.join(name);
+        if !source.exists() {
+            return Err(format!(
+                "missing stackable-hooks artifact: {}",
+                source.display()
+            ));
+        }
+
+        let dest = dest_dir.join(name);
+        if dest.exists() {
+            continue;
+        }
+
+        std::fs::copy(&source, &dest)
+            .map_err(|e| format!("copy {} to {}: {}", source.display(), dest.display(), e))?;
+        let perms = std::fs::metadata(&source)
+            .map_err(|e| format!("stat {}: {}", source.display(), e))?
+            .permissions();
+        std::fs::set_permissions(&dest, perms)
+            .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+    }
+
+    Ok(())
+}
+
+fn ensure_nix_env_script(repo: &Path, workspace_exec_path: &Path) -> Result<(), String> {
+    let source = repo.join("scripts").join("nix-env.sh");
+    if !source.exists() {
+        return Ok(());
+    }
+
+    let dest_dir = workspace_exec_path.join("scripts");
+    let dest = dest_dir.join("nix-env.sh");
+    if !dest.exists() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("create dir {}: {}", dest_dir.display(), e))?;
+    std::fs::copy(&source, &dest)
+        .map_err(|e| format!("copy {} to {}: {}", source.display(), dest.display(), e))?;
+    let perms = std::fs::metadata(&source)
+        .map_err(|e| format!("stat {}: {}", source.display(), e))?
+        .permissions();
+    std::fs::set_permissions(&dest, perms)
+        .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+
+    Ok(())
+}
+
 fn parse_du_bytes(stdout: &[u8]) -> Option<u64> {
     let s = String::from_utf8_lossy(stdout);
     let first = s.split_whitespace().next()?;
@@ -2047,6 +2362,55 @@ fn parse_du_bytes(stdout: &[u8]) -> Option<u64> {
 
 fn parse_du_kib(stdout: &[u8]) -> Option<u64> {
     parse_du_bytes(stdout)
+}
+
+fn ensure_python_shim_dir(tmp_root: &Path) -> Result<Option<PathBuf>> {
+    if find_executable_in_path("python").is_some() {
+        return Ok(None);
+    }
+    let python3 = find_executable_in_path("python3");
+    let Some(python3) = python3 else {
+        return Ok(None);
+    };
+
+    let shim_dir = tmp_root.join("shims");
+    std::fs::create_dir_all(&shim_dir)
+        .with_context(|| format!("Failed to create shim dir {}", shim_dir.display()))?;
+    let shim_path = shim_dir.join("python");
+    if shim_path.exists() {
+        return Ok(Some(shim_dir));
+    }
+
+    let script = format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", python3.to_string_lossy());
+    std::fs::write(&shim_path, script)
+        .with_context(|| format!("Failed to write python shim {}", shim_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed to chmod python shim {}", shim_path.display()))?;
+    }
+
+    Ok(Some(shim_dir))
+}
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let name = Path::new(name);
+    if name.components().count() > 1 {
+        if name.exists() {
+            return Some(name.to_path_buf());
+        }
+        return None;
+    }
+
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn git_rev_parse_head(repo: &Path) -> Option<String> {

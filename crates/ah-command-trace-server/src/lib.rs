@@ -12,6 +12,7 @@
 //! ```no_run
 //! use ah_command_trace_server::CommandTraceServer;
 //! use tempfile::TempDir;
+//! use tokio::sync::oneshot;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,6 +20,7 @@
 //!     let socket_path = temp_dir.path().join("trace.sock");
 //!
 //!     let mut server = CommandTraceServer::new(socket_path);
+//!     let (_shutdown_tx, shutdown_rx) = oneshot::channel();
 //!
 //!     // Start the server and handle messages
 //!     server.run(|request| async move {
@@ -32,8 +34,9 @@
 //!                     }
 //!                 ))
 //!             }
+//!             _ => None,
 //!         }
-//!     }).await?;
+//!     }, shutdown_rx).await?;
 //!
 //!     Ok(())
 //! }
