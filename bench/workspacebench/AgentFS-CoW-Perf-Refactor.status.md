@@ -121,17 +121,21 @@
   - Completed: none
   - Pending: config schema; mount wiring; docs; perf validation.
 
-### M6. Optional: FUSE Passthrough for Clean Lower Paths (Linux >= 6.9) — TODO
+### M6. Optional: FUSE Passthrough for Clean Lower Paths (Linux >= 6.9) — IN PROGRESS
 
 - **Deliverables**
-  - Enable `FUSE_PASSTHROUGH` for clean lower handles where safe.
-  - Fallback to normal FUSE path for branch-scoped or dirty paths.
+  - Enable `FUSE_PASSTHROUGH` for clean shared read-only handles where safe.
+  - Fallback to normal FUSE path for write-intent, branch-local, or dirty paths.
   - Expected outcome: improves warm-base build times by reducing FUSE overhead on shared clean reads.
 
 - **Verification**
-  - [ ] `AGENTFS_FUSE_PASSTHROUGH=1` with kernel >= 6.9: confirm passthrough metrics in logs.
-  - [ ] `just test-fuse-performance` shows improved ratios for seq read/write and metadata.
+  - [x] `AGENTFS_FUSE_PASSTHROUGH=1` with kernel >= 6.9: kernel accepts `FUSE_PASSTHROUGH` (logged as “Passthrough capability negotiated with kernel”).
+  - [x] Passthrough attempts are visible in logs (metrics snapshot logged on disable/drop).
+    - Provider-matrix run: `/tmp/wsbench-matrix-20251224-101211/agentfs-fuse-host.log` shows `open_backing` failing with EPERM and a metrics snapshot (`attempts=15282`, `ioctl_failed=1`, `successes=0`).
+  - [x] Perf harness baseline (no passthrough): `logs/fuse-performance-20251224-124404/summary.json` still fails thresholds (seq_write ≈ 0.31×, seq_read ≈ 0.32×, metadata ≈ 0.29×, concurrent_write ≈ 0.33×).
+  - [ ] Verify `open_backing` succeeds (requires privileged FUSE connection; see notes below), then rerun warm-base WorkspaceBench and compare `first_test_ms`.
+  - [ ] Update/extend `just test-fuse-performance` to exercise **clean shared** reads (current suite mostly creates/reads new dirty files, so it doesn’t meaningfully test passthrough gating).
 
 - **Implementation Status**
-  - Completed: none
-  - Pending: passthrough handle routing; capability detection; perf rerun.
+  - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams (implemented on branch `agentfs-fuse-passthrough-perf`, commit `ddd98298`).
+  - Pending: make `open_backing` succeed in our standard mount flow (the kernel requires a privileged `/dev/fuse` connection; user mounts via `fusermount` currently hit EPERM even when the daemon has `cap_sys_admin`), then rerun perf + record improvements.
