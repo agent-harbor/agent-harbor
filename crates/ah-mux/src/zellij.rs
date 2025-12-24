@@ -43,22 +43,23 @@ impl ZellijMultiplexer {
     pub fn new() -> Result<Self, MuxError> {
         debug!("Initializing Zellij multiplexer");
 
-        let output = Command::new("zellij").arg("--version").output().map_err(|e| {
-            error!(
-                component = "ah-mux",
-                operation = "zellij_new",
-                error = %e,
-                "Failed to run zellij --version"
-            );
-            MuxError::Other(format!("Failed to run zellij --version: {}", e))
-        })?;
-
-        if !output.status.success() {
-            warn!("Zellij is not available");
-            return Err(MuxError::NotAvailable("zellij"));
+        match Command::new("zellij").arg("--version").output() {
+            Ok(output) => {
+                if !output.status.success() {
+                    warn!("Zellij is not available");
+                } else {
+                    info!("Zellij multiplexer initialized successfully");
+                }
+            }
+            Err(e) => {
+                warn!(
+                    component = "ah-mux",
+                    operation = "zellij_new",
+                    error = %e,
+                    "Failed to run zellij --version"
+                );
+            }
         }
-
-        info!("Zellij multiplexer initialized successfully");
         Ok(Self)
     }
 }
