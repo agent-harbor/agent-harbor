@@ -25,6 +25,7 @@ STRESS_BIN="$REPO_ROOT/target/$STRESS_PROFILE/agentfs-fuse-stress"
 STRESS_RESOURCE_MODE="${FUSE_STRESS_RESOURCE_MODE:-fd_exhaust}"
 STRESS_NOFILE_LIMIT="${FUSE_STRESS_NOFILE_LIMIT:-65536}"
 STRESS_RESOURCE_MAX_OPEN="${FUSE_STRESS_RESOURCE_MAX_OPEN:-4096}"
+STRESS_ALLOW_OTHER="${FUSE_STRESS_ALLOW_OTHER:-0}"
 
 max_allowed=$((STRESS_NOFILE_LIMIT - 2048))
 if ((max_allowed < 1024)); then
@@ -164,7 +165,7 @@ mount_agentfs() {
   force_remove_dir "$MOUNTPOINT"
   mkdir -p "$MOUNTPOINT"
   log "Mounting AgentFS at $MOUNTPOINT"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/stress.log" 2>&1
+  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER="$STRESS_ALLOW_OTHER" AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/stress.log" 2>&1
   wait_for_mount_state "$MOUNTPOINT" "mounted"
 }
 
@@ -177,7 +178,7 @@ remount_agentfs() {
   force_remove_dir "$MOUNTPOINT"
   mkdir -p "$MOUNTPOINT"
   log "Re-mounting AgentFS at $MOUNTPOINT"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/stress.log" 2>&1
+  (cd "$REPO_ROOT" && AGENTFS_FUSE_ALLOW_OTHER="$STRESS_ALLOW_OTHER" AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/stress.log" 2>&1
   wait_for_mount_state "$MOUNTPOINT" "mounted"
 }
 

@@ -39,6 +39,7 @@ cleanup_mount() {
 }
 
 CURRENT_MOUNT=""
+CURRENT_WORK=""
 trap 'cleanup_mount "$CURRENT_MOUNT"' EXIT
 
 write_config() {
@@ -100,7 +101,11 @@ mount_filesystem() {
 expect_result_python() {
   local name="$1"
   local expect="$2"
-  if python3 - "$RUN_DIR" "$CURRENT_MOUNT" >>"$LOG_FILE" 2>&1; then
+  if [[ -z "${CURRENT_WORK:-}" ]]; then
+    record_result "$name" "failed" "internal error: missing work directory"
+    return 1
+  fi
+  if python3 - "$RUN_DIR" "$CURRENT_WORK" >>"$LOG_FILE" 2>&1; then
     if [[ "$expect" == "success" ]]; then
       record_result "$name" "passed" "operation succeeded"
     else
@@ -120,7 +125,9 @@ expect_result_python() {
 run_robustness_checks() {
   local mnt
   mnt=$(mount_filesystem)
+  CURRENT_MOUNT="$mnt"
   local work="$mnt/.security-robustness"
+  CURRENT_WORK="$work"
   mkdir -p "$work"
 
   # Lower the soft nofile limit to provoke EMFILE without destabilizing the host.
@@ -181,6 +188,7 @@ PY
 
   cleanup_mount "$mnt"
   CURRENT_MOUNT=""
+  CURRENT_WORK=""
 }
 
 log "Starting robustness harness at $TS"
