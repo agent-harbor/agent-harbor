@@ -4886,12 +4886,24 @@ impl FsCore {
             }
         }
 
-        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
-        // Resolve the path to get the node
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode).
+        // In lazy overlay mode, directories may exist only in the lower layer; allow opening those
+        // by falling back to lower-backed `readdir_plus`.
+        let (node_id, has_upper_node) = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => (node_id, true),
+            Err(FsError::NotFound) if self.should_fallback_to_lower(pid) => {
+                // Lower-only directories don't have nodes in the upper tree. Use the branch root
+                // node for handle bookkeeping; directory entries are sourced from `readdir_plus`.
+                let branch_id = self.branch_for_process(pid);
+                let branches = self.branches.lock().unwrap();
+                let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+                (branch.root_id, false)
+            }
+            Err(e) => return Err(e),
+        };
 
         // Permission check for read access
-        if self.config.security.enforce_posix_permissions {
+        if has_upper_node && self.config.security.enforce_posix_permissions {
             let Some(user) = self.user_for_process(pid) else {
                 return Err(FsError::AccessDenied);
             };

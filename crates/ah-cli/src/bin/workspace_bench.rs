@@ -198,7 +198,9 @@ struct RunnerCtx {
     running_process_groups: Arc<Mutex<HashSet<u32>>>,
     progress: Arc<Mutex<Vec<InstanceRuntimeProgress>>>,
     cleanup_tokens: Arc<Mutex<Vec<Option<String>>>>,
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
     agentfs_branch_ids: Arc<Mutex<Vec<Option<String>>>>,
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
     agentfs_interpose_shim: Option<PathBuf>,
     python_shim_dir: Option<PathBuf>,
     tmp_root: PathBuf,
@@ -308,6 +310,8 @@ async fn main() -> Result<()> {
     ]));
     let cleanup_tokens = Arc::new(Mutex::new(vec![None; args.instances]));
     let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
+
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
     let agentfs_branch_ids = Arc::new(Mutex::new(vec![None; args.instances]));
 
     #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -317,14 +321,14 @@ async fn main() -> Result<()> {
         } else {
             None
         };
-    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
-    let agentfs_interpose_shim: Option<PathBuf> = None;
 
     let ctx = RunnerCtx {
         running_process_groups: running_process_groups.clone(),
         progress: progress.clone(),
         cleanup_tokens: cleanup_tokens.clone(),
+        #[cfg(all(feature = "agentfs", target_os = "macos"))]
         agentfs_branch_ids: agentfs_branch_ids.clone(),
+        #[cfg(all(feature = "agentfs", target_os = "macos"))]
         agentfs_interpose_shim,
         python_shim_dir: ensure_python_shim_dir(&tmp_root)?,
         tmp_root,
@@ -431,6 +435,9 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if command_runs_rust_tests(&args.command) {
         let tmp_dir = ctx.tmp_root.join("stackable-hooks-prebuild");
+        prebuild_ah_cli_binary(repo, out_dir, &args.command, &ctx, &tmp_dir)
+            .await
+            .context("Failed to prebuild ah-cli binary")?;
         prebuild_stackable_hooks_test_artifacts(repo, out_dir, &args.command, &ctx, &tmp_dir)
             .await
             .context("Failed to prebuild stackable-hooks test artifacts")?;
@@ -794,6 +801,9 @@ async fn select_prime_packages(repo: &Path, fraction: f64) -> Result<(usize, Vec
 
 fn is_prime_candidate(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if lower == "ah-cli" {
+        return false;
+    }
     match std::env::consts::OS {
         "linux" => {
             !(lower.contains("macos")
@@ -1178,10 +1188,52 @@ async fn run_instance_ah(
     }
 
     #[cfg(target_os = "macos")]
+    let per_instance_target_dir = std::env::var_os("AH_WS_BENCH_TARGET_DIR_PER_INSTANCE")
+        .filter(|val| !val.is_empty())
+        .map(|_| temp_dir.join("target"));
+
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    let agentfs_cargo_target_dir = if per_instance_target_dir.is_none()
+        && workspace
+            .as_ref()
+            .is_some_and(|ws| ws.provider == SnapshotProviderKind::AgentFs)
+        && std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
+            .filter(|val| !val.is_empty())
+            .is_none()
+    {
+        let backstore_root =
+            std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty());
+        let branch_id = {
+            let ids = ctx.agentfs_branch_ids.lock().await;
+            ids.get(index).and_then(|id| id.clone())
+        };
+        backstore_root.map(|backstore_root| {
+            let branch_id = branch_id.unwrap_or_else(|| "unknown-branch".to_string());
+            PathBuf::from(backstore_root)
+                .join("wsbench-target")
+                .join(branch_id)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+    let agentfs_cargo_target_dir: Option<PathBuf> = None;
+
+    #[cfg(target_os = "macos")]
+    let cargo_target_dir = per_instance_target_dir
+        .clone()
+        .or_else(|| agentfs_cargo_target_dir.clone());
+
+    #[cfg(target_os = "macos")]
     if let Some(ws) = &workspace {
         let repo = paths.repo.clone();
         let exec_path = ws.exec_path.clone();
-        match tokio::task::spawn_blocking(move || ensure_interpose_test_helper(&repo, &exec_path))
+        let cargo_target_dir = cargo_target_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            ensure_interpose_test_helper(&repo, &exec_path, cargo_target_dir.as_deref())?;
+            ensure_agentfs_interpose_shim_dylib(&repo, &exec_path, cargo_target_dir.as_deref())?;
+            Ok::<(), String>(())
+        })
             .await
         {
             Ok(Ok(())) => {}
@@ -1221,14 +1273,34 @@ async fn run_instance_ah(
     }
 
     #[cfg(target_os = "macos")]
-    if command_runs_rust_tests(command) {
-        if let Some(ws) = &workspace {
-            let repo = paths.repo.clone();
-            let exec_path = ws.exec_path.clone();
-            let (profile, _profile_args) = cargo_build_profile_from_command(command);
-            match tokio::task::spawn_blocking(move || {
-                ensure_stackable_hooks_test_artifacts(&repo, &exec_path, &profile)
-            })
+		    if command_runs_rust_tests(command) {
+		        if let Some(ws) = &workspace {
+		            let repo = paths.repo.clone();
+		            let exec_path = ws.exec_path.clone();
+		            let cargo_target_dir = cargo_target_dir.clone();
+		            let (profile, profile_args) = cargo_build_profile_from_command(command);
+		            match tokio::task::spawn_blocking(move || {
+		                ensure_stackable_hooks_test_artifacts(
+		                    &repo,
+	                    &exec_path,
+	                    &profile,
+	                    cargo_target_dir.as_deref(),
+	                )?;
+	                ensure_command_trace_shim_dylib(
+	                    &exec_path,
+	                    &profile,
+	                    &profile_args,
+	                    cargo_target_dir.as_deref(),
+	                )?;
+	                ensure_agentfs_daemon_binary(
+	                    &repo,
+	                    &exec_path,
+	                    &profile,
+	                    cargo_target_dir.as_deref(),
+	                )?;
+	                ensure_ah_cli_binary(&repo, &exec_path, &profile, cargo_target_dir.as_deref())?;
+	                Ok::<(), String>(())
+	            })
             .await
             {
                 Ok(Ok(())) => {}
@@ -1254,8 +1326,15 @@ async fn run_instance_ah(
             let exec_path = ws.exec_path.clone();
             let temp_dir = temp_dir.clone();
             let (profile, profile_args) = cargo_build_profile_from_command(command);
+            let cargo_target_dir = cargo_target_dir.clone();
             match tokio::task::spawn_blocking(move || {
-                prewarm_passthrough_controlled(&exec_path, &temp_dir, &profile, &profile_args)
+                prewarm_passthrough_controlled(
+                    &exec_path,
+                    &temp_dir,
+                    &profile,
+                    &profile_args,
+                    cargo_target_dir.as_deref(),
+                )
             })
             .await
             {
@@ -1321,48 +1400,99 @@ async fn run_instance_ah(
             .await
         };
 
-        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
-        let run = {
-            let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
-            #[cfg(all(feature = "agentfs", target_os = "macos"))]
-            if ws.provider == SnapshotProviderKind::AgentFs {
-                if let Some(branch_id) = {
-                    let ids = ctx.agentfs_branch_ids.lock().await;
-                    ids.get(index).and_then(|id| id.clone())
-                } {
-                    extra_env.push((
-                        OsString::from("AGENTFS_BRANCH_ID"),
-                        OsString::from(branch_id),
-                    ));
-                }
-                if let Some(shim) = ctx.agentfs_interpose_shim.as_ref() {
-                    let shim_str = shim.to_string_lossy();
-                    let mut value = OsString::from(shim.as_os_str());
-                    if let Some(existing) = std::env::var_os("DYLD_INSERT_LIBRARIES") {
-                        let existing_str = existing.to_string_lossy();
-                        if !existing_str.split(':').any(|entry| entry == shim_str) {
-                            value.push(":");
-                            value.push(existing);
-                        } else {
-                            value = existing;
+	        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+	        let run = {
+	            let extra_env: Vec<(OsString, OsString)> = {
+	                #[cfg(all(feature = "agentfs", target_os = "macos"))]
+	                {
+	                    let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
+                        if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
+                            extra_env.push((
+                                OsString::from("CARGO_TARGET_DIR"),
+                                OsString::from(cargo_target_dir.as_os_str()),
+                            ));
+                        }
+	                    if ws.provider == SnapshotProviderKind::AgentFs {
+	                        let branch_id = {
+	                            let ids = ctx.agentfs_branch_ids.lock().await;
+	                            ids.get(index).and_then(|id| id.clone())
+                        };
+                        if let Some(branch_id) = branch_id.as_ref() {
+                            extra_env.push((
+                                OsString::from("AGENTFS_BRANCH_ID"),
+                                OsString::from(branch_id),
+                            ));
+                        }
+                        if let Some(shim) = ctx.agentfs_interpose_shim.as_ref() {
+                            let shim_str = shim.to_string_lossy();
+                            let mut value = OsString::from(shim.as_os_str());
+                            if let Some(existing) = std::env::var_os("DYLD_INSERT_LIBRARIES") {
+                                let existing_str = existing.to_string_lossy();
+                                if !existing_str.split(':').any(|entry| entry == shim_str) {
+                                    value.push(":");
+                                    value.push(existing);
+                                } else {
+                                    value = existing;
+                                }
+                            }
+                            extra_env.push((OsString::from("DYLD_INSERT_LIBRARIES"), value));
+                        }
+                        if std::env::var_os("AH_WS_BENCH_TMPDIR_IN_TARGET").is_some() {
+                            let tmp_override = ws.exec_path.join("target");
+                            if tmp_override.exists() {
+                                let tmp_os = OsString::from(tmp_override.as_os_str());
+                                extra_env.push((OsString::from("TMPDIR"), tmp_os.clone()));
+                                extra_env.push((OsString::from("TMP"), tmp_os.clone()));
+                                extra_env.push((OsString::from("TEMP"), tmp_os));
+                            }
+                        }
+		                        extra_env.push((
+		                            OsString::from("AGENTFS_REPO_ROOT"),
+		                            OsString::from(paths.repo.as_os_str()),
+		                        ));
+                                if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
+                                    extra_env.push((
+                                        OsString::from("AGENTFS_CARGO_TARGET_DIR"),
+                                        OsString::from(cargo_target_dir.as_os_str()),
+                                    ));
+                                }
+		                        // Keep AgentFS harness startup serialized within this workspacebench
+		                        // instance (prevents interpose socket clobbering across test binaries),
+		                        // but avoid deadlocking with the workspacebench parent harness lock by
+		                        // using a run-scoped lock directory shared by all instances.
+	                        extra_env.push((
+	                            OsString::from("AH_AGENTFS_LOCK_DIR"),
+	                            OsString::from(ctx.tmp_root.as_os_str()),
+	                        ));
+	                        extra_env.push((
+	                            OsString::from("AH_AGENTFS_DISABLE_GLOBAL_LOCK"),
+	                            OsString::from("0"),
+	                        ));
+		                        if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT") {
+		                            extra_env
+		                                .push((OsString::from("AGENTFS_BACKSTORE_ROOT"), backstore_root));
+		                        }
+		                        if let Some(backstore_mode) = std::env::var_os("AGENTFS_BACKSTORE_MODE") {
+		                            extra_env.push((OsString::from("AGENTFS_BACKSTORE_MODE"), backstore_mode));
+		                        }
+                        if let Some(prefer_native) =
+                            std::env::var_os("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
+                        {
+                            extra_env.push((
+                                OsString::from("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS"),
+                                prefer_native,
+                            ));
                         }
                     }
-                    extra_env.push((OsString::from("DYLD_INSERT_LIBRARIES"), value));
+
+                    extra_env
                 }
-                if std::env::var_os("AH_WS_BENCH_TMPDIR_IN_TARGET").is_some() {
-                    let tmp_override = ws.exec_path.join("target");
-                    if tmp_override.exists() {
-                        let tmp_os = OsString::from(tmp_override.as_os_str());
-                        extra_env.push((OsString::from("TMPDIR"), tmp_os.clone()));
-                        extra_env.push((OsString::from("TMP"), tmp_os.clone()));
-                        extra_env.push((OsString::from("TEMP"), tmp_os));
-                    }
+                #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                {
+                    Vec::new()
                 }
-                extra_env.push((
-                    OsString::from("AGENTFS_REPO_ROOT"),
-                    OsString::from(paths.repo.as_os_str()),
-                ));
-            }
+            };
+
             run_command_in_workspace(
                 command,
                 &ws.exec_path,
@@ -1528,7 +1658,11 @@ async fn run_instance_git_worktree(
     if !setup_failed {
         let repo = repo.to_path_buf();
         let exec_path = workspace_exec_path.clone();
-        match tokio::task::spawn_blocking(move || ensure_interpose_test_helper(&repo, &exec_path))
+        match tokio::task::spawn_blocking(move || {
+            ensure_interpose_test_helper(&repo, &exec_path, None)?;
+            ensure_agentfs_interpose_shim_dylib(&repo, &exec_path, None)?;
+            Ok::<(), String>(())
+        })
             .await
         {
             Ok(Ok(())) => {}
@@ -1573,7 +1707,9 @@ async fn run_instance_git_worktree(
         let exec_path = workspace_exec_path.clone();
         let (profile, _profile_args) = cargo_build_profile_from_command(command);
         match tokio::task::spawn_blocking(move || {
-            ensure_stackable_hooks_test_artifacts(&repo, &exec_path, &profile)
+            ensure_stackable_hooks_test_artifacts(&repo, &exec_path, &profile, None)?;
+            ensure_agentfs_daemon_binary(&repo, &exec_path, &profile, None)?;
+            Ok::<(), String>(())
         })
         .await
         {
@@ -1771,6 +1907,14 @@ async fn run_command_in_workspace(
     }
     for (key, value) in extra_env {
         cmd.env(key, value);
+    }
+
+    // AH_ENABLE_AGENTFS_PROVIDER controls provider selection inside ah-fs-snapshots. We only need
+    // it in the workspace_bench parent to provision AgentFS workspaces; keep the child test
+    // environment deterministic so Git fallback selection tests behave consistently.
+    let agentfs_branch_key = OsString::from("AGENTFS_BRANCH_ID");
+    if extra_env.iter().any(|(key, _)| key == &agentfs_branch_key) {
+        cmd.env_remove("AH_ENABLE_AGENTFS_PROVIDER");
     }
 
     configure_spawned_process(&mut cmd);
@@ -2204,28 +2348,153 @@ fn cargo_build_profile_from_command(command: &[String]) -> (String, Vec<String>)
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_interpose_test_helper(repo: &Path, workspace_exec_path: &Path) -> Result<(), String> {
+fn ensure_interpose_test_helper(
+    repo: &Path,
+    workspace_exec_path: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
     let source = repo.join("target").join(&profile).join("agentfs-interpose-test-helper");
     if !source.exists() {
         return Ok(());
     }
 
-    let dest_dir = workspace_exec_path.join("target").join(&profile);
-    let dest = dest_dir.join("agentfs-interpose-test-helper");
-    if dest.exists() {
+    let mut dest_roots: Vec<PathBuf> = vec![workspace_exec_path.join("target")];
+    if let Some(dir) = cargo_target_dir {
+        dest_roots.push(dir.to_path_buf());
+    }
+
+    for dest_root in dest_roots {
+        let dest_dir = dest_root.join(&profile);
+        let dest = dest_dir.join("agentfs-interpose-test-helper");
+        if dest.exists() {
+            continue;
+        }
+
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("create helper dir {}: {}", dest_dir.display(), e))?;
+        std::fs::copy(&source, &dest)
+            .map_err(|e| format!("copy helper to {}: {}", dest.display(), e))?;
+        let perms = std::fs::metadata(&source)
+            .map_err(|e| format!("stat helper {}: {}", source.display(), e))?
+            .permissions();
+        std::fs::set_permissions(&dest, perms)
+            .map_err(|e| format!("chmod helper {}: {}", dest.display(), e))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_agentfs_interpose_shim_dylib(
+    repo: &Path,
+    workspace_exec_path: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let source = repo
+        .join("target")
+        .join(&profile)
+        .join("libagentfs_interpose_shim.dylib");
+    if !source.exists() {
         return Ok(());
     }
 
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("create helper dir {}: {}", dest_dir.display(), e))?;
-    std::fs::copy(&source, &dest)
-        .map_err(|e| format!("copy helper to {}: {}", dest.display(), e))?;
-    let perms = std::fs::metadata(&source)
-        .map_err(|e| format!("stat helper {}: {}", source.display(), e))?
-        .permissions();
-    std::fs::set_permissions(&dest, perms)
-        .map_err(|e| format!("chmod helper {}: {}", dest.display(), e))?;
+    let mut dest_roots: Vec<PathBuf> = vec![workspace_exec_path.join("target")];
+    if let Some(dir) = cargo_target_dir {
+        dest_roots.push(dir.to_path_buf());
+    }
+
+    for dest_root in dest_roots {
+        let dest_dir = dest_root.join(&profile);
+        let dest = dest_dir.join("libagentfs_interpose_shim.dylib");
+        if dest.exists() {
+            continue;
+        }
+
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("create shim dir {}: {}", dest_dir.display(), e))?;
+        std::fs::copy(&source, &dest)
+            .map_err(|e| format!("copy shim to {}: {}", dest.display(), e))?;
+        let perms = std::fs::metadata(&source)
+            .map_err(|e| format!("stat shim {}: {}", source.display(), e))?
+            .permissions();
+        std::fs::set_permissions(&dest, perms)
+            .map_err(|e| format!("chmod shim {}: {}", dest.display(), e))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_agentfs_daemon_binary(
+    repo: &Path,
+    workspace_exec_path: &Path,
+    profile: &str,
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    let source = repo.join("target").join(profile).join("agentfs-daemon");
+    if !source.exists() {
+        return Ok(());
+    }
+
+    let mut dest_roots: Vec<PathBuf> = vec![workspace_exec_path.join("target")];
+    if let Some(dir) = cargo_target_dir {
+        dest_roots.push(dir.to_path_buf());
+    }
+
+    for dest_root in dest_roots {
+        let dest_dir = dest_root.join(profile);
+        let dest = dest_dir.join("agentfs-daemon");
+        if dest.exists() {
+            continue;
+        }
+
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("create agentfs-daemon dir {}: {}", dest_dir.display(), e))?;
+        std::fs::copy(&source, &dest)
+            .map_err(|e| format!("copy agentfs-daemon to {}: {}", dest.display(), e))?;
+        let perms = std::fs::metadata(&source)
+            .map_err(|e| format!("stat agentfs-daemon {}: {}", source.display(), e))?
+            .permissions();
+        std::fs::set_permissions(&dest, perms)
+            .map_err(|e| format!("chmod agentfs-daemon {}: {}", dest.display(), e))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_ah_cli_binary(
+    repo: &Path,
+    workspace_exec_path: &Path,
+    profile: &str,
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    let source = repo.join("target").join(profile).join("ah");
+    if !source.exists() {
+        return Ok(());
+    }
+
+    let mut dest_roots: Vec<PathBuf> = vec![workspace_exec_path.join("target")];
+    if let Some(dir) = cargo_target_dir {
+        dest_roots.push(dir.to_path_buf());
+    }
+
+    for dest_root in dest_roots {
+        let dest_dir = dest_root.join(profile);
+        let dest = dest_dir.join("ah");
+        if dest.exists() {
+            continue;
+        }
+
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("create ah bin dir {}: {}", dest_dir.display(), e))?;
+        std::fs::copy(&source, &dest)
+            .map_err(|e| format!("copy ah bin to {}: {}", dest.display(), e))?;
+        let perms = std::fs::metadata(&source)
+            .map_err(|e| format!("stat ah bin {}: {}", source.display(), e))?
+            .permissions();
+        std::fs::set_permissions(&dest, perms)
+            .map_err(|e| format!("chmod ah bin {}: {}", dest.display(), e))?;
+    }
     Ok(())
 }
 
@@ -2314,10 +2583,67 @@ cargo build -j 1 {profile_args} -p e2e-stackable-hooks --bins\n",
 }
 
 #[cfg(target_os = "macos")]
+async fn prebuild_ah_cli_binary(
+    repo: &Path,
+    out_dir: &Path,
+    command: &[String],
+    ctx: &RunnerCtx,
+    temp_dir: &Path,
+) -> Result<()> {
+    let (profile, profile_args) = cargo_build_profile_from_command(command);
+    let ah_bin = repo.join("target").join(&profile).join("ah");
+    if ah_bin.exists() {
+        return Ok(());
+    }
+
+    tokio::fs::create_dir_all(temp_dir)
+        .await
+        .with_context(|| format!("Failed to create prebuild tmp dir {}", temp_dir.display()))?;
+
+    let mut profile_args_str = String::new();
+    for arg in &profile_args {
+        if !profile_args_str.is_empty() {
+            profile_args_str.push(' ');
+        }
+        profile_args_str.push_str(arg);
+    }
+
+    let script = format!(
+        "set -euo pipefail\n\
+cargo build -j 1 {profile_args} -p ah-cli --bin ah --features agentfs\n",
+        profile_args = profile_args_str
+    );
+    let command = vec!["bash".to_string(), "-lc".to_string(), script];
+    let log_path = out_dir.join("ah-cli-prebuild.log");
+    run_command_in_workspace(
+        &command,
+        repo,
+        &log_path,
+        Instant::now(),
+        Some(temp_dir),
+        &[],
+        ctx,
+        None,
+    )
+    .await?;
+
+    if !ah_bin.exists() {
+        return Err(anyhow!(
+            "ah-cli binary missing after prebuild (see {}): {}",
+            log_path.display(),
+            ah_bin.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn ensure_stackable_hooks_test_artifacts(
     repo: &Path,
     workspace_exec_path: &Path,
     profile: &str,
+    cargo_target_dir: Option<&Path>,
 ) -> Result<(), String> {
     let source_dir = repo.join("target").join(profile);
     if !source_dir.exists() {
@@ -2327,31 +2653,89 @@ fn ensure_stackable_hooks_test_artifacts(
         ));
     }
 
-    let dest_dir = workspace_exec_path.join("target").join(profile);
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("create target dir {}: {}", dest_dir.display(), e))?;
+    let mut dest_roots: Vec<PathBuf> = vec![workspace_exec_path.join("target")];
+    if let Some(dir) = cargo_target_dir {
+        dest_roots.push(dir.to_path_buf());
+    }
 
-    for name in stackable_hooks_test_artifact_names() {
-        let source = source_dir.join(name);
-        if !source.exists() {
-            return Err(format!(
-                "missing stackable-hooks artifact: {}",
-                source.display()
-            ));
+    for dest_root in dest_roots {
+        let dest_dir = dest_root.join(profile);
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("create target dir {}: {}", dest_dir.display(), e))?;
+
+        for name in stackable_hooks_test_artifact_names() {
+            let source = source_dir.join(name);
+            if !source.exists() {
+                return Err(format!(
+                    "missing stackable-hooks artifact: {}",
+                    source.display()
+                ));
+            }
+
+            let dest = dest_dir.join(name);
+            if dest.exists() {
+                continue;
+            }
+
+            std::fs::copy(&source, &dest)
+                .map_err(|e| format!("copy {} to {}: {}", source.display(), dest.display(), e))?;
+            let perms = std::fs::metadata(&source)
+                .map_err(|e| format!("stat {}: {}", source.display(), e))?
+                .permissions();
+            std::fs::set_permissions(&dest, perms)
+                .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
         }
+    }
 
-        let dest = dest_dir.join(name);
-        if dest.exists() {
-            continue;
-        }
+    Ok(())
+}
 
-        std::fs::copy(&source, &dest)
-            .map_err(|e| format!("copy {} to {}: {}", source.display(), dest.display(), e))?;
-        let perms = std::fs::metadata(&source)
-            .map_err(|e| format!("stat {}: {}", source.display(), e))?
-            .permissions();
-        std::fs::set_permissions(&dest, perms)
-            .map_err(|e| format!("chmod {}: {}", dest.display(), e))?;
+#[cfg(target_os = "macos")]
+const AH_COMMAND_TRACE_SHIM_DYLIB_NAME: &str = "libah_command_trace_shim.dylib";
+
+#[cfg(target_os = "linux")]
+const AH_COMMAND_TRACE_SHIM_DYLIB_NAME: &str = "libah_command_trace_shim.so";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ensure_command_trace_shim_dylib(
+    workspace_exec_path: &Path,
+    profile: &str,
+    profile_args: &[String],
+    cargo_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    let target_root = cargo_target_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_exec_path.join("target"));
+    let expected = target_root
+        .join(profile)
+        .join("deps")
+        .join(AH_COMMAND_TRACE_SHIM_DYLIB_NAME);
+    if expected.is_file() {
+        return Ok(());
+    }
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.current_dir(workspace_exec_path)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TARGET_DIR", &target_root)
+        .args(["build", "-j", "1", "--quiet"])
+        .args(profile_args)
+        .args(["-p", "ah-command-trace-shim"]);
+
+    let status = cmd.status().map_err(|e| format!("spawn cargo build: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "cargo build ah-command-trace-shim failed (status={})",
+            status
+        ));
+    }
+
+    if !expected.is_file() {
+        return Err(format!(
+            "ah-command-trace shim dylib missing after build: {}",
+            expected.display()
+        ));
     }
 
     Ok(())
@@ -2363,9 +2747,11 @@ fn prewarm_passthrough_controlled(
     temp_dir: &Path,
     profile: &str,
     profile_args: &[String],
+    cargo_target_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let helper_bin =
-        workspace_exec_path.join("target").join(profile).join("passthrough_controlled");
+    let helper_bin = cargo_target_dir
+        .map(|dir| dir.join(profile).join("passthrough_controlled"))
+        .unwrap_or_else(|| workspace_exec_path.join("target").join(profile).join("passthrough_controlled"));
 
     if !helper_bin.exists() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -2380,6 +2766,9 @@ fn prewarm_passthrough_controlled(
                 "--bin",
                 "passthrough_controlled",
             ]);
+        if let Some(cargo_target_dir) = cargo_target_dir {
+            cmd.env("CARGO_TARGET_DIR", cargo_target_dir);
+        }
         let output = cmd.output().map_err(|e| format!("spawn cargo build: {e}"))?;
         if !output.status.success() {
             return Err(format!(
@@ -2787,6 +3176,12 @@ fn ensure_agentfs_interpose_env(repo: &Path, tmp_root: &Path) -> Result<PathBuf>
     })?;
     std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &socket_path);
     std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &runtime_dir);
+    if std::env::var_os("AGENTFS_INTERPOSE_LOG").is_none() {
+        std::env::set_var("AGENTFS_INTERPOSE_LOG", "0");
+    }
+    if std::env::var_os("STACKABLE_HOOKS_LOG").is_none() {
+        std::env::set_var("STACKABLE_HOOKS_LOG", "0");
+    }
 
     resolve_agentfs_interpose_shim(repo)
 }

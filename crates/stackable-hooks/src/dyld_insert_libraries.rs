@@ -71,6 +71,38 @@ pub fn hooks_enabled() -> bool {
     RUNTIME_READY.load(Ordering::Acquire)
 }
 
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn debug_logging_enabled() -> bool {
+    const ENV_NAME: &[u8] = b"STACKABLE_HOOKS_LOG\0";
+    unsafe {
+        let value = libc::getenv(ENV_NAME.as_ptr() as *const c_char);
+        if value.is_null() {
+            return true;
+        }
+
+        let mut buf = [0u8; 5];
+        let mut len = 0usize;
+        while len < buf.len() {
+            let ch = *value.add(len) as u8;
+            if ch == 0 || ch.is_ascii_whitespace() {
+                break;
+            }
+            buf[len] = ch.to_ascii_lowercase();
+            len += 1;
+        }
+
+        if len == 0 {
+            return false;
+        }
+
+        !(buf[..len] == *b"0"
+            || buf[..len] == *b"no"
+            || buf[..len] == *b"off"
+            || buf[..len] == *b"false")
+    }
+}
+
 /// Automatically enable hooks during library initialization.
 ///
 /// This constructor runs alongside hook registration constructors. While the exact
@@ -332,7 +364,7 @@ macro_rules! __stackable_hook_impl {
                         [<__stackable_dispatch_ $real_fn>] as *const () as *const ::core::ffi::c_void,
                     );
                     #[cfg(debug_assertions)]
-                    {
+                    if $crate::dyld_insert_libraries::debug_logging_enabled() {
                         const PREFIX: &str =
                             concat!("[stackable-hooks] resolved ", stringify!($real_fn), " -> 0x");
                         const DISPATCH_PREFIX: &str =

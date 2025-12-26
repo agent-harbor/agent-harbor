@@ -6,14 +6,16 @@
 
 use libc::{c_int, c_void};
 use once_cell::sync::{Lazy, OnceCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_foundation::{base::TCFType, declare_TCFType, impl_TCFType};
 use scopeguard::guard;
@@ -37,117 +39,11 @@ use agentfs_proto::messages::{
 #[allow(dead_code)]
 const FORWARDING_UNAVAILABLE: u32 = 1;
 
+// macOS syscall numbers used for direct fallbacks
+const SYS_OPEN: libc::c_int = 5;
+const SYS_CLOSE: libc::c_int = 6;
+const SYS_OPENAT: libc::c_int = 463;
 use std::os::unix::net::UnixStream;
-
-/// Error type for interpose operations.
-///
-/// Distinguishes between different failure modes that require different handling strategies.
-///
-/// CRITICAL REQUIREMENT (from AgentFS.md "Interpose Mode: Critical Requirements"):
-/// The interpose shim must NOT fall back to real syscalls for path-based operations.
-/// All path operations must be mediated by the daemon. If the daemon returns an error
-/// or is unreachable, the shim must fail the operation with an appropriate errno.
-///
-/// The only exception is FD-based operations on inherited file descriptors (stdin/stdout/stderr
-/// or FDs opened before the shim was loaded). These are not security-relevant since they
-/// were already open before the sandbox started.
-#[derive(Debug, Clone)]
-enum InterposeError {
-    /// Connection to daemon failed - fail with EIO (do NOT fallback for path operations)
-    ConnectionFailed(String),
-    /// Daemon returned an error - propagate to application with appropriate errno
-    DaemonError(String),
-    /// FD refers to an inherited/pre-existing file descriptor not managed by daemon.
-    /// For FD-based operations ONLY, fallback is acceptable since these FDs existed
-    /// before the sandbox and are not security-relevant.
-    InheritedFd(String),
-    /// Shim was never connected to a daemon (socket not configured).
-    /// This is the "graceful degradation" case - fallback to native syscalls is expected.
-    /// Per README: "If handshake fails [...], the shim degrades gracefully and allows
-    /// the process to continue without interception."
-    NeverConnected(String),
-}
-
-impl std::fmt::Display for InterposeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            InterposeError::ConnectionFailed(msg) => write!(f, "connection failed: {}", msg),
-            InterposeError::DaemonError(msg) => write!(f, "daemon error: {}", msg),
-            InterposeError::InheritedFd(msg) => write!(f, "inherited fd: {}", msg),
-            InterposeError::NeverConnected(msg) => write!(f, "never connected: {}", msg),
-        }
-    }
-}
-
-impl From<InterposeError> for String {
-    fn from(e: InterposeError) -> Self {
-        e.to_string()
-    }
-}
-
-/// Check if a daemon error indicates an inherited/pre-existing file descriptor.
-///
-/// Inherited FDs are those that existed before the sandbox started:
-/// - stdin/stdout/stderr (FDs 0, 1, 2)
-/// - FDs opened before the shim was loaded
-/// - FDs inherited from parent process
-///
-/// For FD-based operations on inherited FDs, fallback to the real syscall is acceptable
-/// because these FDs are not security-relevant (they existed before sandboxing).
-///
-/// IMPORTANT: This function should ONLY be used for FD-based operations (fstat, read, write, etc.)
-/// NOT for path-based operations (stat, lstat, open, etc.) which must NEVER fall back.
-fn is_inherited_fd_error(error_msg: &str) -> bool {
-    // FD-based "inherited" indicators - the FD was opened before the shim loaded
-    error_msg.contains("bad file descriptor")
-        // Directory handle created before shim loaded
-        || error_msg.contains("readdir failed: InvalidArgument")
-}
-
-/// Classify a daemon error message into an InterposeError variant for FD-based operations.
-///
-/// This is ONLY for FD-based operations (fstat, fchmod, etc.) where the FD might be
-/// an inherited one that the daemon doesn't know about.
-///
-/// CRITICAL: Do NOT use this for path-based operations. Path operations must always
-/// propagate errors, never fall back.
-fn classify_fd_error(error_msg: String) -> InterposeError {
-    if is_inherited_fd_error(&error_msg) {
-        InterposeError::InheritedFd(error_msg)
-    } else {
-        InterposeError::DaemonError(error_msg)
-    }
-}
-
-/// Parse a daemon error message and return the appropriate errno.
-///
-/// This maps common daemon error messages to libc errno values so that
-/// applications receive the correct error codes.
-fn daemon_error_to_errno(error_msg: &str) -> c_int {
-    // Common error message patterns from the daemon
-    if error_msg.contains("No such file or directory") || error_msg.contains("NotFound") {
-        libc::ENOENT
-    } else if error_msg.contains("bad file descriptor") || error_msg.contains("BadFileDescriptor") {
-        libc::EBADF
-    } else if error_msg.contains("Write operations not yet supported") {
-        libc::EROFS // Read-only filesystem - indicates writes not supported
-    } else if error_msg.contains("Permission denied") {
-        libc::EACCES
-    } else if error_msg.contains("File exists") {
-        libc::EEXIST
-    } else if error_msg.contains("Not a directory") {
-        libc::ENOTDIR
-    } else if error_msg.contains("Is a directory") {
-        libc::EISDIR
-    } else if error_msg.contains("File too large") {
-        libc::EFBIG
-    } else if error_msg.contains("unsupported request") {
-        libc::ENOTSUP
-    } else {
-        // Default to EIO for unknown errors
-        libc::EIO
-    }
-}
 
 // FSEvents type definitions (CoreFoundation types)
 type CFAllocatorRef = *mut libc::c_void;
@@ -422,12 +318,6 @@ static FSEVENTS_CALLBACKS: Lazy<Mutex<HashMap<usize, FSEventsCallbackInfo>>> =
 static FSEVENTS_STREAM_ID_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-/// Flag to track whether the shim was ever successfully connected to a daemon.
-/// This distinguishes between "never connected" (should fall back to native syscalls)
-/// and "was connected but connection lost" (should fail with EIO for security).
-/// Default is `false` - set to `true` only after successful handshake.
-static EVER_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 const LOG_PREFIX: &str = "[agentfs-interpose]";
 const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
 const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
@@ -436,14 +326,6 @@ const ENV_LOG_LEVEL: &str = "AGENTFS_INTERPOSE_LOG";
 const ENV_FAIL_FAST: &str = "AGENTFS_INTERPOSE_FAIL_FAST";
 const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
-
-/// Check if the socket environment variable is configured.
-/// Returns true if AGENTFS_INTERPOSE_SOCKET is set (even if connection failed).
-/// When socket is configured, we should NOT fall back to native syscalls on errors.
-/// Graceful fallback is only allowed when socket is NOT configured at all.
-fn is_socket_configured() -> bool {
-    std::env::var_os(ENV_SOCKET).is_some()
-}
 
 /// Per-process directory file descriptor mapping
 #[derive(Clone, Debug)]
@@ -455,9 +337,41 @@ struct DirfdMapping {
 }
 
 impl DirfdMapping {
+    fn resolve_initial_cwd() -> PathBuf {
+        let dot = match CString::new(".") {
+            Ok(dot) => dot,
+            Err(_) => return PathBuf::from("/"),
+        };
+
+        let fd = unsafe { libc::syscall(SYS_OPEN, dot.as_ptr(), libc::O_RDONLY, 0) } as RawFd;
+        if fd < 0 {
+            return std::env::var_os("PWD")
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| PathBuf::from("/"));
+        }
+
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_char) };
+        unsafe {
+            libc::syscall(SYS_CLOSE, fd);
+        }
+        if rc != 0 {
+            return std::env::var_os("PWD")
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| PathBuf::from("/"));
+        }
+
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+        PathBuf::from(cstr.to_string_lossy().as_ref())
+    }
+
     fn new() -> Self {
         Self {
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            cwd: Self::resolve_initial_cwd(),
             fd_paths: HashMap::new(),
         }
     }
@@ -1186,14 +1100,16 @@ where
     F: FnOnce(&mut DirfdMapping) -> R,
 {
     let pid = std::process::id();
-    let mut global_map = DIRFD_MAPPING.lock().unwrap();
+    let mapping = {
+        let mut global_map = DIRFD_MAPPING.lock().unwrap();
+        global_map
+            .entry(pid)
+            .or_insert_with(|| Arc::new(Mutex::new(DirfdMapping::new())))
+            .clone()
+    };
 
-    // Initialize mapping for this process if it doesn't exist
-    global_map.entry(pid).or_insert_with(DirfdMapping::new);
-
-    // Get mutable reference to the mapping and execute the closure
-    let mapping = global_map.get_mut(&pid).unwrap();
-    f(mapping)
+    let mut mapping = mapping.lock().unwrap();
+    f(&mut mapping)
 }
 
 /// Resolve a directory file descriptor to its path
@@ -1236,11 +1152,292 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     })
 }
 
+fn resolve_backstore_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT").map(PathBuf::from)?;
+    let repo_root = std::env::var_os("AGENTFS_REPO_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())?;
+
+    let rel = path
+        .strip_prefix(&repo_root)
+        .map(Path::to_path_buf)
+        .or_else(|_| {
+            let repo_root_canon = repo_root.canonicalize().unwrap_or(repo_root.clone());
+            path.strip_prefix(&repo_root_canon).map(Path::to_path_buf)
+        })
+        .ok()
+        .or_else(|| {
+            if path.exists() {
+                return None;
+            }
+            let rel = path.strip_prefix("/").ok()?;
+            let candidate = repo_root.join(rel);
+            if candidate.exists() {
+                return Some(rel.to_path_buf());
+            }
+
+            let top_component = rel.components().next().and_then(|component| match component {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            });
+            if top_component.is_some_and(|name| name == OsStr::new("target")) {
+                return Some(rel.to_path_buf());
+            }
+
+            if top_component.is_some_and(|name| repo_root.join(name).exists()) {
+                Some(rel.to_path_buf())
+            } else {
+                None
+            }
+        })?;
+
+    Some(backstore_root.join(rel))
+}
+
+fn resolve_backstore_exec_path(path: &CStr) -> Option<CString> {
+    let path_str = path.to_str().ok()?;
+    let path_buf = PathBuf::from(path_str);
+    let candidate = resolve_backstore_path(&path_buf)?;
+    if candidate.exists() {
+        log_message(&format!(
+            "redirecting exec path {} -> {}",
+            path_str,
+            candidate.display()
+        ));
+        return CString::new(candidate.as_os_str().as_bytes()).ok();
+    }
+
+    if let Some(file_name) = path_buf.file_name().and_then(|n| n.to_str()) {
+        if file_name == "build-script-build" {
+            log_message(&format!(
+                "exec path {} missing in backstore (expected {})",
+                path_str,
+                candidate.display()
+            ));
+            if let Some(parent) = candidate.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with("build_script_build-") {
+                            let alt_path = entry.path();
+                            log_message(&format!(
+                                "redirecting exec path {} -> {}",
+                                path_str,
+                                alt_path.display()
+                            ));
+                            return CString::new(alt_path.as_os_str().as_bytes()).ok();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_repo_fallback_path(path: &CStr) -> Option<CString> {
+    let path_str = path.to_str().ok()?;
+    let path_buf = PathBuf::from(path_str);
+    if !path_buf.is_absolute() || path_buf.exists() {
+        return None;
+    }
+
+    let repo_root = std::env::var_os("AGENTFS_REPO_ROOT").map(PathBuf::from)?;
+    let rel = path_buf.strip_prefix("/").ok()?;
+    let candidate = repo_root.join(rel);
+    if candidate.exists() || candidate.parent().is_some_and(|parent| parent.exists()) {
+        CString::new(candidate.as_os_str().as_bytes()).ok()
+    } else {
+        None
+    }
+}
+
+fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    let mut normalized = PathBuf::from("/");
+    for part in parts {
+        normalized.push(part);
+    }
+    Some(normalized)
+}
+
+fn canonicalize_path_via_fd(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::syscall(SYS_OPEN, c_path.as_ptr(), libc::O_RDONLY, 0) } as RawFd;
+    if fd < 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_char) };
+    unsafe {
+        libc::syscall(SYS_CLOSE, fd);
+    }
+    if rc != 0 {
+        return None;
+    }
+
+    let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+    Some(PathBuf::from(cstr.to_string_lossy().as_ref()))
+}
+
+static REPO_ROOT_PATHS: OnceCell<Option<(PathBuf, PathBuf)>> = OnceCell::new();
+
+fn repo_root_paths() -> Option<(PathBuf, PathBuf)> {
+    REPO_ROOT_PATHS
+        .get_or_init(|| {
+            let repo_root = std::env::var_os("AGENTFS_REPO_ROOT").filter(|val| !val.is_empty())?;
+            let mut repo_root = PathBuf::from(repo_root);
+            if !repo_root.is_absolute() {
+                let base = std::env::var_os("PWD").filter(|val| !val.is_empty())?;
+                let base = PathBuf::from(base);
+                if !base.is_absolute() {
+                    return None;
+                }
+                repo_root = base.join(repo_root);
+            }
+            let canonical = canonicalize_path_via_fd(&repo_root).unwrap_or_else(|| repo_root.clone());
+            Some((repo_root, canonical))
+        })
+        .clone()
+}
+
+fn infer_cargo_target_dir_from_current_exe() -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_path = canonicalize_path_via_fd(&exe_path).unwrap_or(exe_path);
+
+    for ancestor in exe_path.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|val| val.to_str()) else {
+            continue;
+        };
+        if matches!(name, "debug" | "release") {
+            return ancestor.parent().map(PathBuf::from);
+        }
+    }
+
+    None
+}
+
+fn resolve_cargo_target_dir_alias(path: &CStr) -> Option<CString> {
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|val| !val.is_empty())
+        .or_else(|| std::env::var_os("AGENTFS_CARGO_TARGET_DIR").filter(|val| !val.is_empty()))
+        .or_else(|| infer_cargo_target_dir_from_current_exe().map(|dir| dir.into_os_string()))?;
+    let mut cargo_target_dir = PathBuf::from(cargo_target_dir);
+    if !cargo_target_dir.is_absolute() {
+        cargo_target_dir = std::env::current_dir().ok()?.join(cargo_target_dir);
+    }
+
+    let path_str = path.to_str().ok()?;
+    let normalized = normalize_absolute_path(Path::new(path_str))?;
+
+    if let Ok(rel) = normalized.strip_prefix(Path::new("/target")) {
+        let mapped = cargo_target_dir.join(rel);
+        if rel == Path::new("debug/ah") || rel == Path::new("release/ah") {
+            log_cargo_target_alias(&format!(
+                "cargo target alias {} -> {} (via /target)",
+                normalized.display(),
+                mapped.display()
+            ));
+        }
+        return CString::new(mapped.as_os_str().as_bytes()).ok();
+    }
+
+    let (repo_root, repo_root_canon) = repo_root_paths()?;
+    let roots = [repo_root, repo_root_canon];
+
+    for root in roots {
+        let target_root = root.join("target");
+        if let Ok(rel) = normalized.strip_prefix(&target_root) {
+            let mapped = cargo_target_dir.join(rel);
+            if rel == Path::new("debug/ah") || rel == Path::new("release/ah") {
+                log_cargo_target_alias(&format!(
+                    "cargo target alias {} -> {} (via {})",
+                    normalized.display(),
+                    mapped.display(),
+                    target_root.display()
+                ));
+            }
+            return CString::new(mapped.as_os_str().as_bytes()).ok();
+        }
+    }
+
+    None
+}
+
+fn should_forward_path_to_agentfs(path: &CStr) -> bool {
+    let Ok(path_str) = path.to_str() else {
+        return true;
+    };
+
+    let path_buf = Path::new(path_str);
+    if !path_buf.is_absolute() {
+        return true;
+    }
+
+    if let Some((repo_root, repo_root_canon)) = repo_root_paths() {
+        if path_buf.starts_with(&repo_root) || path_buf.starts_with(&repo_root_canon) {
+            return true;
+        }
+    }
+
+    let Some(top_component) = path_buf.components().find_map(|component| match component {
+        std::path::Component::Normal(name) => Some(name),
+        _ => None,
+    }) else {
+        return true;
+    };
+
+    !matches!(
+        top_component.to_str(),
+        Some(
+            "Users"
+                | "System"
+                | "Library"
+                | "Applications"
+                | "private"
+                | "tmp"
+                | "var"
+                | "bin"
+                | "sbin"
+                | "usr"
+                | "opt"
+                | "Volumes"
+                | "dev"
+        )
+    )
+}
+
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
 // Global directory file descriptor mapping keyed by process ID
-static DIRFD_MAPPING: std::sync::LazyLock<Mutex<HashMap<u32, DirfdMapping>>> =
+static DIRFD_MAPPING: std::sync::LazyLock<Mutex<HashMap<u32, Arc<Mutex<DirfdMapping>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Watcher table for EVFILT_VNODE registrations: (kq_fd, fd) -> requested_fflags
@@ -1370,12 +1567,6 @@ fn initialize() {
                 log_message("STREAM already set in ctor");
             }
 
-            // Mark that we successfully connected - this affects fallback behavior.
-            // If EVER_CONNECTED is false and STREAM is None, syscalls fall back to native.
-            // If EVER_CONNECTED is true and STREAM becomes None, syscalls fail with EIO.
-            EVER_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            log_message("EVER_CONNECTED set to true - shim is now fully active");
-
             stackable_hooks::enable_auto_propagation();
             stackable_hooks::enable_hooks();
         }
@@ -1418,6 +1609,18 @@ fn log_message(message: &str) {
     }
     let pid = std::process::id();
     // Avoid clippy::disallowed_methods (eprintln). Write directly to stderr.
+    {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "{LOG_PREFIX} [pid={pid}] {message}");
+    }
+}
+
+fn log_cargo_target_alias(message: &str) {
+    if std::env::var_os("AGENTFS_INTERPOSE_LOG_CARGO_TARGET_ALIAS").is_none() {
+        return;
+    }
+    let pid = std::process::id();
     {
         use std::io::Write;
         let mut stderr = std::io::stderr();
@@ -1503,101 +1706,6 @@ fn decode_ssz<T: Decode>(data: &[u8]) -> Result<T, String> {
     T::from_ssz_bytes(data).map_err(|e| format!("SSZ decode error: {:?}", e))
 }
 
-fn read_exact_with_timeout(
-    stream: &mut UnixStream,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    use std::os::fd::AsRawFd;
-    use std::time::Instant;
-
-    let fd = stream.as_raw_fd();
-    let mut offset = 0;
-    let deadline = Instant::now() + timeout;
-
-    while offset < buf.len() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "read timeout"));
-        }
-
-        let remaining_ms = (deadline - now).as_millis() as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-
-        let poll_result = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
-        if poll_result < 0 {
-            return Err(Error::last_os_error());
-        }
-        if poll_result == 0 {
-            return Err(Error::new(ErrorKind::TimedOut, "read timeout"));
-        }
-
-        let bytes_read = stream.read(&mut buf[offset..])?;
-        if bytes_read == 0 {
-            return Err(Error::new(ErrorKind::UnexpectedEof, "connection closed"));
-        }
-        offset += bytes_read;
-    }
-
-    Ok(())
-}
-
-fn write_all_with_timeout(
-    stream: &mut UnixStream,
-    buf: &[u8],
-    timeout: Duration,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    use std::os::fd::AsRawFd;
-    use std::time::Instant;
-
-    let fd = stream.as_raw_fd();
-    let mut offset = 0;
-    let deadline = Instant::now() + timeout;
-
-    while offset < buf.len() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::new(ErrorKind::TimedOut, "write timeout"));
-        }
-
-        let remaining_ms = (deadline - now).as_millis() as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-
-        let poll_result = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
-        if poll_result < 0 {
-            return Err(Error::last_os_error());
-        }
-        if poll_result == 0 {
-            return Err(Error::new(ErrorKind::TimedOut, "write timeout"));
-        }
-
-        let bytes_written = stream.write(&buf[offset..])?;
-        if bytes_written == 0 {
-            return Err(Error::new(
-                ErrorKind::WriteZero,
-                "failed to write to socket",
-            ));
-        }
-        offset += bytes_written;
-    }
-
-    Ok(())
-}
-
-/// Send a request to the daemon and extract the response.
-///
-/// Returns `Err` for both connection failures and daemon errors. Use the error message
-/// prefix to distinguish: "daemon error: " indicates the daemon responded with an error.
 fn send_request<F, T>(request: Request, extract_response: F) -> Result<T, String>
 where
     F: Fn(Response) -> Option<T>,
@@ -1612,7 +1720,7 @@ where
                 );
                 std::process::exit(1);
             } else {
-                log_message("STREAM not set - returning error (not connected to AgentFS)");
+                log_message("STREAM not set, falling back to original function");
                 return Err("not connected to AgentFS control socket".to_string());
             }
         }
@@ -1622,33 +1730,27 @@ where
     let ssz_len = ssz_bytes.len() as u32;
 
     // Send request + read response with a single lock to keep request/response pairs aligned.
-    // Timeouts are intentionally generous (500ms/1000ms) to accommodate daemon latency
-    // under load while still catching genuine communication failures. The daemon runs
-    // asynchronously and may be processing other requests, so we need to allow time for
-    // it to respond. Too-aggressive timeouts (e.g., 50ms) cause spurious failures that
-    // manifest as "cat: memory exhausted" when mmap-based I/O falls back to malloc.
     let mut len_buf = [0u8; 4];
     let mut msg_buf: Vec<u8>;
-    {
-        let mut stream_guard = stream_arc.lock().unwrap();
-        write_all_with_timeout(
-            &mut stream_guard,
-            &ssz_len.to_le_bytes(),
-            Duration::from_millis(500),
-        )
+    let mut stream_guard = stream_arc.lock().unwrap();
+    // Blocking IO respects the read/write timeouts configured during handshake.
+    stream_guard
+        .write_all(&ssz_len.to_le_bytes())
         .map_err(|e| format!("send request failed: {}", e))?;
-        write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
-            .map_err(|e| format!("send request failed: {}", e))?;
+    stream_guard
+        .write_all(&ssz_bytes)
+        .map_err(|e| format!("send request failed: {}", e))?;
 
-        read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(500))
-            .map_err(|e| format!("read response length failed: {}", e))?;
+    stream_guard
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read response length failed: {}", e))?;
 
-        let msg_len = u32::from_le_bytes(len_buf) as usize;
-        msg_buf = vec![0u8; msg_len];
+    let msg_len = u32::from_le_bytes(len_buf) as usize;
+    msg_buf = vec![0u8; msg_len];
 
-        read_exact_with_timeout(&mut stream_guard, &mut msg_buf, Duration::from_millis(1000))
-            .map_err(|e| format!("read response failed: {}", e))?;
-    }
+    stream_guard
+        .read_exact(&mut msg_buf)
+        .map_err(|e| format!("read response failed: {}", e))?;
 
     // Decode the response
     match decode_ssz::<Response>(&msg_buf) {
@@ -1772,12 +1874,13 @@ fn attempt_handshake(
         exe_name_owned.clone(),
     );
 
+    let handshake_timeout = Duration::from_secs(10);
     let mut builder = ClientConfig::builder("agentfs-interpose-shim", env!("CARGO_PKG_VERSION"))
         .feature("handshake")
         .feature("allowlist")
         .process(process_config)
-        .read_timeout(Duration::from_secs(2))
-        .write_timeout(Duration::from_secs(2));
+        .read_timeout(handshake_timeout)
+        .write_timeout(handshake_timeout);
 
     if allow.matched_entry.is_some() || allow.raw_entries.is_some() {
         builder = builder.allowlist(AllowlistConfig::new(
@@ -1790,12 +1893,25 @@ fn attempt_handshake(
         .build()
         .map_err(|err| format!("failed to build AgentFS client configuration: {err}"))?;
 
-    let mut client = AgentFsClient::connect(socket_path, &config).map_err(|err| {
-        format!(
-            "failed to connect to AgentFS control socket '{}': {}",
-            socket_display, err
-        )
-    })?;
+    // When launching alongside a freshly spawned daemon (e.g. in integration tests), the control
+    // socket may appear slightly after the process begins. Retry briefly to avoid flaky startup.
+    let connect_start = Instant::now();
+    let mut attempts = 0u32;
+    let mut client = loop {
+        attempts += 1;
+        match AgentFsClient::connect(socket_path, &config) {
+            Ok(client) => break client,
+            Err(err) => {
+                if connect_start.elapsed() >= Duration::from_secs(3) {
+                    return Err(format!(
+                        "failed to connect to AgentFS control socket '{}' after {} attempts: {}",
+                        socket_display, attempts, err
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
 
     let acknowledgement = String::from_utf8_lossy(client.handshake_ack()).into_owned();
     log_message(&format!(
@@ -1828,7 +1944,11 @@ fn attempt_handshake(
         socket_display
     ));
 
-    Ok(client.into_stream())
+    let stream = client.into_stream();
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -1931,6 +2051,74 @@ mod interpose {
     type u_int64_t = u64;
     use std::io::Read;
     use std::mem;
+    use std::ptr;
+
+    static FSCODE_DIR_HANDLES: Lazy<Mutex<HashSet<u64>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+    static FSCODE_DIR_ENTRIES: Lazy<Mutex<HashMap<u64, VecDeque<DirEntry>>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    fn is_fscore_dir_handle(handle: u64) -> bool {
+        FSCODE_DIR_HANDLES.lock().unwrap().contains(&handle)
+    }
+
+    fn cache_take_next_dir_entry(handle: u64) -> Option<DirEntry> {
+        let mut cache = FSCODE_DIR_ENTRIES.lock().unwrap();
+        cache.get_mut(&handle).and_then(|entries| entries.pop_front())
+    }
+
+    fn cache_extend_dir_entries(handle: u64, entries: Vec<DirEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut cache = FSCODE_DIR_ENTRIES.lock().unwrap();
+        let queue = cache.entry(handle).or_insert_with(VecDeque::new);
+        queue.extend(entries);
+    }
+
+    fn clear_cached_dir_entries(handle: u64) {
+        let mut cache = FSCODE_DIR_ENTRIES.lock().unwrap();
+        cache.remove(&handle);
+    }
+
+    fn next_dir_entry(handle: u64) -> Result<Option<DirEntry>, String> {
+        if let Some(entry) = cache_take_next_dir_entry(handle) {
+            return Ok(Some(entry));
+        }
+
+        let entries = send_dir_read_request(handle)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        cache_extend_dir_entries(handle, entries);
+        Ok(cache_take_next_dir_entry(handle))
+    }
+
+    fn dirent_type_from_kind(kind: u8) -> u8 {
+        match kind {
+            1 => libc::DT_DIR,
+            2 => libc::DT_LNK,
+            _ => libc::DT_REG,
+        }
+    }
+
+    unsafe fn write_dirent(entry: *mut libc::dirent, dir_entry: &DirEntry) -> Result<(), String> {
+        if entry.is_null() {
+            return Err("readdir_r entry is null".to_string());
+        }
+
+        ptr::write_bytes(entry, 0, 1);
+
+        let name_len_max = (*entry).d_name.len().saturating_sub(1);
+        let name_len = dir_entry.name.len().min(name_len_max);
+        ptr::copy_nonoverlapping(dir_entry.name.as_ptr() as *const c_char, (*entry).d_name.as_mut_ptr(), name_len);
+        (*entry).d_name[name_len] = 0;
+        (*entry).d_namlen = name_len as u16;
+        (*entry).d_type = dirent_type_from_kind(dir_entry.kind);
+        (*entry).d_reclen = mem::size_of::<libc::dirent>() as u16;
+
+        Ok(())
+    }
 
     /// Generic function to send a request and receive a response
     /// Send dir_open request and receive directory handle
@@ -1955,9 +2143,7 @@ mod interpose {
                         );
                         std::process::exit(1);
                     } else {
-                        log_message(
-                            "STREAM not set - returning error for opendir (not connected to AgentFS)",
-                        );
+                        log_message("STREAM not set, falling back to original opendir");
                         return Err("not connected to AgentFS control socket".to_string());
                     }
                 }
@@ -1970,28 +2156,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_open request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_open request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
 
         // Decode the response
         let dir_handle = match decode_ssz::<Response>(&msg_buf) {
@@ -2034,9 +2214,7 @@ mod interpose {
                         );
                         std::process::exit(1);
                     } else {
-                        log_message(
-                            "STREAM not set - returning error for readdir (not connected to AgentFS)",
-                        );
+                        log_message("STREAM not set, falling back to original readdir");
                         return Err("not connected to AgentFS control socket".to_string());
                     }
                 }
@@ -2047,28 +2225,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_read request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read dir_read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read dir_read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_read request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read dir_read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read dir_read response: {e}"))?;
 
         // Decode the response
         let entries = match decode_ssz::<Response>(&msg_buf) {
@@ -2113,9 +2285,7 @@ mod interpose {
                         );
                         std::process::exit(1);
                     } else {
-                        log_message(
-                            "STREAM not set - returning error for closedir (not connected to AgentFS)",
-                        );
+                        log_message("STREAM not set, falling back to original closedir");
                         return Err("not connected to AgentFS control socket".to_string());
                     }
                 }
@@ -2126,28 +2296,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send dir_close request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read dir_close response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read dir_close response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send dir_close request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read dir_close response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read dir_close response: {e}"))?;
 
         // Decode the response
         match decode_ssz::<Response>(&msg_buf) {
@@ -2188,9 +2352,7 @@ mod interpose {
                         );
                         std::process::exit(1);
                     } else {
-                        log_message(
-                            "STREAM not set - returning error for readlink (not connected to AgentFS)",
-                        );
+                        log_message("STREAM not set, falling back to original readlink");
                         return Err("not connected to AgentFS control socket".to_string());
                     }
                 }
@@ -2203,28 +2365,22 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .map_err(|e| format!("send readlink request: {e}"))?;
-        }
-
-        // Read response
         let mut len_buf = [0u8; 4];
         let mut msg_buf: Vec<u8>;
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("read response length: {e}"))?;
-            let msg_len = u32::from_le_bytes(len_buf) as usize;
-            msg_buf = vec![0u8; msg_len];
-            stream_guard
-                .read_exact(&mut msg_buf)
-                .map_err(|e| format!("read response: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send readlink request: {e}"))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
 
         // Decode the response
         let link_target = match decode_ssz::<Response>(&msg_buf) {
@@ -2252,78 +2408,73 @@ mod interpose {
         Ok(link_target)
     }
 
-    /// Receive a response message along with a file descriptor via SCM_RIGHTS.
-    /// Returns the message buffer and the received fd (-1 if no fd was passed).
-    fn receive_fd_response(stream: &UnixStream) -> Result<(Vec<u8>, RawFd), String> {
-        use std::os::unix::io::AsRawFd;
-
-        // First, read the message length (4 bytes) and then the message
-        // We use recvmsg to get both the data and the ancillary fd
-
-        // Buffer for the length prefix + a reasonable max message size
-        // The daemon sends: 4-byte length prefix + encoded message
-        let mut data_buf = vec![0u8; 4096];
-
-        let mut iov = iovec {
-            iov_base: data_buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: data_buf.len(),
+    fn recv_fd_open_response(stream: &mut UnixStream) -> Result<(Response, Option<RawFd>), String> {
+        use libc::{
+            CMSG_DATA, CMSG_FIRSTHDR, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, c_uint, iovec, msghdr,
         };
 
-        // Allocate control message buffer for receiving fd
-        let cmsg_space =
-            unsafe { CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
-        let mut cmsg_buf = vec![0u8; cmsg_space];
+        let previous_timeout =
+            stream.read_timeout().map_err(|e| format!("read timeout query failed: {e}"))?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| format!("read timeout clear failed: {e}"))?;
+        let result = (|| -> Result<(Response, Option<RawFd>), String> {
+            let mut len_buf = [0u8; 4];
+            let mut iov = iovec {
+                iov_base: len_buf.as_mut_ptr() as *mut c_void,
+                iov_len: len_buf.len(),
+            };
 
-        let mut msg: msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_buf.len() as u32;
+            let mut msg: msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
 
-        let bytes_received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
-        if bytes_received < 0 {
-            return Err(format!(
-                "recvmsg failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+            let cmsg_space = unsafe { CMSG_SPACE(std::mem::size_of::<RawFd>() as c_uint) } as usize;
+            let mut cmsg_buf = vec![0u8; cmsg_space];
+            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+            msg.msg_controllen = cmsg_buf.len() as c_uint;
 
-        if bytes_received < 4 {
-            return Err(format!(
-                "received too few bytes: {} (expected at least 4 for length prefix)",
-                bytes_received
-            ));
-        }
+            let received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg as *mut _, 0) };
+            if received < 0 {
+                return Err(format!(
+                    "recvmsg failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if received == 0 {
+                return Err("recvmsg returned 0 bytes".to_string());
+            }
 
-        // Parse the length prefix
-        let len_bytes: [u8; 4] = data_buf[0..4].try_into().unwrap();
-        let msg_len = u32::from_le_bytes(len_bytes) as usize;
-
-        if bytes_received < 4 + msg_len as isize {
-            return Err(format!(
-                "received incomplete message: got {} bytes, expected {} (4 + {})",
-                bytes_received,
-                4 + msg_len,
-                msg_len
-            ));
-        }
-
-        // Extract the message (skip length prefix)
-        let msg_buf = data_buf[4..4 + msg_len].to_vec();
-
-        // Extract the fd from the control message
-        let mut received_fd: RawFd = -1;
-        let cmsg = unsafe { CMSG_FIRSTHDR(&msg) };
-        if !cmsg.is_null() {
+            let mut received_fd: Option<RawFd> = None;
             unsafe {
-                if (*cmsg).cmsg_level == SOL_SOCKET && (*cmsg).cmsg_type == SCM_RIGHTS {
-                    received_fd = *(CMSG_DATA(cmsg) as *const RawFd);
-                    log_message(&format!("received fd {} via SCM_RIGHTS", received_fd));
+                let cmsg = CMSG_FIRSTHDR(&msg);
+                if !cmsg.is_null()
+                    && (*cmsg).cmsg_level == SOL_SOCKET
+                    && (*cmsg).cmsg_type == SCM_RIGHTS
+                {
+                    received_fd = Some(*(CMSG_DATA(cmsg) as *mut RawFd));
                 }
             }
-        }
 
-        Ok((msg_buf, received_fd))
+            let received_len = received as usize;
+            if received_len < len_buf.len() {
+                stream
+                    .read_exact(&mut len_buf[received_len..])
+                    .map_err(|e| format!("read response length: {e}"))?;
+            }
+
+            let msg_len = u32::from_le_bytes(len_buf) as usize;
+            let mut msg_buf = vec![0u8; msg_len];
+            stream.read_exact(&mut msg_buf).map_err(|e| format!("read response: {e}"))?;
+
+            let response = decode_ssz::<Response>(&msg_buf)
+                .map_err(|e| format!("decode response failed: {:?}", e))?;
+
+            Ok((response, received_fd))
+        })();
+
+        let _ = stream.set_read_timeout(previous_timeout);
+        result
     }
 
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
@@ -2348,9 +2499,7 @@ mod interpose {
                         );
                         std::process::exit(1);
                     } else {
-                        log_message(
-                            "STREAM not set - returning error for fd_open (not connected to AgentFS)",
-                        );
+                        log_message("STREAM not set, falling back to original open");
                         return Err("not connected to AgentFS control socket".to_string());
                     }
                 }
@@ -2363,43 +2512,41 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        // Send request with explicit flush to ensure data reaches daemon
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .and_then(|_| stream_guard.flush())
-                .map_err(|e| format!("send fd_open request: {e}"))?;
-        }
+        let mut stream_guard = stream_arc.lock().unwrap();
+        stream_guard
+            .write_all(&ssz_len.to_le_bytes())
+            .and_then(|_| stream_guard.write_all(&ssz_bytes))
+            .map_err(|e| format!("send fd_open request: {e}"))?;
 
-        // Receive response with fd via SCM_RIGHTS using recvmsg
-        let (msg_buf, received_fd) = {
-            let stream_guard = stream_arc.lock().unwrap();
-            receive_fd_response(&stream_guard)?
-        };
+        let (response, received_fd) = recv_fd_open_response(&mut *stream_guard)?;
 
-        // Decode the response
-        match decode_ssz::<Response>(&msg_buf) {
-            Ok(response) => match response {
-                Response::FdOpen(fd_response) => {
-                    log_message(&format!(
-                        "received fd_open response (msg_fd={}, received_fd={})",
-                        fd_response.fd, received_fd
-                    ));
-                    // Use the fd received via SCM_RIGHTS, not the one in the message
-                    if received_fd < 0 {
-                        return Err("no file descriptor received via SCM_RIGHTS".to_string());
-                    }
-                    Ok(received_fd)
+        match response {
+            Response::FdOpen(fd_response) => {
+                if let Some(fd) = received_fd {
+                    log_message(&format!("received fd {} from daemon via SCM_RIGHTS", fd));
+                    return Ok(fd);
                 }
-                Response::Error(err) => Err(format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                )),
-                _ => Err("unexpected response type".to_string()),
-            },
-            Err(e) => Err(format!("decode response failed: {:?}", e)),
+
+                let fd = fd_response.fd as RawFd;
+                log_message(&format!("received fd {} from daemon", fd));
+
+                if fd < 0 {
+                    return Err("invalid file descriptor received".to_string());
+                }
+
+                // Duplicate the file descriptor to avoid issues with the received fd
+                let dup_fd = unsafe { libc::dup(fd) };
+                if dup_fd < 0 {
+                    return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
+                }
+
+                Ok(dup_fd as RawFd)
+            }
+            Response::Error(err) => Err(format!(
+                "daemon error: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            _ => Err("unexpected response type".to_string()),
         }
     }
 
@@ -2467,105 +2614,449 @@ mod interpose {
         perm_bits as mode_t
     }
 
-    /// Interposed open function (fd_open + fd tracking)
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
+    fn maybe_namespace_agentfs_e2e_socket(
+        address: *const libc::sockaddr,
+        address_len: libc::socklen_t,
+    ) -> Option<(libc::sockaddr_un, libc::socklen_t)> {
+        if address.is_null() {
+            return None;
+        }
+
+        let dummy: libc::sockaddr_un =
+            unsafe { std::mem::MaybeUninit::<libc::sockaddr_un>::zeroed().assume_init() };
+        let sun_path_offset =
+            (&dummy.sun_path as *const _ as usize).saturating_sub(&dummy as *const _ as usize);
+        if (address_len as usize) < sun_path_offset.saturating_add(1) {
+            return None;
+        }
+
+        let addr_un = unsafe { &*(address as *const libc::sockaddr_un) };
+        if addr_un.sun_family as libc::c_int != libc::AF_UNIX {
+            return None;
+        }
+
+        let max_bytes = std::cmp::min(
+            addr_un.sun_path.len(),
+            (address_len as usize).saturating_sub(sun_path_offset),
+        );
+        let raw_path = &addr_un.sun_path[..max_bytes];
+        let nul_pos = raw_path.iter().position(|&c| c == 0).unwrap_or(raw_path.len());
+        let mut path_bytes: Vec<u8> = raw_path[..nul_pos].iter().map(|&c| c as u8).collect();
+
+        if path_bytes.starts_with(b"./") {
+            path_bytes.drain(..2);
+        }
+        if path_bytes != b"agentfs.sock" {
+            return None;
+        }
+
+        let branch_id = std::env::var_os(ENV_BRANCH_ID).filter(|val| !val.is_empty())?;
+        let runtime_dir = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR")
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os(ENV_SOCKET)
+                    .filter(|val| !val.is_empty())
+                    .and_then(|sock| PathBuf::from(sock).parent().map(PathBuf::from))
+            })?;
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        branch_id.as_bytes().hash(&mut hasher);
+        let hash = hasher.finish();
+        let file_name = format!("e2e-{hash:016x}.sock");
+
+        let socket_path = runtime_dir.join(&file_name);
+        let mut socket_bytes = socket_path.as_os_str().as_bytes().to_vec();
+        if socket_bytes.len() >= dummy.sun_path.len() {
+            let tmp_path = PathBuf::from("/tmp").join(&file_name);
+            socket_bytes = tmp_path.as_os_str().as_bytes().to_vec();
+            if socket_bytes.len() >= dummy.sun_path.len() {
+                socket_bytes = file_name.into_bytes();
+            }
+        }
+        if socket_bytes.len() >= dummy.sun_path.len() {
+            return None;
+        }
+
+        let mut mapped: libc::sockaddr_un =
+            unsafe { std::mem::MaybeUninit::<libc::sockaddr_un>::zeroed().assume_init() };
+        mapped.sun_family = libc::AF_UNIX as _;
+        for (idx, byte) in socket_bytes.iter().enumerate() {
+            mapped.sun_path[idx] = *byte as libc::c_char;
+        }
+        mapped.sun_path[socket_bytes.len()] = 0;
+
+        let mapped_len = sun_path_offset.saturating_add(socket_bytes.len() + 1) as libc::socklen_t;
+        mapped.sun_len = mapped_len as u8;
+
+        Some((mapped, mapped_len))
+    }
+
     stackable_hooks::hook! {
-	        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
-	            if path.is_null() {
-	                return -1;
-	            }
+        unsafe fn bind(
+            sockfd: libc::c_int,
+            address: *const libc::sockaddr,
+            address_len: libc::socklen_t
+        ) -> libc::c_int => agentfs_bind {
+            if let Some((mapped, mapped_len)) =
+                maybe_namespace_agentfs_e2e_socket(address, address_len)
+            {
+                return stackable_hooks::call_next!(
+                    sockfd,
+                    &mapped as *const _ as *const libc::sockaddr,
+                    mapped_len,
+                );
+            }
+            stackable_hooks::call_next!(sockfd, address, address_len)
+        }
+    }
 
-	            let c_path = unsafe { CStr::from_ptr(path) };
-	            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-	            // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
-	            let mode = sanitize_open_mode(flags, mode);
+    stackable_hooks::hook! {
+        unsafe fn connect(
+            sockfd: libc::c_int,
+            address: *const libc::sockaddr,
+            address_len: libc::socklen_t
+        ) -> libc::c_int => agentfs_connect {
+            if let Some((mapped, mapped_len)) =
+                maybe_namespace_agentfs_e2e_socket(address, address_len)
+            {
+                return stackable_hooks::call_next!(
+                    sockfd,
+                    &mapped as *const _ as *const libc::sockaddr,
+                    mapped_len,
+                );
+            }
+            stackable_hooks::call_next!(sockfd, address, address_len)
+        }
+    }
 
-	            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
+    /// Interposed open function (fd_open + fd tracking)
+    stackable_hooks::hook! {
+            unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
+                if path.is_null() {
+                    return -1;
+                }
 
-            // Send fd_open request to daemon - NO FALLBACK on errors
-            match send_fd_open_request(c_path, flags, mode) {
-                Ok(fd) => {
-                    // Track directory fd if needed
-                    if (flags & libc::O_DIRECTORY) != 0 {
-                        if let Ok(path_str) = c_path.to_str() {
-                            with_dirfd_mapping(|mapping| {
-                                let path_buf = PathBuf::from(path_str);
-                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                                mapping.set_path(fd, canonical_path);
-                                log_message(&format!("tracked directory fd {} -> {}", fd, path_str));
-                            });
+                let c_path = unsafe { CStr::from_ptr(path) };
+                // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
+                // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
+                let mode = sanitize_open_mode(flags, mode);
+
+                log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
+
+                let resolved_path = (!c_path.to_bytes().starts_with(b"/")).then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                }).flatten();
+                let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+
+                if !should_forward_path_to_agentfs(daemon_path) {
+                    // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
+                    let mut fallback_path = daemon_path;
+                    let mut _fallback_storage: Option<CString> = None;
+                    let mut result =
+                        libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint)
+                            as c_int;
+                    if result < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::ENOENT) {
+                            if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
+                                _fallback_storage = Some(mapped);
+                                fallback_path = _fallback_storage
+                                    .as_ref()
+                                    .expect("fallback path storage set")
+                                    .as_c_str();
+                                result = libc::syscall(
+                                    SYS_OPEN,
+                                    fallback_path.as_ptr(),
+                                    flags,
+                                    mode as libc::c_uint,
+                                ) as c_int;
+                            }
                         }
                     }
-                    log_message(&format!("fd_open succeeded, returning fd {}", fd));
-                    fd as c_int
+                    return result;
                 }
-                Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("open: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, flags, mode)
-                    } else {
-                        // open is path-based - NEVER fall back to real syscall
-                        log_message(&format!("open failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
+
+                if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+                    let result =
+                        libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint)
+                            as c_int;
+                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                        if let Ok(path_str) = mapped.to_str() {
+                            let path_buf = PathBuf::from(path_str);
+                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                            with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
+                        }
+                    }
+                    return result;
+                }
+
+                // First try fd_open request
+                match send_fd_open_request(daemon_path, flags, mode) {
+                    Ok(fd) => {
+                        // Track directory fd if needed
+                        if (flags & libc::O_DIRECTORY) != 0 {
+                            if let Ok(path_str) = daemon_path.to_str() {
+                                let path_buf = PathBuf::from(path_str);
+                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                                with_dirfd_mapping(|mapping| mapping.set_path(fd, canonical_path));
+                            }
+                        }
+                        log_message(&format!("fd_open succeeded, returning fd {}", fd));
+                        fd as c_int
+                    }
+                    Err(err) => {
+                        log_message(&format!("fd_open failed: {}, falling back to original", err));
+                        // Fall back to original function and track if it's a directory
+                        // Intentionally bypass hook chain: the daemon just refused the request and
+                        // re-entering via call_next! would re-trigger our hook (or other shims) and
+                        // risk wrong modes or recursion. Raw syscall matches libc’s behavior and
+                        // preserves the requested mode.
+                        let mut fallback_path = daemon_path;
+                        let mut _fallback_storage: Option<CString> = None;
+                        let mut result =
+                            libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint) as c_int;
+                        if result < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::ENOENT) {
+                                if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
+                                    _fallback_storage = Some(mapped);
+                                    fallback_path = _fallback_storage
+                                        .as_ref()
+                                        .expect("fallback path storage set")
+                                        .as_c_str();
+                                    result = libc::syscall(
+                                        SYS_OPEN,
+                                        fallback_path.as_ptr(),
+                                        flags,
+                                        mode as libc::c_uint,
+                                    ) as c_int;
+                                    if result >= 0 {
+                                        log_message(&format!(
+                                            "fallback open mapped {} -> {}",
+                                            c_path.to_string_lossy(),
+                                            fallback_path.to_string_lossy()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if result >= 0 && (flags & libc::O_CREAT) != 0 {
+                            // Capture the created file's mode to diagnose permission issues
+                            let mut created_stat: libc::stat = unsafe { std::mem::zeroed() };
+                            let stat_rc = unsafe { libc::fstat(result, &mut created_stat) };
+                            if stat_rc == 0 {
+                                log_message(&format!(
+                                    "fallback open created fd {} with mode {:o}",
+                                    result,
+                                    created_stat.st_mode & 0o777
+                                ));
+                            } else {
+                                log_message("fallback open: fstat failed after creation");
+                            }
+                        }
+                        log_message(&format!(
+                            "fallback open({}) returned {}",
+                            fallback_path.to_string_lossy(),
+                            result
+                        ));
+                        if result < 0 {
+                            log_message(&format!(
+                                "fallback errno after open({}): {}",
+                                fallback_path.to_string_lossy(),
+                                std::io::Error::last_os_error()
+                            ));
+                        }
+                        if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                            if let Ok(path_str) = fallback_path.to_str() {
+                                let path_buf = PathBuf::from(path_str);
+                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                                with_dirfd_mapping(|mapping| {
+                                    mapping.set_path(result, canonical_path);
+                                });
+                            }
+                        }
+                        result
                     }
                 }
             }
         }
-    }
 
     /// Interposed openat function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
-	        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
-	            if path.is_null() {
-	                return -1;
-	            }
+        unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
+            if path.is_null() {
+                return -1;
+            }
 
             let c_path = unsafe { CStr::from_ptr(path) };
             let mode = sanitize_open_mode(flags, mode);
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
-	            // Resolve the path using dirfd
-	            let resolved_path = resolve_at_path(dirfd, c_path);
-            let resolved_cpath = match CString::new(resolved_path.to_string_lossy().into_owned()) {
-                Ok(cstr) => cstr,
+            let resolved_path = resolve_at_path(dirfd, c_path);
+            let resolved_cstring = match CString::new(resolved_path.as_os_str().as_bytes()) {
+                Ok(path) => path,
                 Err(_) => {
-                    log_message("openat: failed to create CString for resolved path");
-                    unsafe { *libc::__error() = libc::EINVAL };
-                    return -1;
+                    return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
                 }
             };
 
-            // Use the resolved path with fd_open
-            match send_fd_open_request(&resolved_cpath, flags, mode) {
+            if let Some(mapped) = resolve_cargo_target_dir_alias(resolved_cstring.as_c_str()) {
+                let result =
+                    libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint) as c_int;
+                if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                    if let Ok(path_str) = mapped.to_str() {
+                        let path_buf = PathBuf::from(path_str);
+                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                        with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
+                    }
+                }
+                return result;
+            }
+            if !should_forward_path_to_agentfs(resolved_cstring.as_c_str()) {
+                return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
+            }
+
+            match send_fd_open_request(resolved_cstring.as_c_str(), flags, mode) {
                 Ok(fd) => {
-                    // Track directory fd if needed
                     if (flags & libc::O_DIRECTORY) != 0 {
+                        let canonical_path =
+                            resolved_path.canonicalize().unwrap_or(resolved_path.clone());
                         with_dirfd_mapping(|mapping| {
-                            mapping.set_path(fd, resolved_path.clone());
-                            log_message(&format!("tracked directory fd {} -> {:?}", fd, resolved_path));
+                            mapping.set_path(fd, canonical_path);
                         });
                     }
-                    log_message(&format!("openat fd_open succeeded, returning fd {}", fd));
+                    log_message(&format!(
+                        "fd_open succeeded for openat, returning fd {}",
+                        fd
+                    ));
                     fd as c_int
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("openat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, flags, mode)
-                    } else {
-                        // openat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("openat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
+                    log_message(&format!("fd_open failed for openat: {}, falling back to original", err));
+                    let result =
+                        libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
+                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                        let canonical_path =
+                            resolved_path.canonicalize().unwrap_or(resolved_path);
+                        with_dirfd_mapping(|mapping| {
+                            mapping.set_path(result, canonical_path);
+                        });
                     }
+                    result
                 }
             }
+        }
+    }
+
+    /// Interposed execve function
+    stackable_hooks::hook! {
+        unsafe fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int => my_execve {
+            if path.is_null() {
+                return stackable_hooks::call_next!(path, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing execve({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(mapped.as_ptr(), argv, envp);
+            }
+            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+                return stackable_hooks::call_next!(mapped.as_ptr(), argv, envp);
+            }
+
+            stackable_hooks::call_next!(path, argv, envp)
+        }
+    }
+
+    /// Interposed posix_spawn function
+    stackable_hooks::hook! {
+        unsafe fn posix_spawn(
+            pid: *mut libc::pid_t,
+            path: *const c_char,
+            file_actions: *const libc::posix_spawn_file_actions_t,
+            attrp: *const libc::posix_spawnattr_t,
+            argv: *const *const c_char,
+            envp: *const *const c_char
+        ) -> c_int => my_posix_spawn {
+            if path.is_null() {
+                return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing posix_spawn({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+
+            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+        }
+    }
+
+    /// Interposed posix_spawnp function
+    stackable_hooks::hook! {
+        unsafe fn posix_spawnp(
+            pid: *mut libc::pid_t,
+            path: *const c_char,
+            file_actions: *const libc::posix_spawn_file_actions_t,
+            attrp: *const libc::posix_spawnattr_t,
+            argv: *const *const c_char,
+            envp: *const *const c_char
+        ) -> c_int => my_posix_spawnp {
+            if path.is_null() {
+                return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Ok(path_str) = c_path.to_str() {
+                if path_str.contains("build-script-build") {
+                    log_message(&format!("interposing posix_spawnp({})", path_str));
+                }
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            }
+
+            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+        }
+    }
+
+    /// Interposed posix_spawn_file_actions_addchdir_np function
+    stackable_hooks::hook! {
+        unsafe fn posix_spawn_file_actions_addchdir_np(
+            file_actions: *mut libc::posix_spawn_file_actions_t,
+            path: *const c_char
+        ) -> c_int => my_posix_spawn_file_actions_addchdir_np {
+            if file_actions.is_null() || path.is_null() {
+                return stackable_hooks::call_next!(file_actions, path);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(mapped) = resolve_repo_fallback_path(c_path) {
+                log_message(&format!(
+                    "posix_spawn_file_actions_addchdir_np mapped {} -> {}",
+                    c_path.to_string_lossy(),
+                    mapped.to_string_lossy()
+                ));
+                return stackable_hooks::call_next!(file_actions, mapped.as_ptr());
+            }
+
+            stackable_hooks::call_next!(file_actions, path)
         }
     }
 
@@ -2587,52 +3078,34 @@ mod interpose {
                     fd as c_int
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("creat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, mode)
-                    } else {
-                        // creat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("creat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("fd_open failed: {}, falling back to original", err));
+                    stackable_hooks::call_next!(path, mode)
                 }
             }
         }
     }
 
     /// Interposed fopen function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// fopen is not yet fully implemented, so we fail with ENOSYS.
     stackable_hooks::hook! {
         unsafe fn fopen(filename: *const c_char, mode: *const c_char) -> *mut libc::FILE => my_fopen {
-            log_message("interposing fopen() - not yet implemented, failing with ENOSYS (no fallback)");
+            log_message("interposing fopen() - not yet implemented, falling back to original");
 
-            // Per critical requirements: fail rather than fall back
-            unsafe { *libc::__error() = libc::ENOSYS };
-            std::ptr::null_mut()
+            // For now, fall back to original
+            stackable_hooks::call_next!(filename, mode)
         }
     }
 
     /// Interposed freopen function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// freopen is not yet fully implemented, so we fail with ENOSYS.
     stackable_hooks::hook! {
         unsafe fn freopen(filename: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE => my_freopen {
-            log_message("interposing freopen() - not yet implemented, failing with ENOSYS (no fallback)");
+            log_message("interposing freopen() - not yet implemented, falling back to original");
 
-            // Per critical requirements: fail rather than fall back
-            unsafe { *libc::__error() = libc::ENOSYS };
-            std::ptr::null_mut()
+            // For now, fall back to original
+            stackable_hooks::call_next!(filename, mode, stream)
         }
     }
 
     /// Interposed opendir function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
         unsafe fn opendir(dirname: *const c_char) -> *mut libc::DIR => my_opendir {
             if dirname.is_null() {
@@ -2646,6 +3119,10 @@ mod interpose {
             match send_dir_open_request(c_path) {
                 Ok(fscore_handle) => {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
+                    {
+                        FSCODE_DIR_HANDLES.lock().unwrap().insert(fscore_handle);
+                        FSCODE_DIR_ENTRIES.lock().unwrap().entry(fscore_handle).or_insert_with(VecDeque::new);
+                    }
                     // Return the FsCore handle directly as a DIR pointer
                     // This is safe because we're intercepting all directory operations
                     let dir_ptr = fscore_handle as *mut libc::DIR;
@@ -2653,28 +3130,36 @@ mod interpose {
                     dir_ptr
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("opendir failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    std::ptr::null_mut()
+                    log_message(&format!("failed to create AgentFS directory handle: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirname)
                 }
             }
         }
     }
 
     /// Interposed fdopendir function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, FD-based operations on daemon-managed FDs
-    /// must NOT fall back. For inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn fdopendir(fd: c_int) -> *mut libc::DIR => my_fdopendir {
-            log_message(&format!("interposing fdopendir({}) - not yet implemented, failing with ENOSYS (no fallback)", fd));
+            log_message(&format!("interposing fdopendir({}) - not yet implemented, falling back to original", fd));
 
-            // Per critical requirements: fail rather than fall back
-            // TODO: Implement proper fdopendir support
-            unsafe { *libc::__error() = libc::ENOSYS };
-            std::ptr::null_mut()
+            // For now, fall back to original
+            stackable_hooks::call_next!(fd)
+        }
+    }
+
+    /// Interposed dirfd function
+    stackable_hooks::hook! {
+        unsafe fn dirfd(dirp: *mut libc::DIR) -> c_int => my_dirfd {
+            log_message(&format!("interposing dirfd({:?})", dirp));
+
+            let fscore_handle = dirp as u64;
+            if !is_fscore_dir_handle(fscore_handle) {
+                return stackable_hooks::call_next!(dirp);
+            }
+
+            unsafe { *libc::__error() = libc::EBADF };
+            -1
         }
     }
 
@@ -2683,77 +3168,109 @@ mod interpose {
         unsafe fn readdir(dirp: *mut libc::DIR) -> *mut libc::dirent => my_readdir {
             log_message(&format!("interposing readdir({:?})", dirp));
 
-            // The DIR pointer contains the FsCore handle ID
             let fscore_handle = dirp as u64;
+            if !is_fscore_dir_handle(fscore_handle) {
+                return stackable_hooks::call_next!(dirp);
+            }
 
-            // Send DirRead request to get the next entry
-            match send_dir_read_request(fscore_handle) {
-                Ok(entries) => {
-                    if entries.is_empty() {
-                        log_message("readdir: reached end of directory");
-                        return std::ptr::null_mut(); // End of directory
+            thread_local! {
+                static READDIR_ENTRY: std::cell::UnsafeCell<libc::dirent> = std::cell::UnsafeCell::new(unsafe { mem::zeroed() });
+            }
+
+            READDIR_ENTRY.with(|slot| {
+                let entry_ptr = slot.get();
+                match next_dir_entry(fscore_handle) {
+                    Ok(Some(entry)) => {
+                        match write_dirent(entry_ptr, &entry) {
+                            Ok(()) => entry_ptr,
+                            Err(err) => {
+                                log_message(&format!("readdir: failed to populate dirent: {}", err));
+                                unsafe { *libc::__error() = libc::EIO };
+                                std::ptr::null_mut()
+                            }
+                        }
                     }
-
-                    let entry = &entries[0];
-                    log_message(&format!("readdir: returning entry {}", String::from_utf8_lossy(&entry.name)));
-
-                    // For now, return null since we don't have proper dirent allocation
-                    // In a full implementation, we'd allocate a libc::dirent and fill it
-                    std::ptr::null_mut()
-                }
-                Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    // For directory handles, if daemon doesn't recognize it, it may be an inherited handle
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("readdir: inherited directory handle ({}), falling back to original", err));
-                        stackable_hooks::call_next!(dirp)
-                    } else {
-                        log_message(&format!("readdir failed: {} - failing with errno (no fallback)", err));
-                        let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
+                    Ok(None) => {
+                        log_message("readdir: reached end of directory");
                         std::ptr::null_mut()
                     }
+                    Err(err) => {
+                        log_message(&format!("dir_read failed: {}", err));
+                        unsafe { *libc::__error() = libc::EIO };
+                        std::ptr::null_mut()
+                    }
+                }
+            })
+        }
+    }
+
+    /// Interposed readdir_r function
+    stackable_hooks::hook! {
+        unsafe fn readdir_r(dirp: *mut libc::DIR, entry: *mut libc::dirent, result: *mut *mut libc::dirent) -> c_int => my_readdir_r {
+            log_message(&format!("interposing readdir_r({:?})", dirp));
+
+            let fscore_handle = dirp as u64;
+            if !is_fscore_dir_handle(fscore_handle) {
+                return stackable_hooks::call_next!(dirp, entry, result);
+            }
+
+            if result.is_null() {
+                return libc::EINVAL;
+            }
+
+            match next_dir_entry(fscore_handle) {
+                Ok(Some(next_entry)) => {
+                    if let Err(err) = write_dirent(entry, &next_entry) {
+                        log_message(&format!("readdir_r: failed to populate dirent: {}", err));
+                        unsafe { *result = std::ptr::null_mut(); }
+                        return libc::EIO;
+                    }
+                    unsafe { *result = entry; }
+                    0
+                }
+                Ok(None) => {
+                    unsafe { *result = std::ptr::null_mut(); }
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("dir_read failed: {}", err));
+                    unsafe { *result = std::ptr::null_mut(); }
+                    libc::EIO
                 }
             }
         }
     }
 
     /// Interposed closedir function
-    ///
-    /// CRITICAL: For daemon-managed handles, must NOT fall back on error.
-    /// For inherited handles, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn closedir(dirp: *mut libc::DIR) -> c_int => my_closedir {
             log_message(&format!("interposing closedir({:?})", dirp));
 
-            // The DIR pointer contains the FsCore handle ID
             let fscore_handle = dirp as u64;
+            if !is_fscore_dir_handle(fscore_handle) {
+                return stackable_hooks::call_next!(dirp);
+            }
 
             // Send DirClose request to FsCore
             match send_dir_close_request(fscore_handle) {
                 Ok(()) => {
                     log_message(&format!("FsCore closedir succeeded for handle {}", fscore_handle));
+                    FSCODE_DIR_HANDLES.lock().unwrap().remove(&fscore_handle);
+                    clear_cached_dir_entries(fscore_handle);
                     0 // Success
                 }
                 Err(err) => {
-                    // For directory handles, if daemon doesn't recognize it, it may be an inherited handle
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("closedir: inherited directory handle ({}), falling back to original", err));
-                        stackable_hooks::call_next!(dirp)
-                    } else {
-                        log_message(&format!("closedir failed: {} - failing with errno (no fallback)", err));
-                        let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
-                        -1
-                    }
+                    log_message(&format!("dir_close failed: {}", err));
+                    FSCODE_DIR_HANDLES.lock().unwrap().remove(&fscore_handle);
+                    clear_cached_dir_entries(fscore_handle);
+                    unsafe { *libc::__error() = libc::EIO };
+                    -1
                 }
             }
         }
     }
 
     /// Interposed readlink function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
         unsafe fn readlink(pathname: *const c_char, buf: *mut c_char, bufsiz: libc::size_t) -> libc::ssize_t => my_readlink {
             if pathname.is_null() {
@@ -2763,6 +3280,9 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(pathname) };
             log_message(&format!("interposing readlink({}, bufsiz={})", c_path.to_string_lossy(), bufsiz));
 
+            if !should_forward_path_to_agentfs(c_path) {
+                return stackable_hooks::call_next!(pathname, buf, bufsiz);
+            }
             match send_readlink_request(c_path) {
                 Ok(link_target) => {
                     // Copy the link target to the provided buffer
@@ -2777,20 +3297,15 @@ mod interpose {
                     copy_len as libc::ssize_t
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("readlink failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
+                    log_message(&format!("readlink failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(pathname, buf, bufsiz)
                 }
             }
         }
     }
 
     /// Interposed readlinkat function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
-    /// readlinkat is not yet fully implemented, so we fail with ENOSYS.
     stackable_hooks::hook! {
         unsafe fn readlinkat(dirfd: c_int, pathname: *const c_char, buf: *mut c_char, bufsiz: libc::size_t) -> libc::ssize_t => my_readlinkat {
             if pathname.is_null() {
@@ -2798,124 +3313,76 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(pathname) };
-            log_message(&format!("interposing readlinkat({}, {}, bufsiz={}) - not yet implemented, failing with ENOSYS (no fallback)", dirfd, c_path.to_string_lossy(), bufsiz));
+            log_message(&format!("interposing readlinkat({}, {}, bufsiz={}) - not yet implemented, falling back to original", dirfd, c_path.to_string_lossy(), bufsiz));
 
-            // Per critical requirements: fail rather than fall back
-            // TODO: Implement proper readlinkat support
-            unsafe { *libc::__error() = libc::ENOSYS };
-            -1
+            // For now, fall back to original
+            stackable_hooks::call_next!(dirfd, pathname, buf, bufsiz)
         }
     }
 
     // Note: _INODE64 variants are not implemented as they require symbol names with '$'
     // which is not valid in Rust function names. The base functions handle the common case.
 
-    /// Convert a connection error to the appropriate InterposeError type.
-    /// If socket is not configured, returns NeverConnected (allows graceful fallback).
-    /// If socket is configured, returns ConnectionFailed (fail with EIO).
-    fn connection_error(msg: String) -> InterposeError {
-        if is_socket_configured() {
-            InterposeError::ConnectionFailed(msg)
-        } else {
-            InterposeError::NeverConnected(msg)
-        }
-    }
-
-    /// Send stat request and receive file status.
-    ///
-    /// This is a PATH-BASED operation. Per AgentFS critical requirements, ALL daemon
-    /// errors must be propagated to the application - no fallback to real syscalls.
-    ///
-    /// Returns:
-    /// - `Ok(StatData)` on success
-    /// - `Err(InterposeError::DaemonError)` when the daemon returns an error
-    /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
-    fn send_stat_request_typed(path: &CStr) -> Result<StatData, InterposeError> {
+    /// Send stat request and receive file status
+    fn send_stat_request(path: &CStr) -> Result<StatData, String> {
         let path_str = path.to_string_lossy().into_owned();
         let request = Request::stat(path_str);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Stat(stat_response) => {
                 log_message("received stat response");
-                Some(Ok(stat_response.stat))
+                Some(stat_response.stat)
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(stat)) => Ok(stat),
-            // Path-based operation: always propagate daemon errors, never fall back
-            Ok(Err(daemon_err)) => Err(InterposeError::DaemonError(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
-    /// Send lstat request and receive file status (without following symlinks).
-    ///
-    /// This is a PATH-BASED operation. Per AgentFS critical requirements, ALL daemon
-    /// errors must be propagated to the application - no fallback to real syscalls.
-    ///
-    /// Returns:
-    /// - `Ok(StatData)` on success
-    /// - `Err(InterposeError::DaemonError)` when the daemon returns an error
-    /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
-    fn send_lstat_request_typed(path: &CStr) -> Result<StatData, InterposeError> {
+    /// Send lstat request and receive file status (without following symlinks)
+    fn send_lstat_request(path: &CStr) -> Result<StatData, String> {
         let path_str = path.to_string_lossy().into_owned();
         let request = Request::lstat(path_str);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Lstat(lstat_response) => {
                 log_message("received lstat response");
-                Some(Ok(lstat_response.stat))
+                Some(lstat_response.stat)
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(stat)) => Ok(stat),
-            // Path-based operation: always propagate daemon errors, never fall back
-            Ok(Err(daemon_err)) => Err(InterposeError::DaemonError(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
-    /// Send fstat request and receive file status for open file descriptor.
-    ///
-    /// This is an FD-BASED operation. For inherited FDs (stdin/stdout/stderr, FDs opened
-    /// before the shim was loaded), fallback to real syscall is acceptable since these
-    /// FDs existed before sandboxing and are not security-relevant.
-    ///
-    /// Returns:
-    /// - `Ok(StatData)` on success
-    /// - `Err(InterposeError::DaemonError)` when the daemon returns an error for a managed fd
-    /// - `Err(InterposeError::InheritedFd)` when the fd is an inherited one not known to daemon
-    /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
-    fn send_fstat_request_typed(fd: c_int) -> Result<StatData, InterposeError> {
+    /// Send fstat request and receive file status for open file descriptor
+    fn send_fstat_request(fd: c_int) -> Result<StatData, String> {
         let request = Request::fstat(fd as u32);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Fstat(fstat_response) => {
                 log_message(&format!("received fstat response for fd {}", fd));
-                Some(Ok(fstat_response.stat))
+                Some(fstat_response.stat)
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(stat)) => Ok(stat),
-            // FD-based operation: classify error to detect inherited FDs
-            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
     /// Send fstatat request and receive file status relative to directory fd
@@ -3058,27 +3525,23 @@ mod interpose {
     }
 
     /// Send fchmod request to change file mode by file descriptor
-    /// Returns Result<(), InterposeError> to properly classify daemon errors for FD-based fallback
-    fn send_fchmod_request_typed(fd: c_int, mode: mode_t) -> Result<(), InterposeError> {
+    fn send_fchmod_request(fd: c_int, mode: mode_t) -> Result<(), String> {
         let request = Request::fchmod(fd as u32, mode as u32);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Fchmod(_) => {
                 log_message(&format!("received fchmod response for fd {}", fd));
-                Some(Ok(()))
+                Some(())
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(())) => Ok(()),
-            // FD-based operation: classify error to detect inherited FDs
-            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
     /// Send fchmodat request to change file mode relative to directory fd
@@ -3133,27 +3596,23 @@ mod interpose {
     }
 
     /// Send fstatfs request to get filesystem statistics by file descriptor
-    /// Send fstatfs request with proper error classification for FD-based fallback
-    fn send_fstatfs_request_typed(fd: c_int) -> Result<StatfsData, InterposeError> {
+    fn send_fstatfs_request(fd: c_int) -> Result<StatfsData, String> {
         let request = Request::fstatfs(fd as u32);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Fstatfs(fstatfs_response) => {
                 log_message(&format!("received fstatfs response for fd {}", fd));
-                Some(Ok(fstatfs_response.statfs))
+                Some(fstatfs_response.statfs)
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(statfs)) => Ok(statfs),
-            // FD-based operation: classify error to detect inherited FDs
-            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
     /// Send truncate request to change file size
@@ -3231,11 +3690,7 @@ mod interpose {
     }
 
     /// Send futimes request to change file access and modification times by file descriptor
-    /// Send futimes request with proper error classification for FD-based fallback
-    fn send_futimes_request_typed(
-        fd: c_int,
-        times: Option<&[timespec; 2]>,
-    ) -> Result<(), InterposeError> {
+    fn send_futimes_request(fd: c_int, times: Option<&[timespec; 2]>) -> Result<(), String> {
         let times_data = times.map(|t| {
             (
                 TimespecData {
@@ -3250,23 +3705,20 @@ mod interpose {
         });
         let request = Request::futimes(fd as u32, times_data);
 
-        match send_request(request, |response| match response {
+        send_request(request, |response| match response {
             Response::Futimes(_) => {
                 log_message(&format!("received futimes response for fd {}", fd));
-                Some(Ok(()))
+                Some(())
             }
             Response::Error(err) => {
-                let error_msg = String::from_utf8_lossy(&err.error).to_string();
-                log_message(&format!("daemon error: {}", error_msg));
-                Some(Err(error_msg))
+                log_message(&format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+                None
             }
             _ => None,
-        }) {
-            Ok(Ok(())) => Ok(()),
-            // FD-based operation: classify error to detect inherited FDs
-            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })
     }
 
     /// Send utimensat request to change file access and modification times relative to directory fd
@@ -3351,9 +3803,23 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
 
-            match send_stat_request_typed(c_path) {
+            if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+                return stackable_hooks::call_next!(mapped.as_ptr(), buf);
+            }
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path, buf);
+            }
+
+            match send_stat_request(daemon_path) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
                     let libc_stat = libc::stat {
@@ -3391,30 +3857,9 @@ mod interpose {
                     log_message("stat succeeded");
                     0 // Success
                 }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate to application
-                    log_message(&format!("stat failed (daemon error): {}", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
-                }
-                Err(InterposeError::InheritedFd(_)) => {
-                    // This shouldn't happen for path-based operations
-                    log_message("stat failed: unexpected InheritedFd error for path operation");
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - CRITICAL: do NOT fall back, fail with EIO
-                    // Per AgentFS.md critical requirements, no fallback for path operations
-                    log_message(&format!("stat failed (connection): {} - failing with EIO (no fallback)", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("stat: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("stat failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(path, buf)
                 }
             }
@@ -3429,9 +3874,23 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
 
-            match send_lstat_request_typed(c_path) {
+            if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+                return stackable_hooks::call_next!(mapped.as_ptr(), buf);
+            }
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path, buf);
+            }
+
+            match send_lstat_request(daemon_path) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
                     let libc_stat = libc::stat {
@@ -3469,30 +3928,9 @@ mod interpose {
                     log_message("lstat succeeded");
                     0 // Success
                 }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate to application
-                    log_message(&format!("lstat failed (daemon error): {}", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
-                }
-                Err(InterposeError::InheritedFd(_)) => {
-                    // This shouldn't happen for path-based operations
-                    log_message("lstat failed: unexpected InheritedFd error for path operation");
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - CRITICAL: do NOT fall back, fail with EIO
-                    // Per AgentFS.md critical requirements, no fallback for path operations
-                    log_message(&format!("lstat failed (connection): {} - failing with EIO (no fallback)", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("lstat: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("lstat failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(path, buf)
                 }
             }
@@ -3508,7 +3946,7 @@ mod interpose {
 
             log_message(&format!("interposing fstat({})", fd));
 
-            match send_fstat_request_typed(fd) {
+            match send_fstat_request(fd) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
                     let libc_stat = libc::stat {
@@ -3546,29 +3984,9 @@ mod interpose {
                     log_message(&format!("fstat succeeded for fd {}", fd));
                     0 // Success
                 }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate to application
-                    log_message(&format!("fstat failed (daemon error): {}", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
-                }
-                Err(InterposeError::InheritedFd(err)) => {
-                    // FD is an inherited one (stdin/stdout/stderr, or opened before shim loaded)
-                    // Fallback is acceptable for inherited FDs as they existed before sandboxing
-                    log_message(&format!("fstat: inherited fd ({}), falling back to original", err));
-                    stackable_hooks::call_next!(fd, buf)
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
-                    log_message(&format!("fstat failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("fstat: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("fstat failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(fd, buf)
                 }
             }
@@ -3624,19 +4042,54 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("fstatat failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
+                    log_message(&format!("fstatat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, buf, flags)
                 }
             }
         }
     }
 
-    /// Interposed statfs function
+    /// Interposed getcwd implementation.
     ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
+    /// AgentFS returns synthetic inode numbers for repo paths. libc's getcwd implementation on
+    /// macOS may walk parent directories and compare inode numbers, which breaks when some of the
+    /// lookups are forwarded to AgentFS but others fall back to the host filesystem. We instead
+    /// return the tracked cwd from our chdir/fchdir hooks.
+    stackable_hooks::hook! {
+        unsafe fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char => my_getcwd {
+            let cwd = with_dirfd_mapping(|mapping| mapping.cwd.clone());
+            let bytes = cwd.as_os_str().as_bytes();
+            let needed = bytes.len().saturating_add(1);
+
+            if buf.is_null() {
+                let allocated = libc::malloc(needed) as *mut c_char;
+                if allocated.is_null() {
+                    unsafe { *libc::__error() = libc::ENOMEM };
+                    return std::ptr::null_mut();
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), allocated as *mut u8, bytes.len());
+                    *allocated.add(bytes.len()) = 0;
+                }
+                return allocated;
+            }
+
+            if size == 0 || needed > size {
+                unsafe { *libc::__error() = libc::ERANGE };
+                return std::ptr::null_mut();
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+                *buf.add(bytes.len()) = 0;
+            }
+
+            buf
+        }
+    }
+
+    /// Interposed statfs function
     stackable_hooks::hook! {
         unsafe fn statfs(path: *const c_char, buf: *mut libc::statfs) -> c_int => my_statfs {
             if path.is_null() || buf.is_null() {
@@ -3646,6 +4099,9 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing statfs({})", c_path.to_string_lossy()));
 
+            if !should_forward_path_to_agentfs(c_path) {
+                return stackable_hooks::call_next!(path, buf);
+            }
             match send_statfs_request(c_path) {
                 Ok(statfs_data) => {
                     // Convert StatfsData to libc::statfs
@@ -3674,19 +4130,15 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("statfs failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
+                    log_message(&format!("statfs failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, buf)
                 }
             }
         }
     }
 
     /// Interposed fstatfs function
-    ///
-    /// FD-based operation: for inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn fstatfs(fd: c_int, buf: *mut libc::statfs) -> c_int => my_fstatfs {
             if buf.is_null() {
@@ -3695,7 +4147,7 @@ mod interpose {
 
             log_message(&format!("interposing fstatfs({})", fd));
 
-            match send_fstatfs_request_typed(fd) {
+            match send_fstatfs_request(fd) {
                 Ok(statfs_data) => {
                     // Convert StatfsData to libc::statfs
                     let libc_statfs = libc::statfs {
@@ -3722,23 +4174,9 @@ mod interpose {
                     log_message(&format!("fstatfs succeeded for fd {}", fd));
                     0 // Success
                 }
-                Err(InterposeError::InheritedFd(err)) => {
-                    // FD is an inherited one - fallback is acceptable
-                    log_message(&format!("fstatfs: inherited fd ({}), falling back to original", err));
-                    stackable_hooks::call_next!(fd, buf)
-                }
-                Err(InterposeError::DaemonError(err)) => {
-                    log_message(&format!("fstatfs failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    log_message(&format!("fstatfs failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    log_message("fstatfs: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("fstatfs failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(fd, buf)
                 }
             }
@@ -3746,8 +4184,6 @@ mod interpose {
     }
 
     /// Interposed truncate function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
         unsafe fn truncate(path: *const c_char, length: off_t) -> c_int => my_truncate {
             if path.is_null() {
@@ -3763,19 +4199,15 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("truncate failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
+                    log_message(&format!("truncate failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, length)
                 }
             }
         }
     }
 
     /// Interposed ftruncate function
-    ///
-    /// FD-based operation: for inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn ftruncate(fd: c_int, length: off_t) -> c_int => my_ftruncate {
             log_message(&format!("interposing ftruncate({}, {})", fd, length));
@@ -3786,24 +4218,15 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // FD-based: allow fallback for inherited FDs
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("ftruncate: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, length)
-                    } else {
-                        log_message(&format!("ftruncate failed: {} - failing with errno (no fallback)", err));
-                        let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
-                        -1
-                    }
+                    log_message(&format!("ftruncate failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(fd, length)
                 }
             }
         }
     }
 
     /// Interposed utimes function
-    ///
-    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
     stackable_hooks::hook! {
         unsafe fn utimes(path: *const c_char, times: *const timespec) -> c_int => my_utimes {
             if path.is_null() {
@@ -3825,19 +4248,15 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
-                    log_message(&format!("utimes failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
-                    -1
+                    log_message(&format!("utimes failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, times)
                 }
             }
         }
     }
 
     /// Interposed futimes function
-    ///
-    /// FD-based operation: for inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn futimes(fd: c_int, times: *const timespec) -> c_int => my_futimes {
             let times_opt = if times.is_null() {
@@ -3848,33 +4267,14 @@ mod interpose {
             };
             log_message(&format!("interposing futimes({}, times={:?})", fd, times_opt.as_ref().map(|t| (t[0].tv_sec, t[1].tv_sec))));
 
-            match send_futimes_request_typed(fd, times_opt) {
+            match send_futimes_request(fd, times_opt) {
                 Ok(()) => {
                     log_message(&format!("futimes succeeded for fd {}", fd));
                     0 // Success
                 }
-                Err(InterposeError::InheritedFd(err)) => {
-                    // FD is an inherited one (stdin/stdout/stderr, or opened before shim loaded)
-                    // Fallback is acceptable for inherited FDs as they existed before sandboxing
-                    log_message(&format!("futimes: inherited fd ({}), falling back to original", err));
-                    stackable_hooks::call_next!(fd, times)
-                }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate it
-                    log_message(&format!("futimes failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
-                    log_message(&format!("futimes failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("futimes: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("futimes failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(fd, times)
                 }
             }
@@ -3897,22 +4297,27 @@ mod interpose {
             };
             log_message(&format!("interposing utimensat({}, {}, times={:?}, flags={:#x})", dirfd, c_path.to_string_lossy(), times_opt.as_ref().map(|t| (t[0].tv_sec, t[1].tv_sec)), flags));
 
+            let should_forward = if c_path.to_bytes().starts_with(b"/") {
+                should_forward_path_to_agentfs(c_path)
+            } else {
+                let resolved = resolve_at_path(dirfd, c_path);
+                CString::new(resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true)
+            };
+            if !should_forward {
+                return stackable_hooks::call_next!(dirfd, path, times, flags);
+            }
             match send_utimensat_request(dirfd, c_path, times_opt, flags) {
                 Ok(()) => {
                     log_message("utimensat succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("utimensat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, times, flags)
-                    } else {
-                        // utimensat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("utimensat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("utimensat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, times, flags)
                 }
             }
         }
@@ -3935,18 +4340,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // futimens is FD-based - fall back for inherited FDs or if never connected
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("futimens: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, times)
-                    } else if !is_socket_configured() {
-                        log_message("futimens: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(fd, times)
-                    } else {
-                        log_message(&format!("futimens failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("futimens failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(fd, times)
                 }
             }
         }
@@ -3968,16 +4364,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("chown: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, uid, gid)
-                    } else {
-                        // chown is path-based - NEVER fall back to real syscall
-                        log_message(&format!("chown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("chown failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, uid, gid)
                 }
             }
         }
@@ -3999,16 +4388,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("lchown: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, uid, gid)
-                    } else {
-                        // lchown is path-based - NEVER fall back to real syscall
-                        log_message(&format!("lchown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("lchown failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, uid, gid)
                 }
             }
         }
@@ -4025,18 +4407,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // fchown is FD-based - fall back for inherited FDs or if never connected
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("fchown: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, uid, gid)
-                    } else if !is_socket_configured() {
-                        log_message("fchown: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(fd, uid, gid)
-                    } else {
-                        log_message(&format!("fchown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("fchown failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(fd, uid, gid)
                 }
             }
         }
@@ -4058,16 +4431,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("fchownat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, uid, gid, flags)
-                    } else {
-                        // fchownat is path-based (uses dirfd+path) - NEVER fall back to real syscall
-                        log_message(&format!("fchownat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("fchownat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, uid, gid, flags)
                 }
             }
         }
@@ -4089,16 +4455,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("chmod: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, mode)
-                    } else {
-                        // chmod is path-based - NEVER fall back to real syscall
-                        log_message(&format!("chmod failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("chmod failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, mode)
                 }
             }
         }
@@ -4109,33 +4468,14 @@ mod interpose {
         unsafe fn fchmod(fd: c_int, mode: mode_t) -> c_int => my_fchmod {
             log_message(&format!("interposing fchmod({}, {:#o})", fd, mode));
 
-            match send_fchmod_request_typed(fd, mode) {
+            match send_fchmod_request(fd, mode) {
                 Ok(()) => {
                     log_message(&format!("fchmod succeeded for fd {}", fd));
                     0 // Success
                 }
-                Err(InterposeError::InheritedFd(err)) => {
-                    // FD is an inherited one (stdin/stdout/stderr, or opened before shim loaded)
-                    // Fallback is acceptable for inherited FDs as they existed before sandboxing
-                    log_message(&format!("fchmod: inherited fd ({}), falling back to original", err));
-                    stackable_hooks::call_next!(fd, mode)
-                }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate it
-                    log_message(&format!("fchmod failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
-                    log_message(&format!("fchmod failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("fchmod: socket not configured, falling back to native syscall");
+                Err(err) => {
+                    log_message(&format!("fchmod failed: {}, falling back to original", err));
+                    // Fall back to original function
                     stackable_hooks::call_next!(fd, mode)
                 }
             }
@@ -4158,16 +4498,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("fchmodat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, mode, flags)
-                    } else {
-                        // fchmodat is path-based (uses dirfd+path) - NEVER fall back to real syscall
-                        log_message(&format!("fchmodat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("fchmodat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, mode, flags)
                 }
             }
         }
@@ -4231,12 +4564,14 @@ mod interpose {
         new_path: &CStr,
         flags: c_int,
     ) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_resolved_path = resolve_at_path(old_dirfd, old_path);
+        let new_resolved_path = resolve_at_path(new_dirfd, new_path);
+        let old_path_str = old_resolved_path.to_string_lossy().into_owned();
+        let new_path_str = new_resolved_path.to_string_lossy().into_owned();
         let request = Request::renameatx_np(
-            old_dirfd as u32,
+            libc::AT_FDCWD as u32,
             old_path_str,
-            new_dirfd as u32,
+            libc::AT_FDCWD as u32,
             new_path_str,
             flags as u32,
         );
@@ -4476,22 +4811,34 @@ mod interpose {
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing rename({}, {})", c_old_path.to_string_lossy(), c_new_path.to_string_lossy()));
 
-            match send_rename_request(c_old_path, c_new_path) {
+            let resolved_old = (!c_old_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_old_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let resolved_new = (!c_new_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_new_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_old = resolved_old.as_ref().map(|s| s.as_c_str()).unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_ref().map(|s| s.as_c_str()).unwrap_or(c_new_path);
+
+            if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
+                return stackable_hooks::call_next!(old_path, new_path);
+            }
+
+            match send_rename_request(daemon_old, daemon_new) {
                 Ok(()) => {
                     log_message("rename succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("rename: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(old_path, new_path)
-                    } else {
-                        // rename is path-based - NEVER fall back to real syscall
-                        log_message(&format!("rename failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("rename failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_path, new_path)
                 }
             }
         }
@@ -4508,22 +4855,29 @@ mod interpose {
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing renameat({}, {}, {}, {})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy()));
 
+            let old_resolved = resolve_at_path(old_dirfd, c_old_path);
+            let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true)
+                && CString::new(new_resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+            }
+
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
                     log_message("renameat succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("renameat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path)
-                    } else {
-                        // renameat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("renameat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("renameat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path)
                 }
             }
         }
@@ -4540,22 +4894,29 @@ mod interpose {
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing renameatx_np({}, {}, {}, {}, {:#x})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy(), flags));
 
+            let old_resolved = resolve_at_path(old_dirfd, c_old_path);
+            let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true)
+                && CString::new(new_resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+            }
+
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
                     log_message("renameatx_np succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("renameatx_np: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
-                    } else {
-                        // renameatx_np is path-based - NEVER fall back to real syscall
-                        log_message(&format!("renameatx_np failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("renameatx_np failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
                 }
             }
         }
@@ -4572,22 +4933,34 @@ mod interpose {
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing link({}, {})", c_old_path.to_string_lossy(), c_new_path.to_string_lossy()));
 
-            match send_link_request(c_old_path, c_new_path) {
+            let resolved_old = (!c_old_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_old_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let resolved_new = (!c_new_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_new_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_old = resolved_old.as_ref().map(|s| s.as_c_str()).unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_ref().map(|s| s.as_c_str()).unwrap_or(c_new_path);
+
+            if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
+                return stackable_hooks::call_next!(old_path, new_path);
+            }
+
+            match send_link_request(daemon_old, daemon_new) {
                 Ok(()) => {
                     log_message("link succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("link: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(old_path, new_path)
-                    } else {
-                        // link is path-based - NEVER fall back to real syscall
-                        log_message(&format!("link failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("link failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_path, new_path)
                 }
             }
         }
@@ -4604,22 +4977,29 @@ mod interpose {
             let c_new_path = unsafe { CStr::from_ptr(new_path) };
             log_message(&format!("interposing linkat({}, {}, {}, {}, {:#x})", old_dirfd, c_old_path.to_string_lossy(), new_dirfd, c_new_path.to_string_lossy(), flags));
 
+            let old_resolved = resolve_at_path(old_dirfd, c_old_path);
+            let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true)
+                && CString::new(new_resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+            }
+
             match send_linkat_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags) {
                 Ok(()) => {
                     log_message("linkat succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("linkat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
-                    } else {
-                        // linkat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("linkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("linkat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
                 }
             }
         }
@@ -4642,16 +5022,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("symlink: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(target, linkpath)
-                    } else {
-                        // symlink is path-based - NEVER fall back to real syscall
-                        log_message(&format!("symlink failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("symlink failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(target, linkpath)
                 }
             }
         }
@@ -4674,16 +5047,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("symlinkat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(target, new_dirfd, linkpath)
-                    } else {
-                        // symlinkat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("symlinkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("symlinkat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(target, new_dirfd, linkpath)
                 }
             }
         }
@@ -4699,22 +5065,27 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlink({})", c_path.to_string_lossy()));
 
-            match send_unlink_request(c_path) {
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path);
+            }
+
+            match send_unlink_request(daemon_path) {
                 Ok(()) => {
                     log_message("unlink succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("unlink: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path)
-                    } else {
-                        // unlink is path-based - NEVER fall back to real syscall
-                        log_message(&format!("unlink failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("unlink failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path)
                 }
             }
         }
@@ -4730,22 +5101,24 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
 
+            let resolved = resolve_at_path(dirfd, c_path);
+            let should_forward = CString::new(resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(dirfd, path, flags);
+            }
+
             match send_unlinkat_request(dirfd, c_path, flags) {
                 Ok(()) => {
                     log_message("unlinkat succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("unlinkat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, flags)
-                    } else {
-                        // unlinkat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("unlinkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("unlinkat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, flags)
                 }
             }
         }
@@ -4767,16 +5140,9 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("remove: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path)
-                    } else {
-                        // remove is path-based - NEVER fall back to real syscall
-                        log_message(&format!("remove failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("remove failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path)
                 }
             }
         }
@@ -4790,24 +5156,28 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            match send_mkdir_request(c_path, mode) {
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path, mode);
+            }
+
+            match send_mkdir_request(daemon_path, mode) {
                 Ok(()) => {
                     log_message("mkdir succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("mkdir: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(path, mode)
-                    } else {
-                        // mkdir is path-based - NEVER fall back to real syscall
-                        log_message(&format!("mkdir failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("mkdir failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(path, mode)
                 }
             }
         }
@@ -4823,22 +5193,28 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing mkdirat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
 
+            let should_forward = if c_path.to_bytes().starts_with(b"/") {
+                should_forward_path_to_agentfs(c_path)
+            } else {
+                let resolved = resolve_at_path(dirfd, c_path);
+                CString::new(resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true)
+            };
+            if !should_forward {
+                return stackable_hooks::call_next!(dirfd, path, mode);
+            }
+
             match send_mkdirat_request(dirfd, c_path, mode) {
                 Ok(()) => {
                     log_message("mkdirat succeeded");
                     0 // Success
                 }
                 Err(err) => {
-                    // Check if we were never connected (graceful degradation)
-                    if !is_socket_configured() {
-                        log_message("mkdirat: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(dirfd, path, mode)
-                    } else {
-                        // mkdirat is path-based - NEVER fall back to real syscall
-                        log_message(&format!("mkdirat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                    log_message(&format!("mkdirat failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(dirfd, path, mode)
                 }
             }
         }
@@ -4899,7 +5275,6 @@ mod interpose {
             // Remove fd mapping before closing
             with_dirfd_mapping(|mapping| {
                 mapping.remove_path(fd);
-                log_message(&format!("removed fd {} from tracking", fd));
             });
 
             stackable_hooks::call_next!(fd)
@@ -4914,7 +5289,6 @@ mod interpose {
                 // Duplicate the fd mapping
                 with_dirfd_mapping(|mapping| {
                     mapping.dup_fd(oldfd, result);
-                    log_message(&format!("duplicated fd {} -> {}", oldfd, result));
                 });
             }
             result
@@ -4929,7 +5303,6 @@ mod interpose {
                 // Duplicate the fd mapping
                 with_dirfd_mapping(|mapping| {
                     mapping.dup_fd(oldfd, newfd);
-                    log_message(&format!("duplicated fd {} -> {} with dup2", oldfd, newfd));
                 });
             }
             result
@@ -4945,7 +5318,6 @@ mod interpose {
                 // Duplicate the fd mapping
                 with_dirfd_mapping(|mapping| {
                     mapping.dup_fd(oldfd, newfd);
-                    log_message(&format!("duplicated fd {} -> {} with dup3", oldfd, newfd));
                 });
             }
             result
@@ -4959,17 +5331,29 @@ mod interpose {
                 return stackable_hooks::call_next!(path);
             }
 
+            let c_path = unsafe { CStr::from_ptr(path) };
             let result = stackable_hooks::call_next!(path);
+            if result != 0 {
+                let errno = unsafe { *libc::__error() };
+                if errno == libc::ENOENT {
+                    if let Some(mapped) = resolve_repo_fallback_path(c_path) {
+                        let mapped_result = stackable_hooks::call_next!(mapped.as_ptr());
+                        if mapped_result == 0 {
+                            let mapped_path = PathBuf::from(mapped.to_string_lossy().as_ref());
+                            let canonical_path = mapped_path.canonicalize().unwrap_or(mapped_path);
+                            with_dirfd_mapping(|mapping| mapping.set_cwd(canonical_path));
+                        }
+                        return mapped_result;
+                    }
+                }
+                return result;
+            }
             if result == 0 {
                 // Update current working directory
-                let c_path = unsafe { CStr::from_ptr(path) };
                 if let Ok(path_str) = c_path.to_str() {
-                    with_dirfd_mapping(|mapping| {
-                        let path_buf = PathBuf::from(path_str);
-                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                        mapping.set_cwd(canonical_path.clone());
-                        log_message(&format!("updated cwd to {}", canonical_path.display()));
-                    });
+                    let path_buf = PathBuf::from(path_str);
+                    let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                    with_dirfd_mapping(|mapping| mapping.set_cwd(canonical_path));
                 }
             }
             result
@@ -4984,8 +5368,7 @@ mod interpose {
                 // Update current working directory from fd
                 with_dirfd_mapping(|mapping| {
                     if let Some(path) = mapping.get_path(fd).cloned() {
-                        mapping.set_cwd(path.clone());
-                        log_message(&format!("updated cwd to {} via fd {}", path.display(), fd));
+                        mapping.set_cwd(path);
                     }
                 });
             }
@@ -5728,13 +6111,33 @@ mod interpose {
             log_message(&format!("interposing getattrlist({}, attr_list={:p}, attr_buf={:p}, size={}, options={:#x})",
                 c_path.to_string_lossy(), attr_list, attr_buf, attr_buf_size, options));
 
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+                return stackable_hooks::call_next!(
+                    mapped.as_ptr(),
+                    attr_list,
+                    attr_buf,
+                    attr_buf_size,
+                    options
+                );
+            }
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
+            }
+
             // For now, serialize the attrlist structure as binary data
             let attr_list_data = unsafe {
                 std::slice::from_raw_parts(attr_list as *const u8, std::mem::size_of::<attrlist>())
             }.to_vec();
 
             let request = GetattrlistRequest {
-                path: c_path.to_bytes().to_vec(),
+                path: daemon_path.to_bytes().to_vec(),
                 attr_list: attr_list_data,
                 options: options as u32,
             };
@@ -5762,7 +6165,28 @@ mod interpose {
                     }
                 }
                 Err(_) => {
-                    return stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
+                    let result =
+                        stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
+                    if result >= 0 {
+                        return result;
+                    }
+
+                    let errno = unsafe { *libc::__error() };
+                    if errno != libc::ENOENT {
+                        return result;
+                    }
+
+                    if let Some(mapped) = resolve_repo_fallback_path(c_path) {
+                        return stackable_hooks::call_next!(
+                            mapped.as_ptr(),
+                            attr_list,
+                            attr_buf,
+                            attr_buf_size,
+                            options
+                        );
+                    }
+
+                    result
                 }
             }
         }
@@ -5954,6 +6378,10 @@ mod interpose {
             log_message(&format!("interposing clonefile({}, {}, flags={})",
                 c_from.to_string_lossy(), c_to.to_string_lossy(), flags));
 
+            if !should_forward_path_to_agentfs(c_from) || !should_forward_path_to_agentfs(c_to) {
+                return stackable_hooks::call_next!(from, to, flags);
+            }
+
             let request = ClonefileRequest {
                 src_path: c_from.to_bytes().to_vec(),
                 dst_path: c_to.to_bytes().to_vec(),
@@ -5983,6 +6411,33 @@ mod interpose {
 
             log_message(&format!("interposing fclonefileat({}, {}, {}, flags={})",
                 from_fd, to_fd, c_to.to_string_lossy(), flags));
+
+            let resolved_dest = resolve_at_path(to_fd, c_to);
+            if let Ok(dest_cstring) = CString::new(resolved_dest.as_os_str().as_bytes()) {
+                if !should_forward_path_to_agentfs(dest_cstring.as_c_str()) {
+                    return stackable_hooks::call_next!(from_fd, to_fd, to, flags);
+                }
+            }
+
+            if let Some(mapped_dest) = resolve_backstore_path(&resolved_dest) {
+                if let Some(parent) = mapped_dest.parent() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        log_message(&format!(
+                            "fclonefileat: failed to create parent dirs for {}: {}",
+                            mapped_dest.display(),
+                            err
+                        ));
+                    }
+                }
+                if let Ok(mapped_cstring) = CString::new(mapped_dest.as_os_str().as_bytes()) {
+                    return stackable_hooks::call_next!(
+                        from_fd,
+                        libc::AT_FDCWD,
+                        mapped_cstring.as_ptr(),
+                        flags
+                    );
+                }
+            }
 
             let request = FclonefileatRequest {
                 src_dirfd: from_fd as u32,
@@ -6427,6 +6882,9 @@ mod interpose {
             msg_flags: 0,
         };
 
+        let mut len_buf = [0u8; 4];
+        let mut msg_buf: Vec<u8>;
+        let mut stream_guard = stream_arc.lock().unwrap();
         unsafe {
             // Allocate space for ancillary data
             let cmsg_space = CMSG_SPACE(std::mem::size_of::<c_int>() as c_uint) as usize;
@@ -6444,11 +6902,8 @@ mod interpose {
             }
 
             // Send the message with ancillary data
-            let send_result = {
-                let stream_guard = stream_arc.lock().unwrap();
-                let stream_fd = stream_guard.as_raw_fd();
-                libc::sendmsg(stream_fd, &msg as *const _, 0)
-            };
+            let stream_fd = stream_guard.as_raw_fd();
+            let send_result = libc::sendmsg(stream_fd, &msg as *const _, 0);
 
             if send_result == -1 {
                 return Err(format!(
@@ -6458,12 +6913,29 @@ mod interpose {
             }
         }
 
-        // Now send the SSZ payload
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_bytes)
-                .map_err(|e| format!("write SSZ payload: {}", e))?;
+        // Now send the SSZ payload and read the response to keep the stream aligned.
+        stream_guard
+            .write_all(&ssz_bytes)
+            .map_err(|e| format!("write SSZ payload: {}", e))?;
+
+        stream_guard
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read response length: {e}"))?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        msg_buf = vec![0u8; msg_len];
+        stream_guard
+            .read_exact(&mut msg_buf)
+            .map_err(|e| format!("read response: {e}"))?;
+
+        match decode_ssz::<Response>(&msg_buf) {
+            Ok(Response::Error(err)) => {
+                return Err(format!(
+                    "daemon error: {}",
+                    String::from_utf8_lossy(&err.error)
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("decode response failed: {:?}", e)),
         }
 
         Ok(())

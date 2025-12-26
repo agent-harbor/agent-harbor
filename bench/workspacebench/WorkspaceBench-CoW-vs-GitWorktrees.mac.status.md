@@ -385,6 +385,7 @@
   - Interpose fclonefileat now maps `/target/...` paths to backstore root (repo-relative fallback) so build-script clonefile succeeds under chroot-like paths.
   - Interpose fallback open now maps missing absolute paths (ex: `/target/...`) to the repo root when `fd_open` rejects writes, preventing `.cargo-lock` ENOENT failures.
   - Optional per-instance target dir toggle: `AH_WS_BENCH_TARGET_DIR_PER_INSTANCE=1` sets `CARGO_TARGET_DIR` under each instance temp dir.
+  - Optional AgentFS “in-workspace target” toggle: `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` disables the per-branch `wsbench-target/<branch_id>` redirect so `cargo` uses the in-workspace `target/` (closer to the Linux CoW benchmark behavior and allows `--prime-base` to warm the same target tree).
   - `workspace_bench` now auto-creates a shared AgentFS interpose runtime/socket on macOS if none is provided in the environment.
   - Branch/Snapshot ID generation now uses atomic counters (`crates/agentfs-core/src/types.rs`) to avoid collisions under concurrent branch creation.
   - Successful multi-instance AgentFS runs require a shared interpose socket/runtime:
@@ -441,6 +442,7 @@
   - Interpretation vs expectations (HostFs, full-suite, `--no-du`):
     - AgentFS cow-overlay is not showing the expected advantage here: it is slower than Git worktrees in this run, and the `statvfs()` “used bytes delta” is in the same ~60 GiB range.
     - Build time: Git reaches `first_test_ms` sooner (~12.8m vs ~14.7m) and completes sooner (~24m vs ~38m) on this host in these `ok=yes` runs.
+    - Warm-base: these HostFs runs redirect AgentFS to per-branch `wsbench-target/<branch_id>`, so `--prime-base` (which warms `repo/target`) does not benefit the AgentFS instances; recheck with `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`.
     - Disk: this `fs_used_bytes_delta_*` metric is dominated by per-instance build artifacts under `$CARGO_TARGET_DIR`/`wsbench-target`, so it’s not isolating “working copy” storage (where CoW should help most). To validate disk-savings, prefer `--du-backstore` and/or explicitly measure + reset the `wsbench-target/*` trees between runs.
   - Git 5-instance HostFs no-du rerun is now ok=yes: `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/summary.txt` (head `4db962c0`).
   - AgentFS HostFs no-du reruns are now ok=yes: `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-20251226-071755/summary.txt`, `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251226-075757/summary.txt` (screenshots test now passes; `$CARGO_TARGET_DIR/debug/ah` confirmed).

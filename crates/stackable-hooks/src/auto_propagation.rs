@@ -249,11 +249,60 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
         }
     }
 
+    fn merge_injection_value(existing: &[u8], injected: &[u8]) -> Vec<u8> {
+        let separator = if cfg!(unix) { b':' } else { b';' };
+        let mut out: Vec<&[u8]> = Vec::new();
+
+        if !existing.is_empty() {
+            for part in existing.split(|b| *b == separator) {
+                if !part.is_empty() && !out.iter().any(|p| *p == part) {
+                    out.push(part);
+                }
+            }
+        }
+
+        if !injected.is_empty() {
+            for part in injected.split(|b| *b == separator) {
+                if !part.is_empty() && !out.iter().any(|p| *p == part) {
+                    out.push(part);
+                }
+            }
+        }
+
+        let mut merged = Vec::new();
+        for (idx, part) in out.iter().enumerate() {
+            if idx > 0 {
+                merged.push(separator);
+            }
+            merged.extend_from_slice(part);
+        }
+        merged
+    }
+
     // Determine what to do based on whether we have libraries to inject
     match libs_to_inject {
         Some(libs) => {
-            // We have libraries to propagate - add/replace the injection variable
-            let inject_entry = format!("{}={}", INJECT_VAR_NAME, libs.to_string_lossy());
+            // We have libraries to propagate - add/replace the injection variable, preserving any
+            // existing value set by the caller (e.g. tests injecting their own shim).
+            let existing_value = if has_inject_var {
+                let env_entry = CStr::from_ptr(*source_envp.offset(inject_var_index));
+                let entry_bytes = env_entry.to_bytes();
+                let prefix = INJECT_VAR_NAME.as_bytes();
+                if entry_bytes.starts_with(prefix) && entry_bytes.get(prefix.len()) == Some(&b'=') {
+                    &entry_bytes[prefix.len() + 1..]
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let merged_value = merge_injection_value(existing_value, libs.to_bytes());
+
+            let mut inject_entry = Vec::with_capacity(INJECT_VAR_NAME.len() + 1 + merged_value.len());
+            inject_entry.extend_from_slice(INJECT_VAR_NAME.as_bytes());
+            inject_entry.push(b'=');
+            inject_entry.extend_from_slice(&merged_value);
+
             let inject_cstring = match CString::new(inject_entry) {
                 Ok(s) => s,
                 Err(_) => return std::ptr::null_mut(),
@@ -300,36 +349,9 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
             new_envp
         }
         None => {
-            // No libraries want propagation - remove the injection variable if it exists
-            if !has_inject_var {
-                // No injection variable in the environment, no modification needed
-                return std::ptr::null_mut();
-            }
-
-            // Allocate new environment array (one less entry since we're removing the injection var)
-            let new_size = count as usize; // count includes the inject var we're removing, so final size is count
-            let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
-                as *mut *mut libc::c_char;
-            if new_envp.is_null() {
-                return std::ptr::null_mut();
-            }
-
-            // Copy all entries except the injection variable
-            let mut dest_idx = 0;
-            let mut src_idx = 0;
-
-            while src_idx < count {
-                if src_idx != inject_var_index {
-                    *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
-                    dest_idx += 1;
-                }
-                src_idx += 1;
-            }
-
-            // NULL terminator
-            *new_envp.offset(dest_idx) = std::ptr::null_mut();
-
-            new_envp
+            // No libraries want propagation. Do not remove an existing injection variable: the
+            // caller may be intentionally injecting their own libraries.
+            std::ptr::null_mut()
         }
     }
 }

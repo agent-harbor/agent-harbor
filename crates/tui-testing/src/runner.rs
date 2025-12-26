@@ -7,11 +7,121 @@ use crate::protocol::TestResponse;
 use anyhow::{Context, Result};
 use futures_lite::AsyncReadExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tmq::{Context as TmqContext, reply};
+use tmq::{AsZmqSocket, Context as TmqContext, reply};
 use tokio::sync::Mutex;
 use tracing::{error, info};
+
+fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(part) => parts.push(part),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    let mut normalized = PathBuf::from("/");
+    for part in parts {
+        normalized.push(part);
+    }
+    Some(normalized)
+}
+
+fn infer_cargo_target_dir_from_current_exe() -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_path = exe_path.canonicalize().unwrap_or(exe_path);
+
+    for ancestor in exe_path.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|val| val.to_str()) else {
+            continue;
+        };
+        if matches!(name, "debug" | "release") {
+            return ancestor.parent().map(PathBuf::from);
+        }
+    }
+
+    None
+}
+
+fn strip_relpath_after_target_component(path: &Path) -> Option<PathBuf> {
+    let mut rel = PathBuf::new();
+    let mut saw_target = false;
+
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) if part == "target" => {
+                rel = PathBuf::new();
+                saw_target = true;
+            }
+            std::path::Component::Normal(part) if saw_target => rel.push(part),
+            _ => {}
+        }
+    }
+
+    if saw_target && !rel.as_os_str().is_empty() {
+        Some(rel)
+    } else {
+        None
+    }
+}
+
+fn resolve_program_path(program: &str) -> PathBuf {
+    let Some(normalized) = normalize_absolute_path(Path::new(program)) else {
+        return PathBuf::from(program);
+    };
+
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|val| !val.is_empty())
+        .or_else(|| std::env::var_os("AGENTFS_CARGO_TARGET_DIR").filter(|val| !val.is_empty()))
+        .or_else(|| infer_cargo_target_dir_from_current_exe().map(|dir| dir.into_os_string()));
+    let Some(cargo_target_dir) = cargo_target_dir else {
+        return PathBuf::from(program);
+    };
+
+    let mut cargo_target_dir = PathBuf::from(cargo_target_dir);
+    if !cargo_target_dir.is_absolute() {
+        cargo_target_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(cargo_target_dir);
+    }
+
+    let rel = normalized
+        .strip_prefix(Path::new("/target"))
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| strip_relpath_after_target_component(&normalized));
+    let Some(rel) = rel else {
+        return PathBuf::from(program);
+    };
+
+    cargo_target_dir.join(rel)
+}
+
+async fn wait_for_path(path: &Path, timeout: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(anyhow::anyhow!(
+        "Path did not appear within {:?}: {}",
+        timeout,
+        path.display()
+    ))
+}
 
 /// Builder for TuiTestRunner configuration, similar to tokio::process::Command
 #[derive(Debug)]
@@ -119,25 +229,36 @@ impl TestedTerminalProgram {
 
     /// Execute the program and return its exit status
     pub async fn status(self) -> Result<std::process::ExitStatus> {
-        let mut child = std::process::Command::new(&self.program)
-            .args(&self.args)
+        let program = resolve_program_path(&self.program);
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::inherit()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::inherit()))
-            .stdin(self.stdin.unwrap_or(std::process::Stdio::inherit()))
-            .spawn()
-            .context("Failed to spawn process")?;
+            .stdin(self.stdin.unwrap_or(std::process::Stdio::inherit()));
+        for (key, value) in &self.env_vars {
+            cmd.env(key, value);
+        }
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!("Failed to spawn process {}", program.to_string_lossy())
+        })?;
 
         Ok(child.wait()?)
     }
 
     /// Execute the program and capture its output
     pub async fn output(self) -> Result<std::process::Output> {
-        Ok(std::process::Command::new(&self.program)
-            .args(&self.args)
+        let program = resolve_program_path(&self.program);
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::piped()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::piped()))
-            .stdin(self.stdin.unwrap_or(std::process::Stdio::inherit()))
-            .output()?)
+            .stdin(self.stdin.unwrap_or(std::process::Stdio::inherit()));
+        for (key, value) in &self.env_vars {
+            cmd.env(key, value);
+        }
+
+        Ok(cmd.output()?)
     }
 }
 
@@ -146,6 +267,7 @@ pub struct TuiTestRunner {
     endpoint: String,
     screenshots: Arc<Mutex<HashMap<String, String>>>,
     screenshot_dir: PathBuf,
+    _screenshot_temp_dir: Option<tempfile::TempDir>,
     vt100_parser: vt100::Parser,
     session: expectrl::session::Session,
     _exit_tx: tokio::sync::mpsc::UnboundedSender<i32>,
@@ -155,16 +277,32 @@ pub struct TuiTestRunner {
 impl TuiTestRunner {
     /// Spawn a TUI test runner from a builder configuration
     async fn spawn_from_builder(builder: TestedTerminalProgram) -> Result<Self> {
+        let debug_enabled = std::env::var_os("TUI_TESTING_DEBUG").is_some();
+
         // Determine screenshot directory
-        let screenshot_dir = builder
-            .screenshot_dir
-            .unwrap_or_else(|| tempfile::tempdir().unwrap().path().to_path_buf());
+        let (screenshot_temp_dir, screenshot_dir) = match builder.screenshot_dir {
+            Some(dir) => (None, dir),
+            None => {
+                let dir = tempfile::tempdir().context("Failed to create screenshot temp dir")?;
+                let path = dir.path().to_path_buf();
+                (Some(dir), path)
+            }
+        };
+        std::fs::create_dir_all(&screenshot_dir).with_context(|| {
+            format!(
+                "Failed to create screenshot directory {}",
+                screenshot_dir.display()
+            )
+        })?;
 
         // Initialize vt100 parser with the specified screen size
         let vt100_parser = vt100::Parser::new(builder.height, builder.width, 0);
 
-        // Always start IPC server for screenshot capture
-        let endpoint_str = "tcp://127.0.0.1:5555".to_string();
+        // Always start IPC server for screenshot capture. Use an ephemeral port to avoid
+        // multi-process collisions (e.g. workspace_bench runs multiple `cargo test` processes).
+        let bind_endpoint = "tcp://127.0.0.1:*".to_string();
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<String, String>>();
 
         // Create exit signal channel
         let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
@@ -172,55 +310,105 @@ impl TuiTestRunner {
         // Start IPC server task
         let screenshots = Arc::new(Mutex::new(HashMap::new()));
         let screenshots_clone = Arc::clone(&screenshots);
-        let endpoint_clone = endpoint_str.clone();
+        let endpoint_clone = bind_endpoint.clone();
         let exit_tx_clone = exit_tx.clone();
         tokio::spawn(async move {
             info!("Starting IPC server on {}", endpoint_clone);
-            if let Err(e) =
-                Self::start_ipc_server_task(endpoint_clone, screenshots_clone, exit_tx_clone).await
+            if let Err(e) = Self::start_ipc_server_task(
+                endpoint_clone,
+                ready_tx,
+                screenshots_clone,
+                exit_tx_clone,
+            )
+            .await
             {
                 error!("IPC server error: {}", e);
             }
         });
 
-        // Give the IPC server a moment to start and be ready
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let endpoint_str = tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx)
+            .await
+            .context("Timed out waiting for TUI testing IPC server bind")?
+            .context("IPC server dropped readiness channel")?
+            .map_err(anyhow::Error::msg)
+            .context("IPC server failed to bind")?;
 
-        // Set environment variables for the child process
-        // Since expectrl spawns via pty, env vars should be inherited
-        // Always set TUI_TESTING_URI to the IPC endpoint
-        std::env::set_var("TUI_TESTING_URI", &endpoint_str);
-
-        // Also add TUI_TESTING_URI to the builder's env_vars to ensure it's passed to the child
-        let mut env_vars = builder.env_vars.clone();
-        env_vars.push(("TUI_TESTING_URI".to_string(), endpoint_str.clone()));
-
-        for (key, value) in &builder.env_vars {
-            std::env::set_var(key, value);
-        }
-
-        // Build the full command line
-        let mut cmd = builder.program.clone();
-        for arg in &builder.args {
-            cmd.push(' ');
-            // Simple quoting - add quotes if the arg contains spaces
-            if arg.contains(' ') {
-                cmd.push('"');
-                cmd.push_str(arg);
-                cmd.push('"');
-            } else {
-                cmd.push_str(arg);
+        // Prefer the bound endpoint over any hard-coded defaults in args.
+        let mut args = builder.args.clone();
+        for arg in &mut args {
+            if arg == "tcp://127.0.0.1:5555" {
+                *arg = endpoint_str.clone();
             }
         }
 
-        info!("Spawning command: {}", cmd);
-        // Spawn the program with arguments
-        let session = expectrl::spawn(&cmd)?;
+        let program = resolve_program_path(&builder.program);
+        let program_requires_path_lookup = {
+            let program_path = Path::new(&builder.program);
+            program_path.is_absolute() || program_path.components().count() > 1
+        };
+        if debug_enabled {
+            let cwd = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| format!("<error: {e}>"));
+            eprintln!(
+                "[tui-testing] spawn: program={} resolved={} exists={} cwd={} CARGO_TARGET_DIR={:?} AGENTFS_CARGO_TARGET_DIR={:?}",
+                builder.program,
+                program.display(),
+                program.exists(),
+                cwd,
+                std::env::var_os("CARGO_TARGET_DIR"),
+                std::env::var_os("AGENTFS_CARGO_TARGET_DIR"),
+            );
+            eprintln!("[tui-testing] spawn: args={:?}", args);
+        }
+        if program_requires_path_lookup && !program.exists() {
+            // Under pipelined `cargo test` builds, the `ah` binary may be produced after the test
+            // harness begins running. Wait briefly for it to appear.
+            if debug_enabled {
+                eprintln!(
+                    "[tui-testing] waiting for program to appear: {} (from {})",
+                    program.display(),
+                    builder.program
+                );
+            }
+            wait_for_path(&program, std::time::Duration::from_secs(300))
+                .await
+                .with_context(|| {
+                    format!(
+                        "Program did not exist before spawn (program={}, resolved={})",
+                        builder.program,
+                        program.display()
+                    )
+                })?;
+        }
+
+        let mut command = std::process::Command::new(&program);
+        command.args(&args);
+        command.env("TUI_TESTING_URI", &endpoint_str);
+        for (key, value) in &builder.env_vars {
+            command.env(key, value);
+        }
+
+        info!("Spawning command: {} {:?}", program.display(), args);
+        let session = match expectrl::session::Session::spawn(command) {
+            Ok(session) => session,
+            Err(err) => {
+                if debug_enabled {
+                    eprintln!(
+                        "[tui-testing] PTY spawn failed (program={}): {err:?}",
+                        program.display()
+                    );
+                }
+                return Err(anyhow::Error::new(err))
+                    .with_context(|| format!("Failed to spawn PTY process {}", program.display()));
+            }
+        };
 
         Ok(Self {
             endpoint: endpoint_str,
             screenshots,
             screenshot_dir,
+            _screenshot_temp_dir: screenshot_temp_dir,
             vt100_parser,
             session,
             _exit_tx: exit_tx,
@@ -231,12 +419,26 @@ impl TuiTestRunner {
     /// Start the IPC server task
     async fn start_ipc_server_task(
         endpoint: String,
+        ready_tx: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
         screenshots: Arc<Mutex<HashMap<String, String>>>,
         exit_tx: tokio::sync::mpsc::UnboundedSender<i32>,
     ) -> tmq::Result<()> {
         info!("IPC server binding to {}", endpoint);
         let mut socket = reply(&TmqContext::new()).bind(&endpoint)?;
         info!("IPC server successfully bound to {}", endpoint);
+
+        let bound_endpoint = match socket.get_socket().get_last_endpoint()? {
+            Ok(endpoint) => endpoint,
+            Err(bytes) => {
+                let msg = format!("ZMQ_LAST_ENDPOINT returned bytes: {bytes:?}");
+                let _ = ready_tx.send(Err(msg.clone()));
+                return Err(tmq::TmqError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    msg,
+                )));
+            }
+        };
+        let _ = ready_tx.send(Ok(bound_endpoint));
 
         loop {
             info!("IPC server waiting for request...");
@@ -405,9 +607,23 @@ impl TuiTestRunner {
 
     /// Wait for the spawned program to complete
     pub async fn wait(&mut self) -> Result<()> {
-        // Try to read any remaining output
-        let _ = self.read_and_parse().await;
-        Ok(())
+        loop {
+            let alive = self.session.is_alive().unwrap_or(false);
+
+            match tokio::time::timeout(std::time::Duration::from_millis(50), self.read_and_parse())
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {}
+            }
+
+            if !alive {
+                return Ok(());
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Get captured screenshots

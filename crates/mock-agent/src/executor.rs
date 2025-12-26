@@ -1881,6 +1881,100 @@ fn map_env_vars(raw: Option<&serde_yaml::Value>) -> Vec<EnvVariable> {
     }
 }
 
+fn first_cmd_token(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace().next()
+}
+
+fn ensure_python_command_available() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if find_executable_in_path("python").is_some() {
+            return;
+        }
+
+        let python3 = find_executable_in_path("python3")
+            .or_else(|| find_executable_in_path("python3.exe"))
+            .or_else(|| find_executable_in_path("python.exe"));
+        let Some(python3_path) = python3 else {
+            tracing::warn!("python not found in PATH and no python3 fallback available");
+            return;
+        };
+
+        let shim_dir = std::env::temp_dir().join(format!("ah-python-shim-{}", std::process::id()));
+        if let Err(err) = std::fs::create_dir_all(&shim_dir) {
+            tracing::warn!(?err, dir = %shim_dir.display(), "failed to create python shim dir");
+            return;
+        }
+
+        if let Err(err) = write_python_shim(&shim_dir, &python3_path) {
+            tracing::warn!(?err, dir = %shim_dir.display(), "failed to write python shim");
+            return;
+        }
+
+        if let Err(err) = prepend_path(&shim_dir) {
+            tracing::warn!(
+                ?err,
+                dir = %shim_dir.display(),
+                "failed to prepend python shim to PATH"
+            );
+        }
+    });
+}
+
+fn find_executable_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn write_python_shim(
+    shim_dir: &std::path::Path,
+    python3_path: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let shim_path = shim_dir.join("python.cmd");
+        let contents = format!("@echo off\r\n\"{}\" %*\r\n", python3_path.display());
+        std::fs::write(shim_path, contents)?;
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shim_path = shim_dir.join("python");
+        let contents = format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", python3_path.display());
+        std::fs::write(&shim_path, contents)?;
+        let mut perms = std::fs::metadata(&shim_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim_path, perms)?;
+        return Ok(());
+    }
+}
+
+fn prepend_path(dir: &std::path::Path) -> std::io::Result<()> {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&existing).collect();
+    if entries.first().map(|p| p.as_path()) == Some(dir) {
+        return Ok(());
+    }
+    if entries.iter().any(|p| p == dir) {
+        return Ok(());
+    }
+    entries.insert(0, dir.to_path_buf());
+    let joined = std::env::join_paths(entries).map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+    })?;
+    std::env::set_var("PATH", joined);
+    Ok(())
+}
+
 fn merge_capabilities(
     base: Option<ah_scenario_format::AcpCapabilities>,
     overrides: Option<ah_scenario_format::AcpCapabilities>,
@@ -2140,6 +2234,9 @@ impl ScenarioAgent {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
+            if self.use_show_sandbox_follower && first_cmd_token(&cmd) == Some("python") {
+                ensure_python_command_available();
+            }
 
             let (command, args, raw_output) = if self.use_show_sandbox_follower {
                 let follower = format!("ah show-sandbox-execution \"{}\" --id {}", cmd, run.id);

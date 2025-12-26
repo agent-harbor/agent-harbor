@@ -1553,7 +1553,140 @@ fn get_workspace_root() -> std::path::PathBuf {
 /// Helper function to get the AH binary path for tests
 #[cfg(test)]
 fn get_ah_binary_path() -> std::path::PathBuf {
-    get_workspace_root().join("target/debug/ah")
+    let bin_name = if cfg!(windows) { "ah.exe" } else { "ah" };
+    let debug_enabled = std::env::var_os("AH_DEBUG_AH_BINARY_PATH").is_some();
+
+    if debug_enabled {
+        eprintln!(
+            "[ah-cli::tests] get_ah_binary_path env: CARGO_BIN_EXE_ah={:?} CARGO_TARGET_DIR={:?} AGENTFS_CARGO_TARGET_DIR={:?} AGENTFS_BACKSTORE_ROOT={:?} AGENTFS_BRANCH_ID={:?} current_exe={:?}",
+            std::env::var("CARGO_BIN_EXE_ah").ok(),
+            std::env::var_os("CARGO_TARGET_DIR"),
+            std::env::var_os("AGENTFS_CARGO_TARGET_DIR"),
+            std::env::var_os("AGENTFS_BACKSTORE_ROOT"),
+            std::env::var_os("AGENTFS_BRANCH_ID"),
+            std::env::current_exe().ok()
+        );
+    }
+
+    if let Ok(bin) = std::env::var("CARGO_BIN_EXE_ah") {
+        if debug_enabled {
+            eprintln!("[ah-cli::tests] get_ah_binary_path: using CARGO_BIN_EXE_ah={bin}");
+        }
+        return std::path::PathBuf::from(bin);
+    }
+
+    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|val| !val.is_empty())
+        .or_else(|| std::env::var_os("AGENTFS_CARGO_TARGET_DIR").filter(|val| !val.is_empty()));
+
+    if let Some(cargo_target_dir) = cargo_target_dir {
+        let mut cargo_target_dir = std::path::PathBuf::from(cargo_target_dir);
+        if !cargo_target_dir.is_absolute() {
+            cargo_target_dir = std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                .join(cargo_target_dir);
+        }
+
+        let debug = cargo_target_dir.join("debug").join(bin_name);
+        if debug_enabled {
+            eprintln!(
+                "[ah-cli::tests] get_ah_binary_path: probed CARGO_TARGET_DIR={} debug_candidate={} exists={}",
+                cargo_target_dir.display(),
+                debug.display(),
+                debug.exists()
+            );
+        }
+        if debug.exists() {
+            return debug;
+        }
+
+        let release = cargo_target_dir.join("release").join(bin_name);
+        if debug_enabled {
+            eprintln!(
+                "[ah-cli::tests] get_ah_binary_path: probed release_candidate={} exists={}",
+                release.display(),
+                release.exists()
+            );
+        }
+        if release.exists() {
+            return release;
+        }
+
+        return debug;
+    }
+
+    if let (Some(backstore_root), Some(branch_id)) = (
+        std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty()),
+        std::env::var_os("AGENTFS_BRANCH_ID").filter(|val| !val.is_empty()),
+    ) {
+        let mut backstore_root = std::path::PathBuf::from(backstore_root);
+        if !backstore_root.is_absolute() {
+            backstore_root = std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                .join(backstore_root);
+        }
+
+        let wsbench_target = backstore_root.join("wsbench-target").join(branch_id);
+        let debug = wsbench_target.join("debug").join(bin_name);
+        if debug_enabled {
+            eprintln!(
+                "[ah-cli::tests] get_ah_binary_path: probed wsbench_target={} debug_candidate={} exists={}",
+                wsbench_target.display(),
+                debug.display(),
+                debug.exists()
+            );
+        }
+        if debug.exists() {
+            return debug;
+        }
+
+        let release = wsbench_target.join("release").join(bin_name);
+        if debug_enabled {
+            eprintln!(
+                "[ah-cli::tests] get_ah_binary_path: probed wsbench_release_candidate={} exists={}",
+                release.display(),
+                release.exists()
+            );
+        }
+        if release.exists() {
+            return release;
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        let exe_path = exe_path.canonicalize().unwrap_or(exe_path);
+        for ancestor in exe_path.ancestors() {
+            let Some(name) = ancestor.file_name().and_then(|val| val.to_str()) else {
+                continue;
+            };
+            if matches!(name, "debug" | "release") {
+                if let Some(target_dir) = ancestor.parent() {
+                    let candidate = target_dir.join(name).join(bin_name);
+                    if debug_enabled {
+                        eprintln!(
+                            "[ah-cli::tests] get_ah_binary_path: inferred from current_exe={} candidate={} exists={}",
+                            exe_path.display(),
+                            candidate.display(),
+                            candidate.exists()
+                        );
+                    }
+                    if candidate.exists() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+
+    let fallback = get_workspace_root().join("target").join("debug").join(bin_name);
+    if debug_enabled {
+        eprintln!(
+            "[ah-cli::tests] get_ah_binary_path: falling back to {} exists={}",
+            fallback.display(),
+            fallback.exists()
+        );
+    }
+    fallback
 }
 
 impl TaskGetArgs {

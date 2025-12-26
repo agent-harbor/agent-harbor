@@ -340,106 +340,39 @@ impl FsSnapshotProvider for AgentFsProvider {
                 other => return Self::unsupported_mode(other),
             };
 
-            // Try to connect to an existing AgentFS daemon instead of spawning a new one.
-            // The daemon is expected to be running via `just start-ah-fs-snapshots-daemon`.
-            // Check these locations in order:
-            // 1. AGENTFS_INTERPOSE_SOCKET env var (set by the daemon or test harness)
-            // 2. Default location: ~/Library/Caches/agent-harbor/run/agentfs-interpose/agentfs.sock
-            // 3. Fall back to spawning a new daemon only as a last resort
+            let repo_canonical = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
             let harness = {
-                // First, check if AGENTFS_INTERPOSE_SOCKET is already set
-                if let Ok(socket_path) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
-                    let socket = PathBuf::from(&socket_path);
-                    if socket.exists() {
-                        tracing::info!(
-                            socket = %socket.display(),
-                            "Connecting to existing AgentFS daemon via AGENTFS_INTERPOSE_SOCKET"
-                        );
-                        match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
-                            Ok(h) => Some(h),
-                            Err(e) => {
-                                tracing::warn!(
-                                    socket = %socket.display(),
-                                    error = %e,
-                                    "Failed to connect to daemon at AGENTFS_INTERPOSE_SOCKET"
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        tracing::debug!(
-                            socket = %socket.display(),
-                            "AGENTFS_INTERPOSE_SOCKET set but socket does not exist"
-                        );
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-
-            // If no harness yet, try to query the ah-fs-snapshots-daemon for the interpose socket
-            let harness = harness.or_else(|| {
-                // First, determine the daemon socket path
-                let daemon_socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
-                    .ok()
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var("HOME").ok().map(|home| {
-                            PathBuf::from(&home)
-                                .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon")
-                        })
-                    });
-
-                if let Some(daemon_socket) = daemon_socket {
-                    if daemon_socket.exists() {
-                        tracing::info!(
-                            daemon_socket = %daemon_socket.display(),
-                            "Querying ah-fs-snapshots-daemon for interpose status"
-                        );
-                        // Query the daemon for the interpose status to get the agentfs socket
-                        {
-                            let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&daemon_socket);
-                            if let Ok(status) = client.status_agentfs_interpose() {
-                                let socket_path = String::from_utf8_lossy(&status.socket_path);
-                                let socket = PathBuf::from(socket_path.as_ref());
-                                if socket.exists() {
-                                    tracing::info!(
-                                        socket = %socket.display(),
-                                        "Connecting to existing AgentFS daemon via daemon interpose status"
-                                    );
-                                    match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
-                                        Ok(h) => return Some(h),
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                socket = %socket.display(),
-                                                error = %e,
-                                                "Failed to connect to daemon from interpose status"
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    tracing::debug!(
-                                        socket = %socket.display(),
-                                        "Interpose socket from daemon status does not exist"
-                                    );
-                                }
-                            } else {
-                                tracing::debug!("Daemon returned no interpose status (not mounted?)");
-                            }
+                let mut state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+                let existing_repo = state_guard.harness_repo.clone();
+                if let Some(existing_repo) = existing_repo.as_ref() {
+                    if existing_repo != &repo_canonical {
+                        if state_guard.sessions.is_empty() {
+                            state_guard.harness = None;
+                            state_guard.harness_repo = None;
+                        } else {
+                            return Err(Error::provider(format!(
+                                "AgentFS provider already initialized for repo {}; cannot prepare workspace for {} while sessions are active",
+                                existing_repo.display(),
+                                repo.display()
+                            )));
                         }
                     }
                 }
-                None
-            });
 
-            // If still no harness, fall back to spawning a new daemon
-            let harness = match harness {
-                Some(h) => h,
-                None => {
-                    tracing::info!("No existing AgentFS daemon found, spawning new daemon");
-                    runtime::AgentFsHarness::start(repo)
-                        .map_err(|e| Error::provider(e.to_string()))?
+                match state_guard.harness.clone() {
+                    Some(existing) => {
+                        if state_guard.harness_repo.is_none() {
+                            state_guard.harness_repo = Some(repo_canonical.clone());
+                        }
+                        existing
+                    }
+                    None => {
+                        let harness = runtime::AgentFsHarness::start(repo)
+                            .map_err(|e| Error::provider(e.to_string()))?;
+                        state_guard.harness = Some(harness.clone());
+                        state_guard.harness_repo = Some(repo_canonical.clone());
+                        harness
+                    }
                 }
             };
 
@@ -936,7 +869,12 @@ impl FsSnapshotProvider for AgentFsProvider {
         {
             let session = {
                 let mut guard = self._state.lock().expect("AgentFS provider state poisoned");
-                guard.sessions.remove(token)
+                let session = guard.sessions.remove(token);
+                if guard.sessions.is_empty() {
+                    guard.harness = None;
+                    guard.harness_repo = None;
+                }
+                session
             };
 
             if let Some(session) = session {
@@ -1199,6 +1137,8 @@ impl AgentFsProvider {
 #[derive(Default)]
 struct AgentFsState {
     sessions: HashMap<String, AgentFsSession>,
+    harness: Option<runtime::AgentFsHarness>,
+    harness_repo: Option<PathBuf>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -1842,6 +1782,58 @@ mod runtime {
                 .filter(|val| !val.is_empty())
                 .map(|val| val.to_string_lossy().into_owned().into_bytes())
                 .unwrap_or_default();
+
+            let debug_harness = env_var_truthy("AH_AGENTFS_HARNESS_DEBUG");
+            if debug_harness {
+                eprintln!(
+                    "[agentfs-harness] start repo={} env_repo_root={}",
+                    repo.display(),
+                    std::env::var_os("AGENTFS_REPO_ROOT")
+                        .as_ref()
+                        .map(|val| val.to_string_lossy())
+                        .unwrap_or_else(|| "<unset>".into())
+                );
+                eprintln!(
+                    "[agentfs-harness] start hints socket={} runtime={}",
+                    String::from_utf8_lossy(&socket_hint),
+                    String::from_utf8_lossy(&runtime_hint)
+                );
+            }
+
+            let has_branch_id = std::env::var_os("AGENTFS_BRANCH_ID")
+                .filter(|val| !val.is_empty())
+                .is_some();
+            if !socket_hint.is_empty() || !runtime_hint.is_empty() {
+                let env_repo_root =
+                    std::env::var_os("AGENTFS_REPO_ROOT").filter(|val| !val.is_empty());
+
+                // If we're already running under interposition (branch bound), then any inherited
+                // socket/runtime hints refer to the current interpose mount. When starting a new
+                // harness for a different repo (common in tests), always allocate a fresh runtime
+                // directory so we don't accidentally reuse the benchmark harness daemon.
+                if has_branch_id {
+                    let same_repo = env_repo_root
+                        .as_ref()
+                        .is_some_and(|root| Path::new(root) == repo);
+                    if !same_repo {
+                        socket_hint.clear();
+                        runtime_hint.clear();
+                    }
+                } else if let Some(env_repo_root) = env_repo_root.as_ref() {
+                    if Path::new(env_repo_root) != repo {
+                        socket_hint.clear();
+                        runtime_hint.clear();
+                    }
+                }
+            }
+
+            if debug_harness {
+                eprintln!(
+                    "[agentfs-harness] start hints after repo check socket={} runtime={}",
+                    String::from_utf8_lossy(&socket_hint),
+                    String::from_utf8_lossy(&runtime_hint)
+                );
+            }
 
             if socket_hint.is_empty() && runtime_hint.is_empty() {
                 let temp_dir = tempfile::Builder::new()

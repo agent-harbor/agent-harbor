@@ -354,10 +354,10 @@ impl WorkflowProcessor {
                     if let Some(cmd_name) = Self::extract_command_name(file_name) {
                         // Check if command is whitelisted
                         if self.config.extra_workflow_executables.contains(&cmd_name) {
-                            let source = if path.is_file() && Self::is_script_file(&path) {
-                                WorkflowCommandSource::Script(path.clone())
-                            } else if file_name.ends_with(".txt") {
+                            let source = if file_name.ends_with(".txt") {
                                 WorkflowCommandSource::TextFile(path.clone())
+                            } else if path.is_file() && Self::is_script_file(&path) {
+                                WorkflowCommandSource::Script(path.clone())
                             } else {
                                 continue; // Skip non-script, non-text files
                             };
@@ -410,8 +410,56 @@ impl WorkflowProcessor {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_alternate_private_path(path: &Path) -> Option<PathBuf> {
+        if let Ok(stripped) = path.strip_prefix("/private") {
+            return Some(Path::new("/").join(stripped));
+        }
+
+        if path.starts_with("/var") || path.starts_with("/tmp") {
+            let stripped = path.strip_prefix("/").ok()?;
+            return Some(PathBuf::from("/private").join(stripped));
+        }
+
+        None
+    }
+
     async fn read_command_description(path: &Path) -> Result<String, WorkflowError> {
-        let content = tokio::fs::read_to_string(path).await?;
+        let content = match tokio::fs::read_to_string(path).await {
+            Ok(content) => content,
+            Err(err) => {
+                if std::env::var_os("AH_DEBUG_WORKFLOW_DESCRIPTION_ERRORS").is_some() {
+                    eprintln!(
+                        "[ah-workflows] read_command_description: failed to read {}: {}",
+                        path.display(),
+                        err
+                    );
+                    #[cfg(target_os = "macos")]
+                    if let Some(alt_path) = Self::macos_alternate_private_path(path) {
+                        eprintln!(
+                            "[ah-workflows] read_command_description: macOS alternate path {}",
+                            alt_path.display()
+                        );
+                    }
+                }
+
+                #[cfg(target_os = "macos")]
+                {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        if let Some(alt_path) = Self::macos_alternate_private_path(path) {
+                            tokio::fs::read_to_string(&alt_path).await?
+                        } else {
+                            return Err(err.into());
+                        }
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                return Err(err.into());
+            }
+        };
         let first_line = content.lines().next().unwrap_or("").trim();
         if first_line.is_empty() {
             Ok("No description available".to_string())

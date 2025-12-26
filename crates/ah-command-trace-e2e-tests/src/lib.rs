@@ -20,13 +20,95 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Once;
 
-/// Ensure the shim cdylib has been built before we try to load it.
-fn ensure_shim_built() {
+fn resolve_target_dir_env(base_dir: &std::path::Path, var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).filter(|val| !val.is_empty()).map(|val| {
+        let path = PathBuf::from(val);
+        if path.is_absolute() {
+            path
+        } else {
+            base_dir.join(path)
+        }
+    })
+}
+
+fn shim_build_target_dir(workspace_root: &std::path::Path) -> PathBuf {
+    let base_target = resolve_target_dir_env(workspace_root, "CARGO_TARGET_DIR")
+        .or_else(|| resolve_target_dir_env(workspace_root, "AGENTFS_CARGO_TARGET_DIR"))
+        .or_else(|| {
+            let backstore_root = resolve_target_dir_env(workspace_root, "AGENTFS_BACKSTORE_ROOT")?;
+            let branch_id = std::env::var_os("AGENTFS_BRANCH_ID").filter(|val| !val.is_empty())?;
+            Some(backstore_root.join("wsbench-target").join(branch_id))
+        })
+        .unwrap_or_else(|| workspace_root.join("target"));
+
+    // Some workspace providers (e.g. AgentFS) may present `workspace_root/target` as a non-dir
+    // sentinel. Avoid choosing it as a parent when that happens.
+    let base_target = if base_target.exists() && !base_target.is_dir() {
+        std::env::temp_dir().join("ah-command-trace-shim-target")
+    } else {
+        base_target
+    };
+
+    base_target.join("ah-command-trace-shim-build")
+}
+
+fn candidate_target_dirs(profile: &str) -> Vec<PathBuf> {
+    let mut target_dirs = Vec::new();
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+
+    if let Some(dir) = resolve_target_dir_env(&workspace_root, "CARGO_TARGET_DIR") {
+        target_dirs.push(dir);
+    }
+    if let Some(dir) = resolve_target_dir_env(&workspace_root, "AGENTFS_CARGO_TARGET_DIR") {
+        target_dirs.push(dir);
+    }
+    if let (Some(backstore_root), Some(branch_id)) = (
+        resolve_target_dir_env(&workspace_root, "AGENTFS_BACKSTORE_ROOT"),
+        std::env::var_os("AGENTFS_BRANCH_ID").filter(|val| !val.is_empty()),
+    ) {
+        target_dirs.push(backstore_root.join("wsbench-target").join(branch_id));
+    }
+
+    // Avoid deadlocks from invoking `cargo build` within a `cargo test` run by building shim
+    // artifacts into a dedicated target directory.
+    target_dirs.push(shim_build_target_dir(&workspace_root));
+    target_dirs.push(workspace_root.join("target"));
+
+    let mut deduped = Vec::new();
+    for dir in target_dirs {
+        if !deduped.iter().any(|existing: &PathBuf| existing == &dir) {
+            deduped.push(dir);
+        }
+    }
+
+    deduped.into_iter().map(|dir| dir.join(profile).join("deps")).collect()
+}
+
+fn ensure_shim_built(profile: &str) {
     static BUILD_ONCE: Once = Once::new();
     BUILD_ONCE.call_once(|| {
+        if locate_shim_artifact(profile, false).is_some() {
+            return;
+        }
+
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(cargo)
-            .args(["build", "-p", "ah-command-trace-shim"])
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(&workspace_root)
+            .args(["build", "-p", "ah-command-trace-shim"]);
+
+        if profile == "release" {
+            cmd.arg("--release");
+        }
+
+        cmd.env("CARGO_TARGET_DIR", shim_build_target_dir(&workspace_root));
+
+        let status = cmd
             .status()
             .expect("failed to invoke cargo build for ah-command-trace-shim");
         if !status.success() {
@@ -35,16 +117,7 @@ fn ensure_shim_built() {
     });
 }
 
-fn locate_shim_artifact(profile: &str) -> PathBuf {
-    ensure_shim_built();
-
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(profile)
-        .join("deps");
-
+fn locate_shim_artifact(profile: &str, attempt_build: bool) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     const DYLIB_EXT: &str = "dylib";
     #[cfg(target_os = "linux")]
@@ -55,36 +128,57 @@ fn locate_shim_artifact(profile: &str) -> PathBuf {
     #[cfg(target_os = "linux")]
     const SHIM_PREFIX: &str = "libah_command_trace_shim";
 
-    let read_dir = std::fs::read_dir(&root)
-        .unwrap_or_else(|e| panic!("failed to read shim directory {:?}: {e}", root));
+    let direct_name = format!("{SHIM_PREFIX}.{DYLIB_EXT}");
+    for deps_dir in candidate_target_dirs(profile) {
+        let direct = deps_dir.join(&direct_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
 
-    let mut candidates: Vec<PathBuf> = read_dir
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .map(|name| name.starts_with(SHIM_PREFIX) && name.ends_with(DYLIB_EXT))
-                .unwrap_or(false)
-        })
-        .collect();
+        let Ok(read_dir) = std::fs::read_dir(&deps_dir) else {
+            continue;
+        };
 
-    candidates.sort();
+        let mut candidates: Vec<PathBuf> = read_dir
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .map(|name| name.starts_with(SHIM_PREFIX) && name.ends_with(DYLIB_EXT))
+                    .unwrap_or(false)
+            })
+            .collect();
 
-    if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
-        return path;
+        candidates.sort();
+        if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(path);
+        }
     }
 
-    panic!(
-        "unable to locate ah-command-trace shim artifact in {:?}",
-        root
-    );
+    if attempt_build {
+        ensure_shim_built(profile);
+        return locate_shim_artifact(profile, false);
+    }
+
+    None
 }
 
 /// Find the path to the built shim library
 pub fn find_shim_path() -> PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    locate_shim_artifact(&profile)
+    if let Some(path) = locate_shim_artifact(&profile, true) {
+        return path;
+    }
+
+    panic!(
+        "unable to locate ah-command-trace shim artifact; searched deps under: {}",
+        candidate_target_dirs(&profile)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 /// Execute a test scenario using the helper binary with shim injection

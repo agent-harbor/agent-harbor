@@ -1185,6 +1185,10 @@ pub async fn prepare_workspace_with_fallback(
         FsProviderArg::Agentfs => {
             #[cfg(feature = "agentfs")]
             {
+                // Treat explicit AgentFS selection as an opt-in, even when the provider remains
+                // experimental behind `AH_ENABLE_AGENTFS_PROVIDER`.
+                std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+
                 // F16: Enhanced telemetry for AgentFS provider selection
                 tracing::info!(
                     target: "ah::sandbox::agentfs",

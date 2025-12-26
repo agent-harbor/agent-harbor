@@ -40,8 +40,12 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
     let mut prov = provenance::Provenance::default();
     let mut json = serde_json::json!({});
 
+    fn non_empty_exists(path: &std::path::Path) -> bool {
+        !path.as_os_str().is_empty() && path.exists()
+    }
+
     // Load system layer (may contain enforcement rules)
-    let system_layer = if paths.system.exists() {
+    let system_layer = if non_empty_exists(&paths.system) {
         Some(loader::read_layer_from_file(&paths.system, System)?)
     } else {
         None
@@ -55,26 +59,24 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
     };
 
     // Load all layers, keeping them alive for the merge process
-    let user_layer = paths
-        .user
-        .exists()
+    let user_layer = non_empty_exists(&paths.user)
         .then(|| loader::read_layer_from_file(&paths.user, User).ok())
         .flatten();
     let repo_layer = paths
         .repo
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, Repo).ok()))
+        .and_then(|p| non_empty_exists(p).then(|| loader::read_layer_from_file(p, Repo).ok()))
         .flatten();
     let repo_user_layer = paths
         .repo_user
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, RepoUser).ok()))
+        .and_then(|p| non_empty_exists(p).then(|| loader::read_layer_from_file(p, RepoUser).ok()))
         .flatten();
     let env_layer = env::env_overlay()?;
     let cli_config_layer = paths
         .cli_config
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, CliConfig).ok()))
+        .and_then(|p| non_empty_exists(p).then(|| loader::read_layer_from_file(p, CliConfig).ok()))
         .flatten();
 
     // Define layers in precedence order
