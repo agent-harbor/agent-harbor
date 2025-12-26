@@ -50,6 +50,28 @@ If this host is headless (or terminal GUI dependencies aren’t available), set 
 
 Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so `workspace_bench` uses a short per-run temp root under `/tmp` (avoids Unix socket path length failures).
 
+## Current State (2025-12-26)
+
+- Branch: `workspace-bench-mac` at `4db962c0` (local working tree currently dirty; see `git status --porcelain`).
+- Git 5-instance HostFs no-du is green:
+  - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/summary.txt` (all instances `ok=yes`)
+  - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/run.json`
+- AgentFS HostFs no-du is now green:
+  - 1-instance: `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-20251226-071755/summary.txt` (`ok=yes`)
+    - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-20251226-071755/run.json`
+  - 5-instance: `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251226-075757/summary.txt` (all instances `ok=yes`)
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251226-075757/run.json`
+- The previously failing `task::tests::integration_test_agent_start_with_screenshots` is now `ok` in all 5 instances (see `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251226-075757/instances/instance-*.log`), confirming the `tui-testing` `$CARGO_TARGET_DIR` rewrite fix.
+- Confirmed `ah` binary exists at `$CARGO_TARGET_DIR/debug/ah` in per-instance target dirs (examples: `/tmp/agentfs-backstore-wsbench-hostfs-20251226-043633/wsbench-target/0000019b59aa1eab0000000000000004/debug/ah`, `/tmp/agentfs-backstore-wsbench-hostfs-20251226-043633/wsbench-target/0000019b59aa1eab0000000000000005/debug/ah`).
+- Interpretation vs expectations (HostFs, full-suite, `--no-du`): AgentFS cow-overlay is slower than Git worktrees in these runs and `statvfs()` “used bytes delta” is in the same ~60 GiB range; this metric is dominated by per-instance build artifacts, so use `--du-backstore` and/or explicitly measure + reset `wsbench-target/*` to validate disk-savings.
+- Local changes in progress (uncommitted): `crates/agentfs-core/src/vfs.rs`, `crates/agentfs-interpose-shim/src/macos/mod.rs`, `crates/ah-cli/src/bin/workspace_bench.rs`, `crates/ah-cli/src/task.rs`, `crates/ah-command-trace-e2e-tests/src/lib.rs`, `crates/ah-fs-snapshots/src/agentfs.rs`, `crates/ah-workflows/src/lib.rs`, `crates/config-core/src/lib.rs`, `crates/llm-api-proxy/agent-requests/claude/2.0.5/request.json`, `crates/mock-agent/src/executor.rs`, `crates/stackable-hooks/src/auto_propagation.rs`, `crates/stackable-hooks/src/dyld_insert_libraries.rs`, `crates/stackable-hooks/src/ld_preload.rs`, `crates/tui-testing/src/runner.rs`, `scripts/manual-test-remote.py`, `scripts/nix-env.sh` (also `crm/` untracked; do not commit).
+
+### Suggested next steps
+
+1. Run `--du-backstore` passes for both Git and AgentFS now that HostFs no-du is green.
+2. Optional hardening: make `get_ah_binary_path()` (in `crates/ah-cli/src/task.rs` `#[cfg(test)]`) respect `CARGO_TARGET_DIR` / `AGENTFS_CARGO_TARGET_DIR` when set.
+3. Optional hardening: add an `execvp` interpose hook to apply `resolve_cargo_target_dir_alias()` on the fork+exec path.
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:
