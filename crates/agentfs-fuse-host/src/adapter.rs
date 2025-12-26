@@ -25,8 +25,8 @@ use fuser::{
 #[cfg(target_os = "linux")]
 use fuser::{BackingId, consts::FUSE_PASSTHROUGH};
 use libc::{
-    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSYS,
-    ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
+    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EILSEQ, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT,
+    ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
 };
 use ssz::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
@@ -3666,6 +3666,10 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(ENAMETOOLONG);
             return;
         }
+        if name.to_str().is_none() {
+            reply.error(EILSEQ);
+            return;
+        }
 
         let parent_path = match self.inode_to_path(parent) {
             Some(p) => p,
@@ -4196,6 +4200,10 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(ENAMETOOLONG);
             return;
         }
+        if name.to_str().is_none() {
+            reply.error(EILSEQ);
+            return;
+        }
         let parent_path = match self.inode_to_path(parent) {
             Some(p) => p,
             None => {
@@ -4360,6 +4368,10 @@ impl fuser::Filesystem for AgentFsFuse {
         // Guard component length
         if name.as_bytes().len() > NAME_MAX {
             reply.error(ENAMETOOLONG);
+            return;
+        }
+        if name.to_str().is_none() {
+            reply.error(EILSEQ);
             return;
         }
         let parent_path = match self.inode_to_path(parent) {

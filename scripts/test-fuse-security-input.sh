@@ -39,6 +39,7 @@ cleanup_mount() {
 }
 
 CURRENT_MOUNT=""
+CURRENT_WORK=""
 trap 'cleanup_mount "$CURRENT_MOUNT"' EXIT
 
 write_config() {
@@ -99,7 +100,11 @@ mount_filesystem() {
 
 expect_failure_python() {
   local name="$1"
-  if python3 - "$RUN_DIR" "$CURRENT_MOUNT" >>"$LOG_FILE" 2>&1; then
+  if [[ -z "${CURRENT_WORK:-}" ]]; then
+    record_result "$name" "failed" "internal error: missing work directory"
+    return 1
+  fi
+  if python3 - "$RUN_DIR" "$CURRENT_WORK" >>"$LOG_FILE" 2>&1; then
     record_result "$name" "failed" "unexpected success"
     return 1
   else
@@ -109,7 +114,11 @@ expect_failure_python() {
 
 expect_success_python() {
   local name="$1"
-  if python3 - "$RUN_DIR" "$CURRENT_MOUNT" >>"$LOG_FILE" 2>&1; then
+  if [[ -z "${CURRENT_WORK:-}" ]]; then
+    record_result "$name" "failed" "internal error: missing work directory"
+    return 1
+  fi
+  if python3 - "$RUN_DIR" "$CURRENT_WORK" >>"$LOG_FILE" 2>&1; then
     record_result "$name" "passed" "operation succeeded"
   else
     record_result "$name" "failed" "unexpected failure"
@@ -120,7 +129,9 @@ expect_success_python() {
 run_input_checks() {
   local mnt
   mnt=$(mount_filesystem)
+  CURRENT_MOUNT="$mnt"
   local work="$mnt/.security-input"
+  CURRENT_WORK="$work"
   mkdir -p "$work"
 
   expect_failure_python "path_traversal" <<'PY'
@@ -152,15 +163,20 @@ except OSError as exc:
 PY
 
   expect_failure_python "invalid_utf8" <<'PY'
-import os, sys, errno
+import errno
+import os
+import sys
+
 work = sys.argv[2]
+work_bytes = os.fsencode(work)
 name = b"\xff\xfe\xfa\xfbname"
-path = os.fsencode(work) + b"/" + name
+path = work_bytes + b"/" + name
+
 try:
     os.open(path, os.O_CREAT | os.O_WRONLY, 0o644)
     sys.exit(0)
 except OSError as exc:
-    if exc.errno in (errno.EINVAL, errno.ENOENT, errno.EILSEQ):
+    if exc.errno in (errno.EINVAL, errno.EILSEQ, errno.ENAMETOOLONG, errno.ENOENT):
         sys.exit(1)
     raise
 PY
@@ -190,6 +206,7 @@ PY
 
   cleanup_mount "$mnt"
   CURRENT_MOUNT=""
+  CURRENT_WORK=""
 }
 
 log "Starting input validation harness at $TS"

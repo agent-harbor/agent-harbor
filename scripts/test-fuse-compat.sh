@@ -12,6 +12,7 @@ RUN_DIR="$LOG_ROOT/fuse-compat-$TIMESTAMP"
 LOG_FILE="$RUN_DIR/compat.log"
 SUMMARY_FILE="$RUN_DIR/summary.json"
 SKIP_BUILD="${SKIP_FUSE_BUILD:-}"
+COMPAT_ALLOW_OTHER="${FUSE_COMPAT_ALLOW_OTHER:-0}"
 
 mkdir -p "$RUN_DIR"
 
@@ -53,7 +54,7 @@ run_case() {
   local mount_path
   mount_path="$(mktemp -d /tmp/agentfs-compat.XXXXXX)"
   log "Mounting with helper candidate $helper at $mount_path"
-  export AGENTFS_FUSE_ALLOW_OTHER=1
+  export AGENTFS_FUSE_ALLOW_OTHER="$COMPAT_ALLOW_OTHER"
   export AGENTFS_FUSE_LOG_FILE="$RUN_DIR/${helper}.fuse-host.log"
 
   if ! "$SCRIPT_DIR/mount-fuse.sh" "$mount_path" >>"$LOG_FILE" 2>&1; then
@@ -75,6 +76,10 @@ run_case() {
   else
     log "Unmount failed via $helper"
     results+=("{\"name\":\"$helper\",\"status\":\"failed\",\"detail\":\"unmount failed\"}")
+  fi
+  if mountpoint -q "$mount_path" 2>/dev/null; then
+    log "Cleaning up leftover mount at $mount_path"
+    sudo umount -l "$mount_path" >>"$LOG_FILE" 2>&1 || true
   fi
   rm -rf "$mount_path"
 }

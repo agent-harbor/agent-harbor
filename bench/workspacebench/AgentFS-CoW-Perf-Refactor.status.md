@@ -121,7 +121,7 @@
   - Completed: none
   - Pending: config schema; mount wiring; docs; perf validation.
 
-### M6. Optional: FUSE Passthrough for Clean Lower Paths (Linux >= 6.9) — IN PROGRESS
+### M6. Optional: FUSE Passthrough for Clean Lower Paths (Linux >= 6.9) — DONE
 
 - **Deliverables**
   - Enable `FUSE_PASSTHROUGH` for clean shared read-only handles where safe.
@@ -146,10 +146,13 @@
     - Notes: keep inode/path mappings after `FORGET` to avoid intermittent ENOENT when the kernel later reuses parent inodes.
   - [x] Perf harness (METADATA_ENTRIES=20000, kernel `default_permissions` + cached `/proc` identities): `logs/fuse-performance-20251226-033942/summary.json` shows seq_write ratio ≈ 0.92×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.36×, metadata ratio ≈ 0.38×.
   - [x] Perf harness (registration cache + negative entry TTL + cache TTLs=2000ms): `logs/fuse-performance-20251226-043930/summary.json` shows seq_write ratio ≈ 0.90×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 0.97×, metadata ratio ≈ 0.40×.
-  - [ ] Rerun warm-base WorkspaceBench and compare `first_test_ms`.
+  - [x] Rerun warm-base WorkspaceBench and compare `first_test_ms`.
+    - Baseline (pre-passthrough): `/tmp/wsbench-cow-vs-worktree-20251224-010009/agentfs-i5/run.json` median `t_first_test_ms` = 12 311 ms (`git_head=97fa216718378320a6ff7e75556ab1158170330a`).
+    - Passthrough-enabled mount: `/tmp/wsbench-agentfs-passthrough-20251226-061010/agentfs-i5/run.json` median `t_first_test_ms` = 1 380 ms (`git_head=97fa216718378320a6ff7e75556ab1158170330a`).
 
 - **Implementation Status**
   - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams.
   - Completed: set FUSE passthrough `max_stack_depth` during init so `open_backing` succeeds; perf harness now measures clean shared reads and shows improved `seq_read` ratio.
   - Completed: add optional writable passthrough (`AGENTFS_FUSE_PASSTHROUGH_WRITABLE=1`) for dirty, branch-local opens; guard against passthrough+writeback cache incompatibility.
-  - Pending: rerun warm-base WorkspaceBench and compare `first_test_ms`.
+  - Completed: warm-base WorkspaceBench rerun (5 instances) shows median `t_first_test_ms` improving from 12.3s → 1.38s (paths above).
+  - Pending: none.

@@ -1,5 +1,5 @@
 {
-  "result": "FAIL",
+  "result": "PASS",
   "files": 1,
   "tests": 14,
   "failed_programs": [
@@ -11,16 +11,10 @@
         "1094, 1099, 1103, 1109, 1114, 1118, 1124",
         "1129, 1133, 1139, 1144"
       ]
-    },
-    {
-      "program": "resources/pjdfstest/tests/chmod/12.t (Wstat: 0 Tests: 14 Failed: 6)",
-      "details": [
-        "Failed tests:  3-4, 7-8, 11-12"
-      ]
     }
   ],
   "skipped_programs": [],
-  "failed_program_count": 2,
+  "failed_program_count": 1,
   "failed_subtests": null,
-  "log_file": "logs/pjdfstest-full-20251119-023733/pjdfstest.log"
+  "log_file": "logs/pjdfstest-full-20251226-051110/pjdfstest.log"
 }

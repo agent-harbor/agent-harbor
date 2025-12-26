@@ -970,6 +970,7 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
 
 fn detect_host_pid(mount: &Path) -> Result<pid_t> {
     let mut matches = Vec::new();
+    let mut host_matches = Vec::new();
     let mount_str = mount.to_string_lossy();
     for entry in fs::read_dir("/proc").context("failed to read /proc")? {
         let entry = entry?;
@@ -986,20 +987,37 @@ fn detect_host_pid(mount: &Path) -> Result<pid_t> {
         if cmdline.is_empty() {
             continue;
         }
-        let cmdline_str = cmdline
+        let cmdline_parts = cmdline
             .split(|b| *b == 0)
             .filter(|part| !part.is_empty())
             .map(|part| String::from_utf8_lossy(part))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if cmdline_str.contains("agentfs-fuse-host") && cmdline_str.contains(mount_str.as_ref()) {
-            matches.push(pid);
+            .collect::<Vec<_>>();
+        if cmdline_parts.is_empty() {
+            continue;
+        }
+        let cmdline_str = cmdline_parts.join(" ");
+        if !cmdline_str.contains("agentfs-fuse-host") || !cmdline_str.contains(mount_str.as_ref()) {
+            continue;
+        }
+        matches.push(pid);
+
+        let argv0 = cmdline_parts[0].as_ref();
+        let argv0_name = Path::new(argv0).file_name().and_then(|name| name.to_str());
+        if argv0_name == Some("agentfs-fuse-host") {
+            host_matches.push(pid);
         }
     }
 
-    match matches.len() {
-        0 => bail!("unable to detect agentfs-fuse-host for {}", mount.display()),
-        1 => Ok(matches[0]),
+    match host_matches.len() {
+        0 => match matches.len() {
+            0 => bail!("unable to detect agentfs-fuse-host for {}", mount.display()),
+            1 => Ok(matches[0]),
+            _ => bail!(
+                "multiple agentfs-fuse-host processes match {}",
+                mount.display()
+            ),
+        },
+        1 => Ok(host_matches[0]),
         _ => bail!(
             "multiple agentfs-fuse-host processes match {}",
             mount.display()

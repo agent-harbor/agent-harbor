@@ -39,6 +39,7 @@ cleanup_mount() {
 }
 
 CURRENT_MOUNT=""
+CURRENT_WORK=""
 trap 'cleanup_mount "$CURRENT_MOUNT"' EXIT
 
 write_config() {
@@ -100,6 +101,10 @@ mount_filesystem() {
 expect_failure_cmd() {
   local name="$1"
   shift
+  if [[ -z "${CURRENT_WORK:-}" ]]; then
+    record_result "$name" "failed" "internal error: missing work directory"
+    return 1
+  fi
   if "$@" >>"$LOG_FILE" 2>&1; then
     record_result "$name" "failed" "unexpected success"
     return 1
@@ -110,6 +115,10 @@ expect_failure_cmd() {
 expect_success_cmd() {
   local name="$1"
   shift
+  if [[ -z "${CURRENT_WORK:-}" ]]; then
+    record_result "$name" "failed" "internal error: missing work directory"
+    return 1
+  fi
   if "$@" >>"$LOG_FILE" 2>&1; then
     record_result "$name" "passed" "operation succeeded"
   else
@@ -122,6 +131,8 @@ run_sandbox_checks() {
   local mnt
   mnt=$(mount_filesystem)
   local work="$mnt/.security-sandbox"
+  CURRENT_MOUNT="$mnt"
+  CURRENT_WORK="$work"
   mkdir -p "$work"
 
   if ln -sf /etc/passwd "$work/passwd-link"; then
@@ -147,6 +158,7 @@ run_sandbox_checks() {
 
   cleanup_mount "$mnt"
   CURRENT_MOUNT=""
+  CURRENT_WORK=""
 }
 
 log "Starting sandbox boundary harness at $TS"
