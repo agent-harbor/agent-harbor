@@ -185,6 +185,7 @@ mod tests {
             track_events: true,
             security: crate::config::SecurityPolicy {
                 enforce_posix_permissions: true,
+                kernel_default_permissions: false,
                 default_uid: 0,
                 default_gid: 0,
                 enable_windows_acl_compat: false,
@@ -1491,6 +1492,7 @@ mod tests {
             track_events: false,
             security: crate::config::SecurityPolicy {
                 enforce_posix_permissions: true,
+                kernel_default_permissions: false,
                 default_uid: 0,
                 default_gid: 0,
                 enable_windows_acl_compat: false,
