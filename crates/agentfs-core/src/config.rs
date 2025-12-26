@@ -110,6 +110,11 @@ impl Default for FsConfig {
 pub struct SecurityPolicy {
     /// If true, enforce POSIX permission checks (future)
     pub enforce_posix_permissions: bool,
+    /// True when the kernel performs permission checks via FUSE `default_permissions`.
+    ///
+    /// When enabled, AgentFS core skips redundant POSIX permission enforcement for performance.
+    #[serde(default)]
+    pub kernel_default_permissions: bool,
     /// Default uid assigned to newly created nodes
     pub default_uid: u32,
     /// Default gid assigned to newly created nodes

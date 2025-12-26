@@ -121,17 +121,29 @@ fn main() -> Result<()> {
 
     #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     {
-        let filesystem = AgentFsFuse::new(config.clone())?;
-        let notifier_reg = filesystem.notifier_registration();
+        let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if enable_passthrough && config.cache.writeback_cache {
+            tracing::warn!(
+                "FUSE writeback cache is incompatible with FUSE_PASSTHROUGH; disabling writeback_cache"
+            );
+            config.cache.writeback_cache = false;
+        }
 
         let mut mount_options = vec![
             fuser::MountOption::FSName("agentfs".to_string()),
             fuser::MountOption::Subtype("agentfs".to_string()),
-            fuser::MountOption::Suid,
         ];
+        if enable_passthrough {
+            info!("Passthrough enabled; mounting with nosuid");
+        } else {
+            mount_options.push(fuser::MountOption::Suid);
+        }
 
         let use_default_permissions =
             config.security.root_bypass_permissions || !config.security.enforce_posix_permissions;
+        config.security.kernel_default_permissions = use_default_permissions;
         if use_default_permissions {
             info!(
                 "Enabling kernel default_permissions (root_bypass_permissions={})",
@@ -143,6 +155,9 @@ fn main() -> Result<()> {
                 "Disabling kernel default_permissions because root_bypass_permissions=false; AgentFS core will enforce permissions"
             );
         }
+
+        let filesystem = AgentFsFuse::new(config.clone())?;
+        let notifier_reg = filesystem.notifier_registration();
 
         info!(
             "Cache policy: attr={}ms entry={}ms negative={}ms readdir_plus={} auto_cache={} writeback_cache={}",

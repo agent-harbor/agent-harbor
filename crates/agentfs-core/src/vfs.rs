@@ -871,6 +871,12 @@ impl FsCore {
         self.permissions_tracing_enabled
     }
 
+    #[inline]
+    fn core_enforces_posix_permissions(&self) -> bool {
+        self.config.security.enforce_posix_permissions
+            && !self.config.security.kernel_default_permissions
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn log_permission_event(
         &self,
@@ -918,7 +924,7 @@ impl FsCore {
         want_write: bool,
         want_exec: bool,
     ) -> bool {
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return true;
         }
         if self.config.security.root_bypass_permissions && user.uid == 0 {
@@ -987,7 +993,7 @@ impl FsCore {
         dir_id: NodeId,
         child: Option<&Node>,
     ) -> FsResult<()> {
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(());
         }
         let Some(user) = self.user_for_process(pid) else {
@@ -1026,7 +1032,7 @@ impl FsCore {
     }
 
     fn ensure_search_permission(&self, pid: &PID, dir_id: NodeId) -> FsResult<()> {
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(());
         }
         let Some(user) = self.user_for_process(pid) else {
@@ -1066,7 +1072,7 @@ impl FsCore {
         dir_id: NodeId,
         child: &Node,
     ) -> FsResult<()> {
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(());
         }
 
@@ -1274,7 +1280,7 @@ impl FsCore {
 
         let nodes = self.nodes.lock().unwrap();
         // Enforce that a process must be registered when permission checks are enabled
-        if self.config.security.enforce_posix_permissions && user_opt.is_none() {
+        if self.core_enforces_posix_permissions() && user_opt.is_none() {
             return Err(FsError::AccessDenied);
         }
         let mut parent_node_id = None;
@@ -1285,7 +1291,7 @@ impl FsCore {
 
             match &node.kind {
                 NodeKind::Directory { children } => {
-                    if self.config.security.enforce_posix_permissions {
+                    if self.core_enforces_posix_permissions() {
                         if let Some(user) = &user_opt {
                             if !self.allowed_for_user(node, user, false, false, true) {
                                 return Err(FsError::AccessDenied);
@@ -1650,15 +1656,15 @@ impl FsCore {
     ) -> FsResult<Attributes> {
         let parent_id = NodeId(parent_id_u64);
         let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
         };
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
-                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+                children.get(internal_name.as_ref()).ok_or(FsError::NotFound).copied()?
             }
             _ => return Err(FsError::NotADirectory),
         };
@@ -1674,19 +1680,187 @@ impl FsCore {
     ) -> FsResult<u64> {
         let parent_id = NodeId(parent_id_u64);
         let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
         };
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
-                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+                children.get(internal_name.as_ref()).ok_or(FsError::NotFound).copied()?
             }
             _ => return Err(FsError::NotADirectory),
         };
         Ok(child_id.0)
+    }
+
+    /// Lookup a child by parent node id and raw name bytes, enforcing directory search permissions.
+    /// Returns the child's node id and attributes.
+    pub fn lookup_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+        self.ensure_search_permission(pid, parent_id)?;
+
+        let internal_name = match std::str::from_utf8(name_bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
+        };
+
+        let child_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent.kind {
+                NodeKind::Directory { children } => {
+                    children.get(internal_name.as_ref()).ok_or(FsError::NotFound).copied()?
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        };
+
+        let attr = self.get_node_attributes(child_id)?;
+        Ok((child_id.0, attr))
+    }
+
+    /// Create a file under a parent directory by parent node id and raw name bytes.
+    /// Returns (handle id, created node id, attributes).
+    pub fn create_file_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        opts: &OpenOptions,
+        mode: u32,
+        path: &Path,
+    ) -> FsResult<(HandleId, u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+
+        let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
+            Ok(s) => (std::borrow::Cow::Borrowed(s), None),
+            Err(_) => (
+                std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
+                Some(name_bytes.to_vec()),
+            ),
+        };
+
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if children.contains_key(internal_name.as_ref()) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        }
+
+        let content_id = self.storage.allocate(&[])?;
+        let file_node_id = self.create_file_node(content_id)?;
+        self.link_child_into_parent(parent_id, internal_name.as_ref(), file_node_id)?;
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&file_node_id).ok_or(FsError::NotFound)?;
+            if let Some(user) = self.user_for_process(pid) {
+                node.uid = user.uid;
+                node.gid = user.gid;
+            }
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+            let requested = mode & 0o7777;
+            if requested != node.mode {
+                node.mode = self.sanitize_mode_change(pid, node, requested)?;
+            }
+        }
+
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id: file_node_id,
+            path: path.to_path_buf(),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+        self.handles.lock().unwrap().insert(handle_id, handle);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        let attr = self.get_node_attributes(file_node_id)?;
+        Ok((handle_id, file_node_id.0, attr))
+    }
+
+    /// Create a directory under a parent directory by parent node id and raw name bytes.
+    /// Returns (created node id, attributes).
+    pub fn mkdir_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        path: &Path,
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+
+        let (internal_name, rawname) = match std::str::from_utf8(name_bytes) {
+            Ok(s) => (std::borrow::Cow::Borrowed(s), None),
+            Err(_) => (
+                std::borrow::Cow::Owned(Self::percent_encode_name(name_bytes)),
+                Some(name_bytes.to_vec()),
+            ),
+        };
+
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if children.contains_key(internal_name.as_ref()) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        }
+
+        let dir_node_id = self.create_directory_node()?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&dir_node_id).ok_or(FsError::NotFound)?;
+            if let Some(user) = self.user_for_process(pid) {
+                node.uid = user.uid;
+                node.gid = user.gid;
+            }
+            node.mode = mode & 0o7777;
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+        }
+
+        self.link_child_into_parent(parent_id, internal_name.as_ref(), dir_node_id)?;
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        let attr = self.get_node_attributes(dir_node_id)?;
+        Ok((dir_node_id.0, attr))
     }
 
     /// Clone a node for copy-on-write (creates a new node with the same content)
@@ -3085,7 +3259,7 @@ impl FsCore {
     }
 
     fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
                 let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
@@ -3427,7 +3601,7 @@ impl FsCore {
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 // Permission check
-                if self.config.security.enforce_posix_permissions {
+                if self.core_enforces_posix_permissions() {
                     let Some(user) = self.user_for_process(pid) else {
                         return Err(FsError::AccessDenied);
                     };
@@ -3586,7 +3760,7 @@ impl FsCore {
         want_write: bool,
         want_exec: bool,
     ) -> FsResult<()> {
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(());
         }
 
@@ -4047,7 +4221,7 @@ impl FsCore {
         };
 
         // Permission check for read
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
                 let node = nodes.get(&handle.node_id).ok_or(FsError::NotFound)?;
@@ -4747,7 +4921,7 @@ impl FsCore {
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission check for parent directory write+execute access (w+x required to modify entries)
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
                 let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
@@ -4915,7 +5089,7 @@ impl FsCore {
 
                 match &node.kind {
                     NodeKind::Directory { children } => {
-                        if self.config.security.enforce_posix_permissions {
+                        if self.core_enforces_posix_permissions() {
                             if let Some(user) = self.user_for_process(pid) {
                                 if !self.allowed_for_user(node, &user, true, false, true) {
                                     return Err(FsError::AccessDenied);
@@ -5116,7 +5290,7 @@ impl FsCore {
 
         match &node.kind {
             NodeKind::Directory { children } => {
-                if self.config.security.enforce_posix_permissions {
+                if self.core_enforces_posix_permissions() {
                     if let Some(user) = self.user_for_process(pid) {
                         if !self.allowed_for_user(node, &user, true, false, true) {
                             return Err(FsError::AccessDenied);
@@ -5228,7 +5402,7 @@ impl FsCore {
         let (node_id, _) = self.resolve_path(pid, path)?;
 
         // Permission check for read access
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             let Some(user) = self.user_for_process(pid) else {
                 return Err(FsError::AccessDenied);
             };
@@ -5612,7 +5786,7 @@ impl FsCore {
         let (node_id, _) = self.resolve_path(pid, path)?;
 
         // Permission check for write access
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
                 let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
@@ -5801,7 +5975,7 @@ impl FsCore {
         let (dst_parent_id, _) = self.resolve_path(pid, dst_parent_path)?;
 
         // Permission checks
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
 
@@ -5909,7 +6083,7 @@ impl FsCore {
         drop(handles);
 
         // Permission checks
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
 
@@ -6662,7 +6836,7 @@ impl FsCore {
         let changing_uid = uid_specified && new_uid != node.uid;
         let changing_gid = gid_specified && new_gid != node.gid;
 
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok((new_uid, new_gid, changing_uid, changing_gid));
         }
 
@@ -6765,7 +6939,7 @@ impl FsCore {
 
     fn sanitize_mode_change(&self, pid: &PID, node: &Node, requested: u32) -> FsResult<u32> {
         let mut mode = requested & 0o7777;
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(mode);
         }
 
@@ -6880,7 +7054,7 @@ impl FsCore {
             return Ok(());
         }
 
-        if !self.config.security.enforce_posix_permissions {
+        if !self.core_enforces_posix_permissions() {
             return Ok(());
         }
 
@@ -7185,7 +7359,7 @@ impl FsCore {
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission checks
-        if self.config.security.enforce_posix_permissions {
+        if self.core_enforces_posix_permissions() {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
                 let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;

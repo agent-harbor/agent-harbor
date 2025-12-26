@@ -133,9 +133,23 @@
   - [x] Passthrough attempts are visible in logs (metrics snapshot logged on disable/drop).
     - Provider-matrix run: `/tmp/wsbench-matrix-20251224-101211/agentfs-fuse-host.log` shows `open_backing` failing with EPERM and a metrics snapshot (`attempts=15282`, `ioctl_failed=1`, `successes=0`).
   - [x] Perf harness baseline (no passthrough): `logs/fuse-performance-20251224-124404/summary.json` still fails thresholds (seq_write ≈ 0.31×, seq_read ≈ 0.32×, metadata ≈ 0.29×, concurrent_write ≈ 0.33×).
-  - [ ] Verify `open_backing` succeeds (requires privileged FUSE connection; see notes below), then rerun warm-base WorkspaceBench and compare `first_test_ms`.
-  - [ ] Update/extend `just test-fuse-performance` to exercise **clean shared** reads (current suite mostly creates/reads new dirty files, so it doesn’t meaningfully test passthrough gating).
+  - [x] Verify `open_backing` succeeds: `logs/fuse-performance-20251225-065253/agentfs-fuse-host.log` shows a metrics snapshot with `attempts=1`, `successes=1`, `ioctl_failed=0`.
+  - [x] Update/extend `just test-fuse-performance` to exercise **clean shared** reads by snapshotting after `seq_write`, creating a branch, and binding the `seq_read` process to that branch.
+  - [x] Perf harness (passthrough + clean shared read): `logs/fuse-performance-20251225-065253/summary.json` shows seq_read ratio ≈ 0.98× (baseline was ≈ 0.32×).
+  - [x] Perf harness (passthrough + writable passthrough on dirty opens): `logs/fuse-performance-20251225-111643/summary.json` shows seq_write ratio ≈ 0.94×, seq_read ratio ≈ 1.02×, concurrent_write ratio ≈ 2.0×, metadata ratio ≈ 0.35×.
+    - Notes: writable passthrough requires routing writes through `open` (not `create`), so the harness pre-creates the output files.
+    - Notes: the kernel currently rejects enabling `FUSE_PASSTHROUGH` together with `FUSE_WRITEBACK_CACHE`, so writeback cache must remain disabled when passthrough is enabled.
+  - [x] Perf harness (median-of-3 reps, longer concurrent_write): `logs/fuse-performance-20251225-121207/summary.json` shows seq_write ratio ≈ 0.90×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 0.89×, metadata ratio ≈ 0.21×.
+    - Notes: `concurrent_write` is no longer dominated by 0.01s wall-time quantization (now ~0.3s per run at 4×1GiB).
+  - [x] Perf harness (create/mkdir by-id fast path): `logs/fuse-performance-20251225-143350/summary.json` shows metadata ratio ≈ 0.29× (up from ≈ 0.21× on the earlier median-of-3 run).
+  - [x] Perf harness (lookup + create/mkdir by-id, reduced allocations): `logs/fuse-performance-20251225-153743/summary.json` shows metadata ratio ≈ 0.24× (up from ≈ 0.21× on `logs/fuse-performance-20251225-121207/summary.json`).
+    - Notes: keep inode/path mappings after `FORGET` to avoid intermittent ENOENT when the kernel later reuses parent inodes.
+  - [x] Perf harness (METADATA_ENTRIES=20000, kernel `default_permissions` + cached `/proc` identities): `logs/fuse-performance-20251226-033942/summary.json` shows seq_write ratio ≈ 0.92×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 1.36×, metadata ratio ≈ 0.38×.
+  - [x] Perf harness (registration cache + negative entry TTL + cache TTLs=2000ms): `logs/fuse-performance-20251226-043930/summary.json` shows seq_write ratio ≈ 0.90×, seq_read ratio ≈ 0.98×, concurrent_write ratio ≈ 0.97×, metadata ratio ≈ 0.40×.
+  - [ ] Rerun warm-base WorkspaceBench and compare `first_test_ms`.
 
 - **Implementation Status**
   - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams.
-  - Pending: make `open_backing` succeed in our standard mount flow (the kernel requires a privileged `/dev/fuse` connection; user mounts via `fusermount` currently hit EPERM even when the daemon has `cap_sys_admin`), then rerun perf + record improvements.
+  - Completed: set FUSE passthrough `max_stack_depth` during init so `open_backing` succeeds; perf harness now measures clean shared reads and shows improved `seq_read` ratio.
+  - Completed: add optional writable passthrough (`AGENTFS_FUSE_PASSTHROUGH_WRITABLE=1`) for dirty, branch-local opens; guard against passthrough+writeback cache incompatibility.
+  - Pending: rerun warm-base WorkspaceBench and compare `first_test_ms`.
