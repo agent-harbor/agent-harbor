@@ -429,16 +429,16 @@ impl WorkflowProcessor {
             Ok(content) => content,
             Err(err) => {
                 if std::env::var_os("AH_DEBUG_WORKFLOW_DESCRIPTION_ERRORS").is_some() {
-                    eprintln!(
-                        "[ah-workflows] read_command_description: failed to read {}: {}",
-                        path.display(),
-                        err
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "read_command_description: failed to read"
                     );
                     #[cfg(target_os = "macos")]
                     if let Some(alt_path) = Self::macos_alternate_private_path(path) {
-                        eprintln!(
-                            "[ah-workflows] read_command_description: macOS alternate path {}",
-                            alt_path.display()
+                        tracing::warn!(
+                            alt_path = %alt_path.display(),
+                            "read_command_description: macOS alternate path"
                         );
                     }
                 }

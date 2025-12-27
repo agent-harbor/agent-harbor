@@ -512,8 +512,12 @@ fn spawn_agent_message_router(
                             if let Some(params_obj) =
                                 val.get_mut("params").and_then(|p| p.as_object_mut())
                             {
+                                let ah_exe = std::env::current_exe()
+                                    .ok()
+                                    .and_then(|path| path.to_str().map(|s| s.to_string()))
+                                    .unwrap_or_else(|| "ah".to_string());
                                 // Set command to "ah" and args to the follower command parts
-                                params_obj.insert("command".to_string(), json!("ah"));
+                                params_obj.insert("command".to_string(), json!(ah_exe));
                                 params_obj.insert(
                                     "args".to_string(),
                                     json!([

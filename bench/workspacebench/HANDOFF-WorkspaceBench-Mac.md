@@ -83,14 +83,20 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
 
 ## Update (2025-12-27)
 
-- Branch: `workspacebench-mac-rebased` (rebased on latest `main`), HEAD `5bf1dd52`; working tree dirty with local changes in:
+- Branch: `workspacebench-mac-rebased`, HEAD `b03c27d2`; working tree dirty with local changes in:
+  - `crates/agentfs-core/src/storage.rs`
+  - `crates/agentfs-core/src/vfs.rs`
+  - `crates/ah-cli/src/agent/access_point.rs`
+  - `crates/ah-cli/src/agent/start.rs`
   - `crates/ah-cli/src/bin/workspace_bench.rs`
-  - `crates/ah-fs-snapshots-daemon/src/interpose_manager.rs`
-  - `crates/agentfs-daemon/src/bin/agentfs-daemon.rs`
+  - `crates/ah-cli/src/task.rs`
   - Untracked: `crm/` (do not commit), `tests/tools/mock-tui-dashboard/Cargo.lock` (do not commit)
-- In-workspace target rerun (AgentFS HostFs, `--no-du`, 1 instance) is running:
-  - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-20251227-062736-r4/`
-  - Env: `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`, `AGENTFS_BACKSTORE_MODE=HostFs`, `AGENTFS_BACKSTORE_ROOT=/tmp/agentfs-backstore-wsbench-hostfs-20251227-062337`
+- In-workspace target rerun (AgentFS HostFs, `--no-du`, 1 instance, `cargo test -p ah-cli -j 1 -- --test-threads=1`) is now green:
+  - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-ahcli-debug-20251227-105821/summary.txt` (`ok=yes`, `exit_ms` ~130s, `fs_used_bytes_delta` ~2.3 GiB)
+- In-workspace target rerun (AgentFS HostFs, `--no-du`, 5 instances, `cargo test -p ah-cli -j 1 -- --test-threads=1`) is still not stable:
+  - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-20251227-110756/instances/instance-1.log` — `cargo` fails to parse `Cargo.lock` (`TOML parse error at line 6040`)
+  - Other instances report `Blocking waiting for file lock on build directory` (expected if instances share the same underlying target lock file).
+  - Hypothesis: macOS AgentFS interpose mode is still effectively sharing the same HostFs backstore across instances; eager upperization (copy-up on read) can race for repo-root files like `Cargo.lock`, and cargo’s build-lock file contention is shared across branches. Parallel “5 instance” runs likely need per-instance backstores and/or per-instance target dirs (ideally APFS `clonefile()`-seeded from the primed base).
 - New critical finding (safety): running AgentFS interpose with the default `InMemory` backstore and a daemon `cwd` inside the repo can truncate repo files to 0 bytes via `agentfs-core` eager copy-up (`fd_open` → `std::fs::copy` to a relative `upper_path`). Observed: `Cargo.toml` and `.cargo/config.toml` were truncated.
 - Mitigations implemented locally (to keep `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` safe enough to benchmark):
   - Supervisor now spawns `agentfs-daemon` with `cwd=runtime.root` and defaults to a filesystem-backed backstore (`HostFs`) with an explicit `--backstore-root`.

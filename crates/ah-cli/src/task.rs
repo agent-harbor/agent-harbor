@@ -1729,8 +1729,32 @@ impl TaskGetArgs {
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::ffi::OsString;
     use std::fs;
     use tempfile::TempDir;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
 
     fn base_task_args() -> TaskCreateArgs {
         TaskCreateArgs {
@@ -2421,6 +2445,9 @@ Ensure MFA is enforced
     #[tokio::test]
     async fn test_mcp_config_tilde_expansion() -> Result<()> {
         use std::fs;
+
+        let temp_home = tempfile::TempDir::new()?;
+        let _home_guard = EnvVarGuard::set_path("HOME", temp_home.path());
 
         // Create a temporary MCP config file in home directory
         let home = dirs::home_dir().expect("Home directory should be available in tests");

@@ -1884,7 +1884,28 @@ impl FsCore {
         // If we have a backstore that supports native snapshots, delegate to it
         if let Some(backstore) = &self.backstore {
             if backstore.supports_native_snapshots() {
-                backstore.snapshot_native(&snapshot_name)?;
+                match backstore.snapshot_native(&snapshot_name) {
+                    Ok(()) => {}
+                    Err(FsError::Unsupported) => {
+                        // Native snapshots were requested but are not available; fall back to
+                        // clonefile materialization when supported.
+                        if backstore.supports_native_reflink() {
+                            // Collect all upper layer files that need to be materialized
+                            let upper_files = self.collect_upper_layer_files(branch_root_id)?;
+                            debug!("Collected {} upper files for snapshot", upper_files.len());
+                            for (upper_path, overlay_path) in &upper_files {
+                                debug!(
+                                    "Upper file: {} -> {}",
+                                    upper_path.display(),
+                                    overlay_path.display()
+                                );
+                            }
+                            backstore
+                                .snapshot_clonefile_materialize(&snapshot_name, &upper_files)?;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             } else if backstore.supports_native_reflink() {
                 // Collect all upper layer files that need to be materialized
                 let upper_files = self.collect_upper_layer_files(branch_root_id)?;

@@ -1193,26 +1193,26 @@ async fn run_instance_ah(
         .map(|_| temp_dir.join("target"));
 
     #[cfg(all(feature = "agentfs", target_os = "macos"))]
-    let agentfs_cargo_target_dir = if per_instance_target_dir.is_none()
-        && workspace
-            .as_ref()
-            .is_some_and(|ws| ws.provider == SnapshotProviderKind::AgentFs)
-        && std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
+    let agentfs_cargo_target_dir = if per_instance_target_dir.is_none() {
+        let in_workspace_target = std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
             .filter(|val| !val.is_empty())
-            .is_none()
-    {
-        let backstore_root =
-            std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty());
-        let branch_id = {
-            let ids = ctx.agentfs_branch_ids.lock().await;
-            ids.get(index).and_then(|id| id.clone())
-        };
-        backstore_root.map(|backstore_root| {
-            let branch_id = branch_id.unwrap_or_else(|| "unknown-branch".to_string());
-            PathBuf::from(backstore_root)
-                .join("wsbench-target")
-                .join(branch_id)
-        })
+            .is_some();
+
+        let ws = workspace.as_ref().filter(|ws| ws.provider == SnapshotProviderKind::AgentFs);
+        if in_workspace_target {
+            ws.map(|ws| ws.exec_path.join("target"))
+        } else {
+            let backstore_root =
+                std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty());
+            let branch_id = {
+                let ids = ctx.agentfs_branch_ids.lock().await;
+                ids.get(index).and_then(|id| id.clone())
+            };
+            backstore_root.zip(ws).map(|(backstore_root, _ws)| {
+                let branch_id = branch_id.unwrap_or_else(|| "unknown-branch".to_string());
+                PathBuf::from(backstore_root).join("wsbench-target").join(branch_id)
+            })
+        }
     } else {
         None
     };
@@ -1220,9 +1220,8 @@ async fn run_instance_ah(
     let agentfs_cargo_target_dir: Option<PathBuf> = None;
 
     #[cfg(target_os = "macos")]
-    let cargo_target_dir = per_instance_target_dir
-        .clone()
-        .or_else(|| agentfs_cargo_target_dir.clone());
+    let cargo_target_dir =
+        per_instance_target_dir.clone().or_else(|| agentfs_cargo_target_dir.clone());
 
     #[cfg(target_os = "macos")]
     if let Some(ws) = &workspace {
@@ -1234,7 +1233,7 @@ async fn run_instance_ah(
             ensure_agentfs_interpose_shim_dylib(&repo, &exec_path, cargo_target_dir.as_deref())?;
             Ok::<(), String>(())
         })
-            .await
+        .await
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -1273,34 +1272,34 @@ async fn run_instance_ah(
     }
 
     #[cfg(target_os = "macos")]
-		    if command_runs_rust_tests(command) {
-		        if let Some(ws) = &workspace {
-		            let repo = paths.repo.clone();
-		            let exec_path = ws.exec_path.clone();
-		            let cargo_target_dir = cargo_target_dir.clone();
-		            let (profile, profile_args) = cargo_build_profile_from_command(command);
-		            match tokio::task::spawn_blocking(move || {
-		                ensure_stackable_hooks_test_artifacts(
-		                    &repo,
-	                    &exec_path,
-	                    &profile,
-	                    cargo_target_dir.as_deref(),
-	                )?;
-	                ensure_command_trace_shim_dylib(
-	                    &exec_path,
-	                    &profile,
-	                    &profile_args,
-	                    cargo_target_dir.as_deref(),
-	                )?;
-	                ensure_agentfs_daemon_binary(
-	                    &repo,
-	                    &exec_path,
-	                    &profile,
-	                    cargo_target_dir.as_deref(),
-	                )?;
-	                ensure_ah_cli_binary(&repo, &exec_path, &profile, cargo_target_dir.as_deref())?;
-	                Ok::<(), String>(())
-	            })
+    if command_runs_rust_tests(command) {
+        if let Some(ws) = &workspace {
+            let repo = paths.repo.clone();
+            let exec_path = ws.exec_path.clone();
+            let cargo_target_dir = cargo_target_dir.clone();
+            let (profile, profile_args) = cargo_build_profile_from_command(command);
+            match tokio::task::spawn_blocking(move || {
+                ensure_stackable_hooks_test_artifacts(
+                    &repo,
+                    &exec_path,
+                    &profile,
+                    cargo_target_dir.as_deref(),
+                )?;
+                ensure_command_trace_shim_dylib(
+                    &exec_path,
+                    &profile,
+                    &profile_args,
+                    cargo_target_dir.as_deref(),
+                )?;
+                ensure_agentfs_daemon_binary(
+                    &repo,
+                    &exec_path,
+                    &profile,
+                    cargo_target_dir.as_deref(),
+                )?;
+                ensure_ah_cli_binary(&repo, &exec_path, &profile, cargo_target_dir.as_deref())?;
+                Ok::<(), String>(())
+            })
             .await
             {
                 Ok(Ok(())) => {}
@@ -1400,22 +1399,22 @@ async fn run_instance_ah(
             .await
         };
 
-	        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
-	        let run = {
-	            let extra_env: Vec<(OsString, OsString)> = {
-	                #[cfg(all(feature = "agentfs", target_os = "macos"))]
-	                {
-	                    let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
-                        if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
-                            extra_env.push((
-                                OsString::from("CARGO_TARGET_DIR"),
-                                OsString::from(cargo_target_dir.as_os_str()),
-                            ));
-                        }
-	                    if ws.provider == SnapshotProviderKind::AgentFs {
-	                        let branch_id = {
-	                            let ids = ctx.agentfs_branch_ids.lock().await;
-	                            ids.get(index).and_then(|id| id.clone())
+        #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+        let run = {
+            let extra_env: Vec<(OsString, OsString)> = {
+                #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                {
+                    let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
+                    if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
+                        extra_env.push((
+                            OsString::from("CARGO_TARGET_DIR"),
+                            OsString::from(cargo_target_dir.as_os_str()),
+                        ));
+                    }
+                    if ws.provider == SnapshotProviderKind::AgentFs {
+                        let branch_id = {
+                            let ids = ctx.agentfs_branch_ids.lock().await;
+                            ids.get(index).and_then(|id| id.clone())
                         };
                         if let Some(branch_id) = branch_id.as_ref() {
                             extra_env.push((
@@ -1446,35 +1445,36 @@ async fn run_instance_ah(
                                 extra_env.push((OsString::from("TEMP"), tmp_os));
                             }
                         }
-		                        extra_env.push((
-		                            OsString::from("AGENTFS_REPO_ROOT"),
-		                            OsString::from(paths.repo.as_os_str()),
-		                        ));
-                                if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
-                                    extra_env.push((
-                                        OsString::from("AGENTFS_CARGO_TARGET_DIR"),
-                                        OsString::from(cargo_target_dir.as_os_str()),
-                                    ));
-                                }
-		                        // Keep AgentFS harness startup serialized within this workspacebench
-		                        // instance (prevents interpose socket clobbering across test binaries),
-		                        // but avoid deadlocking with the workspacebench parent harness lock by
-		                        // using a run-scoped lock directory shared by all instances.
-	                        extra_env.push((
-	                            OsString::from("AH_AGENTFS_LOCK_DIR"),
-	                            OsString::from(ctx.tmp_root.as_os_str()),
-	                        ));
-	                        extra_env.push((
-	                            OsString::from("AH_AGENTFS_DISABLE_GLOBAL_LOCK"),
-	                            OsString::from("0"),
-	                        ));
-		                        if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT") {
-		                            extra_env
-		                                .push((OsString::from("AGENTFS_BACKSTORE_ROOT"), backstore_root));
-		                        }
-		                        if let Some(backstore_mode) = std::env::var_os("AGENTFS_BACKSTORE_MODE") {
-		                            extra_env.push((OsString::from("AGENTFS_BACKSTORE_MODE"), backstore_mode));
-		                        }
+                        extra_env.push((
+                            OsString::from("AGENTFS_REPO_ROOT"),
+                            OsString::from(paths.repo.as_os_str()),
+                        ));
+                        if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
+                            extra_env.push((
+                                OsString::from("AGENTFS_CARGO_TARGET_DIR"),
+                                OsString::from(cargo_target_dir.as_os_str()),
+                            ));
+                        }
+                        // Keep AgentFS harness startup serialized within this workspacebench
+                        // instance (prevents interpose socket clobbering across test binaries),
+                        // but avoid deadlocking with the workspacebench parent harness lock by
+                        // using a run-scoped lock directory shared by all instances.
+                        extra_env.push((
+                            OsString::from("AH_AGENTFS_LOCK_DIR"),
+                            OsString::from(ctx.tmp_root.as_os_str()),
+                        ));
+                        extra_env.push((
+                            OsString::from("AH_AGENTFS_DISABLE_GLOBAL_LOCK"),
+                            OsString::from("0"),
+                        ));
+                        if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT") {
+                            extra_env
+                                .push((OsString::from("AGENTFS_BACKSTORE_ROOT"), backstore_root));
+                        }
+                        if let Some(backstore_mode) = std::env::var_os("AGENTFS_BACKSTORE_MODE") {
+                            extra_env
+                                .push((OsString::from("AGENTFS_BACKSTORE_MODE"), backstore_mode));
+                        }
                         if let Some(prefer_native) =
                             std::env::var_os("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
                         {
@@ -1663,7 +1663,7 @@ async fn run_instance_git_worktree(
             ensure_agentfs_interpose_shim_dylib(&repo, &exec_path, None)?;
             Ok::<(), String>(())
         })
-            .await
+        .await
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -2391,10 +2391,7 @@ fn ensure_agentfs_interpose_shim_dylib(
     cargo_target_dir: Option<&Path>,
 ) -> Result<(), String> {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let source = repo
-        .join("target")
-        .join(&profile)
-        .join("libagentfs_interpose_shim.dylib");
+    let source = repo.join("target").join(&profile).join("libagentfs_interpose_shim.dylib");
     if !source.exists() {
         return Ok(());
     }
@@ -2706,10 +2703,7 @@ fn ensure_command_trace_shim_dylib(
     let target_root = cargo_target_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_exec_path.join("target"));
-    let expected = target_root
-        .join(profile)
-        .join("deps")
-        .join(AH_COMMAND_TRACE_SHIM_DYLIB_NAME);
+    let expected = target_root.join(profile).join("deps").join(AH_COMMAND_TRACE_SHIM_DYLIB_NAME);
     if expected.is_file() {
         return Ok(());
     }
@@ -2751,7 +2745,9 @@ fn prewarm_passthrough_controlled(
 ) -> Result<(), String> {
     let helper_bin = cargo_target_dir
         .map(|dir| dir.join(profile).join("passthrough_controlled"))
-        .unwrap_or_else(|| workspace_exec_path.join("target").join(profile).join("passthrough_controlled"));
+        .unwrap_or_else(|| {
+            workspace_exec_path.join("target").join(profile).join("passthrough_controlled")
+        });
 
     if !helper_bin.exists() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());

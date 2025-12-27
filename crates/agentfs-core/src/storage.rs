@@ -715,29 +715,103 @@ fn io_to_fs_error(err: io::Error) -> FsError {
 pub struct HostFsBackstore {
     root: std::path::PathBuf,
     prefer_native_snapshots: bool,
+    native_reflink_supported: bool,
 }
 
 impl HostFsBackstore {
     pub fn new(root: std::path::PathBuf, prefer_native_snapshots: bool) -> FsResult<Self> {
         // Create the root directory if it doesn't exist
         std::fs::create_dir_all(&root)?;
+        // HostFs reflink/clonefile support is intentionally opt-in via
+        // `prefer_native_snapshots`. This keeps the default behavior portable and matches
+        // expectations in tests that treat HostFs as "no reflink unless requested".
+        let native_reflink_supported =
+            prefer_native_snapshots && Self::detect_native_reflink(&root);
         Ok(Self {
             root,
             prefer_native_snapshots,
+            native_reflink_supported,
         })
     }
 
-    /// Detect if the filesystem supports native snapshots
-    fn detect_native_snapshots(&self) -> bool {
-        // For testing purposes, if prefer_native_snapshots is true, pretend we support them
-        // In a real implementation, this would check for APFS, ZFS, Btrfs, etc.
-        self.prefer_native_snapshots
+    fn detect_native_reflink(root: &Path) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let nanos =
+                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let probe_dir = root.join(format!(
+                ".agentfs-reflink-probe-{}-{nanos}",
+                std::process::id()
+            ));
+            if let Err(err) = fs::create_dir_all(&probe_dir) {
+                debug!(
+                    root = %root.display(),
+                    dir = %probe_dir.display(),
+                    error = %err,
+                    "HostFsBackstore: failed to create reflink probe dir"
+                );
+                return false;
+            }
+
+            let src_path = probe_dir.join("src");
+            if let Err(err) = fs::write(&src_path, b"agentfs-reflink-probe") {
+                debug!(
+                    root = %root.display(),
+                    dir = %probe_dir.display(),
+                    error = %err,
+                    "HostFsBackstore: failed to write reflink probe file"
+                );
+                let _ = fs::remove_dir_all(&probe_dir);
+                return false;
+            }
+
+            let dst_path = probe_dir.join("dst");
+            let from_cstr = match CString::new(src_path.as_os_str().as_bytes()) {
+                Ok(val) => val,
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&probe_dir);
+                    return false;
+                }
+            };
+            let to_cstr = match CString::new(dst_path.as_os_str().as_bytes()) {
+                Ok(val) => val,
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&probe_dir);
+                    return false;
+                }
+            };
+
+            let rc = unsafe { libc::clonefile(from_cstr.as_ptr(), to_cstr.as_ptr(), 0) };
+            if rc == 0 {
+                let _ = fs::remove_dir_all(&probe_dir);
+                return true;
+            }
+
+            let errno = unsafe { *libc::__error() };
+            debug!(
+                root = %root.display(),
+                dir = %probe_dir.display(),
+                errno,
+                "HostFsBackstore: clonefile probe failed"
+            );
+            let _ = fs::remove_dir_all(&probe_dir);
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = root;
+            false
+        }
     }
 }
 
 impl Backstore for HostFsBackstore {
     fn supports_native_snapshots(&self) -> bool {
-        self.prefer_native_snapshots && self.detect_native_snapshots()
+        self.prefer_native_snapshots
     }
 
     fn snapshot_native(&self, _snapshot_name: &str) -> FsResult<()> {
@@ -748,52 +822,7 @@ impl Backstore for HostFsBackstore {
     }
 
     fn supports_native_reflink(&self) -> bool {
-        // Detect if the underlying filesystem supports native reflink operations
-        // For now, check if we're on macOS and the path looks like an APFS volume
-        #[cfg(target_os = "macos")]
-        {
-            use std::path::Path;
-            use std::process::Command;
-
-            // Try to find the mount point for this path by walking up the directory tree
-            let mut current_path = self.root.as_path();
-            while let Some(parent) = current_path.parent() {
-                debug!("Checking potential mount point: {}", parent.display());
-                if let Ok(output) =
-                    Command::new("diskutil").args(["info", &parent.to_string_lossy()]).output()
-                {
-                    let output_str = String::from_utf8_lossy(&output.stdout);
-                    debug!(
-                        "diskutil output contains 'apfs': {}",
-                        output_str.contains("apfs")
-                    );
-                    if output_str.contains("File System:") && output_str.contains("apfs") {
-                        debug!("APFS detected at {}, returning true", parent.display());
-                        return true;
-                    }
-                }
-                current_path = parent;
-                // Stop at root to avoid infinite loop
-                if parent == Path::new("/") {
-                    break;
-                }
-            }
-
-            // Also check the mount command to see if our path is on an APFS volume
-            if let Ok(output) = Command::new("mount").output() {
-                let mount_info = String::from_utf8_lossy(&output.stdout);
-                for line in mount_info.lines() {
-                    if line.contains("apfs") && line.contains(&*self.root.to_string_lossy()) {
-                        debug!("Found APFS mount containing our path");
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // Default fallback: no native reflink support
-        debug!("No APFS detected, returning false");
-        false
+        self.native_reflink_supported
     }
 
     fn reflink(&self, from_path: &Path, to_path: &Path) -> FsResult<()> {

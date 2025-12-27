@@ -806,6 +806,30 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::ffi::OsString;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
 
     #[test]
     fn test_parse_bool() {
@@ -878,6 +902,9 @@ mod tests {
 
     #[test]
     fn test_mcp_config_tilde_expansion() {
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_path("HOME", temp_home.path());
+
         // Create a temporary MCP config file in home directory
         let home = dirs::home_dir().expect("Home directory should be available in tests");
         let test_file = home.join("test_mcp_config_tilde.json");
