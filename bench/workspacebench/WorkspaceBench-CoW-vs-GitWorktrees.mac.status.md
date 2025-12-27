@@ -448,13 +448,18 @@
   - Git 5-instance HostFs no-du rerun is now ok=yes: `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/summary.txt` (head `4db962c0`).
   - AgentFS HostFs no-du reruns are now ok=yes: `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-20251226-071755/summary.txt`, `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-20251226-075757/summary.txt` (screenshots test now passes; `$CARGO_TARGET_DIR/debug/ah` confirmed).
   - Confirmed fix: `tui-testing` rewrites `<repo>/target/...` to `$CARGO_TARGET_DIR/...` when present, so `ptyprocess` fork+exec can find `ah` under per-instance target dirs.
-  - In-workspace target rerun (AgentFS HostFs, `--no-du`, 1 instance, `cargo test -p ah-cli -j 1 -- --test-threads=1`) completed with `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`:
-    - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-ahcli-debug-20251227-105821/summary.txt` (`ok=yes`, `exit_ms` ~130s, `fs_used_bytes_delta_after_cleanup` ~2.3 GiB)
-  - In-workspace target rerun (AgentFS HostFs, `--no-du`, 5 instances, same command) is still not stable:
-    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-20251227-110756/instances/instance-1.log` — `cargo` fails to parse `Cargo.lock` (`TOML parse error at line 6040`)
-    - Other instances show `Blocking waiting for file lock on build directory` (shared target lock file / non-isolated backstore); run was interrupted before producing `summary.txt`.
+  - In-workspace target rerun (AgentFS HostFs, `--no-du`, 1 instance, `cargo test -p ah-cli -j 1 -- --test-threads=1`) is now green with `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`:
+    - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-ahcli-20251227-213924/summary.txt` (`ok=yes`, `first_test_ms` ~471s, `exit_ms` ~622s, `fs_used_bytes_delta_after_cleanup` ~11.4 GiB)
+  - In-workspace target rerun (AgentFS HostFs, `--no-du`, 5 instances) is now stable after adding explicit STOP→bind(PID)→CONT (macOS port) and lockfile contention mitigations:
+    - `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-locked-bypasslock-20251227-221907/summary.txt` (all instances `ok=yes`; command was `cargo test --locked -p ah-cli -j 1 -- --test-threads=1`)
+    - `task::tests::integration_test_agent_start_with_screenshots` is `ok` in all 5 instances (see `.../instances/instance-*.log`); no `ENOENT` and no `Cargo.lock` parse errors.
   - New critical finding (safety): AgentFS interpose with the default `InMemory` backstore can corrupt the repo if the daemon `cwd` is inside the repo (eager copy-up uses a relative `upper_path`, so `std::fs::copy()` can self-copy/truncate). Observed: `Cargo.toml` + `.cargo/config.toml` truncated to 0 bytes.
-  - Local mitigations (on `workspacebench-mac-rebased`, pending commit): spawn `agentfs-daemon` with `cwd=runtime.root` + filesystem-backed backstore (`HostFs` + `--backstore-root`), default `prefer_native_snapshots=false` for HostFs, and avoid `std::fs::copy(source, dest)` when `source==dest` in `workspace_bench`.
+  - Local mitigations (on `workspacebench-mac-rebased`): spawn `agentfs-daemon` with `cwd=runtime.root` + filesystem-backed backstore (`HostFs` + `--backstore-root`), default `prefer_native_snapshots=false` for HostFs, and avoid `std::fs::copy(source, dest)` when `source==dest` in `workspace_bench`.
+  - Additional mitigations for macOS AgentFS multi-instance stability:
+    - Ported Linux STOP→bind(PID)→CONT to macOS: spawn a STOP-then-exec shim, `waitpid(..., WUNTRACED)` for STOP, `branch_bind(branch_id, pid)` over the AgentFS socket, then `SIGCONT`.
+    - Delay `DYLD_INSERT_LIBRARIES` until after PID bind via `WSBENCH_DYLD_INSERT_LIBRARIES` to avoid interpose connecting before bind.
+    - Force `cargo test` to run with `--locked` in multi-instance AgentFS runs (opt-out with `AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE=1`).
+    - Temporarily bypass repo-root `Cargo.lock` in `should_forward_path_to_agentfs()` to avoid intermittent lockfile parse errors under concurrency.
 
 - **Key Source Files**
   - `crates/ah-cli/src/bin/workspace_bench.rs`

@@ -19,7 +19,7 @@ default = ["git", "agentfs"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
+agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-client"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -77,6 +77,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 # AgentFS dependencies
+agentfs-client = { workspace = true, optional = true }
 agentfs-proto = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }

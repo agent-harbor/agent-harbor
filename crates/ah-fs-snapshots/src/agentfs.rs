@@ -349,6 +349,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         if state_guard.sessions.is_empty() {
                             state_guard.harness = None;
                             state_guard.harness_repo = None;
+                            state_guard.base_snapshot_id = None;
                         } else {
                             return Err(Error::provider(format!(
                                 "AgentFS provider already initialized for repo {}; cannot prepare workspace for {} while sessions are active",
@@ -371,6 +372,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                             .map_err(|e| Error::provider(e.to_string()))?;
                         state_guard.harness = Some(harness.clone());
                         state_guard.harness_repo = Some(repo_canonical.clone());
+                        state_guard.base_snapshot_id = None;
                         harness
                     }
                 }
@@ -873,6 +875,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 if guard.sessions.is_empty() {
                     guard.harness = None;
                     guard.harness_repo = None;
+                    guard.base_snapshot_id = None;
                 }
                 session
             };
@@ -943,11 +946,23 @@ impl AgentFsProvider {
         let workspace_path =
             harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
 
-        // Create an initial snapshot (base) and a dedicated branch for this workspace.
-        let base_snapshot = with_agentfs_client(&harness, |client| client.snapshot_create(None))?;
+        // Create a single base snapshot per provider session and branch from it for each
+        // workspace. This avoids concurrent snapshot_create calls (expensive and flaky on macOS)
+        // and ensures all workspaces share the same base state.
+        let base_snapshot_id = {
+            let mut state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+            if let Some(snapshot_id) = state_guard.base_snapshot_id.as_ref() {
+                snapshot_id.clone()
+            } else {
+                let snapshot =
+                    with_agentfs_client(&harness, |client| client.snapshot_create(None))?;
+                state_guard.base_snapshot_id = Some(snapshot.id.clone());
+                snapshot.id
+            }
+        };
         let branch_name = generate_unique_id();
         let branch = with_agentfs_client(&harness, |client| {
-            client.branch_create(&base_snapshot.id, Some(branch_name.clone()))
+            client.branch_create(&base_snapshot_id, Some(branch_name.clone()))
         })?;
 
         // Bind the current process so in-process interpose uses the correct branch.
@@ -961,7 +976,7 @@ impl AgentFsProvider {
             workspace_path: workspace_path.clone(),
             source_repo: repo.to_path_buf(),
             branch_id: branch.id.clone(),
-            current_snapshot: Mutex::new(Some(base_snapshot.id.clone())),
+            current_snapshot: Mutex::new(Some(base_snapshot_id.clone())),
             mode: requested_mode,
             readonly_exports: Vec::new(),
         };
@@ -1139,6 +1154,7 @@ struct AgentFsState {
     sessions: HashMap<String, AgentFsSession>,
     harness: Option<runtime::AgentFsHarness>,
     harness_repo: Option<PathBuf>,
+    base_snapshot_id: Option<String>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -1800,9 +1816,8 @@ mod runtime {
                 );
             }
 
-            let has_branch_id = std::env::var_os("AGENTFS_BRANCH_ID")
-                .filter(|val| !val.is_empty())
-                .is_some();
+            let has_branch_id =
+                std::env::var_os("AGENTFS_BRANCH_ID").filter(|val| !val.is_empty()).is_some();
             if !socket_hint.is_empty() || !runtime_hint.is_empty() {
                 let env_repo_root =
                     std::env::var_os("AGENTFS_REPO_ROOT").filter(|val| !val.is_empty());
@@ -1812,9 +1827,8 @@ mod runtime {
                 // harness for a different repo (common in tests), always allocate a fresh runtime
                 // directory so we don't accidentally reuse the benchmark harness daemon.
                 if has_branch_id {
-                    let same_repo = env_repo_root
-                        .as_ref()
-                        .is_some_and(|root| Path::new(root) == repo);
+                    let same_repo =
+                        env_repo_root.as_ref().is_some_and(|root| Path::new(root) == repo);
                     if !same_repo {
                         socket_hint.clear();
                         runtime_hint.clear();

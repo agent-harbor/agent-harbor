@@ -103,6 +103,27 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - `agentfs-daemon` HostFs mode now defaults `prefer_native_snapshots=false` (override via `AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=1|true|yes|on`).
   - `workspace_bench` avoids `std::fs::copy(source, dest)` when `source==dest` (prevents self-copy truncation of `scripts/nix-env.sh` in path-stable AgentFS workspaces).
 
+## Update (2025-12-27, later)
+
+- Implemented macOS port of Linux STOP→bind(PID)→CONT launch shim and made 5-instance in-workspace target stable:
+  - Added `wsbench_stop_exec` helper to avoid the macOS `Command::spawn()` deadlock when `SIGSTOP` is raised in `pre_exec`.
+  - Parent now waits for STOP via `waitpid(..., WUNTRACED)` and binds each instance PID explicitly via the AgentFS socket (`branch_bind(branch_id, pid)`) before `SIGCONT`.
+  - Delayed `DYLD_INSERT_LIBRARIES` until after PID bind (pass via `WSBENCH_DYLD_INSERT_LIBRARIES`, set it in the shim right before `exec`).
+
+- AgentFS HostFs `--no-du` with in-workspace `target/` is now green:
+  - 1-instance: `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-ahcli-20251227-213924/summary.txt` (`ok=yes`, `first_test_ms` ~471s, `exit_ms` ~622s, `fs_used_bytes_delta_after_cleanup` ~11.4 GiB)
+  - 5-instance: `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-locked-bypasslock-20251227-221907/summary.txt` (all instances `ok=yes`, `first_test_ms` ~380–382s, `exit_ms` ~648s, `fs_used_bytes_delta_after_cleanup` ~15.1 GiB)
+    - `task::tests::integration_test_agent_start_with_screenshots` is `ok` in all 5 instances (see `.../instances/instance-*.log`); no `ENOENT` and no `Cargo.lock` parse errors.
+
+- Benchmark interpretation (macOS):
+  - The earlier “AgentFS should be faster + lower disk” assumption was broken primarily because macOS AgentFS multi-instance runs were not reliably bound to per-instance branches (interpose could start before bind) and because the default per-branch `$CARGO_TARGET_DIR=$AGENTFS_BACKSTORE_ROOT/wsbench-target/<branch_id>` prevented `--prime-base` from warming the same `target/` tree.
+  - With `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`, the 1→5 instance disk delta only grows by ~3.7 GiB (11.4→15.1 GiB), which is consistent with CoW sharing of a primed `target/` baseline.
+  - For an apples-to-apples Git baseline, rerun Git worktrees with the same command used here (`cargo test -p ah-cli -j 1 -- --test-threads=1`).
+
+- Temporary macOS-only mitigations used for the 5-instance run:
+  - Force `cargo test` to run with `--locked` in multi-instance AgentFS runs to avoid concurrent lockfile updates (opt-out via `AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE=1`).
+  - Bypass `Cargo.lock` through the AgentFS interpose path filter (treat repo-root `Cargo.lock` as host-owned shared input); remove once AgentFS macOS lockfile semantics are proven stable under concurrency.
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:

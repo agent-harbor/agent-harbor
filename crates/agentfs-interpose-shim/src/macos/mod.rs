@@ -1321,7 +1321,8 @@ fn repo_root_paths() -> Option<(PathBuf, PathBuf)> {
                 }
                 repo_root = base.join(repo_root);
             }
-            let canonical = canonicalize_path_via_fd(&repo_root).unwrap_or_else(|| repo_root.clone());
+            let canonical =
+                canonicalize_path_via_fd(&repo_root).unwrap_or_else(|| repo_root.clone());
             Some((repo_root, canonical))
         })
         .clone()
@@ -1401,6 +1402,13 @@ fn should_forward_path_to_agentfs(path: &CStr) -> bool {
     }
 
     if let Some((repo_root, repo_root_canon)) = repo_root_paths() {
+        // Cargo.lock is read frequently and must be stable across concurrent cargo invocations.
+        // Forwarding it through AgentFS interpose currently leads to rare TOML parse failures in
+        // highly-parallel workspace_bench runs. Treat it as a shared, host-owned input.
+        if path_buf == repo_root.join("Cargo.lock") || path_buf == repo_root_canon.join("Cargo.lock")
+        {
+            return false;
+        }
         if path_buf.starts_with(&repo_root) || path_buf.starts_with(&repo_root_canon) {
             return true;
         }
@@ -2111,7 +2119,11 @@ mod interpose {
 
         let name_len_max = (*entry).d_name.len().saturating_sub(1);
         let name_len = dir_entry.name.len().min(name_len_max);
-        ptr::copy_nonoverlapping(dir_entry.name.as_ptr() as *const c_char, (*entry).d_name.as_mut_ptr(), name_len);
+        ptr::copy_nonoverlapping(
+            dir_entry.name.as_ptr() as *const c_char,
+            (*entry).d_name.as_mut_ptr(),
+            name_len,
+        );
         (*entry).d_name[name_len] = 0;
         (*entry).d_namlen = name_len as u16;
         (*entry).d_type = dirent_type_from_kind(dir_entry.kind);
@@ -2732,31 +2744,91 @@ mod interpose {
 
     /// Interposed open function (fd_open + fd tracking)
     stackable_hooks::hook! {
-            unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
-                if path.is_null() {
-                    return -1;
+        unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
+            // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
+            let mode = sanitize_open_mode(flags, mode);
+
+            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
+
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/")).then(|| {
+                let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                CString::new(resolved.as_os_str().as_bytes()).ok()
+            }).flatten();
+            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+
+            if !should_forward_path_to_agentfs(daemon_path) {
+                // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
+                let mut fallback_path = daemon_path;
+                let mut _fallback_storage: Option<CString> = None;
+                let mut result =
+                    libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint)
+                        as c_int;
+                if result < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOENT) {
+                        if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
+                            _fallback_storage = Some(mapped);
+                            fallback_path = _fallback_storage
+                                .as_ref()
+                                .expect("fallback path storage set")
+                                .as_c_str();
+                            result = libc::syscall(
+                                SYS_OPEN,
+                                fallback_path.as_ptr(),
+                                flags,
+                                mode as libc::c_uint,
+                            ) as c_int;
+                        }
+                    }
                 }
+                return result;
+            }
 
-                let c_path = unsafe { CStr::from_ptr(path) };
-                // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-                // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
-                let mode = sanitize_open_mode(flags, mode);
+            if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+                let result =
+                    libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint)
+                        as c_int;
+                if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                    if let Ok(path_str) = mapped.to_str() {
+                        let path_buf = PathBuf::from(path_str);
+                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                        with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
+                    }
+                }
+                return result;
+            }
 
-                log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
-
-                let resolved_path = (!c_path.to_bytes().starts_with(b"/")).then(|| {
-                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
-                    CString::new(resolved.as_os_str().as_bytes()).ok()
-                }).flatten();
-                let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
-
-                if !should_forward_path_to_agentfs(daemon_path) {
-                    // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
+            // First try fd_open request
+            match send_fd_open_request(daemon_path, flags, mode) {
+                Ok(fd) => {
+                    // Track directory fd if needed
+                    if (flags & libc::O_DIRECTORY) != 0 {
+                        if let Ok(path_str) = daemon_path.to_str() {
+                            let path_buf = PathBuf::from(path_str);
+                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                            with_dirfd_mapping(|mapping| mapping.set_path(fd, canonical_path));
+                        }
+                    }
+                    log_message(&format!("fd_open succeeded, returning fd {}", fd));
+                    fd as c_int
+                }
+                Err(err) => {
+                    log_message(&format!("fd_open failed: {}, falling back to original", err));
+                    // Fall back to original function and track if it's a directory
+                    // Intentionally bypass hook chain: the daemon just refused the request and
+                    // re-entering via call_next! would re-trigger our hook (or other shims) and
+                    // risk wrong modes or recursion. Raw syscall matches libc’s behavior and
+                    // preserves the requested mode.
                     let mut fallback_path = daemon_path;
                     let mut _fallback_storage: Option<CString> = None;
                     let mut result =
-                        libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint)
-                            as c_int;
+                        libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint) as c_int;
                     if result < 0 {
                         let err = std::io::Error::last_os_error();
                         if err.raw_os_error() == Some(libc::ENOENT) {
@@ -2772,116 +2844,56 @@ mod interpose {
                                     flags,
                                     mode as libc::c_uint,
                                 ) as c_int;
-                            }
-                        }
-                    }
-                    return result;
-                }
-
-                if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
-                    let result =
-                        libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint)
-                            as c_int;
-                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                        if let Ok(path_str) = mapped.to_str() {
-                            let path_buf = PathBuf::from(path_str);
-                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                            with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
-                        }
-                    }
-                    return result;
-                }
-
-                // First try fd_open request
-                match send_fd_open_request(daemon_path, flags, mode) {
-                    Ok(fd) => {
-                        // Track directory fd if needed
-                        if (flags & libc::O_DIRECTORY) != 0 {
-                            if let Ok(path_str) = daemon_path.to_str() {
-                                let path_buf = PathBuf::from(path_str);
-                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                                with_dirfd_mapping(|mapping| mapping.set_path(fd, canonical_path));
-                            }
-                        }
-                        log_message(&format!("fd_open succeeded, returning fd {}", fd));
-                        fd as c_int
-                    }
-                    Err(err) => {
-                        log_message(&format!("fd_open failed: {}, falling back to original", err));
-                        // Fall back to original function and track if it's a directory
-                        // Intentionally bypass hook chain: the daemon just refused the request and
-                        // re-entering via call_next! would re-trigger our hook (or other shims) and
-                        // risk wrong modes or recursion. Raw syscall matches libc’s behavior and
-                        // preserves the requested mode.
-                        let mut fallback_path = daemon_path;
-                        let mut _fallback_storage: Option<CString> = None;
-                        let mut result =
-                            libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint) as c_int;
-                        if result < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() == Some(libc::ENOENT) {
-                                if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
-                                    _fallback_storage = Some(mapped);
-                                    fallback_path = _fallback_storage
-                                        .as_ref()
-                                        .expect("fallback path storage set")
-                                        .as_c_str();
-                                    result = libc::syscall(
-                                        SYS_OPEN,
-                                        fallback_path.as_ptr(),
-                                        flags,
-                                        mode as libc::c_uint,
-                                    ) as c_int;
-                                    if result >= 0 {
-                                        log_message(&format!(
-                                            "fallback open mapped {} -> {}",
-                                            c_path.to_string_lossy(),
-                                            fallback_path.to_string_lossy()
-                                        ));
-                                    }
+                                if result >= 0 {
+                                    log_message(&format!(
+                                        "fallback open mapped {} -> {}",
+                                        c_path.to_string_lossy(),
+                                        fallback_path.to_string_lossy()
+                                    ));
                                 }
                             }
                         }
-                        if result >= 0 && (flags & libc::O_CREAT) != 0 {
-                            // Capture the created file's mode to diagnose permission issues
-                            let mut created_stat: libc::stat = unsafe { std::mem::zeroed() };
-                            let stat_rc = unsafe { libc::fstat(result, &mut created_stat) };
-                            if stat_rc == 0 {
-                                log_message(&format!(
-                                    "fallback open created fd {} with mode {:o}",
-                                    result,
-                                    created_stat.st_mode & 0o777
-                                ));
-                            } else {
-                                log_message("fallback open: fstat failed after creation");
-                            }
-                        }
-                        log_message(&format!(
-                            "fallback open({}) returned {}",
-                            fallback_path.to_string_lossy(),
-                            result
-                        ));
-                        if result < 0 {
-                            log_message(&format!(
-                                "fallback errno after open({}): {}",
-                                fallback_path.to_string_lossy(),
-                                std::io::Error::last_os_error()
-                            ));
-                        }
-                        if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                            if let Ok(path_str) = fallback_path.to_str() {
-                                let path_buf = PathBuf::from(path_str);
-                                let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                                with_dirfd_mapping(|mapping| {
-                                    mapping.set_path(result, canonical_path);
-                                });
-                            }
-                        }
-                        result
                     }
+                    if result >= 0 && (flags & libc::O_CREAT) != 0 {
+                        // Capture the created file's mode to diagnose permission issues
+                        let mut created_stat: libc::stat = unsafe { std::mem::zeroed() };
+                        let stat_rc = unsafe { libc::fstat(result, &mut created_stat) };
+                        if stat_rc == 0 {
+                            log_message(&format!(
+                                "fallback open created fd {} with mode {:o}",
+                                result,
+                                created_stat.st_mode & 0o777
+                            ));
+                        } else {
+                            log_message("fallback open: fstat failed after creation");
+                        }
+                    }
+                    log_message(&format!(
+                        "fallback open({}) returned {}",
+                        fallback_path.to_string_lossy(),
+                        result
+                    ));
+                    if result < 0 {
+                        log_message(&format!(
+                            "fallback errno after open({}): {}",
+                            fallback_path.to_string_lossy(),
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                        if let Ok(path_str) = fallback_path.to_str() {
+                            let path_buf = PathBuf::from(path_str);
+                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                            with_dirfd_mapping(|mapping| {
+                                mapping.set_path(result, canonical_path);
+                            });
+                        }
+                    }
+                    result
                 }
             }
         }
+    }
 
     /// Interposed openat function
     stackable_hooks::hook! {

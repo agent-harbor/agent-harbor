@@ -444,6 +444,7 @@ name = "ah-cli"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "agentfs-client",
  "agentfs-proto",
  "ah-acp-bridge",
  "ah-agents",

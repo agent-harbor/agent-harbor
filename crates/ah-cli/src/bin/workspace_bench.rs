@@ -420,6 +420,13 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let backstore_path = run.backstore_path;
     let backstore_bytes_before = run.backstore_bytes_before;
 
+    let command = maybe_force_cargo_locked_for_bench(
+        &args.command,
+        args.strategy,
+        &args.fs_snapshots,
+        args.instances,
+    );
+
     let prime_tmp_dir = ctx.tmp_root.join("prime");
 
     let prime = if args.prime_base {
@@ -433,12 +440,12 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     };
 
     #[cfg(target_os = "macos")]
-    if command_runs_rust_tests(&args.command) {
+    if command_runs_rust_tests(&command) {
         let tmp_dir = ctx.tmp_root.join("stackable-hooks-prebuild");
-        prebuild_ah_cli_binary(repo, out_dir, &args.command, &ctx, &tmp_dir)
+        prebuild_ah_cli_binary(repo, out_dir, &command, &ctx, &tmp_dir)
             .await
             .context("Failed to prebuild ah-cli binary")?;
-        prebuild_stackable_hooks_test_artifacts(repo, out_dir, &args.command, &ctx, &tmp_dir)
+        prebuild_stackable_hooks_test_artifacts(repo, out_dir, &command, &ctx, &tmp_dir)
             .await
             .context("Failed to prebuild stackable-hooks test artifacts")?;
     }
@@ -454,7 +461,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
             if args.fs_snapshots == FsSnapshotsType::Disable {
                 // In-place mode is only supported with a single instance (validated earlier).
                 instance_results.push(
-                    run_instance_in_place(0, repo, out_dir, &args.command, args.no_du, ctx.clone())
+                    run_instance_in_place(0, repo, out_dir, &command, args.no_du, ctx.clone())
                         .await,
                 );
             } else {
@@ -469,7 +476,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                             repo: repo.to_path_buf(),
                             out_dir: out_dir.to_path_buf(),
                         };
-                        let command = args.command.clone();
+                        let command = command.clone();
                         let provider = provider.clone();
                         let working_copy = args.working_copy;
                         let no_du = args.no_du;
@@ -512,7 +519,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                 .map(|index| {
                     let repo = repo.to_path_buf();
                     let out_dir = out_dir.to_path_buf();
-                    let command = args.command.clone();
+                    let command = command.clone();
                     let no_du = args.no_du;
                     let lock = git_worktree_lock.clone();
                     let ctx = ctx.clone();
@@ -601,7 +608,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         },
         instances: args.instances,
         prime,
-        command: args.command.clone(),
+        command,
         out_dir: out_dir.to_path_buf(),
         tmp_root: ctx.tmp_root.clone(),
         fs_used_bytes_before: fs_used_before,
@@ -1493,17 +1500,49 @@ async fn run_instance_ah(
                 }
             };
 
-            run_command_in_workspace(
-                command,
-                &ws.exec_path,
-                &log_path,
-                instance_start,
-                Some(&temp_dir),
-                &extra_env,
-                &ctx,
-                Some(index),
-            )
-            .await
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            {
+                if ws.provider == SnapshotProviderKind::AgentFs {
+                    run_command_in_agentfs_interpose_workspace(
+                        command,
+                        &ws.exec_path,
+                        &ws.cleanup_token,
+                        &log_path,
+                        instance_start,
+                        Some(&temp_dir),
+                        &extra_env,
+                        &ctx,
+                        Some(index),
+                    )
+                    .await
+                } else {
+                    run_command_in_workspace(
+                        command,
+                        &ws.exec_path,
+                        &log_path,
+                        instance_start,
+                        Some(&temp_dir),
+                        &extra_env,
+                        &ctx,
+                        Some(index),
+                    )
+                    .await
+                }
+            }
+            #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+            {
+                run_command_in_workspace(
+                    command,
+                    &ws.exec_path,
+                    &log_path,
+                    instance_start,
+                    Some(&temp_dir),
+                    &extra_env,
+                    &ctx,
+                    Some(index),
+                )
+                .await
+            }
         };
 
         run.map_err(|e| e.to_string())
@@ -1945,6 +1984,131 @@ async fn run_command_in_workspace(
     run_spawned_child_with_logging(child, pid, log_path, instance_start, ctx, instance_index).await
 }
 
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn run_command_in_agentfs_interpose_workspace(
+    command: &[String],
+    cwd: &Path,
+    cleanup_token: &str,
+    log_path: &Path,
+    instance_start: Instant,
+    temp_dir: Option<&Path>,
+    extra_env: &[(OsString, OsString)],
+    ctx: &RunnerCtx,
+    instance_index: Option<usize>,
+) -> Result<CommandRunMetrics> {
+    use std::time::Duration;
+
+    let branch_id = agentfs_branch_id_from_cleanup_token(cleanup_token).ok_or_else(|| {
+        anyhow!(
+            "AgentFS cleanup token missing branch id (expected agentfs:<branch_id>:...): {}",
+            cleanup_token
+        )
+    })?;
+
+    if command.is_empty() {
+        return Err(anyhow!("missing command"));
+    }
+
+    let shim_path = wsbench_stop_exec_binary().context("locating wsbench_stop_exec shim")?;
+
+    // Spawn a small shim binary that stops itself after exec. This avoids the
+    // std::process::Command "exec error pipe" deadlock that happens if we SIGSTOP in pre_exec.
+    // The parent binds this shim PID to the AgentFS branch, then SIGCONT's it; PID is preserved
+    // across exec into the target command.
+    let mut cmd = Command::new(&shim_path);
+    cmd.arg(cwd)
+        .args(command)
+        .current_dir("/")
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if std::env::var_os("IN_NIX_SHELL").is_none() {
+        cmd.env("AH_SKIP_NIX_DEV_SHELL", "1");
+    }
+
+    if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
+        let mut path = OsString::from(shim_dir.as_os_str());
+        path.push(":");
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
+
+    if let Some(temp_dir) = temp_dir {
+        cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
+    }
+
+    let mut dyld_insert: Option<OsString> = None;
+    for (key, value) in extra_env {
+        if key == std::ffi::OsStr::new("DYLD_INSERT_LIBRARIES") {
+            dyld_insert = Some(value.clone());
+            continue;
+        }
+        cmd.env(key, value);
+    }
+
+    // Keep child tests deterministic: AgentFS provider selection is only needed in the parent to
+    // provision workspaces.
+    cmd.env_remove("AH_ENABLE_AGENTFS_PROVIDER");
+
+    // Branch binding is done explicitly via branch_bind(pid); avoid env-based binding (which can be
+    // best-effort on macOS depending on pid inference over unix sockets).
+    cmd.env_remove("AGENTFS_BRANCH_ID");
+
+    // Ensure AgentFS interpose doesn't start before we bind(pid): DYLD_INSERT_LIBRARIES is read by
+    // the dynamic loader before main(), so passing it directly would allow the shim dylib to
+    // connect to the daemon and pick a default branch before the STOP handshake completes.
+    cmd.env_remove("DYLD_INSERT_LIBRARIES");
+    if let Some(value) = dyld_insert {
+        cmd.env("WSBENCH_DYLD_INSERT_LIBRARIES", value);
+    }
+
+    configure_spawned_process(&mut cmd);
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn wsbench_stop_exec shim for {:?} in {} (AgentFS interpose)",
+            command,
+            cwd.display()
+        )
+    })?;
+    let pid = child.id().ok_or_else(|| {
+        anyhow!(
+            "Failed to get PID for command {:?} in {} (AgentFS interpose)",
+            command,
+            cwd.display()
+        )
+    })?;
+
+    {
+        let mut running = ctx.running_process_groups.lock().await;
+        running.insert(pid);
+    }
+
+    if let Some(index) = instance_index {
+        let mut progress = ctx.progress.lock().await;
+        if let Some(p) = progress.get_mut(index) {
+            p.pid = Some(pid);
+        }
+    }
+
+    wait_for_macos_pid_stop(pid, Duration::from_secs(5)).await?;
+    bind_agentfs_branch_to_pid(branch_id.to_string(), pid).await?;
+
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+    if rc != 0 {
+        return Err(anyhow!(
+            "Failed to SIGCONT AgentFS shim PID {}: {}",
+            pid,
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    run_spawned_child_with_logging(child, pid, log_path, instance_start, ctx, instance_index).await
+}
+
 async fn run_spawned_child_with_logging(
     mut child: tokio::process::Child,
     child_pid: u32,
@@ -2245,6 +2409,30 @@ fn agentfs_branch_id_from_cleanup_token(token: &str) -> Option<&str> {
     }
 }
 
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn wsbench_stop_exec_binary() -> Result<PathBuf> {
+    let current_exe = std::env::current_exe().context("read current_exe")?;
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| anyhow!("current_exe has no parent: {}", current_exe.display()))?;
+    let candidate = dir.join("wsbench_stop_exec");
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err(anyhow!(
+        "wsbench_stop_exec binary not found at {} (build it with `cargo build -p ah-cli --bin wsbench_stop_exec`)",
+        candidate.display()
+    ))
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn agentfs_interpose_socket_from_env() -> Result<PathBuf> {
+    std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("AGENTFS_INTERPOSE_SOCKET is not set"))
+}
+
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 async fn wait_for_linux_pid_stop(pid: u32, timeout: std::time::Duration) -> Result<()> {
     let started = Instant::now();
@@ -2281,6 +2469,77 @@ async fn wait_for_linux_pid_stop(pid: u32, timeout: std::time::Duration) -> Resu
     }
 }
 
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn wait_for_macos_pid_stop(pid: u32, timeout: std::time::Duration) -> Result<()> {
+    let started = Instant::now();
+
+    loop {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe {
+            libc::waitpid(
+                pid as libc::pid_t,
+                &mut status as *mut _,
+                libc::WUNTRACED | libc::WNOHANG,
+            )
+        };
+
+        if rc == -1 {
+            return Err(anyhow!(
+                "waitpid({}, WUNTRACED) failed: {}",
+                pid,
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        if rc == pid as libc::pid_t {
+            if libc::WIFSTOPPED(status) {
+                return Ok(());
+            }
+
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                return Err(anyhow!("PID {} exited before STOP handshake", pid));
+            }
+        }
+
+        if started.elapsed() >= timeout {
+            return Err(anyhow!(
+                "Timed out waiting for PID {} to reach STOP state",
+                pid
+            ));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn bind_agentfs_branch_to_pid(branch_id: String, pid: u32) -> Result<()> {
+    use agentfs_client::{AgentFsClient, ClientConfig};
+
+    let socket_path = agentfs_interpose_socket_from_env()?;
+    tokio::task::spawn_blocking(move || {
+        let client_config = ClientConfig::builder("workspace-bench", env!("CARGO_PKG_VERSION"))
+            .feature("branch-bind")
+            .build()
+            .context("failed to construct AgentFS client configuration")?;
+        let mut client =
+            AgentFsClient::connect(&socket_path, &client_config).with_context(|| {
+                format!(
+                    "failed to connect to AgentFS socket {}",
+                    socket_path.display()
+                )
+            })?;
+        client
+            .branch_bind(&branch_id, Some(pid))
+            .with_context(|| format!("AgentFS branch_bind({branch_id}, {pid}) failed"))?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("AgentFS branch_bind task panicked")??;
+
+    Ok(())
+}
+
 fn line_looks_like_tests_started(line: &str) -> bool {
     let s = line.trim_start();
     s.starts_with("running ") && s.contains(" tests")
@@ -2300,6 +2559,78 @@ fn du_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     parse_du_kib(&output.stdout).map(|kib| kib.saturating_mul(1024))
+}
+
+fn maybe_force_cargo_locked_for_bench(
+    command: &[String],
+    strategy: Strategy,
+    fs_snapshots: &FsSnapshotsType,
+    instances: usize,
+) -> Vec<String> {
+    if instances <= 1 {
+        return command.to_vec();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if strategy != Strategy::Ah || fs_snapshots != &FsSnapshotsType::Agentfs {
+            return command.to_vec();
+        }
+
+        if std::env::var_os("AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE")
+            .filter(|val| !val.is_empty())
+            .is_some()
+        {
+            return command.to_vec();
+        }
+
+        if command.len() < 2 || command[0] != "cargo" {
+            return command.to_vec();
+        }
+
+        let separator = command
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(command.len());
+        let cargo_args = &command[..separator];
+
+        if cargo_args
+            .iter()
+            .any(|arg| arg == "--locked" || arg == "--frozen")
+        {
+            return command.to_vec();
+        }
+
+        let mut subcommand_index = None;
+        for (idx, arg) in cargo_args.iter().enumerate().skip(1) {
+            if arg.starts_with('-') || arg.starts_with('+') {
+                continue;
+            }
+            subcommand_index = Some(idx);
+            break;
+        }
+
+        let Some(subcommand_index) = subcommand_index else {
+            return command.to_vec();
+        };
+
+        if cargo_args[subcommand_index] != "test" {
+            return command.to_vec();
+        }
+
+        let mut updated = command.to_vec();
+        updated.insert(subcommand_index + 1, "--locked".to_string());
+        tracing::info!(
+            "workspace_bench: added `--locked` to cargo command (set AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE=1 to disable)"
+        );
+        return updated;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (strategy, fs_snapshots);
+        command.to_vec()
+    }
 }
 
 fn command_runs_rust_tests(command: &[String]) -> bool {
