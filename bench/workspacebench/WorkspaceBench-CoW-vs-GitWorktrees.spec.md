@@ -185,10 +185,11 @@ This runs (in order): prime-only (`--prime-fraction 0.5`) → AgentFS CoW `i=5` 
 If you want **publishable** numbers (minimal host-write noise + variance reporting), use:
 
 ```bash
-bench/workspacebench/repro_zfs_publishable_trials.sh
+WSBENCH_TRIALS=5 WSBENCH_INSTANCES=5 WSBENCH_PRIME_FRACTION=0.5 \
+  just wsbench-zfs-publishable
 ```
 
-This script:
+This reproducer (via `just`) runs `bench/workspacebench/repro_zfs_publishable_trials.sh`, which:
 
 - Creates a dedicated ZFS dataset for the entire experiment (isolates `zfs list used` from unrelated writes).
 - Starts an AgentFS mount with a HostFS backstore root inside that dataset.
@@ -200,10 +201,10 @@ If you want to validate the full provider matrix (AH: AgentFS/ZFS/Git/Auto/Disab
 
 ```bash
 # Fast smoke run:
-WSBENCH_INSTANCES=1 bench/workspacebench/repro_zfs_provider_matrix.sh
+WSBENCH_INSTANCES=1 just wsbench-zfs-provider-matrix
 
 # More realistic, slower run:
-WSBENCH_INSTANCES=5 bench/workspacebench/repro_zfs_provider_matrix.sh
+WSBENCH_INSTANCES=5 just wsbench-zfs-provider-matrix
 ```
 
 Notes:

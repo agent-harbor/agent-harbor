@@ -578,6 +578,42 @@ test-fuse-performance:
 test-fuse-performance-release:
     FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="target/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
 
+# =============================================================================
+# WorkspaceBench (CoW vs Git Worktrees)
+# =============================================================================
+#
+# Reproducers live under `bench/workspacebench/` and compare AgentFS CoW workspace provisioning
+# against a git-worktree baseline.
+#
+# See:
+#   - `bench/workspacebench/HANDOFF-WorkspaceBench-Linux.md`
+#   - `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.spec.md`
+
+[doc("Build WorkspaceBench binaries (debug)")]
+wsbench-build:
+    if [ "$(uname -s)" != "Linux" ]; then echo "wsbench-build requires Linux (builds agentfs-fuse-host)"; exit 1; fi
+    cargo build -p ah-cli --features agentfs,zfs,btrfs --bin workspace_bench
+    cargo build -p agentfs-fuse-host --features fuse --bin agentfs-fuse-host
+
+[doc("Run publishable ZFS trials (Linux+ZFS, requires passwordless sudo)")]
+wsbench-zfs-publishable *args:
+    if [ "$(uname -s)" != "Linux" ]; then echo "wsbench-zfs-publishable requires Linux"; exit 1; fi
+    if ! command -v zfs >/dev/null 2>&1; then echo "wsbench-zfs-publishable requires zfs(8)"; exit 1; fi
+    if ! sudo -n true >/dev/null 2>&1; then echo "wsbench-zfs-publishable requires passwordless sudo (for zfs create/destroy)"; exit 1; fi
+    cargo build -p ah-cli --features agentfs,zfs,btrfs --bin workspace_bench
+    cargo build -p agentfs-fuse-host --features fuse --bin agentfs-fuse-host
+    bench/workspacebench/repro_zfs_publishable_trials.sh {{args}}
+
+[doc("Run ZFS provider matrix (Linux+ZFS, requires passwordless sudo)")]
+wsbench-zfs-provider-matrix *args:
+    if [ "$(uname -s)" != "Linux" ]; then echo "wsbench-zfs-provider-matrix requires Linux"; exit 1; fi
+    if ! command -v zfs >/dev/null 2>&1; then echo "wsbench-zfs-provider-matrix requires zfs(8)"; exit 1; fi
+    if ! sudo -n true >/dev/null 2>&1; then echo "wsbench-zfs-provider-matrix requires passwordless sudo (for zfs create/destroy)"; exit 1; fi
+    cargo build -p ah-cli --features agentfs,zfs,btrfs --bin workspace_bench
+    cargo build -p agentfs-fuse-host --features fuse --bin agentfs-fuse-host
+    cargo build -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon
+    bench/workspacebench/repro_zfs_provider_matrix.sh {{args}}
+
 # Stress + fault-injection harness (F7)
 test-fuse-stress:
     ./scripts/test-fuse-stress.sh
