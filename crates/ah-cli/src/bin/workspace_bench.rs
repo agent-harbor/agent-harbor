@@ -2854,6 +2854,9 @@ fn ensure_nix_env_script(repo: &Path, workspace_exec_path: &Path) -> Result<(), 
     if !dest.exists() {
         return Ok(());
     }
+    if dest == source {
+        return Ok(());
+    }
 
     std::fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("create dir {}: {}", dest_dir.display(), e))?;

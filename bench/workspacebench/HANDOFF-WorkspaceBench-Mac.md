@@ -81,6 +81,22 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
 4. If in-workspace `target/` is still too slow, consider a middle ground: keep per-branch `wsbench-target/<branch_id>` dirs but populate them from the primed base `target/` using APFS `clonefile()` (separate paths for parallelism, shared blocks for disk+warm-cache wins).
 5. Optional hardening: add an `execvp` interpose hook to apply `resolve_cargo_target_dir_alias()` on the fork+exec path.
 
+## Update (2025-12-27)
+
+- Branch: `workspacebench-mac-rebased` (rebased on latest `main`), HEAD `5bf1dd52`; working tree dirty with local changes in:
+  - `crates/ah-cli/src/bin/workspace_bench.rs`
+  - `crates/ah-fs-snapshots-daemon/src/interpose_manager.rs`
+  - `crates/agentfs-daemon/src/bin/agentfs-daemon.rs`
+  - Untracked: `crm/` (do not commit), `tests/tools/mock-tui-dashboard/Cargo.lock` (do not commit)
+- In-workspace target rerun (AgentFS HostFs, `--no-du`, 1 instance) is running:
+  - `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-20251227-062736-r4/`
+  - Env: `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`, `AGENTFS_BACKSTORE_MODE=HostFs`, `AGENTFS_BACKSTORE_ROOT=/tmp/agentfs-backstore-wsbench-hostfs-20251227-062337`
+- New critical finding (safety): running AgentFS interpose with the default `InMemory` backstore and a daemon `cwd` inside the repo can truncate repo files to 0 bytes via `agentfs-core` eager copy-up (`fd_open` → `std::fs::copy` to a relative `upper_path`). Observed: `Cargo.toml` and `.cargo/config.toml` were truncated.
+- Mitigations implemented locally (to keep `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` safe enough to benchmark):
+  - Supervisor now spawns `agentfs-daemon` with `cwd=runtime.root` and defaults to a filesystem-backed backstore (`HostFs`) with an explicit `--backstore-root`.
+  - `agentfs-daemon` HostFs mode now defaults `prefer_native_snapshots=false` (override via `AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=1|true|yes|on`).
+  - `workspace_bench` avoids `std::fs::copy(source, dest)` when `source==dest` (prevents self-copy truncation of `scripts/nix-env.sh` in path-stable AgentFS workspaces).
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:

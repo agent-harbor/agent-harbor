@@ -710,15 +710,31 @@ mod platform {
         log_config: &LogConfig,
     ) -> Result<Child, InterposeError> {
         let mut cmd = Command::new(binary);
+        // Ensure any relative paths used by the daemon (including internal backstore paths)
+        // resolve within the runtime directory, not the repo root or wherever the supervisor
+        // happens to be launched from.
+        cmd.current_dir(&runtime.root);
         cmd.arg(&runtime.socket_path)
             .arg("--lower-dir")
             .arg(repo_root)
+            .arg("--backstore-mode")
+            // Interpose mode requires a filesystem-backed backstore for FD-based I/O.
+            .arg(std::env::var("AGENTFS_BACKSTORE_MODE").unwrap_or_else(|_| "HostFs".to_string()))
             .arg("--owner-uid")
             .arg(uid.to_string())
             .arg("--owner-gid")
             .arg(gid.to_string())
             .arg("--log-level")
             .arg(log_config.level());
+
+        if std::env::var("AGENTFS_BACKSTORE_MODE").as_deref() != Ok("InMemory") {
+            let root = std::env::var_os("AGENTFS_BACKSTORE_ROOT")
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| runtime.root.join("backstore"));
+            std::fs::create_dir_all(&root)?;
+            cmd.arg("--backstore-root").arg(root);
+        }
 
         if log_config.to_file() {
             // Pass the log directory

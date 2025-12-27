@@ -130,9 +130,18 @@ fn main() {
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/tmp/agentfs-backstore"));
+            let prefer_native_snapshots = std::env::var("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
+                .ok()
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
             agentfs_core::config::BackstoreMode::HostFs {
                 root,
-                prefer_native_snapshots: true,
+                prefer_native_snapshots,
             }
         }
         "RamDisk" => {
