@@ -52,7 +52,7 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
 
 ## Current State (2025-12-26)
 
-- Branch: `workspace-bench-mac`, HEAD `afdf371e` (local working tree currently dirty; see `git status --porcelain`).
+- Branch: `workspace-bench-mac`, HEAD `67dbd71a` (working tree clean; untracked `crm/` + `vendor/evals/` — do not commit).
 - Git 5-instance HostFs no-du is green:
   - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/summary.txt` (all instances `ok=yes`)
   - `/tmp/workspacebench/git-5-warm-hostfs-nodu-20251225-012924/run.json`
@@ -69,7 +69,7 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - the `--prime-base` warm-up builds `repo/target`, but those artifacts are not reused by the per-branch target dirs
   - disk deltas are dominated by per-instance build artifacts under `wsbench-target/*` (not “working copy” storage where CoW should help)
   - validate CoW disk-savings with `--du-backstore` and/or explicitly measure + reset `wsbench-target/*` between runs
-- Local changes in progress (uncommitted): `crates/agentfs-core/src/vfs.rs`, `crates/agentfs-interpose-shim/src/macos/mod.rs`, `crates/ah-cli/src/bin/workspace_bench.rs`, `crates/ah-cli/src/task.rs`, `crates/ah-command-trace-e2e-tests/src/lib.rs`, `crates/ah-fs-snapshots/src/agentfs.rs`, `crates/ah-workflows/src/lib.rs`, `crates/config-core/src/lib.rs`, `crates/mock-agent/src/executor.rs`, `crates/stackable-hooks/src/auto_propagation.rs`, `crates/stackable-hooks/src/dyld_insert_libraries.rs`, `crates/stackable-hooks/src/ld_preload.rs`, `crates/tui-testing/src/runner.rs` (also `crm/` untracked; do not commit).
+- New macOS interpose improvement: `stackable-hooks` now rewrites SIP-protected `execve`/`posix_spawn*` targets (e.g. `/bin/*`, `/usr/bin/*`) to non-SIP equivalents under `AH_SANDBOX_TOOLS_DIR/bin/*` when available (commit `67dbd71a`). This is required for DYLD injection to propagate transitively through toolchain wrappers that live under SIP-protected paths.
 
 ### Suggested next steps
 
@@ -77,8 +77,9 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
 2. Recheck “CoW should speed up builds” assumption on mac by running AgentFS with the in-workspace `target/`:
    - set `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` (disables the per-branch `wsbench-target` redirect)
    - rerun 1-instance then 5-instance (`--no-du` first for timing)
-3. If in-workspace `target/` is still too slow, consider a middle ground: keep per-branch `wsbench-target/<branch_id>` dirs but populate them from the primed base `target/` using APFS `clonefile()` (separate paths for parallelism, shared blocks for disk+warm-cache wins).
-4. Optional hardening: add an `execvp` interpose hook to apply `resolve_cargo_target_dir_alias()` on the fork+exec path.
+3. If child-process DYLD injection still isn’t sticking, point `AH_SANDBOX_TOOLS_DIR` at a sandbox-tools directory (Nix-built `bin/*`) so SIP-protected toolchain processes don’t strip `DYLD_INSERT_LIBRARIES`, then rerun the `RUSTC_WRAPPER` capture.
+4. If in-workspace `target/` is still too slow, consider a middle ground: keep per-branch `wsbench-target/<branch_id>` dirs but populate them from the primed base `target/` using APFS `clonefile()` (separate paths for parallelism, shared blocks for disk+warm-cache wins).
+5. Optional hardening: add an `execvp` interpose hook to apply `resolve_cargo_target_dir_alias()` on the fork+exec path.
 
 ## Recommended runner invocation (avoid “hangs”)
 
