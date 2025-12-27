@@ -19,6 +19,10 @@
   - Completed: reran AgentFS with `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` (1-instance then 5-instance) to recheck build-cache reuse on macOS:
     - 1-instance (HostFs, `--no-du`, `cargo test -p ah-cli -j 1 -- --test-threads=1`) is green: `/tmp/workspacebench/agentfs-1-warm-hostfs-nodu-inws-ahcli-20251227-213924/summary.txt` (`ok=yes`).
     - 5-instance (HostFs, `--no-du`, `cargo test --locked -p ah-cli -j 1 -- --test-threads=1`) is now green after adding explicit STOP→bind(PID)→CONT on macOS + lockfile mitigations: `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-locked-bypasslock-20251227-221907/summary.txt` (all instances `ok=yes`).
+  - Completed: fair 5-instance Git vs AgentFS comparison for ah-cli `--lib` workload (same command; builds `llm-api-proxy` + `ah` then runs `cargo test -p ah-cli --lib`):
+    - Git worktrees (ok=yes): `/tmp/workspacebench/git-5-warm-hostfs-nodu-ahcli-lib-ahbin-20251228-024806/summary.txt`
+    - AgentFS in-workspace `target/` (ok=yes; requires `AH_ENABLE_AGENTFS_PROVIDER=1` + `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`): `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-lib-ahbin-20251228-025925/summary.txt`
+    - Results: ~3.2× faster (exit) and ~12.7× lower disk growth (before cleanup) than Git worktrees for this workload.
   - Pending: rerun disk-usage passes (`--du-backstore`) for Git + AgentFS now that HostFs no-du is ok=yes; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS

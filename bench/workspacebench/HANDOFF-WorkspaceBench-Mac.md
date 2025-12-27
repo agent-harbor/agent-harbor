@@ -124,6 +124,19 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - Force `cargo test` to run with `--locked` in multi-instance AgentFS runs to avoid concurrent lockfile updates (opt-out via `AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE=1`).
   - Bypass `Cargo.lock` through the AgentFS interpose path filter (treat repo-root `Cargo.lock` as host-owned shared input); remove once AgentFS macOS lockfile semantics are proven stable under concurrency.
 
+## Update (2025-12-28)
+
+- Fair Git vs AgentFS comparison (same command, 5 instances, `--no-du`, `--prime-base`, `--prime-fraction 0.5`):
+  - Git worktrees (ok=yes): `/tmp/workspacebench/git-5-warm-hostfs-nodu-ahcli-lib-ahbin-20251228-024806/summary.txt`
+    - `first_test_ms` ~528s, `exit_ms` ~554s, `fs_used_bytes_delta_before_cleanup` ~26.5 GiB
+  - AgentFS + CoW overlay with in-workspace `target/` (ok=yes): `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-lib-ahbin-20251228-025925/summary.txt`
+    - `first_test_ms` ~151s, `exit_ms` ~175s, `fs_used_bytes_delta_before_cleanup` ~2.1 GiB
+  - Interpretation: in this workload, AgentFS is ~3.2× faster (exit) and ~12.7× lower disk growth (before cleanup) than Git worktrees.
+
+- Notes:
+  - Git worktrees require building `target/debug/ah` in each fresh worktree; otherwise many `ah-cli --lib` tests fail with `ENOENT` when spawning `ah`.
+  - AgentFS runs require `AH_ENABLE_AGENTFS_PROVIDER=1` (to enable the experimental provider) and `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` (so `--prime-base` warms the same `target/` tree used by instances).
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:
@@ -139,6 +152,21 @@ tail -n 50 "$OUT_DIR/runner.log"
 ```
 
 ## Run: Git Worktrees (baseline)
+
+### Recommended fair workload (stable on this host)
+
+This avoids the flaky `crates/ah-cli/tests/*` ACP integration tests by running `ah-cli --lib`, but still exercises the real `task::*` and `sandbox::*` paths.
+
+```bash
+CARGO_TERM_COLOR=never \
+  target/debug/workspace_bench \
+  --strategy git-worktree \
+  --instances 5 \
+  --no-du \
+  --prime-base \
+  --prime-fraction 0.5 \
+  -- bash -lc 'cargo build --locked -p llm-api-proxy -j 1 && cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
+```
 
 ### 2-instance smoke
 
@@ -169,6 +197,8 @@ CI=1 CARGO_TERM_COLOR=never \
 ### Prerequisite
 
 Ensure an AgentFS-capable FS snapshots provider is available on this Mac (see `specs/Public/CLI.md` “ah agent start” options for `--fs-snapshots agentfs`).
+
+WorkspaceBench requires `AH_ENABLE_AGENTFS_PROVIDER=1` to enable the experimental AgentFS provider.
 
 If a daemon is required on this host, start it the same way as on Linux:
 
@@ -205,7 +235,12 @@ CI=1 CARGO_TERM_COLOR=never \
 
 ### 5-instance headline
 
-Same command with `--instances 5`.
+Use the fair workload above (recommended) with:
+
+- `AH_ENABLE_AGENTFS_PROVIDER=1`
+- `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`
+
+and `--instances 5`.
 
 ## Disk usage caveat (AgentFS)
 
