@@ -18,6 +18,7 @@ use ah_cli::tui::FsSnapshotsType;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots_traits::SnapshotProviderKind;
+use ah_fs_snapshots_traits::SnapshotRef;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 
 #[cfg(target_os = "linux")]
@@ -306,6 +307,7 @@ async fn main() -> Result<()> {
         .repo
         .clone()
         .unwrap_or(std::env::current_dir().context("Failed to resolve current directory")?);
+    let repo = repo.canonicalize().unwrap_or(repo);
 
     let backstore_path = if let Some(path) = args.du_backstore.clone() {
         let resolved = if path.is_absolute() {
@@ -366,7 +368,7 @@ async fn main() -> Result<()> {
         InstanceRuntimeProgress::default();
         instances
     ]));
-    let cleanup_tokens = Arc::new(Mutex::new(vec![None; instances]));
+    let cleanup_tokens = Arc::new(Mutex::new(vec![None; instances.saturating_add(1)]));
     let tmp_root = create_short_tmp_root(&out_dir, started_at).await?;
 
     #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -527,23 +529,139 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let prime_args = prime_args_from_command(&command);
 
     let prime_enabled = args.prime_base || args.prime_only;
-    let prime = if prime_enabled {
-        Some(
-            prime_base_once(
-                repo,
-                out_dir,
-                args.prime_fraction,
-                &prime_packages,
-                &prime_args,
-                &ctx,
-                &prime_tmp_dir,
-            )
+
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    let mut agentfs_seed_snapshot: Option<SnapshotRef> = None;
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    let mut agentfs_seed_cleanup_token: Option<String> = None;
+
+    let mut prime: Option<PrimeResult> = None;
+    if prime_enabled {
+        #[cfg(all(feature = "agentfs", target_os = "macos"))]
+        {
+            let agentfs_prime_snapshot_enabled =
+                std::env::var_os("AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT")
+                    .filter(|val| !val.is_empty())
+                    .is_some();
+
+            if !args.prime_only
+                && args.strategy == Strategy::Ah
+                && args.fs_snapshots == FsSnapshotsType::Agentfs
+                && agentfs_prime_snapshot_enabled
+            {
+                let provider = provider
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Missing provider for --strategy ah"))?
+                    .clone();
+
+                match prime_agentfs_base_snapshot_once(
+                    provider.clone(),
+                    repo,
+                    out_dir,
+                    args.working_copy,
+                    args.prime_fraction,
+                    &prime_packages,
+                    &prime_args,
+                    &command,
+                    &ctx,
+                    &prime_tmp_dir,
+                )
+                .await
+                {
+                    Ok((prime_result, snapshot, cleanup_token)) => {
+                        if prime_result.success {
+                            prime = Some(prime_result);
+                            agentfs_seed_snapshot = Some(snapshot);
+                            agentfs_seed_cleanup_token = Some(cleanup_token);
+
+                            if let Some(token) = agentfs_seed_cleanup_token.as_ref() {
+                                let mut tokens = ctx.cleanup_tokens.lock().await;
+                                if tokens.len() <= instances {
+                                    tokens.resize(instances + 1, None);
+                                }
+                                if let Some(slot) = tokens.get_mut(instances) {
+                                    *slot = Some(token.clone());
+                                }
+                            }
+                        } else {
+                            tracing::warn!(
+                                log_path = %prime_result.log_path.display(),
+                                "AgentFS priming via snapshot failed; falling back to hostfs priming only"
+                            );
+
+                            let provider = provider.clone();
+                            let token = cleanup_token.clone();
+                            let _ = tokio::task::spawn_blocking(move || provider.cleanup(&token)).await;
+
+                            prime = Some(
+                                prime_base_once(
+                                    repo,
+                                    out_dir,
+                                    args.prime_fraction,
+                                    &prime_packages,
+                                    &prime_args,
+                                    &ctx,
+                                    &prime_tmp_dir,
+                                )
+                                .await
+                                .context("Prime step failed")?,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "AgentFS priming via snapshot failed; falling back to hostfs priming only"
+                        );
+                        prime = Some(
+                            prime_base_once(
+                                repo,
+                                out_dir,
+                                args.prime_fraction,
+                                &prime_packages,
+                                &prime_args,
+                                &ctx,
+                                &prime_tmp_dir,
+                            )
+                            .await
+                            .context("Prime step failed")?,
+                        );
+                    }
+                }
+            } else {
+                prime = Some(
+                    prime_base_once(
+                        repo,
+                        out_dir,
+                        args.prime_fraction,
+                        &prime_packages,
+                        &prime_args,
+                        &ctx,
+                        &prime_tmp_dir,
+                    )
+                    .await
+                    .context("Prime step failed")?,
+                );
+            }
+        }
+
+        #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+        {
+            prime = Some(
+                prime_base_once(
+                    repo,
+                    out_dir,
+                    args.prime_fraction,
+                    &prime_packages,
+                    &prime_args,
+                    &ctx,
+                    &prime_tmp_dir,
+                )
                 .await
                 .context("Prime step failed")?,
-        )
-    } else {
-        None
-    };
+            );
+        }
+    }
 
     if prime_enabled {
         let lock_path = repo.join("target").join(".cargo-lock");
@@ -569,13 +687,22 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     if !args.prime_only && command_runs_rust_tests(&command) {
-        let tmp_dir = ctx.tmp_root.join("stackable-hooks-prebuild");
-        prebuild_ah_cli_binary(repo, out_dir, &command, &ctx, &tmp_dir)
-            .await
-            .context("Failed to prebuild ah-cli binary")?;
-        prebuild_stackable_hooks_test_artifacts(repo, out_dir, &command, &ctx, &tmp_dir)
-            .await
-            .context("Failed to prebuild stackable-hooks test artifacts")?;
+        #[cfg(all(feature = "agentfs", target_os = "macos"))]
+        let skip_prebuild = args.strategy == Strategy::Ah
+            && args.fs_snapshots == FsSnapshotsType::Agentfs
+            && agentfs_seed_snapshot.is_some();
+        #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+        let skip_prebuild = false;
+
+        if !skip_prebuild {
+            let tmp_dir = ctx.tmp_root.join("stackable-hooks-prebuild");
+            prebuild_ah_cli_binary(repo, out_dir, &command, &ctx, &tmp_dir)
+                .await
+                .context("Failed to prebuild ah-cli binary")?;
+            prebuild_stackable_hooks_test_artifacts(repo, out_dir, &command, &ctx, &tmp_dir)
+                .await
+                .context("Failed to prebuild stackable-hooks test artifacts")?;
+        }
     }
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
@@ -604,6 +731,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                         .as_ref()
                         .ok_or_else(|| anyhow!("Missing provider for --strategy ah"))?
                         .clone();
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    let agentfs_seed_snapshot = agentfs_seed_snapshot.clone();
 
                     let tasks = (0..instances)
                         .map(|index| {
@@ -616,6 +745,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                             let working_copy = args.working_copy;
                             let no_du = args.no_du;
                             let ctx = ctx.clone();
+                            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                            let seed_snapshot = agentfs_seed_snapshot.clone();
                             async move {
                                 run_instance_ah(
                                     index,
@@ -623,6 +754,10 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                                     &command,
                                     provider,
                                     working_copy,
+                                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                                    seed_snapshot,
+                                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                                    None,
                                     no_du,
                                     ctx,
                                 )
@@ -636,13 +771,16 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                         instance_results.push(r);
                     }
 
-                    cleanup_plan = CleanupPlan::Ah {
-                        provider,
-                        tokens: instance_results
-                            .iter()
-                            .filter_map(|r| r.cleanup_token.clone())
-                            .collect(),
-                    };
+                    let mut tokens: Vec<String> = instance_results
+                        .iter()
+                        .filter_map(|r| r.cleanup_token.clone())
+                        .collect();
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    if let Some(token) = agentfs_seed_cleanup_token.as_ref() {
+                        tokens.push(token.clone());
+                    }
+
+                    cleanup_plan = CleanupPlan::Ah { provider, tokens };
                 }
             }
             Strategy::GitWorktree => {
@@ -1061,6 +1199,325 @@ async fn prime_base_once(
         log_path,
         error,
     })
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn prime_agentfs_base_snapshot_once(
+    provider: Arc<dyn FsSnapshotProvider>,
+    repo: &Path,
+    out_dir: &Path,
+    working_copy: WorkingCopyMode,
+    fraction: f64,
+    include_packages: &[String],
+    prime_args: &[String],
+    command: &[String],
+    ctx: &RunnerCtx,
+    temp_dir: &Path,
+) -> Result<(PrimeResult, SnapshotRef, String)> {
+    let workspace = tokio::task::spawn_blocking({
+        let repo = repo.to_path_buf();
+        let provider = provider.clone();
+        move || provider.prepare_writable_workspace(&repo, working_copy)
+    })
+    .await
+    .map_err(|e| anyhow!("prime workspace provision task panicked: {}", e))
+    .and_then(|r| r.map_err(|e| anyhow!("prime workspace provision failed: {}", e)))?;
+
+    if workspace.provider != SnapshotProviderKind::AgentFs {
+        return Err(anyhow!(
+            "prime_agentfs_base_snapshot_once expected AgentFS provider, got {:?}",
+            workspace.provider
+        ));
+    }
+
+    let cleanup_token = workspace.cleanup_token.clone();
+
+    let result = prime_agentfs_base_snapshot_inner(
+        provider.clone(),
+        repo,
+        out_dir,
+        workspace,
+        fraction,
+        include_packages,
+        prime_args,
+        command,
+        ctx,
+        temp_dir,
+    )
+    .await;
+
+    if result.is_err() {
+        let provider = provider.clone();
+        let token = cleanup_token.clone();
+        let _ = tokio::task::spawn_blocking(move || provider.cleanup(&token)).await;
+    }
+
+    result.map(|(prime, snapshot)| (prime, snapshot, cleanup_token))
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn prime_agentfs_base_snapshot_inner(
+    provider: Arc<dyn FsSnapshotProvider>,
+    repo: &Path,
+    out_dir: &Path,
+    workspace: ah_fs_snapshots_traits::PreparedWorkspace,
+    fraction: f64,
+    include_packages: &[String],
+    prime_args: &[String],
+    command: &[String],
+    ctx: &RunnerCtx,
+    temp_dir: &Path,
+) -> Result<(PrimeResult, SnapshotRef)> {
+    let started = Instant::now();
+    let log_path = out_dir.join("prime.log");
+    let extra_log_path = out_dir.join("prime-extra.log");
+
+    tokio::fs::create_dir_all(temp_dir)
+        .await
+        .with_context(|| format!("Failed to create prime tmp dir {}", temp_dir.display()))?;
+
+    let branch_id = agentfs_branch_id_from_cleanup_token(&workspace.cleanup_token).ok_or_else(|| {
+        anyhow!(
+            "AgentFS cleanup token missing branch id (expected agentfs:<branch_id>:...): {}",
+            workspace.cleanup_token
+        )
+    })?;
+
+    let per_instance_target_dir = std::env::var_os("AH_WS_BENCH_TARGET_DIR_PER_INSTANCE")
+        .filter(|val| !val.is_empty())
+        .map(|_| temp_dir.join("target"));
+
+    let in_workspace_target = std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
+        .filter(|val| !val.is_empty())
+        .is_some();
+
+    let cargo_target_dir = if per_instance_target_dir.is_some() {
+        per_instance_target_dir
+    } else if in_workspace_target {
+        Some(workspace.exec_path.join("target"))
+    } else if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT")
+        .filter(|val| !val.is_empty())
+    {
+        Some(
+            PathBuf::from(backstore_root)
+                .join("wsbench-target")
+                .join(&branch_id),
+        )
+    } else {
+        None
+    };
+
+    let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
+
+    extra_env.push((
+        OsString::from("AGENTFS_BRANCH_ID"),
+        OsString::from(branch_id),
+    ));
+    extra_env.push((
+        OsString::from("AGENTFS_REPO_ROOT"),
+        OsString::from(repo.as_os_str()),
+    ));
+
+    if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
+        extra_env.push((
+            OsString::from("CARGO_TARGET_DIR"),
+            OsString::from(cargo_target_dir.as_os_str()),
+        ));
+        extra_env.push((
+            OsString::from("AGENTFS_CARGO_TARGET_DIR"),
+            OsString::from(cargo_target_dir.as_os_str()),
+        ));
+    }
+
+    if let Some(shim) = ctx.agentfs_interpose_shim.as_ref() {
+        let shim_str = shim.to_string_lossy();
+        let mut value = OsString::from(shim.as_os_str());
+        if let Some(existing) = std::env::var_os("DYLD_INSERT_LIBRARIES") {
+            let existing_str = existing.to_string_lossy();
+            if !existing_str.split(':').any(|entry| entry == shim_str) {
+                value.push(":");
+                value.push(existing);
+            } else {
+                value = existing;
+            }
+        }
+        extra_env.push((OsString::from("DYLD_INSERT_LIBRARIES"), value));
+    }
+
+    extra_env.push((
+        OsString::from("AH_AGENTFS_LOCK_DIR"),
+        OsString::from(ctx.tmp_root.as_os_str()),
+    ));
+    extra_env.push((
+        OsString::from("AH_AGENTFS_DISABLE_GLOBAL_LOCK"),
+        OsString::from("0"),
+    ));
+
+    if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT") {
+        extra_env.push((OsString::from("AGENTFS_BACKSTORE_ROOT"), backstore_root));
+    }
+    if let Some(backstore_mode) = std::env::var_os("AGENTFS_BACKSTORE_MODE") {
+        extra_env.push((OsString::from("AGENTFS_BACKSTORE_MODE"), backstore_mode));
+    }
+    if let Some(prefer_native) = std::env::var_os("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS") {
+        extra_env.push((
+            OsString::from("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS"),
+            prefer_native,
+        ));
+    }
+
+    let (candidates, selected_packages) =
+        select_prime_packages(&workspace.exec_path, fraction, include_packages)
+            .await
+            .context("Failed to select prime packages")?;
+
+    let (main_packages, extra_packages) = if include_packages.is_empty() {
+        (selected_packages.clone(), Vec::new())
+    } else {
+        let include_set: HashSet<String> = include_packages.iter().cloned().collect();
+        let mut main = Vec::new();
+        let mut extra = Vec::new();
+        for pkg in &selected_packages {
+            if include_set.contains(pkg) {
+                main.push(pkg.clone());
+            } else {
+                extra.push(pkg.clone());
+            }
+        }
+        if main.is_empty() {
+            (selected_packages.clone(), Vec::new())
+        } else {
+            (main, extra)
+        }
+    };
+
+    let cmd = build_prime_command(&main_packages, prime_args);
+    let run = run_command_in_agentfs_interpose_workspace(
+        &cmd,
+        &workspace.exec_path,
+        &workspace.cleanup_token,
+        &log_path,
+        Instant::now(),
+        Some(temp_dir),
+        &extra_env,
+        ctx,
+        None,
+    )
+    .await;
+
+    let (mut exit_code, mut success, mut error) = match run {
+        Ok(r) => (r.exit_code, r.success, None),
+        Err(e) => (None, false, Some(e.to_string())),
+    };
+
+    if success && !extra_packages.is_empty() {
+        let extra_cmd = build_prime_command(&extra_packages, prime_args);
+        let extra_run = run_command_in_agentfs_interpose_workspace(
+            &extra_cmd,
+            &workspace.exec_path,
+            &workspace.cleanup_token,
+            &extra_log_path,
+            Instant::now(),
+            Some(temp_dir),
+            &extra_env,
+            ctx,
+            None,
+        )
+        .await;
+
+        match extra_run {
+            Ok(r) => {
+                if !r.success {
+                    exit_code = r.exit_code;
+                    success = false;
+                    error = Some(format!(
+                        "Prime step failed while building extra packages (see {} for details)",
+                        extra_log_path.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                exit_code = None;
+                success = false;
+                error = Some(format!(
+                    "Prime step failed while building extra packages: {}",
+                    e
+                ));
+            }
+        }
+
+        if let Err(err) = append_prime_log(&log_path, &extra_log_path, &extra_cmd).await {
+            tracing::warn!(
+                extra_log = %extra_log_path.display(),
+                ?err,
+                "Failed to append extra prime log"
+            );
+        }
+    }
+
+    if command_runs_rust_tests(command) {
+        let (profile, profile_args) = cargo_build_profile_from_command(command);
+        let mut build_cmd: Vec<String> = vec![
+            "cargo".to_string(),
+            "build".to_string(),
+            "-j".to_string(),
+            "1".to_string(),
+        ];
+        build_cmd.extend(profile_args.iter().cloned());
+        build_cmd.extend([
+            "-p".to_string(),
+            "ah-cli".to_string(),
+            "--bin".to_string(),
+            "ah".to_string(),
+            "--features".to_string(),
+            "agentfs".to_string(),
+        ]);
+
+        let ah_build_log = out_dir.join(format!("ah-cli-prime-build-{profile}.log"));
+        if let Err(err) = run_command_in_agentfs_interpose_workspace(
+            &build_cmd,
+            &workspace.exec_path,
+            &workspace.cleanup_token,
+            &ah_build_log,
+            Instant::now(),
+            Some(temp_dir),
+            &extra_env,
+            ctx,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(
+                error = %err,
+                log_path = %ah_build_log.display(),
+                "Failed to build ah-cli binary during AgentFS prime"
+            );
+        }
+    }
+
+    let prime_result = PrimeResult {
+        fraction,
+        candidates,
+        selected: selected_packages.len(),
+        selected_packages,
+        command: cmd,
+        t_ms: started.elapsed().as_millis(),
+        exit_code,
+        success,
+        log_path,
+        error,
+    };
+
+    let snapshot = tokio::task::spawn_blocking({
+        let provider = provider.clone();
+        let workspace = workspace.clone();
+        move || provider.snapshot_now(&workspace, Some("wsbench-prime"))
+    })
+    .await
+    .map_err(|e| anyhow!("AgentFS snapshot task panicked: {}", e))
+    .and_then(|r| r.map_err(|e| anyhow!("AgentFS snapshot failed: {}", e)))?;
+
+    Ok((prime_result, snapshot))
 }
 
 async fn select_prime_packages(
@@ -1509,6 +1966,7 @@ async fn run_instance_ah(
     command: &[String],
     provider: Arc<dyn FsSnapshotProvider>,
     working_copy: WorkingCopyMode,
+    seed_snapshot: Option<SnapshotRef>,
     no_du: bool,
     ctx: RunnerCtx,
 ) -> InstanceResult {
@@ -1553,7 +2011,14 @@ async fn run_instance_ah(
     let workspace = tokio::task::spawn_blocking({
         let repo = paths.repo.clone();
         let provider = provider.clone();
-        move || provider.prepare_writable_workspace(&repo, working_copy)
+        let seed_snapshot = seed_snapshot.clone();
+        move || {
+            if let Some(seed_snapshot) = seed_snapshot.as_ref() {
+                provider.branch_from_snapshot(seed_snapshot, working_copy)
+            } else {
+                provider.prepare_writable_workspace(&repo, working_copy)
+            }
+        }
     })
     .await
     .map_err(|e| anyhow!("workspace provision task panicked: {}", e))
@@ -2357,10 +2822,56 @@ async fn run_command_in_workspace(
         cmd.env("AH_SKIP_NIX_DEV_SHELL", "1");
     }
 
+    let in_workspace_target_dir = std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let per_instance_target_dir = std::env::var_os("AH_WS_BENCH_TARGET_DIR_PER_INSTANCE")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let disable_clt_toolchain = std::env::var_os("AH_WS_BENCH_DISABLE_CLT_TOOLCHAIN")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let should_prepend_clt_toolchain =
+        in_workspace_target_dir && !per_instance_target_dir && !disable_clt_toolchain;
+
+    let mut path = OsString::new();
+    let mut has_prefix = false;
     if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
-        let mut path = OsString::from(shim_dir.as_os_str());
-        path.push(":");
+        path.push(shim_dir.as_os_str());
+        has_prefix = true;
+    }
+
+    if should_prepend_clt_toolchain {
+        let clt_bin = Path::new("/Library/Developer/CommandLineTools/usr/bin");
+        if clt_bin.is_dir() {
+            if has_prefix {
+                path.push(":");
+            }
+            path.push(clt_bin.as_os_str());
+            has_prefix = true;
+
+            if std::env::var_os("SDKROOT").is_none() {
+                let clt_sdk = Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+                if clt_sdk.is_dir() {
+                    cmd.env("SDKROOT", clt_sdk);
+                } else {
+                    tracing::warn!(
+                        clt_sdk = %clt_sdk.display(),
+                        "CommandLineTools toolchain found but SDKROOT missing; C builds may fail to find system headers"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                clt_bin = %clt_bin.display(),
+                "AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1 but CommandLineTools not found; builds may invoke SIP-protected /usr/bin wrappers and fail"
+            );
+        }
+    }
+
+    if has_prefix {
         if let Some(existing) = std::env::var_os("PATH") {
+            path.push(":");
             path.push(existing);
         }
         cmd.env("PATH", path);
@@ -2453,10 +2964,56 @@ async fn run_command_in_agentfs_interpose_workspace(
         cmd.env("AH_SKIP_NIX_DEV_SHELL", "1");
     }
 
+    let in_workspace_target_dir = std::env::var_os("AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let per_instance_target_dir = std::env::var_os("AH_WS_BENCH_TARGET_DIR_PER_INSTANCE")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let disable_clt_toolchain = std::env::var_os("AH_WS_BENCH_DISABLE_CLT_TOOLCHAIN")
+        .filter(|val| !val.is_empty())
+        .is_some();
+    let should_prepend_clt_toolchain =
+        in_workspace_target_dir && !per_instance_target_dir && !disable_clt_toolchain;
+
+    let mut path = OsString::new();
+    let mut has_prefix = false;
     if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
-        let mut path = OsString::from(shim_dir.as_os_str());
-        path.push(":");
+        path.push(shim_dir.as_os_str());
+        has_prefix = true;
+    }
+
+    if should_prepend_clt_toolchain {
+        let clt_bin = Path::new("/Library/Developer/CommandLineTools/usr/bin");
+        if clt_bin.is_dir() {
+            if has_prefix {
+                path.push(":");
+            }
+            path.push(clt_bin.as_os_str());
+            has_prefix = true;
+
+            if std::env::var_os("SDKROOT").is_none() {
+                let clt_sdk = Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+                if clt_sdk.is_dir() {
+                    cmd.env("SDKROOT", clt_sdk);
+                } else {
+                    tracing::warn!(
+                        clt_sdk = %clt_sdk.display(),
+                        "CommandLineTools toolchain found but SDKROOT missing; C builds may fail to find system headers"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                clt_bin = %clt_bin.display(),
+                "AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1 but CommandLineTools not found; builds may invoke SIP-protected /usr/bin wrappers and fail"
+            );
+        }
+    }
+
+    if has_prefix {
         if let Some(existing) = std::env::var_os("PATH") {
+            path.push(":");
             path.push(existing);
         }
         cmd.env("PATH", path);
@@ -2479,9 +3036,8 @@ async fn run_command_in_agentfs_interpose_workspace(
     // provision workspaces.
     cmd.env_remove("AH_ENABLE_AGENTFS_PROVIDER");
 
-    // Branch binding is done explicitly via branch_bind(pid); avoid env-based binding (which can be
-    // best-effort on macOS depending on pid inference over unix sockets).
-    cmd.env_remove("AGENTFS_BRANCH_ID");
+    // Keep AGENTFS_BRANCH_ID so child processes can self-bind; we still branch_bind(pid) for the
+    // root shim to avoid pre-bind races.
 
     // Ensure AgentFS interpose doesn't start before we bind(pid): DYLD_INSERT_LIBRARIES is read by
     // the dynamic loader before main(), so passing it directly would allow the shim dylib to

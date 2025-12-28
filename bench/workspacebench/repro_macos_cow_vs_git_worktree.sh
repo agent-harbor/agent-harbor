@@ -9,9 +9,8 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
 Reproduce “CoW vs git worktrees” on macOS using WorkspaceBench.
 
 This script mirrors the Linux/ZFS repro structure:
-  1) prime-only (base repo) to warm `target/`
-  2) AgentFS + CoW overlay run (N instances)
-  3) git worktree baseline run (N instances)
+  1) AgentFS + CoW overlay run (N instances, with `--prime-base`)
+  2) git worktree baseline run (N instances, with `--prime-base`)
 
 Metrics:
   - Uses WorkspaceBench `fs_used_bytes_delta_before_cleanup` (statvfs) as the disk delta metric.
@@ -20,8 +19,10 @@ Metrics:
 Prereqs:
   - AgentFS provider experiment enabled via env:
       AH_ENABLE_AGENTFS_PROVIDER=1
-  - Recommended for fair priming reuse:
+  - Recommended for meaningful CoW + priming on macOS:
       AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1
+    (Otherwise the benchmark may redirect `CARGO_TARGET_DIR` away from `target/`, and CoW/priming
+    won't apply to build artifacts.)
   - `workspace_bench` built at: target/debug/workspace_bench
   - `jq` and `python3` installed.
 
@@ -35,11 +36,10 @@ Environment overrides:
 Workload override:
   Pass a custom command after `--` (default runs an ah-cli-focused workload):
     bench/workspacebench/repro_macos_cow_vs_git_worktree.sh -- \
-      bash -lc 'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
+      bash -lc 'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo build --locked -p llm-api-proxy -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
 
 Outputs:
   Creates $WSBENCH_OUT_ROOT with:
-    - agentfs-prime*/ (prime.log, run.json, summary.txt)
     - agentfs-iN/     (run.json, summary.txt, instance logs)
     - git-iN/         (run.json, summary.txt, instance logs)
 
@@ -86,7 +86,7 @@ if [ ${#WORKLOAD[@]} -eq 0 ]; then
   WORKLOAD=(
     bash
     -lc
-    'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
+    'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo build --locked -p llm-api-proxy -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
   )
 fi
 
@@ -141,34 +141,26 @@ if [ "$GIT_HEAD" != "$COMMIT" ]; then
   exit 1
 fi
 
-RUN_PRIME="$OUT_ROOT/agentfs-prime${PRIME_FRACTION}"
 RUN_AGENTFS="$OUT_ROOT/agentfs-i$INSTANCES"
 RUN_GIT="$OUT_ROOT/git-i$INSTANCES"
 
-echo "Running prime-only (agentfs base, fraction=$PRIME_FRACTION): $RUN_PRIME"
-CI=1 CARGO_TERM_COLOR=never \
-  AH_ENABLE_AGENTFS_PROVIDER=1 \
-  AH_WS_BENCH_INTERPOSE_SHIM="$INTERPOSE_SHIM" \
-  AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1 \
-  "$RUNNER" "${NO_DU_ARGS[@]}" --repo "$HOST_BASE_REPO" --out-dir "$RUN_PRIME" \
-  --strategy ah --fs-snapshots agentfs --working-copy cow-overlay \
-  --prime-only --prime-fraction "$PRIME_FRACTION" -- "${WORKLOAD[@]}"
-
-echo "Running AgentFS CoW i=$INSTANCES: $RUN_AGENTFS"
+echo "Running AgentFS CoW i=$INSTANCES (prime_base fraction=$PRIME_FRACTION): $RUN_AGENTFS"
 CI=1 CARGO_TERM_COLOR=never \
   AH_ENABLE_AGENTFS_PROVIDER=1 \
   AH_WS_BENCH_INTERPOSE_SHIM="$INTERPOSE_SHIM" \
   AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1 \
   "$RUNNER" "${NO_DU_ARGS[@]}" --repo "$HOST_BASE_REPO" --out-dir "$RUN_AGENTFS" \
   --strategy ah --fs-snapshots agentfs --working-copy cow-overlay \
+  --prime-base --prime-fraction "$PRIME_FRACTION" \
   --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
-echo "Running git worktree i=$INSTANCES: $RUN_GIT"
+echo "Running git worktree i=$INSTANCES (prime_base fraction=$PRIME_FRACTION): $RUN_GIT"
 CI=1 CARGO_TERM_COLOR=never \
   "$RUNNER" "${NO_DU_ARGS[@]}" --repo "$GIT_BASE_REPO" --out-dir "$RUN_GIT" \
+  --prime-base --prime-fraction "$PRIME_FRACTION" \
   --strategy git-worktree --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
-for run_dir in "$RUN_PRIME" "$RUN_AGENTFS" "$RUN_GIT"; do
+for run_dir in "$RUN_AGENTFS" "$RUN_GIT"; do
   got_head="$(jq -r '.git_head // empty' "$run_dir/run.json")"
   if [ "$got_head" != "$COMMIT" ]; then
     echo "git_head mismatch for $run_dir: got $got_head expected $COMMIT" >&2
@@ -176,13 +168,13 @@ for run_dir in "$RUN_PRIME" "$RUN_AGENTFS" "$RUN_GIT"; do
   fi
 done
 
-prime_used="$(jq -r '.fs_used_bytes_delta_before_cleanup // empty' "$RUN_PRIME/run.json")"
 agentfs_used="$(jq -r '.fs_used_bytes_delta_before_cleanup // empty' "$RUN_AGENTFS/run.json")"
 git_used="$(jq -r '.fs_used_bytes_delta_before_cleanup // empty' "$RUN_GIT/run.json")"
+agentfs_used_since_prime="$(jq -r '.fs_used_bytes_delta_before_cleanup_since_prime // empty' "$RUN_AGENTFS/run.json")"
+git_used_since_prime="$(jq -r '.fs_used_bytes_delta_before_cleanup_since_prime // empty' "$RUN_GIT/run.json")"
 
 echo
 echo "=== Results (statvfs used bytes delta, before cleanup) ==="
-echo "prime_only_fs_used_delta=$prime_used"
 echo "agentfs_fs_used_delta=$agentfs_used"
 echo "git_worktree_fs_used_delta=$git_used"
 
@@ -194,6 +186,13 @@ print(f"git/agentfs_ratio={ratio:.2f}")
 print(f"agentfs_gib={agentfs/1024**3:.3f}")
 print(f"git_gib={git/1024**3:.3f}")
 PY
+
+if [ -n "$agentfs_used_since_prime" ] && [ -n "$git_used_since_prime" ]; then
+  echo
+  echo "=== Results (statvfs used bytes delta, since prime, before cleanup) ==="
+  echo "agentfs_fs_used_delta_since_prime=$agentfs_used_since_prime"
+  echo "git_worktree_fs_used_delta_since_prime=$git_used_since_prime"
+fi
 
 echo
 echo "=== Timings (ms, min/median/max) ==="
@@ -250,6 +249,5 @@ PY
 
 echo
 echo "Run dirs:"
-echo "  prime=$RUN_PRIME"
 echo "  agentfs=$RUN_AGENTFS"
 echo "  git=$RUN_GIT"

@@ -1354,6 +1354,18 @@ fn resolve_cargo_target_dir_alias(path: &CStr) -> Option<CString> {
         cargo_target_dir = std::env::current_dir().ok()?.join(cargo_target_dir);
     }
 
+    if let Some((repo_root, repo_root_canon)) = repo_root_paths() {
+        let normalized_target = normalize_absolute_path(&cargo_target_dir)?;
+        let repo_target = normalize_absolute_path(&repo_root.join("target"))?;
+        let repo_target_canon = normalize_absolute_path(&repo_root_canon.join("target"))?;
+        if normalized_target == repo_target || normalized_target == repo_target_canon {
+            // If Cargo is already writing to repo_root/target, don't alias those paths to a
+            // host-level target dir. This allows AgentFS CoW (branch isolation + priming) to
+            // apply to `target/` when requested by the benchmark harness.
+            return None;
+        }
+    }
+
     let path_str = path.to_str().ok()?;
     let normalized = normalize_absolute_path(Path::new(path_str))?;
 
@@ -1929,7 +1941,7 @@ fn attempt_handshake(
     // Bind the current process to the branch specified in the environment
     if let Some(branch_id_str) = std::env::var_os(ENV_BRANCH_ID) {
         if let Some(branch_id_str) = branch_id_str.to_str() {
-            match client.branch_bind(branch_id_str, None) {
+            match client.branch_bind(branch_id_str, Some(std::process::id())) {
                 Ok(()) => {
                     log_message(&format!(
                         "bound current process to branch {} via AgentFS control socket: {}",
@@ -2622,6 +2634,11 @@ mod interpose {
         }
         // Ensure owner can read/write files created via fallback open.
         perm_bits |= 0o600;
+        // If any execute bit is requested, ensure the owner execute bit is set so the creating
+        // process can run build scripts and other helper binaries.
+        if (perm_bits & 0o111) != 0 {
+            perm_bits |= 0o100;
+        }
 
         perm_bits as mode_t
     }
@@ -4461,15 +4478,26 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing chmod({}, {:#o})", c_path.to_string_lossy(), mode));
 
-            match send_chmod_request(c_path, mode) {
-                Ok(()) => {
-                    log_message("chmod succeeded");
-                    0 // Success
+            let rc = stackable_hooks::call_next!(path, mode);
+            if rc == 0 {
+                if let Err(err) = send_chmod_request(c_path, mode) {
+                    log_message(&format!("chmod: daemon metadata update failed: {}", err));
                 }
+                return 0;
+            }
+
+            let saved_errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+
+            match send_chmod_request(c_path, mode) {
+                Ok(()) => 0,
                 Err(err) => {
-                    log_message(&format!("chmod failed: {}, falling back to original", err));
-                    // Fall back to original function
-                    stackable_hooks::call_next!(path, mode)
+                    log_message(&format!("chmod failed: {}", err));
+                    unsafe {
+                        *libc::__error() = saved_errno;
+                    }
+                    -1
                 }
             }
         }
@@ -4480,15 +4508,23 @@ mod interpose {
         unsafe fn fchmod(fd: c_int, mode: mode_t) -> c_int => my_fchmod {
             log_message(&format!("interposing fchmod({}, {:#o})", fd, mode));
 
+            let rc = stackable_hooks::call_next!(fd, mode);
+            if rc == 0 {
+                return 0;
+            }
+
+            let saved_errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+
             match send_fchmod_request(fd, mode) {
-                Ok(()) => {
-                    log_message(&format!("fchmod succeeded for fd {}", fd));
-                    0 // Success
-                }
+                Ok(()) => 0,
                 Err(err) => {
-                    log_message(&format!("fchmod failed: {}, falling back to original", err));
-                    // Fall back to original function
-                    stackable_hooks::call_next!(fd, mode)
+                    log_message(&format!("fchmod failed: {}", err));
+                    unsafe {
+                        *libc::__error() = saved_errno;
+                    }
+                    -1
                 }
             }
         }
@@ -4504,15 +4540,23 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing fchmodat({}, {}, {:#o}, {:#x})", dirfd, c_path.to_string_lossy(), mode, flags));
 
+            let rc = stackable_hooks::call_next!(dirfd, path, mode, flags);
+            if rc == 0 {
+                return 0;
+            }
+
+            let saved_errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+
             match send_fchmodat_request(dirfd, c_path, mode, flags) {
-                Ok(()) => {
-                    log_message("fchmodat succeeded");
-                    0 // Success
-                }
+                Ok(()) => 0,
                 Err(err) => {
-                    log_message(&format!("fchmodat failed: {}, falling back to original", err));
-                    // Fall back to original function
-                    stackable_hooks::call_next!(dirfd, path, mode, flags)
+                    log_message(&format!("fchmodat failed: {}", err));
+                    unsafe {
+                        *libc::__error() = saved_errno;
+                    }
+                    -1
                 }
             }
         }
@@ -5131,6 +5175,38 @@ mod interpose {
                     log_message(&format!("unlinkat failed: {}, falling back to original", err));
                     // Fall back to original function
                     stackable_hooks::call_next!(dirfd, path, flags)
+                }
+            }
+        }
+    }
+
+    /// Interposed rmdir function (implemented as unlinkat(..., AT_REMOVEDIR))
+    stackable_hooks::hook! {
+        unsafe fn rmdir(path: *const c_char) -> c_int => my_rmdir {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing rmdir({})", c_path.to_string_lossy()));
+
+            let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+            let should_forward = CString::new(resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(path);
+            }
+
+            match send_unlinkat_request(libc::AT_FDCWD, c_path, libc::AT_REMOVEDIR) {
+                Ok(()) => {
+                    log_message("rmdir succeeded");
+                    0 // Success
+                }
+                Err(err) => {
+                    log_message(&format!("rmdir failed: {}, falling back to original", err));
+                    stackable_hooks::call_next!(path)
                 }
             }
         }

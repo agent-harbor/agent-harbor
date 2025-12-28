@@ -2382,6 +2382,22 @@ impl Response {
         Self::Mkdirat(MkdiratResponse {})
     }
 
+    pub fn copyfile() -> Self {
+        Self::Copyfile(CopyfileResponse {})
+    }
+
+    pub fn fcopyfile() -> Self {
+        Self::Fcopyfile(FcopyfileResponse {})
+    }
+
+    pub fn clonefile() -> Self {
+        Self::Clonefile(ClonefileResponse {})
+    }
+
+    pub fn fclonefileat() -> Self {
+        Self::Fclonefileat(FclonefileatResponse {})
+    }
+
     pub fn error(message: String, code: Option<u32>) -> Self {
         Self::Error(ErrorResponse {
             error: message.into_bytes(),

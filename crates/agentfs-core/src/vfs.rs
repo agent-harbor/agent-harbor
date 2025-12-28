@@ -3400,7 +3400,7 @@ impl FsCore {
     ///   eagerly create an upper entry using reflink (preferred) or bounded copy
     /// - Returns a file descriptor to the upper file for direct I/O
     /// - Falls back to FORWARDING_UNAVAILABLE error if conditions aren't met
-    pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<RawFd, String> {
+    pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, mode: u32) -> Result<RawFd, String> {
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
@@ -3435,6 +3435,13 @@ impl FsCore {
         // Support file creation and writing for interpose mode
         let truncate = (flags & (libc::O_TRUNC as u32)) != 0;
         let append = (flags & (libc::O_APPEND as u32)) != 0;
+        let create_mode = {
+            let mut bits = mode & 0o7777;
+            if (bits & 0o777) == 0 {
+                bits = 0o644;
+            }
+            bits
+        };
 
         let pid_struct = PID(pid);
 
@@ -3606,7 +3613,7 @@ impl FsCore {
                                         birthtime: now_sec,
                                         birthtime_nsec: now_nsec,
                                     },
-                                    mode: 0o644,
+                                    mode: create_mode,
                                     uid: self.config.security.default_uid,
                                     gid: self.config.security.default_gid,
                                     special_kind: None,
@@ -3659,6 +3666,11 @@ impl FsCore {
 
                                     // Create and open the file with appropriate flags
                                     let mut open_options = std::fs::OpenOptions::new();
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::OpenOptionsExt;
+                                        open_options.mode(create_mode);
+                                    }
                                     open_options.read(read);
                                     open_options.create(true);
                                     if write {
@@ -6893,8 +6905,16 @@ impl FsCore {
     }
 
     /// Unlink with dirfd (relative to directory)
-    pub fn unlinkat(&self, pid: &PID, path: &Path, _flags: u32) -> FsResult<()> {
-        // Now that path resolution is done client-side, this just calls unlink with resolved path
+    pub fn unlinkat(&self, pid: &PID, path: &Path, flags: u32) -> FsResult<()> {
+        // Now that path resolution is done client-side, this just calls unlink/rmdir with a
+        // resolved path.
+        //
+        // On POSIX, `unlinkat(..., AT_REMOVEDIR)` is the dir-removal variant used by higher-level
+        // runtimes (including Rust stdlib) to implement `rmdir`/`remove_dir_all`.
+        if (flags & libc::AT_REMOVEDIR as u32) != 0 {
+            return self.rmdir(pid, path);
+        }
+
         self.unlink(pid, path)
     }
 

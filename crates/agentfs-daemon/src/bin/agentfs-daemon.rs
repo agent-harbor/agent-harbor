@@ -1339,6 +1339,28 @@ fn handle_client_after_handshake(
                             }
                         }
                     }
+                    Request::Unlinkat((_version, unlinkat_req)) => {
+                        let path = String::from_utf8_lossy(&unlinkat_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon
+                            .lock()
+                            .unwrap()
+                            .core()
+                            .lock()
+                            .unwrap()
+                            .unlinkat(&pid, path.as_ref(), unlinkat_req.flags);
+                        match result {
+                            Ok(()) => {
+                                let response = Response::unlinkat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("unlinkat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
                     Request::Remove((_version, remove_req)) => {
                         let path = String::from_utf8_lossy(&remove_req.path).to_string();
                         let pid = get_client_pid_helper(&daemon, client_pid);
@@ -1398,6 +1420,122 @@ fn handle_client_after_handshake(
                             Err(e) => {
                                 let response =
                                     Response::error(format!("mkdir failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkdirat((_version, mkdirat_req)) => {
+                        let path = String::from_utf8_lossy(&mkdirat_req.path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().mkdirat(
+                            &pid,
+                            path.as_ref(),
+                            mkdirat_req.mode,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::mkdirat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("mkdirat failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Copyfile((_version, copyfile_req)) => {
+                        let src_path = String::from_utf8_lossy(&copyfile_req.src_path).to_string();
+                        let dst_path = String::from_utf8_lossy(&copyfile_req.dst_path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().copyfile(
+                            &pid,
+                            src_path.as_ref(),
+                            dst_path.as_ref(),
+                            &copyfile_req.state,
+                            copyfile_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::copyfile();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("copyfile failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Fcopyfile((_version, fcopyfile_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let src_handle_id = agentfs_core::HandleId(fcopyfile_req.src_fd as u64);
+                        let dst_handle_id = agentfs_core::HandleId(fcopyfile_req.dst_fd as u64);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().fcopyfile(
+                            &pid,
+                            src_handle_id,
+                            dst_handle_id,
+                            &fcopyfile_req.state,
+                            fcopyfile_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::fcopyfile();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("fcopyfile failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Clonefile((_version, clonefile_req)) => {
+                        let src_path = String::from_utf8_lossy(&clonefile_req.src_path).to_string();
+                        let dst_path = String::from_utf8_lossy(&clonefile_req.dst_path).to_string();
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().clonefile(
+                            &pid,
+                            src_path.as_ref(),
+                            dst_path.as_ref(),
+                            clonefile_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::clonefile();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response =
+                                    Response::error(format!("clonefile failed: {}", e), Some(2));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Fclonefileat((_version, fclonefileat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let src_dirfd = agentfs_core::HandleId(fclonefileat_req.src_dirfd as u64);
+                        let dst_dirfd = agentfs_core::HandleId(fclonefileat_req.dst_dirfd as u64);
+                        let src_path = String::from_utf8_lossy(&fclonefileat_req.src_path).to_string();
+                        let dst_path = String::from_utf8_lossy(&fclonefileat_req.dst_path).to_string();
+                        let result = daemon.lock().unwrap().core().lock().unwrap().fclonefileat(
+                            &pid,
+                            src_dirfd,
+                            src_path.as_ref(),
+                            dst_dirfd,
+                            dst_path.as_ref(),
+                            fclonefileat_req.flags,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let response = Response::fclonefileat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("fclonefileat failed: {}", e),
+                                    Some(2),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
