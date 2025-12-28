@@ -614,6 +614,14 @@ wsbench-zfs-provider-matrix *args:
     cargo build -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon
     bench/workspacebench/repro_zfs_provider_matrix.sh {{args}}
 
+[doc("Reproduce CoW vs git worktrees on macOS (APFS/statvfs)")]
+wsbench-macos-cow-vs-worktree *args:
+    if [ "$(uname -s)" != "Darwin" ]; then echo "wsbench-macos-cow-vs-worktree requires macOS"; exit 1; fi
+    cargo build -p ah-cli --features agentfs --bin workspace_bench
+    cargo build -p ah-cli --bin wsbench_stop_exec
+    cargo build -p agentfs-interpose-shim
+    bench/workspacebench/repro_macos_cow_vs_git_worktree.sh {{args}}
+
 # Stress + fault-injection harness (F7)
 test-fuse-stress:
     ./scripts/test-fuse-stress.sh
