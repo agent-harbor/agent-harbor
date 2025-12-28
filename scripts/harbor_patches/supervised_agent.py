@@ -391,16 +391,8 @@ class SupervisedCodexAgent(BaseAgent):
         # Codex so they do not show up in `env` output.
         auth_setup = textwrap.dedent(
             """\
-            python - <<'PY'
-            import base64
-            import os
-            from pathlib import Path
-
-            auth_b64 = os.environ.get("CODEX_AUTH_JSON_B64", "")
-            home = Path(os.environ["CODEX_HOME"])
-            home.mkdir(parents=True, exist_ok=True)
-            (home / "auth.json").write_bytes(base64.b64decode(auth_b64.encode("ascii")))
-            PY
+            mkdir -p "$CODEX_HOME"
+            printf '%s' "$CODEX_AUTH_JSON_B64" | base64 -d >"$CODEX_HOME/auth.json"
             unset CODEX_AUTH_JSON_B64
             unset OPENAI_API_KEY || true
             """
@@ -696,16 +688,8 @@ class SupervisedCodexAgent(BaseAgent):
 
         auth_setup = textwrap.dedent(
             """\
-            python - <<'PY'
-            import base64
-            import os
-            from pathlib import Path
-
-            auth_b64 = os.environ.get("CODEX_AUTH_JSON_B64", "")
-            home = Path(os.environ["CODEX_HOME"])
-            home.mkdir(parents=True, exist_ok=True)
-            (home / "auth.json").write_bytes(base64.b64decode(auth_b64.encode("ascii")))
-            PY
+            mkdir -p "$CODEX_HOME"
+            printf '%s' "$CODEX_AUTH_JSON_B64" | base64 -d >"$CODEX_HOME/auth.json"
             unset CODEX_AUTH_JSON_B64
             unset OPENAI_API_KEY || true
             """
