@@ -86,6 +86,10 @@ pub struct SupervisorStartArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Spawn the command and return immediately (leave a running supervisor session on disk)
+    #[arg(long)]
+    pub detach: bool,
+
     /// Command to execute as the "implementation" run (stdout/stderr redirected to .ah/output)
     #[arg(long, value_name = "CMD")]
     pub command: Option<String>,
@@ -335,6 +339,17 @@ impl SupervisorStartArgs {
         println!("Started supervisor session {session_id}");
         println!("Log: {}", log_path.display());
 
+        if self.detach {
+            append_event(
+                &events_path,
+                "command_detached",
+                json!({ "pid": session.child_pid }),
+            )?;
+            println!("Detached supervisor session {session_id}");
+            println!("Log: {}", log_path.display());
+            return Ok(());
+        }
+
         let exit = child.wait().await.context("wait for command")?;
         let exit_code = exit.code();
 
@@ -384,6 +399,8 @@ impl SupervisorStatusArgs {
             .as_deref()
             .and_then(|p| resolve_optional_path(&repo_root, p).ok());
 
+        let child_running = session.child_pid.map(is_pid_running).unwrap_or(false);
+
         let mut report = json!({
             "supervisor_session_id": session.supervisor_session_id,
             "status": session.status,
@@ -396,6 +413,7 @@ impl SupervisorStatusArgs {
             "agent": session.agent,
             "command_argv": session.command_argv,
             "child_pid": session.child_pid,
+            "child_running": child_running,
             "exit_code": session.exit_code,
             "created_at": session.created_at,
             "updated_at": session.updated_at,
@@ -450,7 +468,7 @@ impl SupervisorStatusArgs {
             }
         }
         if let Some(pid) = session.child_pid {
-            println!("Child PID: {pid}");
+            println!("Child PID: {pid} (running={child_running})");
         }
         if let Some(path) = log_path {
             println!("Log: {}", path.display());
@@ -887,6 +905,24 @@ fn resolve_optional_path(repo_root: &Path, stored: &str) -> Result<PathBuf> {
         return Ok(p);
     }
     Ok(repo_root.join(p))
+}
+
+#[cfg(unix)]
+fn is_pid_running(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == libc::ESRCH => false,
+        Some(code) if code == libc::EPERM => true,
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_pid_running(_pid: u32) -> bool {
+    false
 }
 
 fn resolve_path_under_repo(repo_root: &Path, path: &Path) -> PathBuf {
