@@ -26,17 +26,13 @@
 //! ah-status-lint --skip-test-check specs/Public/ACP-Gaps.status.org
 //! ```
 
-mod parser;
-mod rules;
-
+use ah_status_lint::{parser::StatusFile, rules};
 use anyhow::{Context, Result};
 use clap::Parser;
 use colored::Colorize;
+use rules::{LintError, LintResult, LintWarning};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
-
-use parser::StatusFile;
-use rules::{LintError, LintResult, LintWarning};
 
 #[derive(Parser, Debug)]
 #[command(name = "ah-status-lint")]

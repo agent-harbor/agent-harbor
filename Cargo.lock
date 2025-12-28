@@ -597,6 +597,7 @@ dependencies = [
  "ah-sandbox-macos",
  "ah-scenario-format",
  "ah-snapshot-service",
+ "ah-status-lint",
  "ah-tui",
  "ah-workflows",
  "anyhow",

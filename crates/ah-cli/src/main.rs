@@ -101,6 +101,7 @@ async fn main() -> Result<()> {
             let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
+        Commands::Supervisor { subcommand } => subcommand.run(cli.repo.as_deref()).await,
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Fs {
                 subcommand: ref cmd,

@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod health;
 pub mod sandbox;
 pub mod show_execution;
+pub mod supervisor;
 pub mod task;
 pub mod test_config;
 pub mod transport;
@@ -72,6 +73,10 @@ pub enum Commands {
     Task {
         #[command(subcommand)]
         subcommand: task::TaskCommands,
+    },
+    Supervisor {
+        #[command(subcommand)]
+        subcommand: supervisor::SupervisorCommands,
     },
     Agent {
         #[command(subcommand)]
@@ -140,6 +145,7 @@ impl Cli {
             Commands::Health(args) => self.merge_subcommand_config(map, args),
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
+            Commands::Supervisor { .. } => {}
             Commands::Agent { .. } => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}

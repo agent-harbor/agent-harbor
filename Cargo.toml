@@ -209,6 +209,7 @@ ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
+ah-status-lint = { path = "./crates/ah-status-lint" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }

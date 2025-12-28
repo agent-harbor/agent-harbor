@@ -1629,6 +1629,7 @@ mod tests {
     /// Verifies listing returns empty when no matching sessions exist.
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Environment-dependent (requires functional zellij binary + behavior varies across CI/headless)"]
     fn test_list_windows_no_sessions() {
         init_tracing();
 

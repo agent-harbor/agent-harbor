@@ -47,6 +47,7 @@ ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-snapshot-service = { workspace = true }
+ah-status-lint = { workspace = true }
 async-trait = "0.1"
 config-core = { workspace = true }
 crossterm = { workspace = true }

@@ -1,0 +1,66 @@
+#+TITLE: TerminalBench Subset Run Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Pick a subset config from bench/terminalbench/configs/ and dry-run `ah supervisor start --harbor-config ...`; confirm run parameters with Georgi before executing.
+  :last_updated: 2025-12-28
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Run a small, reproducible TerminalBench 2.0 subset via Agent Harbor + supervisor workflow; capture result.json summary pointers without running a full 89-task suite.
+  :related_specs: specs/Public/Long-Horizon-Task-Execution.md; specs/Public/Status-Files.md
+  :END:
+
+  This status file tracks a minimal long-horizon workflow application to a
+  TerminalBench subset run. The intent is to validate the orchestration and
+  logging workflow before scaling to larger runs.
+
+* Milestones
+
+** M0: Plan + dry-run wiring
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] Select an existing subset Harbor config under `bench/terminalbench/configs/` (or generate a new one via `scripts/termbench.py make-config`).
+    - [ ] Dry-run supervisor with the plan file and Harbor config (no benchmark run).
+    - [ ] Agree on final run command and expected artifacts.
+
+*** Verification
+    - test_name: verify_supervisor_dry_run_accepts_plan
+      description: `ah supervisor start --dry-run ... specs/Public/TerminalBench-Subset-Run.status.org` succeeds and prints the resolved command.
+      status: pending
+
+** M1: Execute subset run (after approval)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Start a supervisor session using `--harbor-config` and record the returned `sup-*` session id.
+    - [ ] Ensure `.ah/output/<sup-id>.log` exists and contains the Harbor run output.
+    - [ ] Ensure `jobs/<job_name>/result.json` is created by Harbor.
+
+*** Verification
+    - test_name: verify_harbor_result_json_exists
+      description: After the run, `ah supervisor status --json <sup-id>` reports the Harbor job directory and result summary fields.
+      status: pending
+
+** M2: Summarize + link artifacts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Record mean reward, pass/fail counts, and infra error counts for the subset run.
+    - [ ] Link the exact config path, sup session directory, and jobs directory used.
+    - [ ] Decide next subset (or full run) based on results.
+
+*** Verification
+    - test_name: verify_status_file_updated_with_artifact_paths
+      description: Status file has concrete file paths for the run artifacts and updated `:next_steps:` for the next iteration.
+      status: pending
+
