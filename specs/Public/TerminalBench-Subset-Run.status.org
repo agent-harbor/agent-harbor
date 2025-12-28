@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Pick a subset config from bench/terminalbench/configs/ and dry-run `ah supervisor start --harbor-config ...`; confirm run parameters with Georgi before executing.
+  :next_steps: Monitor `sup-de2643843b46417890ccdbaf9ba5fba4` until Harbor finishes; then record summary + artifact paths under M2.
   :last_updated: 2025-12-28
-  :current_milestone: M0
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -21,13 +21,13 @@
 
 ** M0: Plan + dry-run wiring
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Select an existing subset Harbor config under `bench/terminalbench/configs/` (or generate a new one via `scripts/termbench.py make-config`).
-    - [ ] Dry-run supervisor with the plan file and Harbor config (no benchmark run).
-    - [ ] Agree on final run command and expected artifacts.
+    - [x] Select an existing subset Harbor config under `bench/terminalbench/configs/` (or generate a new one via `scripts/termbench.py make-config`).
+    - [x] Dry-run supervisor with the plan file and Harbor config (no benchmark run).
+    - [x] Agree on final run command and expected artifacts.
 
 *** Verification
     - test_name: verify_supervisor_dry_run_accepts_plan
@@ -36,18 +36,26 @@
 
 ** M1: Execute subset run (after approval)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
-    - [ ] Start a supervisor session using `--harbor-config` and record the returned `sup-*` session id.
-    - [ ] Ensure `.ah/output/<sup-id>.log` exists and contains the Harbor run output.
-    - [ ] Ensure `jobs/<job_name>/result.json` is created by Harbor.
+    - [x] Start a supervisor session using `--harbor-config` and record the returned `sup-*` session id.
+    - [x] Ensure `.ah/output/<sup-id>.log` exists (command invocation + any Harbor stdout/stderr).
+    - [x] Ensure `jobs/<job_name>/result.json` is created by Harbor.
+    - [ ] Wait for Harbor to finish (`finished_at` populated in `jobs/<job_name>/result.json`).
 
 *** Verification
     - test_name: verify_harbor_result_json_exists
       description: After the run, `ah supervisor status --json <sup-id>` reports the Harbor job directory and result summary fields.
       status: pending
+
+*** Implementation Details
+    - Supervisor session id: `sup-de2643843b46417890ccdbaf9ba5fba4`
+    - Harbor config: `bench/terminalbench/configs/tbench-codex-ah-v25-10tasks-localregistry-20251228-071050.json`
+    - Harbor job dir: `jobs/tbench-codex-ah-v25-10tasks-localregistry-20251228-071050`
+    - Log: `.ah/output/sup-de2643843b46417890ccdbaf9ba5fba4.log`
+    - Note: the upstream remote registry URL used by older configs is currently invalid JSON; this run uses the vendored `vendor/evals/harbor/registry.json`.
 
 ** M2: Summarize + link artifacts
    :PROPERTIES:
@@ -63,4 +71,3 @@
     - test_name: verify_status_file_updated_with_artifact_paths
       description: Status file has concrete file paths for the run artifacts and updated `:next_steps:` for the next iteration.
       status: pending
-
