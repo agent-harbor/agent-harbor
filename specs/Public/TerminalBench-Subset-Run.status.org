@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Ensure Codex credentials are available inside Harbor trial containers (e.g. set `OPENAI_API_KEY`) and rerun the v31 supervised config to get a meaningful comparison vs the v29 minimal baseline.
+  :next_steps: The supervised-agent 10-task rerun (v33) is now auth-correct and stable; next decide whether to optimize for hang-mitigation only vs adding stronger verifier-equivalent verification (e.g. ensuring `pytest` is available) before scaling to a larger subset/full run.
   :last_updated: 2025-12-28
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -158,10 +158,44 @@
 
 ** M6: Rerun supervised subset with valid credentials
    :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Ensure Codex credentials are propagated to Harbor trial containers (via host `~/.codex/auth.json` → `CODEX_AUTH_JSON_B64` → `$CODEX_HOME/auth.json`).
+    - [x] Rerun the 10-task supervised subset with the auth fix applied.
+    - [x] Compare to v29 minimal baseline and decide next iteration.
+
+*** Verification
+    - test_name: verify_supervised_agent_auth_is_propagated
+      description: In the rerun job, `jobs/.../*__/agent/supervisor/attempt-01/codex.txt` should not show `401 Unauthorized` and should contain normal Codex JSONL events.
+      status: passing
+      file: jobs/tbench-codex-supervised-v33-10tasks-localregistry-20251228-113319/cancel-async-tasks__uFG5o7X/agent/supervisor/attempt-01/codex.txt
+
+*** Implementation Details
+    - v32 run (auth propagated; supervisor bug on images without `python`):
+      - Supervisor session id: `sup-e1161a30cafa4aeaada936ca6e15a0e3`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v32-10tasks-localregistry-20251228-112311.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-v32-10tasks-localregistry-20251228-112311`
+      - Result summary: mean=0.0, passed=0, failed=7, infra_errors=3 (`jobs/tbench-codex-supervised-v32-10tasks-localregistry-20251228-112311/result.json`).
+      - Root cause: some task images lack `python`, so the supervised agent crashed while writing `auth.json` (e.g. `jobs/tbench-codex-supervised-v32-10tasks-localregistry-20251228-112311/configure-git-webserver__dX4KDtN/trial.log`).
+    - v33 run (auth + portability fixed; no infra errors):
+      - Supervisor session id: `sup-e2be5ca246844b398766df5ef5a8dc16`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v33-10tasks-localregistry-20251228-113319.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-v33-10tasks-localregistry-20251228-113319`
+      - Result summary: mean=0.2, passed=2, failed=8, infra_errors=0 (`jobs/tbench-codex-supervised-v33-10tasks-localregistry-20251228-113319/result.json`).
+      - Passes: `configure-git-webserver`, `overfull-hbox` (from `jobs/.../*__/verifier/reward.txt`).
+
+** M7: Improve supervised-agent effectiveness
+   :PROPERTIES:
    :status: in_progress
    :END:
 
 *** Deliverables
-    - [ ] Ensure `OPENAI_API_KEY` (or equivalent Codex auth) is available to Harbor trial containers.
-    - [ ] Rerun `bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`.
-    - [ ] Compare to v29 minimal baseline and decide next iteration (hang-mitigation only vs richer verifier-equivalent strategies).
+    - [ ] Decide whether to keep the inner loop “hang mitigation only” (hidden verifiers) or make verifier-equivalent verification more reliable (e.g. ensure `pytest` exists when `/tests/test_outputs.py` is present).
+    - [ ] Rerun a 10-task subset with the chosen strategy and compare against v29 baseline and v33 supervised results.
+
+*** Verification
+    - test_name: verify_next_subset_run_recorded
+      description: Status file includes the next run’s config path, supervisor session id, jobs dir, and a short pass/fail summary.
+      status: pending
