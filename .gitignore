@@ -19,6 +19,7 @@ tmp/
 .ci-skipped-tests/
 jobs/
 competitors/
+.ah/
 
 # Proof-of-concept experiments (not part of main codebase)
 PoC/
