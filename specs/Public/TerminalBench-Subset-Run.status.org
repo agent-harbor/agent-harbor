@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start a v29 minimal-prompt subset run via `ah supervisor start --detach --harbor-config bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json specs/Public/TerminalBench-Subset-Run.status.org`; verify `supervisor_running=true`, then monitor to completion and summarize results vs v25.
+  :next_steps: Monitor `sup-30380a2fc22a4b16a04d271ff7b55914` until Harbor finishes; then record summary + artifact paths for v29 and compare vs v25.
   :last_updated: 2025-12-28
   :current_milestone: M3
   :END:
@@ -81,11 +81,18 @@
 *** Deliverables
     - [x] Add a minimal TerminalBench prompt template (`bench/terminalbench/prompts/codex-ah/v29-terminalbench-minimal.md.j2`).
     - [x] Add a 10-task Harbor config that uses the minimal prompt + local registry (`bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json`).
-    - [ ] Start a detached supervisor session using that config and record the returned `sup-*` session id.
-    - [ ] Confirm `ah supervisor status --json <sup-id>` shows `supervisor_running=true` (daemon monitor loop is active).
+    - [x] Start a detached supervisor session using that config and record the returned `sup-*` session id.
+    - [x] Confirm `ah supervisor status --json <sup-id>` shows `supervisor_running=true` (daemon monitor loop is active).
     - [ ] Confirm Harbor run completes and `jobs/<job_name>/result.json` has `finished_at`.
 
 *** Verification
     - test_name: verify_supervisor_detach_spawns_daemon
       description: `ah supervisor start --detach ...` results in `ah supervisor status --json` reporting a `supervisor_pid` and `supervisor_running=true`.
       status: pending
+
+*** Implementation Details
+    - Supervisor session id: `sup-30380a2fc22a4b16a04d271ff7b55914`
+    - Harbor config: `bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json`
+    - Harbor job dir: `jobs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100`
+    - Command log: `.ah/output/sup-30380a2fc22a4b16a04d271ff7b55914.log`
+    - Supervisor log: `.ah/output/sup-30380a2fc22a4b16a04d271ff7b55914.supervisor.log`
