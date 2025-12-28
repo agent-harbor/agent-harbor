@@ -24,6 +24,10 @@ The primary motivation is to implement the architecture described in
 Important constraint: Harbor's verifier tests are typically hidden from the
 agent until after the agent exits. This supervisor therefore *only* uses
 verifier-equivalent checks that are visible to the agent (e.g. `/app/test_outputs.py`).
+
+Optionally, the supervisor can also run Harbor's *real* verifier between
+revisions and only provide the implementor a sanitized pass/fail signal. This
+approximates a "black-box verifier API" without exposing hidden tests.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ import base64
 import json
 import os
 import shlex
+import shutil
 import textwrap
 import time
 from dataclasses import dataclass
@@ -53,6 +58,7 @@ class _SupervisorConfig:
     verify_timeout_sec: int
     stall_timeout_sec: int
     attempt_timeout_sec: int
+    black_box_verifier: bool
 
     reviewer_after_failures: int
     reviewer_max_calls: int
@@ -92,6 +98,13 @@ class _MonitorResult:
     verify_available: bool
 
 
+@dataclass(frozen=True)
+class _BlackBoxVerifierResult:
+    passed: bool
+    reward: float | None
+    output_dir: Path
+
+
 class SupervisedCodexAgent(BaseAgent):
     """
     A Harbor agent that supervises Codex at the per-trial level.
@@ -107,6 +120,7 @@ class SupervisedCodexAgent(BaseAgent):
           "max_revisions": 3,
           "attempt_timeout_sec": 7200,
           "stall_timeout_sec": 1200,
+          "black_box_verifier": true,
           "verify_interval_sec": 120,
           "reviewer_model_name": "gpt-5.2",
           "reviewer_reasoning_effort": "xhigh"
@@ -127,6 +141,7 @@ class SupervisedCodexAgent(BaseAgent):
         verify_timeout_sec: int = 600,
         stall_timeout_sec: int = 20 * 60,
         attempt_timeout_sec: int = 2 * 60 * 60,
+        black_box_verifier: bool = False,
         reviewer_after_failures: int = 2,
         reviewer_max_calls: int = 1,
         reviewer_model_name: str | None = "gpt-5.2",
@@ -144,6 +159,7 @@ class SupervisedCodexAgent(BaseAgent):
             verify_timeout_sec=max(30, int(verify_timeout_sec)),
             stall_timeout_sec=max(60, int(stall_timeout_sec)),
             attempt_timeout_sec=max(60, int(attempt_timeout_sec)),
+            black_box_verifier=bool(black_box_verifier),
             reviewer_after_failures=max(1, int(reviewer_after_failures)),
             reviewer_max_calls=max(0, int(reviewer_max_calls)),
             reviewer_model_name=reviewer_model_name,
@@ -198,6 +214,7 @@ class SupervisedCodexAgent(BaseAgent):
                   :agent: {self.name()}
                   :model: {self.model_name}
                   :max_revisions: {self._cfg.max_revisions}
+                  :black_box_verifier: {self._cfg.black_box_verifier}
                   :verify_interval_sec: {self._cfg.verify_interval_sec}
                   :stall_timeout_sec: {self._cfg.stall_timeout_sec}
                   :attempt_timeout_sec: {self._cfg.attempt_timeout_sec}
@@ -252,33 +269,54 @@ class SupervisedCodexAgent(BaseAgent):
                 codex_pid=pid,
             )
 
-            if monitor.passed:
-                consecutive_failures = 0
-                self._append_status_attempt(
-                    status_path, attempt=attempt, state="passed", note="local verify ok"
-                )
-                self._maybe_populate_usage_context(context, attempt_dir_host)
-                return
-
-            # If we cannot run verifier-equivalent checks (common when the verifier is
-            # hidden), we cannot reliably do an inner "revise until pass" loop.
-            # Return after the first attempt and let Harbor's verifier score it.
-            if not monitor.verify_available:
-                self._append_status_attempt(
-                    status_path,
+            black_box_result: _BlackBoxVerifierResult | None = None
+            if self._cfg.black_box_verifier:
+                black_box_result = await self._run_black_box_verifier(
+                    environment=environment,
+                    attempt_dir_host=attempt_dir_host,
                     attempt=attempt,
-                    state="unverified",
-                    note="no local verifier-equivalent check available; deferring to Harbor verifier",
                 )
-                self._maybe_populate_usage_context(context, attempt_dir_host)
-                return
+                if black_box_result.passed:
+                    consecutive_failures = 0
+                    self._append_status_attempt(
+                        status_path,
+                        attempt=attempt,
+                        state="passed",
+                        note="hidden verifier ok",
+                    )
+                    self._maybe_populate_usage_context(context, attempt_dir_host)
+                    return
+            else:
+                if monitor.passed:
+                    consecutive_failures = 0
+                    self._append_status_attempt(
+                        status_path,
+                        attempt=attempt,
+                        state="passed",
+                        note="local verify ok",
+                    )
+                    self._maybe_populate_usage_context(context, attempt_dir_host)
+                    return
+
+                # If we cannot run verifier-equivalent checks (common when the verifier is
+                # hidden), we cannot reliably do an inner "revise until pass" loop.
+                # Return after the first attempt and let Harbor's verifier score it.
+                if not monitor.verify_available:
+                    self._append_status_attempt(
+                        status_path,
+                        attempt=attempt,
+                        state="unverified",
+                        note="no local verifier-equivalent check available; deferring to Harbor verifier",
+                    )
+                    self._maybe_populate_usage_context(context, attempt_dir_host)
+                    return
 
             consecutive_failures += 1
             self._append_status_attempt(
                 status_path,
                 attempt=attempt,
                 state="failed",
-                note=f"local verify failed (consecutive={consecutive_failures})",
+                note=f"verify failed (consecutive={consecutive_failures}, local_available={monitor.verify_available}, black_box={black_box_result is not None})",
             )
 
             failure_report = (attempt_dir_host / "verify-last.txt").read_text(
@@ -290,6 +328,7 @@ class SupervisedCodexAgent(BaseAgent):
                 self._cfg.reviewer_model_name
                 and reviewer_calls < self._cfg.reviewer_max_calls
                 and consecutive_failures >= self._cfg.reviewer_after_failures
+                and monitor.verify_available
             ):
                 reviewer_calls += 1
                 reviewer_hint = await self._run_reviewer(
@@ -342,6 +381,19 @@ class SupervisedCodexAgent(BaseAgent):
                     """
                 ).strip()
             )
+            if self._cfg.black_box_verifier:
+                parts.append(
+                    textwrap.dedent(
+                        f"""\
+                        Hidden verifier summary (pass/fail only) is recorded under:
+                        `/logs/agent/supervisor/attempt-{attempt-1:02d}/verify-black-box-summary.txt`.
+
+                        Note: the supervisor does not provide hidden-test output. If the
+                        hidden verifier fails but local checks pass, re-read the task
+                        instruction and look for mismatches (paths, formats, exact strings).
+                        """
+                    ).strip()
+                )
 
         if previous_failure_hint:
             parts.append(
@@ -624,6 +676,152 @@ class SupervisedCodexAgent(BaseAgent):
         except Exception as e:
             verify_out.write_text(f"verify invocation failed: {e}\n")
             return _VerifyStatus.FAIL
+
+    async def _run_black_box_verifier(
+        self,
+        *,
+        environment: BaseEnvironment,
+        attempt_dir_host: Path,
+        attempt: int,
+    ) -> _BlackBoxVerifierResult:
+        """
+        Run Harbor's real verifier between revisions without leaking hidden tests.
+
+        The supervisor uploads `/tests`, runs the task test script, and then wipes
+        `/tests` and `/logs/verifier` before launching the next revision. Only a
+        sanitized pass/fail summary is written into the mounted agent logs.
+        """
+
+        task_dir = environment.environment_dir.parent
+        tests_dir = task_dir / "tests"
+        test_path = tests_dir / "test.sh"
+
+        summary_path = attempt_dir_host / "verify-black-box-summary.txt"
+
+        hidden_root = environment.trial_paths.trial_dir / "supervisor_hidden"
+        output_dir = hidden_root / "black-box-verifier" / f"attempt-{attempt:02d}"
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        def _write_summary(*, passed: bool) -> None:
+            summary_path.write_text(
+                f"black_box_verifier: {'PASS' if passed else 'FAIL'}\n"
+            )
+
+        reward: float | None = None
+        passed = False
+
+        try:
+            if not tests_dir.is_dir() or not test_path.is_file():
+                (output_dir / "error.txt").write_text(
+                    f"missing tests_dir={tests_dir} or test_path={test_path}\n"
+                )
+                _write_summary(passed=False)
+                return _BlackBoxVerifierResult(
+                    passed=False, reward=None, output_dir=output_dir
+                )
+
+            # Best-effort cleanup in case this isn't the first verifier run.
+            await environment.exec(
+                command=textwrap.dedent(
+                    """\
+                    set +e
+                    rm -rf /tests >/dev/null 2>&1 || true
+                    rm -rf /logs/verifier/* /logs/verifier/.[!.]* /logs/verifier/..?* >/dev/null 2>&1 || true
+                    """
+                ).strip(),
+                timeout_sec=120,
+            )
+
+            await environment.upload_dir(source_dir=tests_dir, target_dir="/tests")
+
+            result = await environment.exec(
+                command="bash /tests/test.sh",
+                timeout_sec=self._cfg.verify_timeout_sec,
+            )
+            (output_dir / "stdout.txt").write_text((result.stdout or "") + "\n")
+            if result.stderr:
+                (output_dir / "stderr.txt").write_text(result.stderr + "\n")
+
+            # Ensure verifier artifacts exist on host for parsing / snapshotting.
+            if not environment.is_mounted:
+                try:
+                    await environment.download_dir(
+                        source_dir=str(EnvironmentPaths.verifier_dir),
+                        target_dir=environment.trial_paths.verifier_dir,
+                    )
+                except Exception as exc:
+                    (output_dir / "download-verifier-dir-error.txt").write_text(
+                        f"{exc}\n"
+                    )
+
+            reward_text = environment.trial_paths.reward_text_path
+            reward_json = environment.trial_paths.reward_json_path
+
+            if reward_text.exists():
+                try:
+                    reward = float(reward_text.read_text().strip())
+                except Exception as exc:
+                    (output_dir / "reward-parse-error.txt").write_text(f"{exc}\n")
+                    reward = None
+            elif reward_json.exists():
+                try:
+                    reward_data = json.loads(reward_json.read_text())
+                    if isinstance(reward_data, dict) and "reward" in reward_data:
+                        reward = float(reward_data["reward"])
+                    else:
+                        reward = None
+                except Exception as exc:
+                    (output_dir / "reward-parse-error.txt").write_text(f"{exc}\n")
+                    reward = None
+            else:
+                reward = None
+
+            passed = reward is not None and reward >= 1.0
+
+            # Snapshot the mounted verifier dir (host-only) for debugging.
+            verifier_dir = environment.trial_paths.verifier_dir
+            if verifier_dir.exists():
+                verifier_snapshot = output_dir / "verifier_dir"
+                verifier_snapshot.mkdir(parents=True, exist_ok=True)
+                for item in verifier_dir.iterdir():
+                    try:
+                        if item.is_dir():
+                            shutil.copytree(
+                                item,
+                                verifier_snapshot / item.name,
+                                dirs_exist_ok=True,
+                            )
+                        else:
+                            shutil.copy2(item, verifier_snapshot / item.name)
+                    except Exception:
+                        continue
+
+            _write_summary(passed=passed)
+            return _BlackBoxVerifierResult(
+                passed=passed, reward=reward, output_dir=output_dir
+            )
+        except Exception as exc:
+            (output_dir / "exception.txt").write_text(f"{exc}\n")
+            _write_summary(passed=False)
+            return _BlackBoxVerifierResult(
+                passed=False, reward=reward, output_dir=output_dir
+            )
+        finally:
+            # Remove hidden tests + verifier outputs before the next revision so the
+            # implementor cannot inspect them.
+            try:
+                await environment.exec(
+                    command=textwrap.dedent(
+                        """\
+                        set +e
+                        rm -rf /tests >/dev/null 2>&1 || true
+                        rm -rf /logs/verifier/* /logs/verifier/.[!.]* /logs/verifier/..?* >/dev/null 2>&1 || true
+                        """
+                    ).strip(),
+                    timeout_sec=120,
+                )
+            except Exception as exc:
+                (output_dir / "cleanup-exception.txt").write_text(f"{exc}\n")
 
     async def _run_reviewer(
         self,
