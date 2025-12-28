@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Monitor `sup-30380a2fc22a4b16a04d271ff7b55914` until Harbor finishes; then record summary + artifact paths for v29 and compare vs v25.
+  :next_steps: Try a per-trial supervised agent run (v30) that adds an inner monitor loop (launch implementor → local verify → intervene/kill-on-pass or stall → revise → optional reviewer) while keeping loose harness timeouts.
   :last_updated: 2025-12-28
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -60,22 +60,22 @@
 
 ** M2: Summarize + link artifacts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Record mean reward, pass/fail counts, and infra error counts for the subset run.
-    - [ ] Link the exact config path, sup session directory, and jobs directory used.
-    - [ ] Decide next subset (or full run) based on results.
+    - [x] Record mean reward, pass/fail counts, and infra error counts for the subset run.
+    - [x] Link the exact config path, sup session directory, and jobs directory used.
+    - [x] Decide next subset (or full run) based on results.
 
 *** Verification
     - test_name: verify_status_file_updated_with_artifact_paths
       description: Status file has concrete file paths for the run artifacts and updated `:next_steps:` for the next iteration.
-      status: pending
+      status: completed
 
 ** M3: Minimal prompt + daemon supervisor run
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
@@ -83,12 +83,12 @@
     - [x] Add a 10-task Harbor config that uses the minimal prompt + local registry (`bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json`).
     - [x] Start a detached supervisor session using that config and record the returned `sup-*` session id.
     - [x] Confirm `ah supervisor status --json <sup-id>` shows `supervisor_running=true` (daemon monitor loop is active).
-    - [ ] Confirm Harbor run completes and `jobs/<job_name>/result.json` has `finished_at`.
+    - [x] Confirm Harbor run completes and `jobs/<job_name>/result.json` has `finished_at`.
 
 *** Verification
     - test_name: verify_supervisor_detach_spawns_daemon
-      description: `ah supervisor start --detach ...` results in `ah supervisor status --json` reporting a `supervisor_pid` and `supervisor_running=true`.
-      status: pending
+      description: During the run, `ah supervisor status --json` reports a `supervisor_pid` and `supervisor_running=true`; after completion it reports `status=completed` and the Harbor summary.
+      status: completed
 
 *** Implementation Details
     - Supervisor session id: `sup-30380a2fc22a4b16a04d271ff7b55914`
@@ -96,3 +96,26 @@
     - Harbor job dir: `jobs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100`
     - Command log: `.ah/output/sup-30380a2fc22a4b16a04d271ff7b55914.log`
     - Supervisor log: `.ah/output/sup-30380a2fc22a4b16a04d271ff7b55914.supervisor.log`
+    - Result summary: mean=0.2, passed=2, failed=8, infra_errors=0 (`jobs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100/result.json`).
+    - Passes: `configure-git-webserver`, `fix-code-vulnerability` (from `jobs/.../*__/verifier/reward.txt`).
+    - Supervisor stall evidence bundle (no progress for 15m): `.ah/diagnostics/sup-30380a2fc22a4b16a04d271ff7b55914/20251228-065812/`
+
+** M4: Per-trial supervised agent (inner monitor loop)
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Add a Harbor agent that implements an inner supervisor loop (launch implementor → local verify → intervene/kill-on-pass → revise → optional reviewer).
+    - [x] Add a 10-task Harbor config that uses the supervised agent with loose timeouts.
+    - [ ] Run the 10-task subset and compare to v29 minimal prompt baseline.
+
+*** Verification
+    - test_name: verify_supervised_agent_import_path_works
+      description: Running Harbor with the v30 config succeeds and creates per-trial supervisor logs under `jobs/.../*__/agent/supervisor/`.
+      status: pending
+
+*** Implementation Details
+    - Supervised agent module: `scripts/harbor_patches/supervised_agent.py`
+    - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000.json`
+    - Run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000.json`
