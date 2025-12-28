@@ -35,6 +35,7 @@ import shlex
 import textwrap
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
@@ -76,6 +77,18 @@ def _truncate(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 1] + "…"
+
+
+class _VerifyStatus(str, Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class _MonitorResult:
+    passed: bool
+    verify_available: bool
 
 
 class SupervisedCodexAgent(BaseAgent):
@@ -168,9 +181,10 @@ class SupervisedCodexAgent(BaseAgent):
         if not self.model_name:
             raise ValueError("SupervisedCodexAgent requires a model_name")
 
+        # Match Harbor's built-in Codex agent behavior: pass through OPENAI_API_KEY
+        # if set, but do not hard-fail if it is missing (some environments use
+        # alternative authentication methods).
         openai_key = os.environ.get("OPENAI_API_KEY", "")
-        if not openai_key:
-            raise RuntimeError("OPENAI_API_KEY is not set (required for Codex CLI)")
 
         # Write a lightweight, per-trial status file for debugging. This is not a
         # benchmark artifact; it's stored in the mounted logs directory.
@@ -231,17 +245,30 @@ class SupervisedCodexAgent(BaseAgent):
                 openai_key=openai_key,
             )
 
-            passed = await self._monitor_until_done_or_pass(
+            monitor = await self._monitor_until_done_or_pass(
                 environment=environment,
                 attempt_dir_host=attempt_dir_host,
                 attempt_dir_env=attempt_dir_env,
                 codex_pid=pid,
             )
 
-            if passed:
+            if monitor.passed:
                 consecutive_failures = 0
                 self._append_status_attempt(
                     status_path, attempt=attempt, state="passed", note="local verify ok"
+                )
+                self._maybe_populate_usage_context(context, attempt_dir_host)
+                return
+
+            # If we cannot run verifier-equivalent checks (common when the verifier is
+            # hidden), we cannot reliably do an inner "revise until pass" loop.
+            # Return after the first attempt and let Harbor's verifier score it.
+            if not monitor.verify_available:
+                self._append_status_attempt(
+                    status_path,
+                    attempt=attempt,
+                    state="unverified",
+                    note="no local verifier-equivalent check available; deferring to Harbor verifier",
                 )
                 self._maybe_populate_usage_context(context, attempt_dir_host)
                 return
@@ -404,10 +431,10 @@ class SupervisedCodexAgent(BaseAgent):
         attempt_dir_host: Path,
         attempt_dir_env: Path,
         codex_pid: int,
-    ) -> bool:
+    ) -> _MonitorResult:
         """
-        Returns True if verifier-equivalent checks pass (and we stop the implementor),
-        otherwise waits for implementor completion and returns False.
+        Returns whether verifier-equivalent checks passed (and we stop the implementor),
+        and whether a verifier-equivalent check was available at all.
         """
 
         codex_log_host = attempt_dir_host / "codex.txt"
@@ -417,13 +444,17 @@ class SupervisedCodexAgent(BaseAgent):
 
         last_verify = 0.0
         last_size: int | None = None
+        verify_available = False
 
         while True:
             if _now_monotonic() - attempt_started > self._cfg.attempt_timeout_sec:
                 self._write_diag_bundle(attempt_dir_host, reason="attempt-timeout")
                 await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                await self._run_local_verify(environment, attempt_dir_host)
-                return False
+                status = await self._run_local_verify(environment, attempt_dir_host)
+                verify_available = (
+                    verify_available or status != _VerifyStatus.UNAVAILABLE
+                )
+                return _MonitorResult(passed=False, verify_available=verify_available)
 
             size = codex_log_host.stat().st_size if codex_log_host.exists() else None
             if size != last_size and size is not None:
@@ -433,21 +464,40 @@ class SupervisedCodexAgent(BaseAgent):
             if _now_monotonic() - last_progress > self._cfg.stall_timeout_sec:
                 self._write_diag_bundle(attempt_dir_host, reason="stall-timeout")
                 await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                await self._run_local_verify(environment, attempt_dir_host)
-                return False
+                status = await self._run_local_verify(environment, attempt_dir_host)
+                verify_available = (
+                    verify_available or status != _VerifyStatus.UNAVAILABLE
+                )
+                return _MonitorResult(passed=False, verify_available=verify_available)
 
             if _now_monotonic() - last_verify >= self._cfg.verify_interval_sec:
                 last_verify = _now_monotonic()
-                ok = await self._run_local_verify(environment, attempt_dir_host)
-                if ok:
+                status = await self._run_local_verify(environment, attempt_dir_host)
+                if status != _VerifyStatus.UNAVAILABLE:
+                    verify_available = True
+                if status == _VerifyStatus.PASS:
                     await self._stop_on_pass(environment, codex_pid, attempt_dir_env)
-                    ok2 = await self._run_local_verify(environment, attempt_dir_host)
-                    return ok2
+                    status2 = await self._run_local_verify(
+                        environment, attempt_dir_host
+                    )
+                    verify_available = (
+                        verify_available or status2 != _VerifyStatus.UNAVAILABLE
+                    )
+                    return _MonitorResult(
+                        passed=status2 == _VerifyStatus.PASS,
+                        verify_available=verify_available,
+                    )
 
             if not await self._is_pid_running(environment, codex_pid):
                 # Implementor ended. Run verify once more and return.
-                ok = await self._run_local_verify(environment, attempt_dir_host)
-                return ok
+                status = await self._run_local_verify(environment, attempt_dir_host)
+                verify_available = (
+                    verify_available or status != _VerifyStatus.UNAVAILABLE
+                )
+                return _MonitorResult(
+                    passed=status == _VerifyStatus.PASS,
+                    verify_available=verify_available,
+                )
 
             await asyncio.sleep(5)
 
@@ -510,7 +560,7 @@ class SupervisedCodexAgent(BaseAgent):
 
     async def _run_local_verify(
         self, environment: BaseEnvironment, attempt_dir_host: Path
-    ) -> bool:
+    ) -> _VerifyStatus:
         """
         Run a verifier-equivalent check if it is visible to the agent.
 
@@ -519,34 +569,47 @@ class SupervisedCodexAgent(BaseAgent):
         """
 
         verify_out = attempt_dir_host / "verify-last.txt"
-        verify_script = textwrap.dedent(
-            r"""\
-            set -euo pipefail
-            if [ -f /tests/test_outputs.py ]; then
-              python -m pytest -q /tests/test_outputs.py -rA
-              exit 0
-            fi
-            if [ -f /app/test_outputs.py ]; then
-              python -m pytest -q /app/test_outputs.py -rA
-              exit 0
-            fi
-            echo "No verifier-equivalent test file found at /tests/test_outputs.py or /app/test_outputs.py"
-            exit 2
-            """
-        ).strip()
 
         try:
+            probe = await environment.exec(
+                command=textwrap.dedent(
+                    """\
+                    set -euo pipefail
+                    if [ -f /tests/test_outputs.py ]; then
+                      echo /tests/test_outputs.py
+                      exit 0
+                    fi
+                    if [ -f /app/test_outputs.py ]; then
+                      echo /app/test_outputs.py
+                      exit 0
+                    fi
+                    echo NONE
+                    """
+                ).strip(),
+                cwd="/app",
+                timeout_sec=30,
+            )
+            target = (
+                (probe.stdout or "").strip().splitlines()[-1].strip()
+                if probe.stdout
+                else "NONE"
+            )
+            if target in ("", "NONE"):
+                msg = "No verifier-equivalent test file found at /tests/test_outputs.py or /app/test_outputs.py"
+                verify_out.write_text(msg + "\n")
+                return _VerifyStatus.UNAVAILABLE
+
             result = await environment.exec(
-                command=verify_script,
+                command=f"python -m pytest -q {shlex.quote(target)} -rA",
                 cwd="/app",
                 timeout_sec=self._cfg.verify_timeout_sec,
             )
             output = (result.stdout or "").strip()
             verify_out.write_text(output + ("\n" if output else ""))
-            return result.return_code == 0
+            return _VerifyStatus.PASS if result.return_code == 0 else _VerifyStatus.FAIL
         except Exception as e:
             verify_out.write_text(f"verify invocation failed: {e}\n")
-            return False
+            return _VerifyStatus.FAIL
 
     async def _run_reviewer(
         self,

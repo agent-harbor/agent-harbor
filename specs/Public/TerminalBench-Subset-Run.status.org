@@ -119,5 +119,6 @@
 
 *** Implementation Details
     - Supervised agent module: `scripts/harbor_patches/supervised_agent.py`
-    - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000.json`
-    - Run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000.json`
+    - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258.json`
+    - Run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258.json`
+    - Previous aborted run (setup bug): `sup-72ed63def2634893bee675b7f7502a3d` / `jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000`
