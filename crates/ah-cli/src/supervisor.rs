@@ -380,76 +380,82 @@ impl SupervisorRunSessionArgs {
         }
 
         // Spawn child if needed.
-        let mut child = if session.child_pid.map(is_pid_running).unwrap_or(false) {
-            None
-        } else {
-            fs::create_dir_all(log_path.parent().context("log path missing parent directory")?)
-                .with_context(|| format!("create log dir {}", log_path.display()))?;
+        //
+        // If a child PID already exists, do not respawn the command even if the PID is no longer
+        // running: a previous run may have completed (or crashed) and should be handled as an
+        // "orphaned completion" instead.
+        let mut child = match session.child_pid {
+            Some(pid) if is_pid_running(pid) => None,
+            Some(_) => None,
+            None => {
+                fs::create_dir_all(log_path.parent().context("log path missing parent directory")?)
+                    .with_context(|| format!("create log dir {}", log_path.display()))?;
 
-            let mut log_file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&log_path)
-                .with_context(|| format!("open log file {}", log_path.display()))?;
+                let mut log_file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&log_path)
+                    .with_context(|| format!("open log file {}", log_path.display()))?;
 
-            writeln!(
-                log_file,
-                "[{}] supervisor_session_id={} starting command: {}",
-                Utc::now().to_rfc3339(),
-                session.supervisor_session_id,
-                argv.join(" ")
-            )
-            .ok();
+                writeln!(
+                    log_file,
+                    "[{}] supervisor_session_id={} starting command: {}",
+                    Utc::now().to_rfc3339(),
+                    session.supervisor_session_id,
+                    argv.join(" ")
+                )
+                .ok();
 
-            let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..])
-                .current_dir(&repo_root)
-                .env("AH_SUPERVISOR_SESSION_ID", &session.supervisor_session_id)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(
-                    log_file.try_clone().context("clone log file handle for stdout")?,
-                ))
-                .stderr(Stdio::from(log_file));
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..])
+                    .current_dir(&repo_root)
+                    .env("AH_SUPERVISOR_SESSION_ID", &session.supervisor_session_id)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(
+                        log_file.try_clone().context("clone log file handle for stdout")?,
+                    ))
+                    .stderr(Stdio::from(log_file));
 
-            #[cfg(unix)]
-            unsafe {
-                cmd.pre_exec(|| {
-                    // Put the child into its own process group so we can signal/kill it safely.
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+                #[cfg(unix)]
+                unsafe {
+                    cmd.pre_exec(|| {
+                        // Put the child into its own process group so we can signal/kill it safely.
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+
+                let child = cmd.spawn().with_context(|| format!("spawn command: {}", argv[0]))?;
+
+                let pid = child.id().context("child process has no PID")?;
+
+                session.child_pid = Some(pid);
+                #[cfg(unix)]
+                {
+                    session.child_pgid = Some(pid as i32);
+                }
+                session.status = SessionStatus::Running;
+                session.updated_at = Utc::now();
+                write_session(&session_path, &session)?;
+
+                info!(
+                    session_id = %session.supervisor_session_id,
+                    pid = pid,
+                    argv = ?argv,
+                    "started supervisor child"
+                );
+
+                append_event(
+                    &events_path,
+                    "command_start",
+                    json!({ "argv": argv, "log_path": log_path.display().to_string(), "pid": pid }),
+                )?;
+
+                Some(child)
             }
-
-            let child = cmd.spawn().with_context(|| format!("spawn command: {}", argv[0]))?;
-
-            let pid = child.id().context("child process has no PID")?;
-
-            session.child_pid = Some(pid);
-            #[cfg(unix)]
-            {
-                session.child_pgid = Some(pid as i32);
-            }
-            session.status = SessionStatus::Running;
-            session.updated_at = Utc::now();
-            write_session(&session_path, &session)?;
-
-            info!(
-                session_id = %session.supervisor_session_id,
-                pid = pid,
-                argv = ?argv,
-                "started supervisor child"
-            );
-
-            append_event(
-                &events_path,
-                "command_start",
-                json!({ "argv": argv, "log_path": log_path.display().to_string(), "pid": pid }),
-            )?;
-
-            Some(child)
         };
 
         let mut cursor = EventCursor::new();
