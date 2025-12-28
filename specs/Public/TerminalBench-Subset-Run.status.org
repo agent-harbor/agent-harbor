@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Monitor `sup-de2643843b46417890ccdbaf9ba5fba4` until Harbor finishes; then record summary + artifact paths under M2.
+  :next_steps: Start a v29 minimal-prompt subset run via `ah supervisor start --detach --harbor-config bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json specs/Public/TerminalBench-Subset-Run.status.org`; verify `supervisor_running=true`, then monitor to completion and summarize results vs v25.
   :last_updated: 2025-12-28
-  :current_milestone: M1
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -36,14 +36,14 @@
 
 ** M1: Execute subset run (after approval)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
     - [x] Start a supervisor session using `--harbor-config` and record the returned `sup-*` session id.
     - [x] Ensure `.ah/output/<sup-id>.log` exists (command invocation + any Harbor stdout/stderr).
     - [x] Ensure `jobs/<job_name>/result.json` is created by Harbor.
-    - [ ] Wait for Harbor to finish (`finished_at` populated in `jobs/<job_name>/result.json`).
+    - [x] Wait for Harbor to finish (`finished_at` populated in `jobs/<job_name>/result.json`).
 
 *** Verification
     - test_name: verify_harbor_result_json_exists
@@ -56,6 +56,7 @@
     - Harbor job dir: `jobs/tbench-codex-ah-v25-10tasks-localregistry-20251228-071050`
     - Log: `.ah/output/sup-de2643843b46417890ccdbaf9ba5fba4.log`
     - Note: the upstream remote registry URL used by older configs is currently invalid JSON; this run uses the vendored `vendor/evals/harbor/registry.json`.
+    - Result summary: mean=0.3, passed=3, failed=7, infra_errors=0 (`jobs/tbench-codex-ah-v25-10tasks-localregistry-20251228-071050/result.json`).
 
 ** M2: Summarize + link artifacts
    :PROPERTIES:
@@ -70,4 +71,21 @@
 *** Verification
     - test_name: verify_status_file_updated_with_artifact_paths
       description: Status file has concrete file paths for the run artifacts and updated `:next_steps:` for the next iteration.
+      status: pending
+
+** M3: Minimal prompt + daemon supervisor run
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Add a minimal TerminalBench prompt template (`bench/terminalbench/prompts/codex-ah/v29-terminalbench-minimal.md.j2`).
+    - [x] Add a 10-task Harbor config that uses the minimal prompt + local registry (`bench/terminalbench/configs/tbench-codex-ah-v29-minimal-10tasks-localregistry-20251228-083100.json`).
+    - [ ] Start a detached supervisor session using that config and record the returned `sup-*` session id.
+    - [ ] Confirm `ah supervisor status --json <sup-id>` shows `supervisor_running=true` (daemon monitor loop is active).
+    - [ ] Confirm Harbor run completes and `jobs/<job_name>/result.json` has `finished_at`.
+
+*** Verification
+    - test_name: verify_supervisor_detach_spawns_daemon
+      description: `ah supervisor start --detach ...` results in `ah supervisor status --json` reporting a `supervisor_pid` and `supervisor_running=true`.
       status: pending
