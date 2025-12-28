@@ -367,8 +367,9 @@ class SupervisedCodexAgent(BaseAgent):
         """
         Starts `codex exec` in the container in the background and returns its pid.
 
-        The Codex HOME is placed under the mounted logs directory so we can monitor
-        progress (log growth) from the host without additional container exec calls.
+        We monitor progress via the mounted `codex.txt` output file; `CODEX_HOME`
+        is only set when we are explicitly injecting credentials to avoid writing
+        auth material into the mounted logs directory.
         """
 
         model = _model_arg(self.model_name or "")
@@ -378,10 +379,27 @@ class SupervisedCodexAgent(BaseAgent):
         instruction_path_env = attempt_dir_env / "instruction.txt"
         output_path_env = attempt_dir_env / "codex.txt"
 
-        # Keep auth material off the mounted logs directory. This avoids persisting
-        # secrets into `jobs/...` if the process is terminated mid-run.
-        codex_home_env = f"/tmp/ah-supervised-codex/{attempt_dir_host.name}"
-        env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
+        # Prefer passing credentials via OPENAI_API_KEY; if not set, allow Codex to
+        # fall back to whatever authentication is available in the container image.
+        #
+        # If we *do* inject credentials, keep auth material off the mounted logs
+        # directory to avoid persisting secrets into `jobs/...`.
+        codex_home_env: str | None = None
+        env: dict[str, str] = {}
+        auth_setup = ""
+        if openai_key:
+            codex_home_env = f"/tmp/ah-supervised-codex/{attempt_dir_host.name}"
+            env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
+            auth_setup = textwrap.dedent(
+                """\
+                python - <<'PY' >"$CODEX_HOME/auth.json"
+                import json
+                import os
+
+                print(json.dumps({"OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "")}))
+                PY
+                """
+            ).strip()
 
         # Use `setsid` to decouple the Codex process from the `docker compose exec`
         # session. We intentionally avoid killing the process group on "stop-on-pass"
@@ -391,13 +409,10 @@ class SupervisedCodexAgent(BaseAgent):
         command = textwrap.dedent(
             f"""\
             set -euo pipefail
-            mkdir -p {shlex.quote(attempt_dir_env.as_posix())} {shlex.quote(codex_home_env)}
+            mkdir -p {shlex.quote(attempt_dir_env.as_posix())}
+            {"mkdir -p " + shlex.quote(codex_home_env) if codex_home_env else ":"}
 
-            cat >"$CODEX_HOME/auth.json" <<'EOF'
-            {{
-              "OPENAI_API_KEY": "${{OPENAI_API_KEY}}"
-            }}
-            EOF
+            {auth_setup if auth_setup else ":"}
 
             setsid codex exec \
               --dangerously-bypass-approvals-and-sandbox \
@@ -405,9 +420,11 @@ class SupervisedCodexAgent(BaseAgent):
               --model {shlex.quote(model)} \
               --json \
               -- - < {shlex.quote(instruction_path_env.as_posix())} \
-              > {shlex.quote(output_path_env.as_posix())} 2>&1 </dev/null &
+              > {shlex.quote(output_path_env.as_posix())} 2>&1 &
 
-            echo "$!"
+            pid="$!"
+            disown "$pid" || true
+            echo "$pid"
             """
         ).strip()
 
@@ -666,8 +683,29 @@ class SupervisedCodexAgent(BaseAgent):
 
         (reviewer_dir_host / "review-input.txt").write_text(review_prompt)
 
-        codex_home_env = f"/tmp/ah-supervised-codex-reviewer/{attempt_dir_host.name}"
-        env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
+        codex_home_env: str | None = None
+        env: dict[str, str] = {}
+        auth_setup = ""
+        auth_cleanup = ""
+        if openai_key:
+            codex_home_env = f"/tmp/ah-supervised-codex-reviewer/{attempt_dir_host.name}"
+            env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
+            auth_setup = textwrap.dedent(
+                """\
+                python - <<'PY' >"$CODEX_HOME/auth.json"
+                import json
+                import os
+
+                print(json.dumps({"OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "")}))
+                PY
+                """
+            ).strip()
+            auth_cleanup = textwrap.dedent(
+                f"""\
+                rm -rf "$CODEX_HOME/auth.json" || true
+                rm -rf {shlex.quote(codex_home_env)} || true
+                """
+            ).strip()
 
         model = _model_arg(self._cfg.reviewer_model_name)
         reasoning_effort = self._cfg.reviewer_reasoning_effort
@@ -681,13 +719,10 @@ class SupervisedCodexAgent(BaseAgent):
         command = textwrap.dedent(
             f"""\
             set -euo pipefail
-            mkdir -p {shlex.quote(reviewer_dir_env.as_posix())} {shlex.quote(codex_home_env)}
+            mkdir -p {shlex.quote(reviewer_dir_env.as_posix())}
+            {"mkdir -p " + shlex.quote(codex_home_env) if codex_home_env else ":"}
 
-            cat >"$CODEX_HOME/auth.json" <<'EOF'
-            {{
-              "OPENAI_API_KEY": "${{OPENAI_API_KEY}}"
-            }}
-            EOF
+            {auth_setup if auth_setup else ":"}
 
             codex -a never -s read-only exec \
               --skip-git-repo-check \
@@ -697,8 +732,7 @@ class SupervisedCodexAgent(BaseAgent):
               -- - < {shlex.quote((reviewer_dir_env / "review-input.txt").as_posix())} \
               > {shlex.quote(out_path_env.as_posix())} 2>&1 || true
 
-            rm -rf "$CODEX_HOME/auth.json" || true
-            rm -rf {shlex.quote(codex_home_env)} || true
+            {auth_cleanup if auth_cleanup else ":"}
             """
         ).strip()
 

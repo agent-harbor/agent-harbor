@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Try a per-trial supervised agent run (v30) that adds an inner monitor loop (launch implementor → local verify → intervene/kill-on-pass or stall → revise → optional reviewer) while keeping loose harness timeouts.
+  :next_steps: Fix the v30 supervised-agent Codex launch bug (stdin + auth injection) and rerun the 10-task subset as v31 to get a meaningful comparison against the v29 minimal baseline.
   :last_updated: 2025-12-28
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -104,21 +104,47 @@
 
 ** M4: Per-trial supervised agent (inner monitor loop)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
     - [x] Add a Harbor agent that implements an inner supervisor loop (launch implementor → local verify → intervene/kill-on-pass → revise → optional reviewer).
     - [x] Add a 10-task Harbor config that uses the supervised agent with loose timeouts.
-    - [ ] Run the 10-task subset and compare to v29 minimal prompt baseline.
+    - [x] Run the 10-task subset and compare to v29 minimal prompt baseline.
 
 *** Verification
     - test_name: verify_supervised_agent_import_path_works
       description: Running Harbor with the v30 config succeeds and creates per-trial supervisor logs under `jobs/.../*__/agent/supervisor/`.
-      status: pending
+      status: passing
+      file: jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258/cancel-async-tasks__H5eXXVY/agent/supervisor/trial.status.org
 
 *** Implementation Details
     - Supervised agent module: `scripts/harbor_patches/supervised_agent.py`
     - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258.json`
     - Run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258.json`
     - Previous aborted run (setup bug): `sup-72ed63def2634893bee675b7f7502a3d` / `jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-080000`
+    - Supervisor session id: `sup-ce47a90ffe814d99a1fa347679a75551`
+    - Harbor job dir: `jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258`
+    - Command log: `.ah/output/sup-ce47a90ffe814d99a1fa347679a75551.log`
+    - Supervisor log: `.ah/output/sup-ce47a90ffe814d99a1fa347679a75551.supervisor.log`
+    - Result summary: mean=0.0, passed=0, failed=10, infra_errors=0 (`jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258/result.json`).
+    - Root cause note: all trials show `codex.txt` containing `No prompt provided via stdin.` due to a supervised-agent launch bug (stdin redirected to `/dev/null`), so this result is not comparable to v29 (e.g. `jobs/tbench-codex-supervised-v30-10tasks-localregistry-20251228-081258/cancel-async-tasks__H5eXXVY/agent/supervisor/attempt-01/codex.txt`).
+
+** M5: Fix supervised agent Codex launch + rerun (v31)
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Fix supervised agent Codex launch so the prompt is actually provided to `codex exec` and auth.json is written correctly.
+    - [x] Add a new 10-task Harbor config for the rerun.
+    - [ ] Run the 10-task subset and compare to v29 minimal prompt baseline.
+
+*** Verification
+    - test_name: verify_supervised_agent_prompt_is_provided
+      description: In the v31 job, `jobs/.../*__/agent/supervisor/attempt-01/codex.txt` should not contain `No prompt provided via stdin.` (and should contain Codex JSONL events).
+      status: pending
+
+*** Implementation Details
+    - Harbor config (rerun): `bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`
+    - Planned run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`
