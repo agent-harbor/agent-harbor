@@ -137,6 +137,18 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - Git worktrees require building `target/debug/ah` in each fresh worktree; otherwise many `ah-cli --lib` tests fail with `ENOENT` when spawning `ah`.
   - AgentFS runs require `AH_ENABLE_AGENTFS_PROVIDER=1` (to enable the experimental provider) and `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1` (so `--prime-base` warms the same `target/` tree used by instances).
 
+## Update (2025-12-28, rebased rerun)
+
+- Ran the macOS repro harness (using `just wsbench-macos-cow-vs-worktree`, `--no-du`, `--prime-base`, `--prime-fraction 0.5`) and captured 1-instance + 5-instance artifacts:
+  - 1-instance: `/tmp/wsbench-mac-fair-i1-20251228-122407/agentfs-i1/summary.txt`, `/tmp/wsbench-mac-fair-i1-20251228-122407/git-i1/summary.txt`
+    - Result: Git is faster in this run (AgentFS `first_test_ms` ~715s / `exit_ms` ~729s vs Git ~478s / ~495s).
+    - Disk deltas were inconsistent (`statvfs` “since prime” > “total”); treat these `fs_used_bytes_delta_*` numbers as noisy.
+  - 5-instance: `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/summary.txt`, `/tmp/wsbench-mac-fair-i5-20251228-130754/git-i5/summary.txt`
+    - Result: Git median is faster (~498s to first test / ~518s exit), but had a single straggler (~1,229s / ~1,246s) due to cargo package-cache lock contention; AgentFS is slower but consistent (~696–700s / ~710–712s).
+    - Disk delta metric broke entirely on this host (Git reported negative `fs_used_bytes_delta_*`), consistent with APFS purgeable-space churn.
+- Observed multi-instance AgentFS stall: with in-workspace `CARGO_TARGET_DIR=<repo>/target`, cargo uses `target/.cargo-lock` to serialize; AgentFS branch isolation does not avoid this lock contention (see `Blocking waiting for file lock on build directory` in `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/instances/instance-*.log`).
+- Runner note: AgentFS snapshot-based priming is now opt-in via `AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1` (default is hostfs priming), because AgentFS-interposed priming currently fails on macOS with `E0463` in large priming sets.
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:

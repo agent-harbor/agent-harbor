@@ -23,6 +23,9 @@
     - Git worktrees (ok=yes): `/tmp/workspacebench/git-5-warm-hostfs-nodu-ahcli-lib-ahbin-20251228-024806/summary.txt`
     - AgentFS in-workspace `target/` (ok=yes; requires `AH_ENABLE_AGENTFS_PROVIDER=1` + `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`): `/tmp/workspacebench/agentfs-5-warm-hostfs-nodu-inws-ahcli-lib-ahbin-20251228-025925/summary.txt`
     - Results: ~3.2× faster (exit) and ~12.7× lower disk growth (before cleanup) than Git worktrees for this workload.
+  - Completed: rebased rerun using `just wsbench-macos-cow-vs-worktree` (same workload/flags, `--no-du`, `--prime-fraction 0.5`) showed much higher timing variance and unreliable APFS `statvfs` deltas:
+    - 1-instance: `/tmp/wsbench-mac-fair-i1-20251228-122407/agentfs-i1/summary.txt`, `/tmp/wsbench-mac-fair-i1-20251228-122407/git-i1/summary.txt` (Git faster in this run).
+    - 5-instance: `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/summary.txt`, `/tmp/wsbench-mac-fair-i5-20251228-130754/git-i5/summary.txt` (Git median faster but one straggler due to cargo package-cache lock; `statvfs` delta went negative).
   - Pending: rerun disk-usage passes (`--du-backstore`) for Git + AgentFS now that HostFs no-du is ok=yes; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS
