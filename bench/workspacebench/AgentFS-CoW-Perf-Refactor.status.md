@@ -1,0 +1,142 @@
+### M1. Shared-Until-Write Inodes for `target/` — DONE
+
+- **Deliverables**
+  - Core API to determine whether a `target/` path is still shared/clean across branches.
+  - FUSE mapping that returns shared inode IDs for clean `target/` artifacts.
+  - Branch-scoped inode mapping only after a write-intent is detected.
+  - Expected outcome: improves warm-base build times by preserving artifact identity so Cargo skips full rebuilds.
+
+- **Verification**
+  - [x] Define paths (example):
+    - `MOUNT=/run/user/$(id -u)/agentfs`
+    - `REPO="$MOUNT/agent-harbor-base"`
+    - `test -e "$MOUNT/.agentfs/control"`
+  - [x] `cargo test -p agentfs-fuse-host --features fuse`
+  - [x] `cargo test -p agentfs-core`
+  - [x] Manual inode check (pre-write, expect inode match):
+    - `ah agent fs snapshots --json --mount "$MOUNT"`
+    - `ah agent fs branch create "$SNAPSHOT_ID" --mount "$MOUNT"`
+    - `ARTIFACT=$(rg --files -g 'dep-*' "$REPO/target" | head -n1)`
+    - `stat -Lc 'inode=%i size=%s mtime=%Y' "$ARTIFACT"`
+    - `ah agent fs branch exec "$BRANCH_ID" --mount "$MOUNT" -- stat -Lc 'inode=%i size=%s mtime=%Y' "$ARTIFACT"`
+
+- **Implementation Status**
+  - Completed: core clean-path API; FUSE inode selection for shared clean `target/` entries; dirty-path tracking.
+  - Pending: none.
+  - Notes: manual inode check now passes after snapshot reset; base inode 2485 vs branch inode 2485 pre-write (2025-12-22).
+  - Notes: `cargo test -p agentfs-fuse-host --features fuse` and `cargo test -p agentfs-core` passed (2025-12-23).
+  - Notes: pre-write inode check succeeded; base/branch inode matched (inode 29567, 2025-12-23).
+  - Notes: post-prime snapshot 0000019b494baf850000000000000002; pre-write inode matched for dep-graph.bin (inode 52642 in base/branch, 2025-12-23).
+
+### M2. Copy-Up + Inode Switch on Write for `target/` — DONE
+
+- **Deliverables**
+  - Detect write-intent (`open` with write, create, rename, setattrs) for `target/` paths.
+  - Copy-up to branch upper and switch inode mapping to branch-scoped on first write.
+  - Invalidate kernel cache entries for affected inodes when switching.
+  - Expected outcome: improves warm-base build times by ensuring only modified artifacts diverge, not the full `target/`.
+
+- **Verification**
+  - [x] Manual inode check (post-write, expect inode diverges):
+    - `ah agent fs branch exec "$BRANCH_ID" --mount "$MOUNT" -- truncate -s +1 "$ARTIFACT"`
+    - `stat -Lc 'inode=%i size=%s mtime=%Y' "$ARTIFACT"`
+    - `ah agent fs branch exec "$BRANCH_ID" --mount "$MOUNT" -- stat -Lc 'inode=%i size=%s mtime=%Y' "$ARTIFACT"`
+  - [x] WorkspaceBench warm-base (prime-only then run):
+    - `CARGO_TERM_COLOR=never CI=1 cargo run -p ah-cli --features agentfs --bin workspace_bench -- --prime-only --prime-fraction 0.5 -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1`
+    - `CARGO_TERM_COLOR=never CI=1 cargo run -p ah-cli --features agentfs --bin workspace_bench -- --strategy ah --fs-snapshots agentfs --working-copy cow-overlay --instances 2 -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1`
+    - Repeat with `--instances 5`.
+    - `rg -n "memory map must have a non-zero length" test-runs/workspacebench/<run>/instances/instance-*.log`
+
+- **Implementation Status**
+  - Completed: write-intent detection hooks; inode switch to branch-scoped on dirty; invalidation + direct I/O for shared inode writes.
+  - Pending: none.
+  - Notes: inode diverges after write (branch inode 3322) while base was 2485 (2025-12-22).
+  - Notes: write-intent check failed with EIO on truncate/append to `target` artifact; AgentFS mount dropped and required daemon restart (2025-12-23).
+  - Notes: re-adding base worktree under `/run/user/<uid>/agentfs` failed with I/O errors from `git worktree add` (2025-12-23).
+  - Notes: root cause found: HostFs backend leaked file descriptors by caching every content handle; FUSE host hit `ulimit -n` (1024) during checkout, returning EIO on create. Fix: store weak handle refs to allow close on drop (2025-12-23).
+  - Notes: warm-base wsbench (20251222-133209) still recompiles target crates; 2-instance run failed tests (reflink required check).
+  - Notes: warm-base wsbench 5-instance (agentfs-cow-warm-i5-20251222-163212) completed in ~2h; all instances failed with missing .rmeta errors (e.g., ordered_multimap/zeroize), no `memory map must have a non-zero length` errors.
+  - Notes: prime-only run used `target/debug/workspace_bench` with `--repo /run/user/1018/agentfs/agent-harbor-base` (run 20251223-032236) after `cargo run` inside mount failed with missing rlib errors (2025-12-23).
+  - Notes: `cargo run -p ah-cli --features agentfs --bin workspace_bench -- --help` inside the mount still fails (ratatui-image missing `image`/`ratatui` crates; E0463), so continue using the prebuilt `target/debug/workspace_bench` binary (2025-12-23).
+  - Notes: post-write inode diverged after truncate; base inode 52642 stayed, branch inode 163856 (size +1, 2025-12-23).
+  - Notes: wsbench 2-instance run 20251223-034212 completed; instances ok; no `memory map must have a non-zero length` errors (2025-12-23).
+  - Notes: wsbench 5-instance run 20251223-035447 completed; instances ok; no `memory map must have a non-zero length` errors (2025-12-23).
+  - Notes: publishable ZFS trials reruns (2025-12-24, commit `0846d645fbee`, prime fractions `0.01`, `0.1`, and `0.5`) show ~`18x` first-test speedup and `~5e1x..1e3x` incremental ZFS `used` delta (git/AgentFS) since post-prime baseline; details + artifacts in `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.status.md`.
+
+### M3. Selective FUSE Caching for Shared Clean Paths — DONE
+
+- **Deliverables**
+  - Keep attr/entry TTL at 0 for branch-scoped paths.
+  - Allow small TTL for shared clean paths only.
+  - Explicit invalidation on copy-up or metadata change for shared paths.
+  - Expected outcome: improves warm-base build times by reducing metadata I/O overhead during Cargo freshness checks.
+
+- **Verification**
+  - [x] `cargo test -p agentfs-fuse-host --features fuse`
+  - [x] WorkspaceBench warm base (post-prime runs):
+    - Prime once: `CARGO_TERM_COLOR=never CI=1 cargo run -p ah-cli --features agentfs --bin workspace_bench -- --prime-only --prime-fraction 0.5 -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1`
+    - Run 2 instances (no `--prime-base`): `CARGO_TERM_COLOR=never CI=1 cargo run -p ah-cli --features agentfs --bin workspace_bench -- --strategy ah --fs-snapshots agentfs --working-copy cow-overlay --instances 2 -- cargo test -j 1 -p agentfs-core -p ah-agents -p agent-browser-profiles --lib --tests --bins -- --test-threads=1`
+    - Run 5 instances (no `--prime-base`): same as above with `--instances 5`.
+    - `rg -n "Compiling (agentfs-core|ah-agents|agent-browser-profiles)" test-runs/workspacebench/<run>/instances/instance-*.log` should be empty or near-empty.
+
+- **Implementation Status**
+  - Completed: per-path TTL selection for shared clean `target/` entries; retained zero TTL for dirty paths.
+  - Completed: warm-base rebuilds resolved by splitting prime into command packages vs extra packages (avoids feature unification + missing `.fingerprint` entries).
+  - Pending: none.
+  - Notes: root cause: prime ran all selected packages in one cargo invocation, producing feature-unified artifacts (missing `.fingerprint/*` for the command packages), so warm-base runs rebuilt agentfs-core/ah-agents/agent-browser-profiles.
+  - Notes: fix: prime the command packages with command flags in a dedicated cargo invocation; prime extra packages separately (prime-extra log appended to prime log).
+  - Notes: warm-base wsbench 2-instance run 20251223-055522 shows no Compiling lines for agentfs-core/ah-agents/agent-browser-profiles.
+  - Notes: warm-base wsbench 5-instance run 20251223-055605 shows no Compiling lines for agentfs-core/ah-agents/agent-browser-profiles.
+  - Notes: additional multi-instance regression (hardlink creation under `target/debug/build/*`) fixed by making FUSE `link` operate on the inode’s node id directly (`FsCore::link_node()`), avoiding inode→path ambiguity when a branch view is missing one hardlink name (2025-12-23).
+
+### M4. Linux HostFs Reflink Support — DONE
+
+- **Deliverables**
+  - Detect reflink support on Linux (FICLONE) for HostFs backstore.
+  - Use reflink when materializing snapshots/branches; fall back to copy otherwise.
+  - Unit tests for reflink detection with graceful fallback.
+  - Expected outcome: improves disk usage for warm-base runs by sharing blocks instead of copying artifacts.
+
+- **Verification**
+  - [x] `cargo test -p agentfs-core`
+  - [x] Reflink-capable backstore: confirm branch creation logs `reflink=true` (`tmp/m4-reflink-zfs/agentfs-fuse-host.log`)
+  - [x] Non-reflink backstore: confirm branch creation logs `reflink=false` (`tmp/m4-reflink-tmpfs.agentfs-fuse-host.log`)
+
+- **Implementation Status**
+  - Completed: Linux reflink detection in HostFs backstore; FICLONE support in HostFs backstore + HostFs storage backend.
+  - Completed: `apply_materialization()` reports reflink usage based on `can_reflink(backstore_root)` instead of `mode==CloneEager` (prevents false positives in logs/metrics).
+
+### M5. Optional: Shared Artifact Cache Mount (Lower Shared + Upper Per-Branch) — TODO
+
+- **Deliverables**
+  - Configurable shared `target/` lower root with per-branch upper layer.
+  - Mount layout that isolates writes while reusing shared artifacts.
+  - Documentation for new mount/config options.
+  - Expected outcome: improves warm-base build times and disk usage by maximizing reuse of compiled artifacts.
+
+- **Verification**
+  - [ ] WorkspaceBench warm base: after prime-only, 2/5 instance runs show minimal rebuilds.
+  - [ ] Disk delta after warm 5-instance run is significantly lower than git worktrees.
+
+- **Implementation Status**
+  - Completed: none
+  - Pending: config schema; mount wiring; docs; perf validation.
+
+### M6. Optional: FUSE Passthrough for Clean Lower Paths (Linux >= 6.9) — IN PROGRESS
+
+- **Deliverables**
+  - Enable `FUSE_PASSTHROUGH` for clean shared read-only handles where safe.
+  - Fallback to normal FUSE path for write-intent, branch-local, or dirty paths.
+  - Expected outcome: improves warm-base build times by reducing FUSE overhead on shared clean reads.
+
+- **Verification**
+  - [x] `AGENTFS_FUSE_PASSTHROUGH=1` with kernel >= 6.9: kernel accepts `FUSE_PASSTHROUGH` (logged as “Passthrough capability negotiated with kernel”).
+  - [x] Passthrough attempts are visible in logs (metrics snapshot logged on disable/drop).
+    - Provider-matrix run: `/tmp/wsbench-matrix-20251224-101211/agentfs-fuse-host.log` shows `open_backing` failing with EPERM and a metrics snapshot (`attempts=15282`, `ioctl_failed=1`, `successes=0`).
+  - [x] Perf harness baseline (no passthrough): `logs/fuse-performance-20251224-124404/summary.json` still fails thresholds (seq_write ≈ 0.31×, seq_read ≈ 0.32×, metadata ≈ 0.29×, concurrent_write ≈ 0.33×).
+  - [ ] Verify `open_backing` succeeds (requires privileged FUSE connection; see notes below), then rerun warm-base WorkspaceBench and compare `first_test_ms`.
+  - [ ] Update/extend `just test-fuse-performance` to exercise **clean shared** reads (current suite mostly creates/reads new dirty files, so it doesn’t meaningfully test passthrough gating).
+
+- **Implementation Status**
+  - Completed: passthrough capability negotiation; passthrough open routing for shared clean read-only handles; safe fallback for write-intent and branch-local/dirty streams (implemented on branch `agentfs-fuse-passthrough-perf`, commit `ddd98298`).
+  - Pending: make `open_backing` succeed in our standard mount flow (the kernel requires a privileged `/dev/fuse` connection; user mounts via `fusermount` currently hit EPERM even when the daemon has `cap_sys_admin`), then rerun perf + record improvements.
