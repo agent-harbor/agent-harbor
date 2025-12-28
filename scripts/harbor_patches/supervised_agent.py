@@ -29,6 +29,7 @@ verifier-equivalent checks that are visible to the agent (e.g. `/app/test_output
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shlex
@@ -181,10 +182,8 @@ class SupervisedCodexAgent(BaseAgent):
         if not self.model_name:
             raise ValueError("SupervisedCodexAgent requires a model_name")
 
-        # Match Harbor's built-in Codex agent behavior: pass through OPENAI_API_KEY
-        # if set, but do not hard-fail if it is missing (some environments use
-        # alternative authentication methods).
-        openai_key = os.environ.get("OPENAI_API_KEY", "")
+        openai_key = os.environ.get("OPENAI_API_KEY") or ""
+        codex_auth_json_b64 = self._build_codex_auth_json_b64(openai_key=openai_key)
 
         # Write a lightweight, per-trial status file for debugging. This is not a
         # benchmark artifact; it's stored in the mounted logs directory.
@@ -243,6 +242,7 @@ class SupervisedCodexAgent(BaseAgent):
                 attempt_dir_env=attempt_dir_env,
                 attempt_dir_host=attempt_dir_host,
                 openai_key=openai_key,
+                codex_auth_json_b64=codex_auth_json_b64,
             )
 
             monitor = await self._monitor_until_done_or_pass(
@@ -295,6 +295,7 @@ class SupervisedCodexAgent(BaseAgent):
                 reviewer_hint = await self._run_reviewer(
                     environment=environment,
                     openai_key=openai_key,
+                    codex_auth_json_b64=codex_auth_json_b64,
                     base_instruction=task_instruction,
                     attempt_dir_host=attempt_dir_host,
                     failure_report=_truncate(failure_report, 8000),
@@ -363,6 +364,7 @@ class SupervisedCodexAgent(BaseAgent):
         attempt_dir_env: Path,
         attempt_dir_host: Path,
         openai_key: str,
+        codex_auth_json_b64: str,
     ) -> int:
         """
         Starts `codex exec` in the container in the background and returns its pid.
@@ -379,27 +381,30 @@ class SupervisedCodexAgent(BaseAgent):
         instruction_path_env = attempt_dir_env / "instruction.txt"
         output_path_env = attempt_dir_env / "codex.txt"
 
-        # Prefer passing credentials via OPENAI_API_KEY; if not set, allow Codex to
-        # fall back to whatever authentication is available in the container image.
-        #
-        # If we *do* inject credentials, keep auth material off the mounted logs
-        # directory to avoid persisting secrets into `jobs/...`.
-        codex_home_env: str | None = None
-        env: dict[str, str] = {}
-        auth_setup = ""
+        codex_home_env = f"/tmp/ah-supervised-codex/{attempt_dir_host.name}"
+        env = {"CODEX_HOME": codex_home_env, "CODEX_AUTH_JSON_B64": codex_auth_json_b64}
         if openai_key:
-            codex_home_env = f"/tmp/ah-supervised-codex/{attempt_dir_host.name}"
-            env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
-            auth_setup = textwrap.dedent(
-                """\
-                python - <<'PY' >"$CODEX_HOME/auth.json"
-                import json
-                import os
+            env["OPENAI_API_KEY"] = openai_key
 
-                print(json.dumps({"OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "")}))
-                PY
-                """
-            ).strip()
+        # Keep auth material off the mounted logs directory to avoid persisting
+        # secrets into `jobs/...`. We also unset the auth env vars before starting
+        # Codex so they do not show up in `env` output.
+        auth_setup = textwrap.dedent(
+            """\
+            python - <<'PY'
+            import base64
+            import os
+            from pathlib import Path
+
+            auth_b64 = os.environ.get("CODEX_AUTH_JSON_B64", "")
+            home = Path(os.environ["CODEX_HOME"])
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "auth.json").write_bytes(base64.b64decode(auth_b64.encode("ascii")))
+            PY
+            unset CODEX_AUTH_JSON_B64
+            unset OPENAI_API_KEY || true
+            """
+        ).strip()
 
         # Use `setsid` to decouple the Codex process from the `docker compose exec`
         # session. We intentionally avoid killing the process group on "stop-on-pass"
@@ -410,7 +415,7 @@ class SupervisedCodexAgent(BaseAgent):
             f"""\
             set -euo pipefail
             mkdir -p {shlex.quote(attempt_dir_env.as_posix())}
-            {"mkdir -p " + shlex.quote(codex_home_env) if codex_home_env else ":"}
+            mkdir -p {shlex.quote(codex_home_env)}
 
             {auth_setup if auth_setup else ":"}
 
@@ -633,6 +638,7 @@ class SupervisedCodexAgent(BaseAgent):
         *,
         environment: BaseEnvironment,
         openai_key: str,
+        codex_auth_json_b64: str,
         base_instruction: str,
         attempt_dir_host: Path,
         failure_report: str,
@@ -683,29 +689,34 @@ class SupervisedCodexAgent(BaseAgent):
 
         (reviewer_dir_host / "review-input.txt").write_text(review_prompt)
 
-        codex_home_env: str | None = None
-        env: dict[str, str] = {}
-        auth_setup = ""
-        auth_cleanup = ""
+        codex_home_env = f"/tmp/ah-supervised-codex-reviewer/{attempt_dir_host.name}"
+        env = {"CODEX_HOME": codex_home_env, "CODEX_AUTH_JSON_B64": codex_auth_json_b64}
         if openai_key:
-            codex_home_env = f"/tmp/ah-supervised-codex-reviewer/{attempt_dir_host.name}"
-            env = {"OPENAI_API_KEY": openai_key, "CODEX_HOME": codex_home_env}
-            auth_setup = textwrap.dedent(
-                """\
-                python - <<'PY' >"$CODEX_HOME/auth.json"
-                import json
-                import os
+            env["OPENAI_API_KEY"] = openai_key
 
-                print(json.dumps({"OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", "")}))
-                PY
-                """
-            ).strip()
-            auth_cleanup = textwrap.dedent(
-                f"""\
-                rm -rf "$CODEX_HOME/auth.json" || true
-                rm -rf {shlex.quote(codex_home_env)} || true
-                """
-            ).strip()
+        auth_setup = textwrap.dedent(
+            """\
+            python - <<'PY'
+            import base64
+            import os
+            from pathlib import Path
+
+            auth_b64 = os.environ.get("CODEX_AUTH_JSON_B64", "")
+            home = Path(os.environ["CODEX_HOME"])
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "auth.json").write_bytes(base64.b64decode(auth_b64.encode("ascii")))
+            PY
+            unset CODEX_AUTH_JSON_B64
+            unset OPENAI_API_KEY || true
+            """
+        ).strip()
+
+        auth_cleanup = textwrap.dedent(
+            f"""\
+            rm -rf "$CODEX_HOME/auth.json" || true
+            rm -rf {shlex.quote(codex_home_env)} || true
+            """
+        ).strip()
 
         model = _model_arg(self._cfg.reviewer_model_name)
         reasoning_effort = self._cfg.reviewer_reasoning_effort
@@ -720,7 +731,7 @@ class SupervisedCodexAgent(BaseAgent):
             f"""\
             set -euo pipefail
             mkdir -p {shlex.quote(reviewer_dir_env.as_posix())}
-            {"mkdir -p " + shlex.quote(codex_home_env) if codex_home_env else ":"}
+            mkdir -p {shlex.quote(codex_home_env)}
 
             {auth_setup if auth_setup else ":"}
 
@@ -829,3 +840,46 @@ class SupervisedCodexAgent(BaseAgent):
             parser.populate_context_post_run(context)
         except Exception:
             return
+
+    def _build_codex_auth_json_b64(self, *, openai_key: str) -> str:
+        """
+        Mirror Harbor's Codex auth propagation into the container.
+
+        Harbor's built-in Codex agent base64-encodes the host auth JSON and writes
+        it to `$CODEX_HOME/auth.json` inside the container. This supports both API
+        keys and the token-based auth produced by `codex login`.
+        """
+
+        auth_path = Path(
+            os.environ.get("CODEX_AUTH_FILE", Path.home() / ".codex" / "auth.json")
+        )
+
+        auth_json: str | None = None
+        if auth_path.is_file():
+            try:
+                auth_json = auth_path.read_text()
+            except OSError as exc:
+                if self.logger:
+                    self.logger.warning(f"Failed to read Codex auth file {auth_path}: {exc}")
+
+        if auth_json:
+            try:
+                auth_json_obj = json.loads(auth_json)
+                auth_json = json.dumps(
+                    auth_json_obj, ensure_ascii=False, separators=(",", ":")
+                )
+            except json.JSONDecodeError as exc:
+                if self.logger:
+                    self.logger.warning(
+                        f"Failed to parse Codex auth file as JSON {auth_path}: {exc}"
+                    )
+                auth_json = None
+
+        if not auth_json:
+            auth_json = json.dumps(
+                {"OPENAI_API_KEY": openai_key},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+        return base64.b64encode(auth_json.encode("utf-8")).decode("ascii")
