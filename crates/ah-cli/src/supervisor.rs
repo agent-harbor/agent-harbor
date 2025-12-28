@@ -32,6 +32,7 @@ use std::{
     process::Stdio,
 };
 use tokio::process::Command;
+use tokio::time::{Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -43,6 +44,9 @@ pub enum SupervisorCommands {
     Status(SupervisorStatusArgs),
     /// Inject guidance or decisions into a session
     Intervene(SupervisorInterveneArgs),
+    /// Run the supervisor monitor loop for a session (internal)
+    #[command(hide = true)]
+    RunSession(SupervisorRunSessionArgs),
 }
 
 impl SupervisorCommands {
@@ -51,6 +55,7 @@ impl SupervisorCommands {
             Self::Start(args) => args.run(repo).await,
             Self::Status(args) => args.run(repo).await,
             Self::Intervene(args) => args.run(repo).await,
+            Self::RunSession(args) => args.run(repo).await,
         }
     }
 }
@@ -105,6 +110,14 @@ pub struct SupervisorStartArgs {
     /// Path to the .status.org plan file
     #[arg(value_name = "PLAN_FILE")]
     pub plan_file: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(about = "Run the supervisor monitor loop (internal)", hide = true)]
+pub struct SupervisorRunSessionArgs {
+    /// Supervisor session ID (e.g., sup-...)
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -181,7 +194,12 @@ struct SupervisorSession {
     command_argv: Option<Vec<String>>,
     command_log: Option<String>,
     child_pid: Option<u32>,
+    #[serde(default)]
+    child_pgid: Option<i32>,
     exit_code: Option<i32>,
+
+    #[serde(default)]
+    supervisor_pid: Option<u32>,
 
     harbor: Option<HarborRunInfo>,
 
@@ -245,6 +263,14 @@ impl SupervisorStartArgs {
 
         let plan_rel = display_path_relative_to_repo(&repo_root, &plan_path);
 
+        let (argv, harbor_info) = match command_plan.as_ref() {
+            Some(plan) => {
+                let (argv, harbor_info) = plan.to_argv(&repo_root)?;
+                (Some(argv), harbor_info)
+            }
+            None => (None, None),
+        };
+
         let mut session = SupervisorSession {
             supervisor_session_id: session_id.clone(),
             status: SessionStatus::Created,
@@ -256,15 +282,19 @@ impl SupervisorStartArgs {
             max_revisions: self.max_revisions,
             escalation_timeout: self.escalation_timeout,
             agent: self.agent,
-            command_argv: None,
+            command_argv: argv,
             command_log: Some(display_path_relative_to_repo(&repo_root, &log_path)),
             child_pid: None,
+            child_pgid: None,
             exit_code: None,
+            supervisor_pid: None,
             harbor: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             finished_at: None,
         };
+
+        session.harbor = harbor_info;
 
         let session_path = session_dir.join("session.json");
         let events_path = session_dir.join("events.jsonl");
@@ -275,7 +305,7 @@ impl SupervisorStartArgs {
             json!({ "starting_milestone": starting_milestone }),
         )?;
 
-        let Some(command_plan) = command_plan else {
+        if session.command_argv.is_none() {
             println!("Started supervisor session {session_id} (no command executed)");
             println!("Session state: {}", session_path.display());
             println!(
@@ -285,97 +315,303 @@ impl SupervisorStartArgs {
             return Ok(());
         };
 
-        let (argv, harbor_info) = command_plan.to_argv(&repo_root)?;
-
-        session.command_argv = Some(argv.clone());
-        session.harbor = harbor_info;
-        session.status = SessionStatus::Running;
-        session.updated_at = Utc::now();
-        write_session(&session_path, &session)?;
-
-        info!(
-            session_id = %session_id,
-            argv = ?argv,
-            "starting supervisor command"
-        );
-        append_event(
-            &events_path,
-            "command_start",
-            json!({ "argv": argv, "log_path": log_path.display().to_string() }),
-        )?;
-
-        let mut log_file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&log_path)
-            .with_context(|| format!("open log file {}", log_path.display()))?;
-
-        writeln!(
-            log_file,
-            "[{}] supervisor_session_id={} starting command: {}",
-            Utc::now().to_rfc3339(),
-            session_id,
-            argv.join(" ")
-        )
-        .ok();
-
-        let mut child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(&repo_root)
-            .env("AH_SUPERVISOR_SESSION_ID", &session_id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(
-                log_file.try_clone().context("clone log file handle for stdout")?,
-            ))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .with_context(|| format!("spawn command: {}", argv[0]))?;
-
-        session.child_pid = child.id();
-        session.updated_at = Utc::now();
-        write_session(&session_path, &session)?;
-
         println!("Started supervisor session {session_id}");
         println!("Log: {}", log_path.display());
 
         if self.detach {
+            let supervisor_pid = spawn_supervisor_daemon(&repo_root, &session_id, &events_path)
+                .context("spawn supervisor daemon")?;
+
+            session.supervisor_pid = Some(supervisor_pid);
+            session.status = SessionStatus::Running;
+            session.updated_at = Utc::now();
+            write_session(&session_path, &session)?;
+
             append_event(
                 &events_path,
-                "command_detached",
-                json!({ "pid": session.child_pid }),
+                "supervisor_detached",
+                json!({ "pid": supervisor_pid }),
             )?;
-            println!("Detached supervisor session {session_id}");
-            println!("Log: {}", log_path.display());
+            println!("Detached supervisor session {session_id} (pid={supervisor_pid})");
             return Ok(());
         }
 
-        let exit = child.wait().await.context("wait for command")?;
-        let exit_code = exit.code();
+        SupervisorRunSessionArgs {
+            session_id: session_id.clone(),
+        }
+        .run(repo_root.to_str())
+        .await?;
 
-        session.exit_code = exit_code;
+        Ok(())
+    }
+}
+
+impl SupervisorRunSessionArgs {
+    pub async fn run(self, repo: Option<&str>) -> Result<()> {
+        let repo_root = resolve_repo_root(repo, &std::env::current_dir().context("get CWD")?)?;
+        let session_dir = supervisor_session_dir(&repo_root, &self.session_id);
+        let session_path = session_dir.join("session.json");
+        let events_path = session_dir.join("events.jsonl");
+
+        let mut session = read_session(&session_path)
+            .with_context(|| format!("read session {}", session_path.display()))?;
+
+        session.supervisor_pid = Some(std::process::id());
         session.updated_at = Utc::now();
-        session.finished_at = Some(Utc::now());
-        session.status = if exit.success() {
-            SessionStatus::Completed
-        } else {
-            SessionStatus::Failed
-        };
         write_session(&session_path, &session)?;
-
         append_event(
             &events_path,
-            "command_end",
-            json!({ "success": exit.success(), "exit_code": exit_code }),
+            "supervisor_started",
+            json!({ "pid": session.supervisor_pid }),
         )?;
 
-        if exit.success() {
-            println!("Completed (exit=0) session {session_id}");
+        let log_path = match session.command_log.as_deref() {
+            Some(path) => resolve_optional_path(&repo_root, path)?,
+            None => repo_root
+                .join(".ah")
+                .join("output")
+                .join(format!("{}.log", session.supervisor_session_id)),
+        };
+
+        let argv = session.command_argv.clone().context("missing command argv in session.json")?;
+
+        if argv.is_empty() {
+            bail!("command argv is empty");
+        }
+
+        // Spawn child if needed.
+        let mut child = if session.child_pid.map(is_pid_running).unwrap_or(false) {
+            None
         } else {
-            println!(
-                "Failed (exit={}) session {session_id}",
-                exit_code.map(|c| c.to_string()).unwrap_or_else(|| "<signal>".into())
+            fs::create_dir_all(log_path.parent().context("log path missing parent directory")?)
+                .with_context(|| format!("create log dir {}", log_path.display()))?;
+
+            let mut log_file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&log_path)
+                .with_context(|| format!("open log file {}", log_path.display()))?;
+
+            writeln!(
+                log_file,
+                "[{}] supervisor_session_id={} starting command: {}",
+                Utc::now().to_rfc3339(),
+                session.supervisor_session_id,
+                argv.join(" ")
+            )
+            .ok();
+
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .current_dir(&repo_root)
+                .env("AH_SUPERVISOR_SESSION_ID", &session.supervisor_session_id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(
+                    log_file.try_clone().context("clone log file handle for stdout")?,
+                ))
+                .stderr(Stdio::from(log_file));
+
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    // Put the child into its own process group so we can signal/kill it safely.
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+
+            let child = cmd.spawn().with_context(|| format!("spawn command: {}", argv[0]))?;
+
+            let pid = child.id().context("child process has no PID")?;
+
+            session.child_pid = Some(pid);
+            #[cfg(unix)]
+            {
+                session.child_pgid = Some(pid as i32);
+            }
+            session.status = SessionStatus::Running;
+            session.updated_at = Utc::now();
+            write_session(&session_path, &session)?;
+
+            info!(
+                session_id = %session.supervisor_session_id,
+                pid = pid,
+                argv = ?argv,
+                "started supervisor child"
             );
+
+            append_event(
+                &events_path,
+                "command_start",
+                json!({ "argv": argv, "log_path": log_path.display().to_string(), "pid": pid }),
+            )?;
+
+            Some(child)
+        };
+
+        let mut cursor = EventCursor::new();
+        let mut last_log_size = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let mut last_harbor_trials: Option<u64> = None;
+        let mut last_progress_at = Instant::now();
+        let mut stall_reported = false;
+
+        // Basic anti-halting: detect lack of output/progress and emit an evidence bundle.
+        let stall_timeout = Duration::from_secs(15 * 60);
+
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            let exited = if let Some(c) = child.as_mut() {
+                tokio::select! {
+                    exit = c.wait() => Some(exit.context("wait for child process")?),
+                    _ = tick.tick() => None,
+                }
+            } else {
+                tick.tick().await;
+                None
+            };
+
+            // Handle periodic monitoring / interventions.
+            let mut session_latest = read_session(&session_path).unwrap_or(session.clone());
+
+            if let Some(exit) = exited {
+                let exit_code = exit.code();
+                let success = exit.success();
+
+                session_latest.exit_code = exit_code;
+                session_latest.updated_at = Utc::now();
+                session_latest.finished_at = Some(Utc::now());
+                session_latest.status = if success {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Failed
+                };
+                write_session(&session_path, &session_latest)?;
+
+                append_event(
+                    &events_path,
+                    "command_end",
+                    json!({ "success": success, "exit_code": exit_code }),
+                )?;
+
+                if success {
+                    println!(
+                        "Completed (exit=0) session {}",
+                        session_latest.supervisor_session_id
+                    );
+                } else {
+                    println!(
+                        "Failed (exit={}) session {}",
+                        exit_code.map(|c| c.to_string()).unwrap_or_else(|| "<signal>".into()),
+                        session_latest.supervisor_session_id
+                    );
+                }
+
+                break;
+            }
+
+            if child.is_none()
+                && session_latest.child_pid.is_some()
+                && !session_latest.child_pid.map(is_pid_running).unwrap_or(false)
+                && session_latest.status == SessionStatus::Running
+            {
+                // We are not the parent of the child process (adopted session), so we cannot
+                // reliably obtain an exit code. Mark as completed with an unknown exit code.
+                session_latest.updated_at = Utc::now();
+                session_latest.finished_at = Some(Utc::now());
+                session_latest.status = SessionStatus::Completed;
+                write_session(&session_path, &session_latest)?;
+                append_event(
+                    &events_path,
+                    "command_end_orphaned",
+                    json!({ "pid": session_latest.child_pid }),
+                )
+                .ok();
+                println!(
+                    "Completed (exit=unknown) session {}",
+                    session_latest.supervisor_session_id
+                );
+                break;
+            }
+
+            // Apply pending intervention events.
+            if let Err(e) = apply_interventions(
+                &repo_root,
+                &events_path,
+                &mut cursor,
+                &mut session_latest,
+                &session_path,
+            )
+            .await
+            {
+                warn!(error = %e, "failed to apply interventions");
+            }
+
+            // Progress tracking: Harbor job summary.
+            if let Some(harbor) = session_latest.harbor.as_ref() {
+                if let Ok(summary) = load_harbor_job_summary(&repo_root, harbor) {
+                    let n_trials = summary.n_trials;
+                    if n_trials.is_some() && n_trials != last_harbor_trials {
+                        last_harbor_trials = n_trials;
+                        last_progress_at = Instant::now();
+                        stall_reported = false;
+                        let _ = append_event(
+                            &events_path,
+                            "harbor_progress",
+                            json!({
+                                "n_trials": summary.n_trials,
+                                "n_errors": summary.n_errors,
+                                "mean": summary.mean,
+                                "passed": summary.passed,
+                                "failed": summary.failed,
+                                "finished_at": summary.finished_at,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            // Progress tracking: command log growth.
+            if let Ok(meta) = fs::metadata(&log_path) {
+                let size = meta.len();
+                if size > last_log_size {
+                    last_log_size = size;
+                    last_progress_at = Instant::now();
+                    stall_reported = false;
+                }
+            }
+
+            // Basic stall detection.
+            if !stall_reported
+                && session_latest.status == SessionStatus::Running
+                && Instant::now().duration_since(last_progress_at) > stall_timeout
+                && session_latest.child_pid.map(is_pid_running).unwrap_or(false)
+            {
+                stall_reported = true;
+                if let Ok(bundle) = write_stall_evidence_bundle(
+                    &repo_root,
+                    &session_latest.supervisor_session_id,
+                    &log_path,
+                    session_latest.harbor.as_ref(),
+                ) {
+                    let _ = append_event(
+                        &events_path,
+                        "stall_detected",
+                        json!({
+                            "no_progress_for_secs": stall_timeout.as_secs(),
+                            "evidence_dir": bundle.display().to_string(),
+                        }),
+                    );
+                    warn!(
+                        session_id = %session_latest.supervisor_session_id,
+                        evidence_dir = %bundle.display(),
+                        "no progress detected for {}s; wrote evidence bundle",
+                        stall_timeout.as_secs()
+                    );
+                }
+            }
         }
 
         Ok(())
@@ -400,6 +636,7 @@ impl SupervisorStatusArgs {
             .and_then(|p| resolve_optional_path(&repo_root, p).ok());
 
         let child_running = session.child_pid.map(is_pid_running).unwrap_or(false);
+        let supervisor_running = session.supervisor_pid.map(is_pid_running).unwrap_or(false);
 
         let mut report = json!({
             "supervisor_session_id": session.supervisor_session_id,
@@ -412,7 +649,10 @@ impl SupervisorStatusArgs {
             "escalation_timeout": session.escalation_timeout,
             "agent": session.agent,
             "command_argv": session.command_argv,
+            "supervisor_pid": session.supervisor_pid,
+            "supervisor_running": supervisor_running,
             "child_pid": session.child_pid,
+            "child_pgid": session.child_pgid,
             "child_running": child_running,
             "exit_code": session.exit_code,
             "created_at": session.created_at,
@@ -512,6 +752,8 @@ impl SupervisorInterveneArgs {
         let mut session = read_session(&session_path)
             .with_context(|| format!("read session {}", session_path.display()))?;
 
+        let supervisor_running = session.supervisor_pid.map(is_pid_running).unwrap_or(false);
+
         let mut any_action = false;
 
         if let Some(message) = self.message {
@@ -537,51 +779,19 @@ impl SupervisorInterveneArgs {
 
         if self.pause {
             any_action = true;
-            if session.status != SessionStatus::Running {
-                warn!("session is not running; cannot pause");
-            } else if let Some(pid) = session.child_pid {
-                #[cfg(unix)]
-                {
-                    use nix::sys::signal::{Signal, kill};
-                    use nix::unistd::Pid;
-                    kill(Pid::from_raw(pid as i32), Signal::SIGSTOP)
-                        .with_context(|| format!("SIGSTOP pid={pid}"))?;
-                    session.status = SessionStatus::Paused;
-                    session.updated_at = Utc::now();
-                    write_session(&session_path, &session)?;
-                    append_event(&events_path, "pause", json!({ "pid": pid }))?;
-                }
-                #[cfg(not(unix))]
-                {
-                    warn!("pause is not supported on this platform");
-                }
+            if supervisor_running {
+                append_event(&events_path, "pause_requested", json!({}))?;
             } else {
-                warn!("no child PID recorded; cannot pause");
+                apply_pause_now(&mut session, &session_path, &events_path)?;
             }
         }
 
         if self.resume {
             any_action = true;
-            if session.status != SessionStatus::Paused {
-                warn!("session is not paused; cannot resume");
-            } else if let Some(pid) = session.child_pid {
-                #[cfg(unix)]
-                {
-                    use nix::sys::signal::{Signal, kill};
-                    use nix::unistd::Pid;
-                    kill(Pid::from_raw(pid as i32), Signal::SIGCONT)
-                        .with_context(|| format!("SIGCONT pid={pid}"))?;
-                    session.status = SessionStatus::Running;
-                    session.updated_at = Utc::now();
-                    write_session(&session_path, &session)?;
-                    append_event(&events_path, "resume", json!({ "pid": pid }))?;
-                }
-                #[cfg(not(unix))]
-                {
-                    warn!("resume is not supported on this platform");
-                }
+            if supervisor_running {
+                append_event(&events_path, "resume_requested", json!({}))?;
             } else {
-                warn!("no child PID recorded; cannot resume");
+                apply_resume_now(&mut session, &session_path, &events_path)?;
             }
         }
 
@@ -905,6 +1115,242 @@ fn resolve_optional_path(repo_root: &Path, stored: &str) -> Result<PathBuf> {
         return Ok(p);
     }
     Ok(repo_root.join(p))
+}
+
+fn spawn_supervisor_daemon(repo_root: &Path, session_id: &str, events_path: &Path) -> Result<u32> {
+    let exe = std::env::current_exe().context("get current exe")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(repo_root)
+        .arg("supervisor")
+        .arg("run-session")
+        .arg(session_id)
+        .stdin(Stdio::null());
+
+    let output_dir = repo_root.join(".ah").join("output");
+    fs::create_dir_all(&output_dir)
+        .with_context(|| format!("create output dir {}", output_dir.display()))?;
+    let supervisor_log_path = output_dir.join(format!("{session_id}.supervisor.log"));
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&supervisor_log_path)
+        .with_context(|| format!("open {}", supervisor_log_path.display()))?;
+
+    cmd.stdout(Stdio::from(
+        log_file.try_clone().context("clone supervisor log handle for stdout")?,
+    ))
+    .stderr(Stdio::from(log_file));
+
+    let child = cmd.spawn().context("spawn supervisor daemon")?;
+    append_event(
+        events_path,
+        "supervisor_spawned",
+        json!({ "pid": child.id(), "log": supervisor_log_path.display().to_string() }),
+    )
+    .ok();
+    Ok(child.id())
+}
+
+struct EventCursor {
+    offset: u64,
+}
+
+impl EventCursor {
+    fn new() -> Self {
+        Self { offset: 0 }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionEvent {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    _data: serde_json::Value,
+}
+
+async fn apply_interventions(
+    _repo_root: &Path,
+    events_path: &Path,
+    cursor: &mut EventCursor,
+    session: &mut SupervisorSession,
+    session_path: &Path,
+) -> Result<()> {
+    let events = read_new_events(events_path, cursor)?;
+    for ev in events {
+        match ev.kind.as_str() {
+            "pause_requested" | "pause" => {
+                apply_pause_now(session, session_path, events_path)?;
+            }
+            "resume_requested" | "resume" => {
+                apply_resume_now(session, session_path, events_path)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn read_new_events(events_path: &Path, cursor: &mut EventCursor) -> Result<Vec<SessionEvent>> {
+    if !events_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut f = fs::File::open(events_path)
+        .with_context(|| format!("open events {}", events_path.display()))?;
+    f.seek(SeekFrom::Start(cursor.offset))
+        .with_context(|| format!("seek events {}", events_path.display()))?;
+
+    let mut buf = String::new();
+    f.read_to_string(&mut buf)
+        .with_context(|| format!("read events {}", events_path.display()))?;
+    cursor.offset = f.stream_position().unwrap_or(cursor.offset);
+
+    let mut out = Vec::new();
+    for line in buf.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(ev) => out.push(ev),
+            Err(_) => continue,
+        }
+    }
+    Ok(out)
+}
+
+fn apply_pause_now(
+    session: &mut SupervisorSession,
+    session_path: &Path,
+    events_path: &Path,
+) -> Result<()> {
+    if session.status != SessionStatus::Running {
+        warn!("session is not running; cannot pause");
+        return Ok(());
+    }
+    let Some(pid) = session.child_pid else {
+        warn!("no child PID recorded; cannot pause");
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        let target = session.child_pgid.unwrap_or(pid as i32);
+        // Negative PID targets the process group on Unix.
+        kill(Pid::from_raw(-target), Signal::SIGSTOP)
+            .or_else(|_| kill(Pid::from_raw(pid as i32), Signal::SIGSTOP))
+            .with_context(|| format!("SIGSTOP pid={pid} pgid={target}"))?;
+        session.status = SessionStatus::Paused;
+        session.updated_at = Utc::now();
+        write_session(session_path, session)?;
+        append_event(
+            events_path,
+            "pause_applied",
+            json!({ "pid": pid, "pgid": target }),
+        )
+        .ok();
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        warn!("pause is not supported on this platform");
+        Ok(())
+    }
+}
+
+fn apply_resume_now(
+    session: &mut SupervisorSession,
+    session_path: &Path,
+    events_path: &Path,
+) -> Result<()> {
+    if session.status != SessionStatus::Paused {
+        warn!("session is not paused; cannot resume");
+        return Ok(());
+    }
+    let Some(pid) = session.child_pid else {
+        warn!("no child PID recorded; cannot resume");
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        let target = session.child_pgid.unwrap_or(pid as i32);
+        kill(Pid::from_raw(-target), Signal::SIGCONT)
+            .or_else(|_| kill(Pid::from_raw(pid as i32), Signal::SIGCONT))
+            .with_context(|| format!("SIGCONT pid={pid} pgid={target}"))?;
+        session.status = SessionStatus::Running;
+        session.updated_at = Utc::now();
+        write_session(session_path, session)?;
+        append_event(
+            events_path,
+            "resume_applied",
+            json!({ "pid": pid, "pgid": target }),
+        )
+        .ok();
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        warn!("resume is not supported on this platform");
+        Ok(())
+    }
+}
+
+fn write_stall_evidence_bundle(
+    repo_root: &Path,
+    session_id: &str,
+    log_path: &Path,
+    harbor: Option<&HarborRunInfo>,
+) -> Result<PathBuf> {
+    let base = repo_root.join(".ah").join("diagnostics").join(session_id);
+    let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let dir = base.join(ts);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+
+    // Log tail.
+    let tail = tail_file_lines(log_path, 200, 512 * 1024).unwrap_or_default();
+    fs::write(dir.join("command-log-tail.txt"), tail.join("\n"))
+        .with_context(|| "write command-log-tail.txt")?;
+
+    // Best-effort ps snapshot.
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("ps")
+            .arg("-eo")
+            .arg("pid,ppid,pgid,stat,etime,cmd")
+            .output()
+        {
+            let mut text = String::new();
+            text.push_str(&String::from_utf8_lossy(&out.stdout));
+            if !out.stderr.is_empty() {
+                text.push_str("\n# stderr:\n");
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = fs::write(dir.join("ps.txt"), text);
+        }
+    }
+
+    // Harbor pointers (copy result.json if present).
+    if let Some(h) = harbor {
+        let job_dir = harbor_job_dir(repo_root, h);
+        let _ = fs::write(
+            dir.join("harbor-job-dir.txt"),
+            job_dir.display().to_string(),
+        );
+        let result = job_dir.join("result.json");
+        if result.exists() {
+            let _ = fs::copy(&result, dir.join("harbor-result.json"));
+        }
+    }
+
+    Ok(dir)
 }
 
 #[cfg(unix)]
