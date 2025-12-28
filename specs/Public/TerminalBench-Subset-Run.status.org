@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Fix the v30 supervised-agent Codex launch bug (stdin + auth injection) and rerun the 10-task subset as v31 to get a meaningful comparison against the v29 minimal baseline.
+  :next_steps: Ensure Codex credentials are available inside Harbor trial containers (e.g. set `OPENAI_API_KEY`) and rerun the v31 supervised config to get a meaningful comparison vs the v29 minimal baseline.
   :last_updated: 2025-12-28
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -132,19 +132,36 @@
 
 ** M5: Fix supervised agent Codex launch + rerun (v31)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
     - [x] Fix supervised agent Codex launch so the prompt is actually provided to `codex exec` and auth.json is written correctly.
     - [x] Add a new 10-task Harbor config for the rerun.
-    - [ ] Run the 10-task subset and compare to v29 minimal prompt baseline.
+    - [x] Run the 10-task subset and compare to v29 minimal prompt baseline.
 
 *** Verification
     - test_name: verify_supervised_agent_prompt_is_provided
       description: In the v31 job, `jobs/.../*__/agent/supervisor/attempt-01/codex.txt` should not contain `No prompt provided via stdin.` (and should contain Codex JSONL events).
-      status: pending
+      status: passing
+      file: jobs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022/cancel-async-tasks__PWJEQtU/agent/supervisor/attempt-01/codex.txt
 
 *** Implementation Details
     - Harbor config (rerun): `bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`
     - Planned run command: `bin/harbor-patched run --config bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`
+    - Supervisor session id: `sup-95f4f4f74bf34786b881ba94621ade07`
+    - Harbor job dir: `jobs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022`
+    - Command log: `.ah/output/sup-95f4f4f74bf34786b881ba94621ade07.log`
+    - Supervisor log: `.ah/output/sup-95f4f4f74bf34786b881ba94621ade07.supervisor.log`
+    - Result summary: mean=0.0, passed=0, failed=10, infra_errors=0 (`jobs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022/result.json`).
+    - Note: `codex.txt` now shows Codex JSONL events (prompt delivered), but all trials fail with `401 Unauthorized` in this environment due to missing credentials inside the trial containers (e.g. `jobs/.../cancel-async-tasks__PWJEQtU/agent/supervisor/attempt-01/codex.txt`).
+
+** M6: Rerun supervised subset with valid credentials
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [ ] Ensure `OPENAI_API_KEY` (or equivalent Codex auth) is available to Harbor trial containers.
+    - [ ] Rerun `bench/terminalbench/configs/tbench-codex-supervised-v31-10tasks-localregistry-20251228-103022.json`.
+    - [ ] Compare to v29 minimal baseline and decide next iteration (hang-mitigation only vs richer verifier-equivalent strategies).
