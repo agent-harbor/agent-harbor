@@ -71,7 +71,7 @@
 *** Verification
     - test_name: verify_status_file_updated_with_artifact_paths
       description: Status file has concrete file paths for the run artifacts and updated `:next_steps:` for the next iteration.
-      status: completed
+      status: passing
 
 ** M3: Minimal prompt + daemon supervisor run
    :PROPERTIES:
@@ -88,7 +88,7 @@
 *** Verification
     - test_name: verify_supervisor_detach_spawns_daemon
       description: During the run, `ah supervisor status --json` reports a `supervisor_pid` and `supervisor_running=true`; after completion it reports `status=completed` and the Harbor summary.
-      status: completed
+      status: passing
 
 *** Implementation Details
     - Supervisor session id: `sup-30380a2fc22a4b16a04d271ff7b55914`
