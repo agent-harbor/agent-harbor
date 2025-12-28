@@ -2745,6 +2745,7 @@ async fn run_command_in_agentfs_workspace(
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
     }
 
+    configure_git_identity_env(&mut cmd);
     configure_spawned_process(&mut cmd);
 
     let child = cmd.spawn().with_context(|| {
