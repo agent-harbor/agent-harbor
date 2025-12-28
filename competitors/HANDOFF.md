@@ -4,6 +4,8 @@
 
 This folder contains lightweight competitor/benchmark notes meant to be updated over time without blowing up context windows. Follow `competitors/research-guidelines.md:1`.
 
+Canonical methodology lives in `docs/Research-Methodology.md`.
+
 ## How to continue (process)
 
 - Start with **angles** first: product + tech stack + team (per `competitors/research-guidelines.md:1`).
