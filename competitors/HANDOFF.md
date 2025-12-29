@@ -1,6 +1,6 @@
-# Competitor Research — Handoff (checkpoint `2025-12-13`)
+# Competitor Research — Handoff (checkpoint `2025-12-29`)
 
-<!-- cspell:ignore llms jina humanlayer Codebuff codebuff Capy capy Scrapybara appbench codecapy scrapybara -->
+<!-- cspell:ignore terragon terragonlabs llms jina humanlayer Codebuff codebuff Capy capy Scrapybara appbench codecapy scrapybara -->
 
 This folder contains lightweight competitor/benchmark notes meant to be updated over time without blowing up context windows. Follow `competitors/research-guidelines.md:1`.
 
@@ -9,6 +9,9 @@ Canonical methodology lives in `docs/Research-Methodology.md`.
 ## How to continue (process)
 
 - Start with **angles** first: product + tech stack + team (per `competitors/research-guidelines.md:1`).
+- Explicitly capture **orchestration + reliability**:
+  - Orchestration primitives: session tree/job graph, background tasks/subagents, follow-up queues, cancellation/status/budgets.
+  - Reliability primitives: anti-halting triggers, timeouts, loop/stall detection, compaction/recovery, verifiers.
 - Prefer token-efficient sources:
   - `llms.txt`, `sitemap.xml`, docs `.md` pages.
   - `r.jina.ai/http(s)://…` for “HTML → Markdown” extraction.
@@ -37,6 +40,15 @@ Canonical methodology lives in `docs/Research-Methodology.md`.
   - Notes from Manus context engineering writeup: reduce/offload/isolate context; schema summaries; planner vs `todo.md` overhead; model routing + caching; “bitter lesson” harness future-proofing.
 - `competitors/app-bench.md:1`
   - Benchmark notes: 6 full-stack app tasks, best-of-3 one-shot generations, manual binary rubric scoring by 2 engineers; dataset published (HF) + example prompt/rubric repo.
+- `competitors/opencode.md:1`
+- `competitors/conductor.md:1`
+- `competitors/terragonlabs.md:1`
+
+Newer notes (2025-12-29 checkpoint) focus heavily on:
+
+- **Parallelism primitives** (workspaces/worktrees, task concurrency, follow-up queues)
+- **Time travel / checkpointing** (git-refs checkpoints, session fork/revert)
+- **Anti-halting** as a harness feature, not a user responsibility
 
 ## Suggested next research tasks (prioritized)
 
@@ -53,6 +65,14 @@ Canonical methodology lives in `docs/Research-Methodology.md`.
 - **Benchmarks**
   - Add a `competitors/ui-bench.md` note (methodology + what it measures) to mirror `competitors/app-bench.md`.
   - Consider an Agent Harbor “capstone” benchmark: single ambiguous app task + hidden acceptance tests (App-Bench-style rubric but automated).
+
+- **Conductor**
+  - Clarify how checkpoints are implemented/retained (private refs naming/GC) and whether Codex gets the same safety surface as Claude Code.
+  - Validate the “spotlight testing” mechanism and its failure modes (state drift between worktree and repo root).
+
+- **Terragon**
+  - Clarify semantics of queued follow-ups vs follow-up tasks, and whether it forms a real job graph (dependencies) or a simple FIFO queue.
+  - Validate sandbox lifecycle details (hibernation/resume) and how CI failures are routed back into the agent loop.
 
 ## Temp artifacts (not committed)
 

@@ -1,98 +1,66 @@
-# Handoff — Research Work + Research Harness (Agent Harbor)
+# Handoff — Research: Agentic Coding UX + Competitors
 
-<!-- cspell:ignore workspacebench ericw Tembo Goedecke -->
+<!-- cspell:ignore askuserquestiontool jina numman opencode Sisyphus terragon terragonlabs trq212 steipete -->
 
-## Where the research work lives now
+This handoff is for continuing research work in this worktree and on this branch.
 
-Research notes were moved out of this worktree (`agent-harbor`, branch `workspacebench-mac-rebased`) into the dedicated research worktree:
+## Repo state
 
-- Path: `../agent-harbor-research-agentic-ux-competitors`
+- Worktree: `agent-harbor-research-agentic-ux-competitors`
 - Branch: `research-agentic-ux-competitors`
-- Remote branch: `origin/research-agentic-ux-competitors`
+- Remote: `origin/research-agentic-ux-competitors`
 
-In that worktree, the moved files are currently **untracked** (ready to `git add` + commit).
+## Ground rules (must follow)
 
-## Research note conventions (current)
+- Process is canonical in `docs/Research-Methodology.md`.
+- When presenting a new research/competitor note in chat:
+  - ALWAYS include the TL;DR (prefer `*.short.md`).
+  - Then ask **2–3** targeted follow-up questions **in chat only** (don’t write them into the note files). See `AGENTS.md`.
+- Commit messages must use heredoc syntax and conventional commits with a non-empty scope.
+- Don’t leave junk artifacts staged (e.g. `mutants.out/`); remove them before committing.
 
-- One long note per source:
+## Where research artifacts live
+
+- Agentic coding UX posts / threads:
   - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.md`
-- One short note per source (≤10 lines):
   - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.short.md`
-- Style: “source-first, then Agent Harbor mapping”, with concrete product/harness implications.
+- Competitors / adjacent products (living notes): `competitors/<name>.md`
 
-## What was added (and moved) in the latest batch
+## What to capture (new emphasis)
 
-These notes were created in this session and moved into the research worktree:
+The methodology now explicitly calls out two high-signal axes. Capture both for every serious competitor/post:
 
-- Anthropic: Confidential Inference via Trusted VMs
-  - `research/2025-12-29-anthropic-confidential-inference-trusted-vms-vs-agent-harbor.md`
-  - `research/2025-12-29-anthropic-confidential-inference-trusted-vms-vs-agent-harbor.short.md`
-- Eric Wang tweet (image): “GPT‑5 for Coding” prompting tips
-  - `research/2025-12-29-ericw-ai-openai-gpt-5-for-coding-prompting-tips-vs-agent-harbor.md`
-  - `research/2025-12-29-ericw-ai-openai-gpt-5-for-coding-prompting-tips-vs-agent-harbor.short.md`
+- **Orchestration primitives**: background jobs/subagents, session tree/job graph, cancellation, status, budgets, follow-up queues.
+- **Reliability primitives**: anti-halting triggers, timeouts, compaction/recovery, loop detection, verifiers.
 
-Other existing notes in the moved batch include: Tembo docs, Sean Goedecke code review framing, Reddit agent workflows, a16z “Big Ideas 2026”, etc.
+## Operational loop (repeat per source)
 
-## Research work “next”
+1. Collect sources (prefer primary docs/repos); if behind login (X/paywall), save screenshot text or use `https://r.jina.ai/https://…`.
+2. Write a long note + short TL;DR note (≤10 lines).
+3. Record provenance (sources, fetch date, repo commit SHA if applicable).
+4. Commit + push frequently; let pre-commit hooks enforce formatting/lints.
 
-1. In `../agent-harbor-research-agentic-ux-competitors`:
-   - `git status`
-   - `git add research/`
-   - commit + push to `research-agentic-ux-competitors`
+## Recent high-signal notes (starting points)
 
-2. Continue ingesting sources (tweets/blogs/videos) using the same pattern:
-   - long note + short note
-   - explicit “related to AH / not related / competing / reusable ideas” section
+- oh-my-opencode deep dive (job graph + todo-based anti-halting):
+  - `research/2025-12-22-numman-oh-my-opencode-vs-agent-harbor.md`
+  - `research/2025-12-22-numman-oh-my-opencode-vs-agent-harbor.short.md`
+- Spec-first “interview → spec → execute” workflow (`AskUserQuestionTool` pattern):
+  - `research/2025-12-29-trq212-claude-code-spec-interview-askuserquestiontool-vs-agent-harbor.md`
+- “Just talk to it” parallel-session workflow + blast-radius steering:
+  - `research/2025-12-29-steipete-just-talk-to-it-vs-agent-harbor.md`
 
-3. Start/continue an “essence extraction” pass:
-   - For each long note, extract ≤10 lines of the most durable insights into a companion summary doc (or a rolling synthesis file), then translate those into actionable harness principles for AH.
+## Current open threads / suggested next tasks
 
-## Research harness improvements (work in this worktree)
+- Extend competitor coverage of **job graphs + anti-halting**:
+  - Conductor (`competitors/conductor.md`): worktrees + checkpoints + “spotlight testing”.
+  - Terragon (`competitors/terragonlabs.md`): cloud sandboxes, task follow-ups, git checkpointing.
+  - OpenCode (`competitors/opencode.md`): permissions + session fork/revert + plugin surface.
+- Continue ingesting agentic UX posts into `research/` and optionally keep synthesis current:
+  - `research/2025-12-29-agentic-coding-frontier-synthesis.md`
 
-### What was done
+## Practical gotchas
 
-We implemented a first “conflicting instructions” linter and fixed one real contradiction it found:
-
-- **Conflict found**: root `AGENTS.md` implied new status files are `.status.md`, but `specs/AGENTS.md` + `specs/Public/Status-Files.md` require `.status.org`.
-- **Fix**: updated `AGENTS.md` to make `.status.org` the canonical format and label `.status.md` as legacy.
-
-New linter:
-
-- Script: `scripts/lint-agent-instructions.py`
-- Just target: `just lint-agent-instructions`
-- Current behavior:
-  - errors if multiple instruction files in the same directory differ (tool-dependent precedence risk),
-  - errors on a small set of machine-checkable conflicting directives (currently: status file extension),
-  - info if multiple instruction files exist but are identical (e.g., `AGENTS.md` + `CLAUDE.md` symlink/dup).
-
-### Current state (important)
-
-The harness changes are **not committed** in this worktree. `git status` here shows:
-
-- modified: `AGENTS.md`, `Justfile`
-- untracked: `scripts/lint-agent-instructions.py`
-
-Decide whether to:
-
-- commit these changes on the appropriate branch, OR
-- cherry-pick them into the research branch/worktree if you want the tooling there immediately.
-
-### Harness “next” ideas (high leverage)
-
-1. **Expand the linter’s directive set**
-   - Detect conflicts for a few more high-impact policies (examples):
-     - “never modify tests” vs “ok to modify tests”
-     - “run tests before finalizing” vs “don’t run tests”
-     - “status files are `.status.org`” vs “`.status.md`”
-   - Keep it conservative: only lint what can be detected reliably.
-
-2. **Synthesized effective ruleset (compiled instructions)**
-   - Generate a single “effective ruleset” artifact per task by combining:
-     - repo root instruction file(s),
-     - closest directory instruction file(s),
-     - tool-specific instruction files (if present),
-     - with explicit precedence + conflict reporting.
-   - Feed that single compiled ruleset to the agent, so tool differences don’t change behavior.
-
-3. **Integrate into CI / pre-commit (optional)**
-   - Add the linter to pre-commit or CI once false positives are low.
+- Pre-commit failures most commonly come from:
+  - Markdown bare URLs → wrap as `<https://...>`
+  - New proper nouns → add `<!-- cspell:ignore ... -->` to the note

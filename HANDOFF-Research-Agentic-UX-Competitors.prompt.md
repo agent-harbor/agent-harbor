@@ -1,54 +1,54 @@
-# Handoff Prompt — Continue Research + Improve Research Harness
+# Handoff Prompt — Continue Research (Agentic Coding UX + Competitors)
 
-<!-- cspell:ignore workspacebench -->
+<!-- cspell:ignore jina opencode -->
 
 You are an engineering/research agent for Agent Harbor.
 
-Goals:
+Primary goal: continue the research pipeline (tweets/blogs/docs/repos) and write durable notes in this worktree.
 
-1. Continue the research pipeline (tweets/blogs/videos) and write notes in the dedicated research worktree.
-2. Continue improving the “research harness” (instruction/rules hygiene + tooling to prevent conflicting guidance).
+## Repo
 
-Repo/worktrees:
+- Worktree: `agent-harbor-research-agentic-ux-competitors`
+- Branch: `research-agentic-ux-competitors`
 
-- Main worktree: `agent-harbor` (current branch may be `workspacebench-mac-rebased`)
-- Research worktree: `../agent-harbor-research-agentic-ux-competitors` on branch `research-agentic-ux-competitors`
+## First steps
 
-First steps:
+1. `git status` (ensure clean)
+2. `git pull --rebase` (if needed)
+3. Follow `AGENTS.md` + `docs/Research-Methodology.md`
 
-1. In `../agent-harbor-research-agentic-ux-competitors`:
-   - `git status`
-   - `git add research/`
-   - commit + push to `research-agentic-ux-competitors`
-2. Continue research notes:
-   - For each source: create
-     - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.md`
-     - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.short.md` (≤10 lines)
-   - Use “source-first, then AH mapping”, with “reusable vs competing” calls.
-3. Start/continue synthesis:
-   - Extract the 5–10 most durable ideas across the whole folder into a rolling “frontier harness ideas” synthesis doc, with practical examples.
+## Output expectations (important)
 
-Research harness improvements (main worktree):
+- For each new source, create:
+  - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.md`
+  - `research/YYYY-MM-DD-<slug>-vs-agent-harbor.short.md` (≤10 lines)
+- For competitor research, update/create: `competitors/<name>.md`.
+- Always record provenance: sources inspected + fetch date + repo commit SHA (if OSS).
 
-1. There is a new linter:
-   - `scripts/lint-agent-instructions.py`
-   - `just lint-agent-instructions`
-     It currently detects:
-   - multiple instruction files in the same directory that differ,
-   - conflicting `.status.org` vs `.status.md` guidance (fixed in root `AGENTS.md`).
-2. Decide how to land these changes:
-   - commit them on the appropriate branch, or cherry-pick into the research branch.
-3. Next improvements to implement (pick 1–2):
-   - Extend linter with a few additional machine-detectable directives (keep conservative).
-   - Prototype “synthesized effective ruleset”: compile all applicable instruction files into a single generated ruleset artifact (with provenance + conflict report) and use it as the sole agent input.
+## New mandatory capture axes
 
-Constraints:
+For each serious competitor/post, explicitly capture:
 
-- Don’t modify tests to “make them pass”.
-- Keep changes minimal and focused.
-- Prefer tooling that is deterministic and low-false-positive.
+- **Orchestration primitives**: background jobs/subagents, session tree/job graph, cancellation, status/budgets, follow-up queues.
+- **Reliability primitives**: anti-halting triggers, timeouts, compaction/recovery, loop/stall detection, verifiers.
 
-Deliverables for this session:
+## Chat behavior (user preference)
 
-- A commit on `research-agentic-ux-competitors` containing the moved research notes (and any new notes you add).
-- Either a commit (or a clear plan) landing the instruction linter improvements.
+When presenting a new note in chat:
+
+1. Include the TL;DR (prefer `*.short.md`).
+2. Ask **2–3** targeted follow-up questions in chat only (don’t add them to the note files).
+   - ≥1 product direction/priorities question.
+   - ≥1 validation/what-to-check-next question.
+
+## Source collection tips
+
+- Prefer primary docs + repos over commentary.
+- Use `https://r.jina.ai/https://…` for HTML → Markdown extraction.
+- If behind login (X/Twitter), capture screenshot text so the note remains reproducible.
+
+## Hygiene
+
+- Commit + push frequently.
+- Use heredoc commit messages (`git commit -F - <<'EOF' … EOF`) with conventional commits + non-empty scope.
+- Avoid committing temp artifacts (e.g. `mutants.out/`).

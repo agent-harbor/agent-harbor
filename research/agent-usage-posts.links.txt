@@ -1,0 +1,9 @@
+# Backlog of agentic coding UX sources to ingest
+#
+# Conventions:
+# - One URL per line
+# - When processed, create:
+#   - research/YYYY-MM-DD-<slug>-vs-agent-harbor.md
+#   - research/YYYY-MM-DD-<slug>-vs-agent-harbor.short.md
+# - If behind login (X/Twitter), capture screenshot text or use r.jina.ai when possible.
+
