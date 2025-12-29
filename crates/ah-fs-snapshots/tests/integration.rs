@@ -305,6 +305,7 @@ fn test_btrfs_provider_matrix() {
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[serial_test::file_serial(agentfs)]
 #[test]
+#[ignore = "Requires a working AgentFS daemon + interpose harness on macOS"]
 fn test_agentfs_provider_matrix() {
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
