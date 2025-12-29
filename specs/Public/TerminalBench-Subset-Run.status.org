@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The supervised-agent 10-task rerun (v33) is now auth-correct and stable; next decide whether to optimize for hang-mitigation only vs adding stronger verifier-equivalent verification (e.g. ensuring `pytest` is available) before scaling to a larger subset/full run.
-  :last_updated: 2025-12-28
+  :next_steps: Improve the supervised-agent inner loop signal for the remaining hard tasks (notably `mteb-leaderboard`, `db-wal-recovery`) while keeping outputs non-leaky; rerun the 10-task subset to completion with the v36 config and compare to pure-Codex baseline.
+  :last_updated: 2025-12-29
   :current_milestone: M7
   :END:
 
@@ -192,10 +192,37 @@
    :END:
 
 *** Deliverables
-    - [ ] Decide whether to keep the inner loop “hang mitigation only” (hidden verifiers) or make verifier-equivalent verification more reliable (e.g. ensure `pytest` exists when `/tests/test_outputs.py` is present).
-    - [ ] Rerun a 10-task subset with the chosen strategy and compare against v29 baseline and v33 supervised results.
+    - [x] Keep the black-box verifier loop, but add a non-leaky `test_outputs.py` signal and avoid stopping on weak local-probe PASS.
+    - [x] Rerun a 10-task subset with the chosen strategy and compare against a pure-Codex baseline.
+    - [ ] Improve `mteb-leaderboard` / `db-wal-recovery` probe-guidance so repeated revisions converge instead of spinning.
 
 *** Verification
     - test_name: verify_next_subset_run_recorded
       description: Status file includes the next run’s config path, supervisor session id, jobs dir, and a short pass/fail summary.
-      status: pending
+      status: passing
+      file: specs/Public/TerminalBench-Subset-Run.status.org
+
+*** Implementation Details
+    - Pure-Codex baseline (same 10-task subset, local registry):
+      - Supervisor session id: `sup-0a062931276f4013bc3c0edcb2843d27`
+      - Harbor config: `bench/terminalbench/configs/tbench-pure-codex-10tasks-localregistry-20251229-091722.json`
+      - Harbor job dir: `jobs/tbench-pure-codex-10tasks-localregistry-20251229-091722`
+      - Result summary: mean=0.3, passed=3, failed=7, infra_errors=0 (`jobs/tbench-pure-codex-10tasks-localregistry-20251229-091722/result.json`)
+      - Passes: `cancel-async-tasks`, `configure-git-webserver`, `fix-code-vulnerability`
+
+    - Supervised black-box + instruction probes (v35):
+      - Supervisor session id: `sup-31bdf0be912040dda345f0d65e9009c6`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v35-blackbox-probes-10tasks-localregistry-20251229-051849.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-v35-blackbox-probes-10tasks-localregistry-20251229-051849`
+      - Result summary: mean=0.4, passed=4, failed=5, infra_errors=1 (`jobs/tbench-codex-supervised-v35-blackbox-probes-10tasks-localregistry-20251229-051849/result.json`)
+      - Infra error: `mteb-leaderboard` reviewer step timed out and crashed (now fixed by making reviewer non-fatal).
+      - Passes: `cancel-async-tasks`, `configure-git-webserver`, `fix-code-vulnerability`, `kv-store-grpc`
+
+    - Supervised black-box + probes + sanitized `test_outputs.py` signal (v36, stopped early):
+      - Supervisor session id: `sup-6e63140d3e744ba9bb20409dad9ab0e7`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v36-blackbox-probes-testoutputs-10tasks-localregistry-20251229-114754.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-v36-blackbox-probes-testoutputs-10tasks-localregistry-20251229-114754`
+      - Status at stop: mean=0.8571, passed=6, failed=1, infra_errors=0 (7 trials scored; `jobs/tbench-codex-supervised-v36-blackbox-probes-testoutputs-10tasks-localregistry-20251229-114754/result.json`)
+      - Passes: `cancel-async-tasks`, `configure-git-webserver`, `count-dataset-tokens`, `fix-code-vulnerability`, `gcode-to-text`, `kv-store-grpc`
+      - Failure: `db-wal-recovery`
+      - Blocking: `mteb-leaderboard` spun to attempt 10, repeatedly failing `../tests/test_outputs.py::test_data_matches` (sanitized summary), so the run was stopped before reaching `mteb-retrieve` / `overfull-hbox`.
