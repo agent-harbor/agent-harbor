@@ -14,6 +14,10 @@ tests firsts, one by one:
 
 ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts.
 
+## Research notes
+
+- When presenting a new research/competitor note in chat, ALWAYS include the TL;DR (prefer the corresponding `*.short.md` if it exists).
+
 ## Managing dependencies
 
 The development environment of this project is managed in a nix flake at the root of the repo.
