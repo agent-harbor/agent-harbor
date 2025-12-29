@@ -24,7 +24,7 @@ The goal is to produce **durable artifacts** we can reference later (and that su
   - Don’t paste huge HTML/JS bundles into chat.
   - Keep raw extracts in files; keep chat summaries short.
 - **Artifacts > narration**: store facts, key primitives, workflows, and unknowns as structured notes.
-- **Interactive follow-ups**: when sharing a note in chat, ask 2–4 targeted questions after the TL;DR.
+- **Interactive follow-ups**: when sharing a note in chat, ask 2–3 targeted questions after the TL;DR.
   - Ask at least 1 question about product direction/priorities.
   - Ask at least 1 question about what to validate next (facts to confirm / sources to inspect).
   - Keep these questions in chat only (don’t add them to the note files).
