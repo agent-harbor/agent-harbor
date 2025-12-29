@@ -255,7 +255,7 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
 
         if !existing.is_empty() {
             for part in existing.split(|b| *b == separator) {
-                if !part.is_empty() && !out.iter().any(|p| *p == part) {
+                if !part.is_empty() && !out.contains(&part) {
                     out.push(part);
                 }
             }
@@ -263,7 +263,7 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
 
         if !injected.is_empty() {
             for part in injected.split(|b| *b == separator) {
-                if !part.is_empty() && !out.iter().any(|p| *p == part) {
+                if !part.is_empty() && !out.contains(&part) {
                     out.push(part);
                 }
             }
@@ -298,7 +298,8 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
             };
             let merged_value = merge_injection_value(existing_value, libs.to_bytes());
 
-            let mut inject_entry = Vec::with_capacity(INJECT_VAR_NAME.len() + 1 + merged_value.len());
+            let mut inject_entry =
+                Vec::with_capacity(INJECT_VAR_NAME.len() + 1 + merged_value.len());
             inject_entry.extend_from_slice(INJECT_VAR_NAME.as_bytes());
             inject_entry.push(b'=');
             inject_entry.extend_from_slice(&merged_value);

@@ -1112,11 +1112,57 @@ where
     f(&mut mapping)
 }
 
+fn path_from_fd(fd: RawFd) -> Option<PathBuf> {
+    if fd < 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_char) };
+    if rc != 0 {
+        return None;
+    }
+
+    let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+    Some(PathBuf::from(cstr.to_string_lossy().as_ref()))
+}
+
+fn normalize_tmp_prefix_path(path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(Path::new("/tmp")).ok()?;
+    Some(PathBuf::from("/private/tmp").join(rel))
+}
+
+fn normalize_tmp_prefix_cstr(path: &CStr) -> Option<CString> {
+    let bytes = path.to_bytes();
+    if bytes == b"/tmp" {
+        return CString::new("/private/tmp").ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(b"/tmp/") {
+        let mut mapped = Vec::with_capacity(b"/private/tmp/".len() + rest.len());
+        mapped.extend_from_slice(b"/private/tmp/");
+        mapped.extend_from_slice(rest);
+        return CString::new(mapped).ok();
+    }
+    None
+}
+
+fn normalize_tmp_prefix_lossy(path: &CStr) -> String {
+    normalize_tmp_prefix_cstr(path)
+        .as_deref()
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Resolve a directory file descriptor to its path
 fn resolve_dirfd(dirfd: RawFd) -> Option<PathBuf> {
     with_dirfd_mapping(|mapping| match dirfd {
         libc::AT_FDCWD => Some(mapping.cwd.clone()),
-        fd if fd >= 0 => mapping.get_path(fd).cloned(),
+        fd if fd >= 0 => mapping.get_path(fd).cloned().or_else(|| {
+            let path = path_from_fd(fd)?;
+            mapping.set_path(fd, path.clone());
+            Some(path)
+        }),
         _ => None,
     })
 }
@@ -1144,12 +1190,14 @@ fn resolve_path_with_dirfd(dirfd: RawFd, path: &CStr) -> Option<PathBuf> {
 
 /// Helper function to resolve path for *at operations
 fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
-    resolve_path_with_dirfd(dirfd, path).unwrap_or_else(|| {
+    let resolved = resolve_path_with_dirfd(dirfd, path).unwrap_or_else(|| {
         // Fallback: construct path manually if resolution fails
         resolve_dirfd(dirfd)
             .unwrap_or_else(|| PathBuf::from("."))
             .join(path.to_str().unwrap_or(""))
-    })
+    });
+
+    normalize_tmp_prefix_path(&resolved).unwrap_or(resolved)
 }
 
 fn resolve_backstore_path(path: &Path) -> Option<PathBuf> {
@@ -1368,6 +1416,7 @@ fn resolve_cargo_target_dir_alias(path: &CStr) -> Option<CString> {
 
     let path_str = path.to_str().ok()?;
     let normalized = normalize_absolute_path(Path::new(path_str))?;
+    let normalized = normalize_tmp_prefix_path(&normalized).unwrap_or(normalized);
 
     if let Ok(rel) = normalized.strip_prefix(Path::new("/target")) {
         let mapped = cargo_target_dir.join(rel);
@@ -1404,6 +1453,9 @@ fn resolve_cargo_target_dir_alias(path: &CStr) -> Option<CString> {
 }
 
 fn should_forward_path_to_agentfs(path: &CStr) -> bool {
+    let normalized_path = normalize_tmp_prefix_cstr(path);
+    let path = normalized_path.as_deref().unwrap_or(path);
+
     let Ok(path_str) = path.to_str() else {
         return true;
     };
@@ -1417,7 +1469,8 @@ fn should_forward_path_to_agentfs(path: &CStr) -> bool {
         // Cargo.lock is read frequently and must be stable across concurrent cargo invocations.
         // Forwarding it through AgentFS interpose currently leads to rare TOML parse failures in
         // highly-parallel workspace_bench runs. Treat it as a shared, host-owned input.
-        if path_buf == repo_root.join("Cargo.lock") || path_buf == repo_root_canon.join("Cargo.lock")
+        if path_buf == repo_root.join("Cargo.lock")
+            || path_buf == repo_root_canon.join("Cargo.lock")
         {
             return false;
         }
@@ -2091,7 +2144,7 @@ mod interpose {
             return;
         }
         let mut cache = FSCODE_DIR_ENTRIES.lock().unwrap();
-        let queue = cache.entry(handle).or_insert_with(VecDeque::new);
+        let queue = cache.entry(handle).or_default();
         queue.extend(entries);
     }
 
@@ -2174,7 +2227,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::dir_open(path_str);
 
         let ssz_bytes = encode_ssz(&request);
@@ -2383,7 +2436,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::readlink(path_str);
 
         let ssz_bytes = encode_ssz(&request);
@@ -2530,7 +2583,7 @@ mod interpose {
             }
         };
 
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::fd_open(path_str, flags as u32, mode as u32);
 
         let ssz_bytes = encode_ssz(&request);
@@ -2542,7 +2595,7 @@ mod interpose {
             .and_then(|_| stream_guard.write_all(&ssz_bytes))
             .map_err(|e| format!("send fd_open request: {e}"))?;
 
-        let (response, received_fd) = recv_fd_open_response(&mut *stream_guard)?;
+        let (response, received_fd) = recv_fd_open_response(&mut stream_guard)?;
 
         match response {
             Response::FdOpen(fd_response) => {
@@ -2777,7 +2830,7 @@ mod interpose {
                 let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
                 CString::new(resolved.as_os_str().as_bytes()).ok()
             }).flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
 
             if !should_forward_path_to_agentfs(daemon_path) {
                 // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
@@ -3150,7 +3203,7 @@ mod interpose {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
                     {
                         FSCODE_DIR_HANDLES.lock().unwrap().insert(fscore_handle);
-                        FSCODE_DIR_ENTRIES.lock().unwrap().entry(fscore_handle).or_insert_with(VecDeque::new);
+                        FSCODE_DIR_ENTRIES.lock().unwrap().entry(fscore_handle).or_default();
                     }
                     // Return the FsCore handle directly as a DIR pointer
                     // This is safe because we're intercepting all directory operations
@@ -3203,7 +3256,8 @@ mod interpose {
             }
 
             thread_local! {
-                static READDIR_ENTRY: std::cell::UnsafeCell<libc::dirent> = std::cell::UnsafeCell::new(unsafe { mem::zeroed() });
+                static READDIR_ENTRY: std::cell::UnsafeCell<libc::dirent> =
+                    const { std::cell::UnsafeCell::new(unsafe { mem::zeroed() }) };
             }
 
             READDIR_ENTRY.with(|slot| {
@@ -3354,7 +3408,7 @@ mod interpose {
 
     /// Send stat request and receive file status
     fn send_stat_request(path: &CStr) -> Result<StatData, String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::stat(path_str);
 
         send_request(request, |response| match response {
@@ -3375,7 +3429,7 @@ mod interpose {
 
     /// Send lstat request and receive file status (without following symlinks)
     fn send_lstat_request(path: &CStr) -> Result<StatData, String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::lstat(path_str);
 
         send_request(request, |response| match response {
@@ -3441,7 +3495,7 @@ mod interpose {
 
     /// Send chown request to change file owner and group
     fn send_chown_request(path: &CStr, uid: uid_t, gid: gid_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::chown(path_str, uid, gid);
 
         send_request(request, |response| match response {
@@ -3462,7 +3516,7 @@ mod interpose {
 
     /// Send lchown request to change file owner and group (without following symlinks)
     fn send_lchown_request(path: &CStr, uid: uid_t, gid: gid_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::lchown(path_str, uid, gid);
 
         send_request(request, |response| match response {
@@ -3534,7 +3588,7 @@ mod interpose {
 
     /// Send chmod request to change file mode
     fn send_chmod_request(path: &CStr, mode: mode_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::chmod(path_str, mode as u32);
 
         send_request(request, |response| match response {
@@ -3605,7 +3659,7 @@ mod interpose {
 
     /// Send statfs request to get filesystem statistics
     fn send_statfs_request(path: &CStr) -> Result<StatfsData, String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::statfs(path_str);
 
         send_request(request, |response| match response {
@@ -3646,7 +3700,7 @@ mod interpose {
 
     /// Send truncate request to change file size
     fn send_truncate_request(path: &CStr, length: off_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::truncate(path_str, length as u64);
 
         send_request(request, |response| match response {
@@ -3687,7 +3741,7 @@ mod interpose {
 
     /// Send utimes request to change file access and modification times
     fn send_utimes_request(path: &CStr, times: Option<&[timespec; 2]>) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let times_data = times.map(|t| {
             (
                 TimespecData {
@@ -3838,7 +3892,7 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
             log_message(&format!("interposing stat({})", c_path.to_string_lossy()));
 
             if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
@@ -3909,7 +3963,7 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
             log_message(&format!("interposing lstat({})", c_path.to_string_lossy()));
 
             if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
@@ -4563,8 +4617,8 @@ mod interpose {
     }
 
     fn send_rename_request(old_path: &CStr, new_path: &CStr) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_path_str = normalize_tmp_prefix_lossy(old_path);
+        let new_path_str = normalize_tmp_prefix_lossy(new_path);
         let request = Request::rename(old_path_str, new_path_str);
 
         send_request(request, |response| match response {
@@ -4650,8 +4704,8 @@ mod interpose {
 
     /// Send link request
     fn send_link_request(old_path: &CStr, new_path: &CStr) -> Result<(), String> {
-        let old_path_str = old_path.to_string_lossy().into_owned();
-        let new_path_str = new_path.to_string_lossy().into_owned();
+        let old_path_str = normalize_tmp_prefix_lossy(old_path);
+        let new_path_str = normalize_tmp_prefix_lossy(new_path);
         let request = Request::link(old_path_str, new_path_str);
 
         send_request(request, |response| match response {
@@ -4703,7 +4757,7 @@ mod interpose {
     /// Send symlink request
     fn send_symlink_request(target: &CStr, linkpath: &CStr) -> Result<(), String> {
         let target_str = target.to_string_lossy().into_owned();
-        let linkpath_str = linkpath.to_string_lossy().into_owned();
+        let linkpath_str = normalize_tmp_prefix_lossy(linkpath);
         let request = Request::symlink(target_str, linkpath_str);
 
         send_request(request, |response| match response {
@@ -4751,7 +4805,7 @@ mod interpose {
 
     /// Send unlink request
     fn send_unlink_request(path: &CStr) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::unlink(path_str);
 
         send_request(request, |response| match response {
@@ -4794,7 +4848,7 @@ mod interpose {
 
     /// Send remove request (alias for unlink)
     fn send_remove_request(path: &CStr) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::remove(path_str);
 
         send_request(request, |response| match response {
@@ -4815,7 +4869,7 @@ mod interpose {
 
     /// Send mkdir request
     fn send_mkdir_request(path: &CStr, mode: mode_t) -> Result<(), String> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = normalize_tmp_prefix_lossy(path);
         let request = Request::mkdir(path_str, mode as u32);
 
         send_request(request, |response| match response {
@@ -4879,8 +4933,8 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_old = resolved_old.as_ref().map(|s| s.as_c_str()).unwrap_or(c_old_path);
-            let daemon_new = resolved_new.as_ref().map(|s| s.as_c_str()).unwrap_or(c_new_path);
+            let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
 
             if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
                 return stackable_hooks::call_next!(old_path, new_path);
@@ -5001,8 +5055,8 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_old = resolved_old.as_ref().map(|s| s.as_c_str()).unwrap_or(c_old_path);
-            let daemon_new = resolved_new.as_ref().map(|s| s.as_c_str()).unwrap_or(c_new_path);
+            let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
 
             if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
                 return stackable_hooks::call_next!(old_path, new_path);
@@ -5072,7 +5126,19 @@ mod interpose {
             let c_linkpath = unsafe { CStr::from_ptr(linkpath) };
             log_message(&format!("interposing symlink({}, {})", c_target.to_string_lossy(), c_linkpath.to_string_lossy()));
 
-            match send_symlink_request(c_target, c_linkpath) {
+            let resolved_linkpath = (!c_linkpath.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_linkpath);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_linkpath = resolved_linkpath.as_deref().unwrap_or(c_linkpath);
+
+            if !should_forward_path_to_agentfs(daemon_linkpath) {
+                return stackable_hooks::call_next!(target, linkpath);
+            }
+
+            match send_symlink_request(c_target, daemon_linkpath) {
                 Ok(()) => {
                     log_message("symlink succeeded");
                     0 // Success
@@ -5096,6 +5162,15 @@ mod interpose {
             let c_target = unsafe { CStr::from_ptr(target) };
             let c_linkpath = unsafe { CStr::from_ptr(linkpath) };
             log_message(&format!("interposing symlinkat({}, {}, {})", c_target.to_string_lossy(), new_dirfd, c_linkpath.to_string_lossy()));
+
+            let resolved_linkpath = resolve_at_path(new_dirfd, c_linkpath);
+            let should_forward = CString::new(resolved_linkpath.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(target, new_dirfd, linkpath);
+            }
 
             match send_symlinkat_request(c_target, new_dirfd, c_linkpath) {
                 Ok(()) => {
@@ -5127,7 +5202,7 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
 
             if !should_forward_path_to_agentfs(daemon_path) {
                 return stackable_hooks::call_next!(path);
@@ -5222,7 +5297,19 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(path) };
             log_message(&format!("interposing remove({})", c_path.to_string_lossy()));
 
-            match send_remove_request(c_path) {
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
+
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(path);
+            }
+
+            match send_remove_request(daemon_path) {
                 Ok(()) => {
                     log_message("remove succeeded");
                     0 // Success
@@ -5250,7 +5337,7 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
             if !should_forward_path_to_agentfs(daemon_path) {
@@ -5457,7 +5544,15 @@ mod interpose {
                 with_dirfd_mapping(|mapping| {
                     if let Some(path) = mapping.get_path(fd).cloned() {
                         mapping.set_cwd(path);
+                        return;
                     }
+
+                    let Some(path) = path_from_fd(fd) else {
+                        return;
+                    };
+
+                    mapping.set_path(fd, path.clone());
+                    mapping.set_cwd(path);
                 });
             }
             result
@@ -6205,7 +6300,7 @@ mod interpose {
                     CString::new(resolved.as_os_str().as_bytes()).ok()
                 })
                 .flatten();
-            let daemon_path = resolved_path.as_ref().map(|s| s.as_c_str()).unwrap_or(c_path);
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
             if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
                 return stackable_hooks::call_next!(
                     mapped.as_ptr(),

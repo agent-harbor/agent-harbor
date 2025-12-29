@@ -413,18 +413,17 @@ async fn main() -> Result<()> {
     let hostfs_used_before = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
     let backstore_bytes_before = backstore_path.as_ref().and_then(|path| du_bytes(path));
 
-    let provider: Option<Arc<dyn FsSnapshotProvider>> =
-        if !args.prime_only
-            && args.strategy == Strategy::Ah
-            && args.fs_snapshots != FsSnapshotsType::Disable
-        {
-            Some(Arc::from(provider_from_args(
-                args.fs_snapshots.clone(),
-                &repo,
-            )?))
-        } else {
-            None
-        };
+    let provider: Option<Arc<dyn FsSnapshotProvider>> = if !args.prime_only
+        && args.strategy == Strategy::Ah
+        && args.fs_snapshots != FsSnapshotsType::Disable
+    {
+        Some(Arc::from(provider_from_args(
+            args.fs_snapshots.clone(),
+            &repo,
+        )?))
+    } else {
+        None
+    };
 
     let git_worktree_lock = Arc::new(Mutex::new(()));
     let bench_start = Instant::now();
@@ -556,15 +555,17 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
                 match prime_agentfs_base_snapshot_once(
                     provider.clone(),
-                    repo,
-                    out_dir,
-                    args.working_copy,
-                    args.prime_fraction,
-                    &prime_packages,
-                    &prime_args,
-                    &command,
                     &ctx,
-                    &prime_tmp_dir,
+                    PrimeAgentFsBaseSnapshotArgs {
+                        repo,
+                        out_dir,
+                        working_copy: args.working_copy,
+                        fraction: args.prime_fraction,
+                        include_packages: &prime_packages,
+                        prime_args: &prime_args,
+                        command: &command,
+                        temp_dir: &prime_tmp_dir,
+                    },
                 )
                 .await
                 {
@@ -591,7 +592,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
                             let provider = provider.clone();
                             let token = cleanup_token.clone();
-                            let _ = tokio::task::spawn_blocking(move || provider.cleanup(&token)).await;
+                            let _ =
+                                tokio::task::spawn_blocking(move || provider.cleanup(&token)).await;
 
                             prime = Some(
                                 prime_base_once(
@@ -678,7 +680,10 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
     if prime_enabled
         && args.strategy == Strategy::Ah
-        && matches!(args.fs_snapshots, FsSnapshotsType::Zfs | FsSnapshotsType::Auto)
+        && matches!(
+            args.fs_snapshots,
+            FsSnapshotsType::Zfs | FsSnapshotsType::Auto
+        )
     {
         if let Err(err) = syncfs_path(repo) {
             tracing::warn!(repo = %repo.display(), "syncfs after priming failed: {}", err);
@@ -751,15 +756,26 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                                 run_instance_ah(
                                     index,
                                     &paths,
-                                    &command,
-                                    provider,
-                                    working_copy,
-                                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
-                                    seed_snapshot,
-                                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
-                                    None,
-                                    no_du,
-                                    ctx,
+                                    RunInstanceAhArgs {
+                                        command: &command,
+                                        provider,
+                                        working_copy,
+                                        seed_snapshot: {
+                                            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                                            {
+                                                seed_snapshot
+                                            }
+                                            #[cfg(not(all(
+                                                feature = "agentfs",
+                                                target_os = "macos"
+                                            )))]
+                                            {
+                                                None
+                                            }
+                                        },
+                                        no_du,
+                                        ctx,
+                                    },
                                 )
                                 .await
                             }
@@ -771,10 +787,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                         instance_results.push(r);
                     }
 
-                    let mut tokens: Vec<String> = instance_results
-                        .iter()
-                        .filter_map(|r| r.cleanup_token.clone())
-                        .collect();
+                    let mut tokens: Vec<String> =
+                        instance_results.iter().filter_map(|r| r.cleanup_token.clone()).collect();
                     #[cfg(all(feature = "agentfs", target_os = "macos"))]
                     if let Some(token) = agentfs_seed_cleanup_token.as_ref() {
                         tokens.push(token.clone());
@@ -885,11 +899,13 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
             _ => None,
         };
 
-    let zfs_used_delta_after_cleanup_since_prime = match (zfs_used_after_prime, zfs_used_after_cleanup)
-    {
-        (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
-        _ => None,
-    };
+    let zfs_used_delta_after_cleanup_since_prime =
+        match (zfs_used_after_prime, zfs_used_after_cleanup) {
+            (Some(after_prime), Some(after_cleanup)) => {
+                Some(after_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
 
     let hostfs_used_delta_before_cleanup = match (hostfs_used_before, hostfs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -911,7 +927,9 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
     let hostfs_used_delta_after_cleanup_since_prime =
         match (hostfs_used_after_prime, hostfs_used_after_cleanup) {
-            (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
+            (Some(after_prime), Some(after_cleanup)) => {
+                Some(after_cleanup as i64 - after_prime as i64)
+            }
             _ => None,
         };
 
@@ -974,8 +992,10 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         hostfs_used_bytes_after_cleanup: hostfs_used_after_cleanup,
         hostfs_used_bytes_delta_before_cleanup: hostfs_used_delta_before_cleanup,
         hostfs_used_bytes_delta_after_cleanup: hostfs_used_delta_after_cleanup,
-        hostfs_used_bytes_delta_before_cleanup_since_prime: hostfs_used_delta_before_cleanup_since_prime,
-        hostfs_used_bytes_delta_after_cleanup_since_prime: hostfs_used_delta_after_cleanup_since_prime,
+        hostfs_used_bytes_delta_before_cleanup_since_prime:
+            hostfs_used_delta_before_cleanup_since_prime,
+        hostfs_used_bytes_delta_after_cleanup_since_prime:
+            hostfs_used_delta_after_cleanup_since_prime,
         backstore_path,
         backstore_apparent_bytes_before: backstore_bytes_before,
         backstore_apparent_bytes_before_cleanup: backstore_bytes_before_cleanup,
@@ -1127,14 +1147,16 @@ async fn prime_base_once(
     let cmd = build_prime_command(&main_packages, prime_args);
 
     let run = run_command_in_workspace(
-        &cmd,
-        repo,
-        &log_path,
-        Instant::now(),
-        Some(temp_dir),
-        &[],
+        CommandRunArgs {
+            command: &cmd,
+            cwd: repo,
+            log_path: &log_path,
+            instance_start: Instant::now(),
+            temp_dir: Some(temp_dir),
+            extra_env: &[],
+            instance_index: None,
+        },
         ctx,
-        None,
     )
     .await;
 
@@ -1146,14 +1168,16 @@ async fn prime_base_once(
     if success && !extra_packages.is_empty() {
         let extra_cmd = build_prime_command(&extra_packages, prime_args);
         let extra_run = run_command_in_workspace(
-            &extra_cmd,
-            repo,
-            &extra_log_path,
-            Instant::now(),
-            Some(temp_dir),
-            &[],
+            CommandRunArgs {
+                command: &extra_cmd,
+                cwd: repo,
+                log_path: &extra_log_path,
+                instance_start: Instant::now(),
+                temp_dir: Some(temp_dir),
+                extra_env: &[],
+                instance_index: None,
+            },
             ctx,
-            None,
         )
         .await;
 
@@ -1202,18 +1226,46 @@ async fn prime_base_once(
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
-async fn prime_agentfs_base_snapshot_once(
-    provider: Arc<dyn FsSnapshotProvider>,
-    repo: &Path,
-    out_dir: &Path,
+struct PrimeAgentFsBaseSnapshotArgs<'a> {
+    repo: &'a Path,
+    out_dir: &'a Path,
     working_copy: WorkingCopyMode,
     fraction: f64,
-    include_packages: &[String],
-    prime_args: &[String],
-    command: &[String],
+    include_packages: &'a [String],
+    prime_args: &'a [String],
+    command: &'a [String],
+    temp_dir: &'a Path,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+struct PrimeAgentFsBaseSnapshotInnerArgs<'a> {
+    repo: &'a Path,
+    out_dir: &'a Path,
+    workspace: ah_fs_snapshots_traits::PreparedWorkspace,
+    fraction: f64,
+    include_packages: &'a [String],
+    prime_args: &'a [String],
+    command: &'a [String],
+    temp_dir: &'a Path,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn prime_agentfs_base_snapshot_once(
+    provider: Arc<dyn FsSnapshotProvider>,
     ctx: &RunnerCtx,
-    temp_dir: &Path,
+    args: PrimeAgentFsBaseSnapshotArgs<'_>,
 ) -> Result<(PrimeResult, SnapshotRef, String)> {
+    let PrimeAgentFsBaseSnapshotArgs {
+        repo,
+        out_dir,
+        working_copy,
+        fraction,
+        include_packages,
+        prime_args,
+        command,
+        temp_dir,
+    } = args;
+
     let workspace = tokio::task::spawn_blocking({
         let repo = repo.to_path_buf();
         let provider = provider.clone();
@@ -1234,15 +1286,17 @@ async fn prime_agentfs_base_snapshot_once(
 
     let result = prime_agentfs_base_snapshot_inner(
         provider.clone(),
-        repo,
-        out_dir,
-        workspace,
-        fraction,
-        include_packages,
-        prime_args,
-        command,
         ctx,
-        temp_dir,
+        PrimeAgentFsBaseSnapshotInnerArgs {
+            repo,
+            out_dir,
+            workspace,
+            fraction,
+            include_packages,
+            prime_args,
+            command,
+            temp_dir,
+        },
     )
     .await;
 
@@ -1258,16 +1312,20 @@ async fn prime_agentfs_base_snapshot_once(
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 async fn prime_agentfs_base_snapshot_inner(
     provider: Arc<dyn FsSnapshotProvider>,
-    repo: &Path,
-    out_dir: &Path,
-    workspace: ah_fs_snapshots_traits::PreparedWorkspace,
-    fraction: f64,
-    include_packages: &[String],
-    prime_args: &[String],
-    command: &[String],
     ctx: &RunnerCtx,
-    temp_dir: &Path,
+    args: PrimeAgentFsBaseSnapshotInnerArgs<'_>,
 ) -> Result<(PrimeResult, SnapshotRef)> {
+    let PrimeAgentFsBaseSnapshotInnerArgs {
+        repo,
+        out_dir,
+        workspace,
+        fraction,
+        include_packages,
+        prime_args,
+        command,
+        temp_dir,
+    } = args;
+
     let started = Instant::now();
     let log_path = out_dir.join("prime.log");
     let extra_log_path = out_dir.join("prime-extra.log");
@@ -1276,12 +1334,13 @@ async fn prime_agentfs_base_snapshot_inner(
         .await
         .with_context(|| format!("Failed to create prime tmp dir {}", temp_dir.display()))?;
 
-    let branch_id = agentfs_branch_id_from_cleanup_token(&workspace.cleanup_token).ok_or_else(|| {
-        anyhow!(
-            "AgentFS cleanup token missing branch id (expected agentfs:<branch_id>:...): {}",
-            workspace.cleanup_token
-        )
-    })?;
+    let branch_id =
+        agentfs_branch_id_from_cleanup_token(&workspace.cleanup_token).ok_or_else(|| {
+            anyhow!(
+                "AgentFS cleanup token missing branch id (expected agentfs:<branch_id>:...): {}",
+                workspace.cleanup_token
+            )
+        })?;
 
     let per_instance_target_dir = std::env::var_os("AH_WS_BENCH_TARGET_DIR_PER_INSTANCE")
         .filter(|val| !val.is_empty())
@@ -1295,16 +1354,10 @@ async fn prime_agentfs_base_snapshot_inner(
         per_instance_target_dir
     } else if in_workspace_target {
         Some(workspace.exec_path.join("target"))
-    } else if let Some(backstore_root) = std::env::var_os("AGENTFS_BACKSTORE_ROOT")
-        .filter(|val| !val.is_empty())
-    {
-        Some(
-            PathBuf::from(backstore_root)
-                .join("wsbench-target")
-                .join(&branch_id),
-        )
     } else {
-        None
+        std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty()).map(
+            |backstore_root| PathBuf::from(backstore_root).join("wsbench-target").join(branch_id),
+        )
     };
 
     let mut extra_env: Vec<(OsString, OsString)> = Vec::new();
@@ -1393,15 +1446,19 @@ async fn prime_agentfs_base_snapshot_inner(
 
     let cmd = build_prime_command(&main_packages, prime_args);
     let run = run_command_in_agentfs_interpose_workspace(
-        &cmd,
-        &workspace.exec_path,
-        &workspace.cleanup_token,
-        &log_path,
-        Instant::now(),
-        Some(temp_dir),
-        &extra_env,
+        AgentfsInterposeRunArgs {
+            cleanup_token: &workspace.cleanup_token,
+            run: CommandRunArgs {
+                command: &cmd,
+                cwd: &workspace.exec_path,
+                log_path: &log_path,
+                instance_start: Instant::now(),
+                temp_dir: Some(temp_dir),
+                extra_env: &extra_env,
+                instance_index: None,
+            },
+        },
         ctx,
-        None,
     )
     .await;
 
@@ -1413,15 +1470,19 @@ async fn prime_agentfs_base_snapshot_inner(
     if success && !extra_packages.is_empty() {
         let extra_cmd = build_prime_command(&extra_packages, prime_args);
         let extra_run = run_command_in_agentfs_interpose_workspace(
-            &extra_cmd,
-            &workspace.exec_path,
-            &workspace.cleanup_token,
-            &extra_log_path,
-            Instant::now(),
-            Some(temp_dir),
-            &extra_env,
+            AgentfsInterposeRunArgs {
+                cleanup_token: &workspace.cleanup_token,
+                run: CommandRunArgs {
+                    command: &extra_cmd,
+                    cwd: &workspace.exec_path,
+                    log_path: &extra_log_path,
+                    instance_start: Instant::now(),
+                    temp_dir: Some(temp_dir),
+                    extra_env: &extra_env,
+                    instance_index: None,
+                },
+            },
             ctx,
-            None,
         )
         .await;
 
@@ -1475,15 +1536,19 @@ async fn prime_agentfs_base_snapshot_inner(
 
         let ah_build_log = out_dir.join(format!("ah-cli-prime-build-{profile}.log"));
         if let Err(err) = run_command_in_agentfs_interpose_workspace(
-            &build_cmd,
-            &workspace.exec_path,
-            &workspace.cleanup_token,
-            &ah_build_log,
-            Instant::now(),
-            Some(temp_dir),
-            &extra_env,
+            AgentfsInterposeRunArgs {
+                cleanup_token: &workspace.cleanup_token,
+                run: CommandRunArgs {
+                    command: &build_cmd,
+                    cwd: &workspace.exec_path,
+                    log_path: &ah_build_log,
+                    instance_start: Instant::now(),
+                    temp_dir: Some(temp_dir),
+                    extra_env: &extra_env,
+                    instance_index: None,
+                },
+            },
             ctx,
-            None,
         )
         .await
         {
@@ -1736,8 +1801,7 @@ async fn append_prime_log(primary: &Path, extra: &Path, extra_cmd: &[String]) ->
         .await
         .with_context(|| format!("Failed to open prime log {}", primary.display()))?;
     dst.write_all(b"\n==== prime extra command ====\n").await?;
-    dst.write_all(format!("{:?}\n", extra_cmd).as_bytes())
-        .await?;
+    dst.write_all(format!("{:?}\n", extra_cmd).as_bytes()).await?;
     let mut src = tokio::fs::File::open(extra)
         .await
         .with_context(|| format!("Failed to open extra prime log {}", extra.display()))?;
@@ -1889,14 +1953,16 @@ async fn run_instance_in_place(
 
     let t_cargo_start_ms = instance_start.elapsed().as_millis();
     let run_result = run_command_in_workspace(
-        command,
-        repo,
-        &log_path,
-        instance_start,
-        Some(&temp_dir),
-        &[],
+        CommandRunArgs {
+            command,
+            cwd: repo,
+            log_path: &log_path,
+            instance_start,
+            temp_dir: Some(&temp_dir),
+            extra_env: &[],
+            instance_index: Some(index),
+        },
         &ctx,
-        Some(index),
     )
     .await;
 
@@ -1960,16 +2026,29 @@ async fn run_instance_in_place(
     }
 }
 
-async fn run_instance_ah(
-    index: usize,
-    paths: &InstancePaths,
-    command: &[String],
+struct RunInstanceAhArgs<'a> {
+    command: &'a [String],
     provider: Arc<dyn FsSnapshotProvider>,
     working_copy: WorkingCopyMode,
     seed_snapshot: Option<SnapshotRef>,
     no_du: bool,
     ctx: RunnerCtx,
+}
+
+async fn run_instance_ah(
+    index: usize,
+    paths: &InstancePaths,
+    args: RunInstanceAhArgs<'_>,
 ) -> InstanceResult {
+    let RunInstanceAhArgs {
+        command,
+        provider,
+        working_copy,
+        seed_snapshot,
+        no_du,
+        ctx,
+    } = args;
+
     let instance_start = Instant::now();
     let log_path = paths.out_dir.join("instances").join(format!("instance-{}.log", index));
     let temp_dir = ctx.tmp_root.join(format!("instance-{}", index));
@@ -2264,14 +2343,16 @@ async fn run_instance_ah(
             .await
         } else {
             run_command_in_workspace(
-                command,
-                &ws.exec_path,
-                &log_path,
-                instance_start,
-                Some(&temp_dir),
-                &[],
+                CommandRunArgs {
+                    command,
+                    cwd: &ws.exec_path,
+                    log_path: &log_path,
+                    instance_start,
+                    temp_dir: Some(&temp_dir),
+                    extra_env: &[],
+                    instance_index: Some(index),
+                },
                 &ctx,
-                Some(index),
             )
             .await
         };
@@ -2374,27 +2455,33 @@ async fn run_instance_ah(
             {
                 if ws.provider == SnapshotProviderKind::AgentFs {
                     run_command_in_agentfs_interpose_workspace(
-                        command,
-                        &ws.exec_path,
-                        &ws.cleanup_token,
-                        &log_path,
-                        instance_start,
-                        Some(&temp_dir),
-                        &extra_env,
+                        AgentfsInterposeRunArgs {
+                            cleanup_token: &ws.cleanup_token,
+                            run: CommandRunArgs {
+                                command,
+                                cwd: &ws.exec_path,
+                                log_path: &log_path,
+                                instance_start,
+                                temp_dir: Some(&temp_dir),
+                                extra_env: &extra_env,
+                                instance_index: Some(index),
+                            },
+                        },
                         &ctx,
-                        Some(index),
                     )
                     .await
                 } else {
                     run_command_in_workspace(
-                        command,
-                        &ws.exec_path,
-                        &log_path,
-                        instance_start,
-                        Some(&temp_dir),
-                        &extra_env,
+                        CommandRunArgs {
+                            command,
+                            cwd: &ws.exec_path,
+                            log_path: &log_path,
+                            instance_start,
+                            temp_dir: Some(&temp_dir),
+                            extra_env: &extra_env,
+                            instance_index: Some(index),
+                        },
                         &ctx,
-                        Some(index),
                     )
                     .await
                 }
@@ -2402,14 +2489,16 @@ async fn run_instance_ah(
             #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
             {
                 run_command_in_workspace(
-                    command,
-                    &ws.exec_path,
-                    &log_path,
-                    instance_start,
-                    Some(&temp_dir),
-                    &extra_env,
+                    CommandRunArgs {
+                        command,
+                        cwd: &ws.exec_path,
+                        log_path: &log_path,
+                        instance_start,
+                        temp_dir: Some(&temp_dir),
+                        extra_env: &extra_env,
+                        instance_index: Some(index),
+                    },
                     &ctx,
-                    Some(index),
                 )
                 .await
             }
@@ -2655,14 +2744,16 @@ async fn run_instance_git_worktree(
 
     let run_result: std::result::Result<CommandRunMetrics, String> = if !setup_failed {
         run_command_in_workspace(
-            command,
-            &workspace_exec_path,
-            &log_path,
-            instance_start,
-            Some(&temp_dir),
-            &[],
+            CommandRunArgs {
+                command,
+                cwd: &workspace_exec_path,
+                log_path: &log_path,
+                instance_start,
+                temp_dir: Some(&temp_dir),
+                extra_env: &[],
+                instance_index: Some(index),
+            },
             &ctx,
-            Some(index),
         )
         .await
         .map_err(|e| e.to_string())
@@ -2797,16 +2888,30 @@ fn configure_git_identity_env(cmd: &mut Command) {
     }
 }
 
-async fn run_command_in_workspace(
-    command: &[String],
-    cwd: &Path,
-    log_path: &Path,
+struct CommandRunArgs<'a> {
+    command: &'a [String],
+    cwd: &'a Path,
+    log_path: &'a Path,
     instance_start: Instant,
-    temp_dir: Option<&Path>,
-    extra_env: &[(OsString, OsString)],
-    ctx: &RunnerCtx,
+    temp_dir: Option<&'a Path>,
+    extra_env: &'a [(OsString, OsString)],
     instance_index: Option<usize>,
+}
+
+async fn run_command_in_workspace(
+    args: CommandRunArgs<'_>,
+    ctx: &RunnerCtx,
 ) -> Result<CommandRunMetrics> {
+    let CommandRunArgs {
+        command,
+        cwd,
+        log_path,
+        instance_start,
+        temp_dir,
+        extra_env,
+        instance_index,
+    } = args;
+
     if command.is_empty() {
         return Err(anyhow!("missing command"));
     }
@@ -2834,10 +2939,10 @@ async fn run_command_in_workspace(
     let should_prepend_clt_toolchain =
         in_workspace_target_dir && !per_instance_target_dir && !disable_clt_toolchain;
 
-    let mut path = OsString::new();
+    let mut path_prefix = OsString::new();
     let mut has_prefix = false;
     if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
-        path.push(shim_dir.as_os_str());
+        path_prefix.push(shim_dir.as_os_str());
         has_prefix = true;
     }
 
@@ -2845,9 +2950,9 @@ async fn run_command_in_workspace(
         let clt_bin = Path::new("/Library/Developer/CommandLineTools/usr/bin");
         if clt_bin.is_dir() {
             if has_prefix {
-                path.push(":");
+                path_prefix.push(":");
             }
-            path.push(clt_bin.as_os_str());
+            path_prefix.push(clt_bin.as_os_str());
             has_prefix = true;
 
             if std::env::var_os("SDKROOT").is_none() {
@@ -2870,11 +2975,32 @@ async fn run_command_in_workspace(
     }
 
     if has_prefix {
+        let mut path = path_prefix.clone();
         if let Some(existing) = std::env::var_os("PATH") {
             path.push(":");
             path.push(existing);
         }
         cmd.env("PATH", path);
+
+        // macOS login shells rewrite PATH via /usr/libexec/path_helper, which can move SIP-protected
+        // /usr/bin tools back in front of CommandLineTools. When the workload is `bash -lc ...`,
+        // use BASH_ENV to re-prepend our path prefix after the login scripts run.
+        if command
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str())
+            == Some("bash")
+            && command.iter().any(|arg| arg == "-l" || arg == "-lc")
+        {
+            let bash_env_dir = temp_dir.unwrap_or(&ctx.tmp_root);
+            let bash_env_path = bash_env_dir.join("wsbench-bash-env.sh");
+            let bash_env_contents =
+                format!("export PATH=\"{}:$PATH\"\n", path_prefix.to_string_lossy());
+            tokio::fs::write(&bash_env_path, bash_env_contents)
+                .await
+                .with_context(|| format!("Failed to write {}", bash_env_path.display()))?;
+            cmd.env("BASH_ENV", bash_env_path);
+        }
     }
 
     if let Some(temp_dir) = temp_dir {
@@ -2922,17 +3048,27 @@ async fn run_command_in_workspace(
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
+struct AgentfsInterposeRunArgs<'a> {
+    cleanup_token: &'a str,
+    run: CommandRunArgs<'a>,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
 async fn run_command_in_agentfs_interpose_workspace(
-    command: &[String],
-    cwd: &Path,
-    cleanup_token: &str,
-    log_path: &Path,
-    instance_start: Instant,
-    temp_dir: Option<&Path>,
-    extra_env: &[(OsString, OsString)],
+    args: AgentfsInterposeRunArgs<'_>,
     ctx: &RunnerCtx,
-    instance_index: Option<usize>,
 ) -> Result<CommandRunMetrics> {
+    let AgentfsInterposeRunArgs { cleanup_token, run } = args;
+    let CommandRunArgs {
+        command,
+        cwd,
+        log_path,
+        instance_start,
+        temp_dir,
+        extra_env,
+        instance_index,
+    } = run;
+
     use std::time::Duration;
 
     let branch_id = agentfs_branch_id_from_cleanup_token(cleanup_token).ok_or_else(|| {
@@ -2976,10 +3112,10 @@ async fn run_command_in_agentfs_interpose_workspace(
     let should_prepend_clt_toolchain =
         in_workspace_target_dir && !per_instance_target_dir && !disable_clt_toolchain;
 
-    let mut path = OsString::new();
+    let mut path_prefix = OsString::new();
     let mut has_prefix = false;
     if let Some(shim_dir) = ctx.python_shim_dir.as_ref() {
-        path.push(shim_dir.as_os_str());
+        path_prefix.push(shim_dir.as_os_str());
         has_prefix = true;
     }
 
@@ -2987,9 +3123,9 @@ async fn run_command_in_agentfs_interpose_workspace(
         let clt_bin = Path::new("/Library/Developer/CommandLineTools/usr/bin");
         if clt_bin.is_dir() {
             if has_prefix {
-                path.push(":");
+                path_prefix.push(":");
             }
-            path.push(clt_bin.as_os_str());
+            path_prefix.push(clt_bin.as_os_str());
             has_prefix = true;
 
             if std::env::var_os("SDKROOT").is_none() {
@@ -3012,11 +3148,31 @@ async fn run_command_in_agentfs_interpose_workspace(
     }
 
     if has_prefix {
+        let mut path = path_prefix.clone();
         if let Some(existing) = std::env::var_os("PATH") {
             path.push(":");
             path.push(existing);
         }
         cmd.env("PATH", path);
+
+        // Same PATH behavior as run_command_in_workspace: ensure login shells don't reintroduce
+        // SIP-protected /usr/bin tools ahead of our prefix.
+        if command
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str())
+            == Some("bash")
+            && command.iter().any(|arg| arg == "-l" || arg == "-lc")
+        {
+            let bash_env_dir = temp_dir.unwrap_or(ctx.tmp_root.as_path());
+            let bash_env_path = bash_env_dir.join("wsbench-bash-env.sh");
+            let bash_env_contents =
+                format!("export PATH=\"{}:$PATH\"\n", path_prefix.to_string_lossy());
+            tokio::fs::write(&bash_env_path, bash_env_contents)
+                .await
+                .with_context(|| format!("Failed to write {}", bash_env_path.display()))?;
+            cmd.env("BASH_ENV", bash_env_path);
+        }
     }
 
     if let Some(temp_dir) = temp_dir {
@@ -3603,16 +3759,10 @@ fn maybe_force_cargo_locked_for_bench(
             return command.to_vec();
         }
 
-        let separator = command
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(command.len());
+        let separator = command.iter().position(|arg| arg == "--").unwrap_or(command.len());
         let cargo_args = &command[..separator];
 
-        if cargo_args
-            .iter()
-            .any(|arg| arg == "--locked" || arg == "--frozen")
-        {
+        if cargo_args.iter().any(|arg| arg == "--locked" || arg == "--frozen") {
             return command.to_vec();
         }
 
@@ -3638,7 +3788,7 @@ fn maybe_force_cargo_locked_for_bench(
         tracing::info!(
             "workspace_bench: added `--locked` to cargo command (set AH_WS_BENCH_ALLOW_CARGO_LOCKFILE_UPDATE=1 to disable)"
         );
-        return updated;
+        updated
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -3649,15 +3799,15 @@ fn maybe_force_cargo_locked_for_bench(
 }
 
 fn command_runs_rust_tests(command: &[String]) -> bool {
-    match (
-        command.first().map(String::as_str),
-        command.get(1).map(String::as_str),
-    ) {
-        (Some("cargo"), Some("test")) => true,
-        (Some("cargo"), Some("nextest")) => true,
-        (Some("cargo-nextest"), _) => true,
-        _ => false,
-    }
+    matches!(
+        (
+            command.first().map(String::as_str),
+            command.get(1).map(String::as_str),
+        ),
+        (Some("cargo"), Some("test"))
+            | (Some("cargo"), Some("nextest"))
+            | (Some("cargo-nextest"), _)
+    )
 }
 
 fn cargo_build_profile_from_command(command: &[String]) -> (String, Vec<String>) {
@@ -3896,14 +4046,16 @@ cargo build -j 1 {profile_args} -p e2e-stackable-hooks --bins\n",
     let command = vec!["bash".to_string(), "-lc".to_string(), script];
     let log_path = out_dir.join("stackable-hooks-prebuild.log");
     run_command_in_workspace(
-        &command,
-        repo,
-        &log_path,
-        Instant::now(),
-        Some(temp_dir),
-        &[],
+        CommandRunArgs {
+            command: &command,
+            cwd: repo,
+            log_path: &log_path,
+            instance_start: Instant::now(),
+            temp_dir: Some(temp_dir),
+            extra_env: &[],
+            instance_index: None,
+        },
         ctx,
-        None,
     )
     .await?;
 
@@ -3959,14 +4111,16 @@ cargo build -j 1 {profile_args} -p ah-cli --bin ah --features agentfs\n",
     let command = vec!["bash".to_string(), "-lc".to_string(), script];
     let log_path = out_dir.join("ah-cli-prebuild.log");
     run_command_in_workspace(
-        &command,
-        repo,
-        &log_path,
-        Instant::now(),
-        Some(temp_dir),
-        &[],
+        CommandRunArgs {
+            command: &command,
+            cwd: repo,
+            log_path: &log_path,
+            instance_start: Instant::now(),
+            temp_dir: Some(temp_dir),
+            extra_env: &[],
+            instance_index: None,
+        },
         ctx,
-        None,
     )
     .await?;
 
@@ -4353,11 +4507,7 @@ fn statvfs_used_bytes(path: &Path) -> Option<u64> {
 }
 
 fn zfs_dataset_for_path(path: &Path) -> Option<String> {
-    let output = std::process::Command::new("df")
-        .args(["-P", "-T"])
-        .arg(path)
-        .output()
-        .ok()?;
+    let output = std::process::Command::new("df").args(["-P", "-T"]).arg(path).output().ok()?;
     if !output.status.success() {
         return None;
     }

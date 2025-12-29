@@ -55,9 +55,7 @@ fn shim_build_target_dir(workspace_root: &std::path::Path) -> PathBuf {
 fn candidate_target_dirs(profile: &str) -> Vec<PathBuf> {
     let mut target_dirs = Vec::new();
 
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..");
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
 
     if let Some(dir) = resolve_target_dir_env(&workspace_root, "CARGO_TARGET_DIR") {
         target_dirs.push(dir);
@@ -94,13 +92,10 @@ fn ensure_shim_built(profile: &str) {
             return;
         }
 
-        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..");
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let mut cmd = Command::new(cargo);
-        cmd.current_dir(&workspace_root)
-            .args(["build", "-p", "ah-command-trace-shim"]);
+        cmd.current_dir(&workspace_root).args(["build", "-p", "ah-command-trace-shim"]);
 
         if profile == "release" {
             cmd.arg("--release");
@@ -108,9 +103,7 @@ fn ensure_shim_built(profile: &str) {
 
         cmd.env("CARGO_TARGET_DIR", shim_build_target_dir(&workspace_root));
 
-        let status = cmd
-            .status()
-            .expect("failed to invoke cargo build for ah-command-trace-shim");
+        let status = cmd.status().expect("failed to invoke cargo build for ah-command-trace-shim");
         if !status.success() {
             panic!("failed to build ah-command-trace-shim");
         }

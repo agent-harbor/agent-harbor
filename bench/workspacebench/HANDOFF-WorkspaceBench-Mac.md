@@ -158,6 +158,26 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - Result: Git is faster and AgentFS is still `ok=no` (same 12 failing `ah-cli --lib` tests; see `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/instances/instance-0.log`).
   - Interpretation: this run is not comparable to the earlier “fair 5-instance” win (`/tmp/workspacebench/*20251228-02*/summary.txt`) because AgentFS is failing tests; also, 1-instance does not exercise the multi-instance disk duplication that drives large worktree deltas.
 
+## Update (2025-12-29, PATH + /tmp fixes)
+
+- Fixes applied locally (to make AgentFS `ok=yes` again):
+  - macOS interpose: normalize `/tmp/...` to `/private/tmp/...` before forwarding, so AgentFS doesn’t treat the two spellings as different roots (fixes Cargo `ENOENT` when paths mix `/tmp` and `/private/tmp`).
+  - `workspace_bench` (macOS): when the workload is `bash -lc ...`, write a `BASH_ENV` file that re-prepends the wsbench PATH prefix (`/tmp/.../shims` + CommandLineTools). This keeps `git/cc/clang` resolving to CommandLineTools binaries instead of SIP-protected `/usr/bin/*` wrappers (which can drop/ignore `DYLD_INSERT_LIBRARIES` and break AgentFS interpose for child processes).
+
+- Reruns (`bench/workspacebench/repro_macos_cow_vs_git_worktree.sh`, `--no-du`, `--prime-base`, `--prime-fraction 0.5`, `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`):
+  - 1-instance (all ok=yes):
+    - AgentFS: `/tmp/wsbench-macos-fixpath-i1-20251229-082417/agentfs-i1/summary.txt`
+    - Git: `/tmp/wsbench-macos-fixpath-i1-20251229-082417/git-i1/summary.txt`
+    - Outcome: Git/AgentFS `exit_ms` ratio ~1.42; disk deltas similar (~13.3 GiB AgentFS vs ~12.2 GiB Git).
+  - 5-instance (all ok=yes):
+    - AgentFS: `/tmp/wsbench-macos-fixpath-i5-20251229-090140/agentfs-i5/summary.txt`
+    - Git: `/tmp/wsbench-macos-fixpath-i5-20251229-090140/git-i5/summary.txt`
+    - Outcome: Git/AgentFS disk delta ratio ~2.72 (Git ~36.5 GiB vs AgentFS ~13.4 GiB) and timing ratio ~1.50 (Git slower).
+
+- Interpretation vs earlier “100x disk / 10x faster” expectations:
+  - These reruns do not enable AgentFS snapshot-seeded priming (`AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1`), so `--prime-base` only warms the host base repo and instances still rebuild most of `target/`.
+  - Next step to chase larger wins: enable `AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1` and rerun i=5 so the base snapshot is primed with build artifacts.
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:

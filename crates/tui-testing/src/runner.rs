@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tmq::{AsZmqSocket, Context as TmqContext, reply};
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
@@ -239,9 +239,9 @@ impl TestedTerminalProgram {
             cmd.env(key, value);
         }
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("Failed to spawn process {}", program.to_string_lossy())
-        })?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn process {}", program.to_string_lossy()))?;
 
         Ok(child.wait()?)
     }
@@ -350,7 +350,7 @@ impl TuiTestRunner {
             let cwd = std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|e| format!("<error: {e}>"));
-            eprintln!(
+            debug!(
                 "[tui-testing] spawn: program={} resolved={} exists={} cwd={} CARGO_TARGET_DIR={:?} AGENTFS_CARGO_TARGET_DIR={:?}",
                 builder.program,
                 program.display(),
@@ -359,13 +359,13 @@ impl TuiTestRunner {
                 std::env::var_os("CARGO_TARGET_DIR"),
                 std::env::var_os("AGENTFS_CARGO_TARGET_DIR"),
             );
-            eprintln!("[tui-testing] spawn: args={:?}", args);
+            debug!("[tui-testing] spawn: args={:?}", args);
         }
         if program_requires_path_lookup && !program.exists() {
             // Under pipelined `cargo test` builds, the `ah` binary may be produced after the test
             // harness begins running. Wait briefly for it to appear.
             if debug_enabled {
-                eprintln!(
+                debug!(
                     "[tui-testing] waiting for program to appear: {} (from {})",
                     program.display(),
                     builder.program
@@ -394,7 +394,7 @@ impl TuiTestRunner {
             Ok(session) => session,
             Err(err) => {
                 if debug_enabled {
-                    eprintln!(
+                    debug!(
                         "[tui-testing] PTY spawn failed (program={}): {err:?}",
                         program.display()
                     );
@@ -432,10 +432,7 @@ impl TuiTestRunner {
             Err(bytes) => {
                 let msg = format!("ZMQ_LAST_ENDPOINT returned bytes: {bytes:?}");
                 let _ = ready_tx.send(Err(msg.clone()));
-                return Err(tmq::TmqError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    msg,
-                )));
+                return Err(tmq::TmqError::Io(std::io::Error::other(msg)));
             }
         };
         let _ = ready_tx.send(Ok(bound_endpoint));

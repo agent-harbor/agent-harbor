@@ -1801,7 +1801,7 @@ mod runtime {
 
             let debug_harness = env_var_truthy("AH_AGENTFS_HARNESS_DEBUG");
             if debug_harness {
-                eprintln!(
+                tracing::info!(
                     "[agentfs-harness] start repo={} env_repo_root={}",
                     repo.display(),
                     std::env::var_os("AGENTFS_REPO_ROOT")
@@ -1809,7 +1809,7 @@ mod runtime {
                         .map(|val| val.to_string_lossy())
                         .unwrap_or_else(|| "<unset>".into())
                 );
-                eprintln!(
+                tracing::info!(
                     "[agentfs-harness] start hints socket={} runtime={}",
                     String::from_utf8_lossy(&socket_hint),
                     String::from_utf8_lossy(&runtime_hint)
@@ -1842,7 +1842,7 @@ mod runtime {
             }
 
             if debug_harness {
-                eprintln!(
+                tracing::info!(
                     "[agentfs-harness] start hints after repo check socket={} runtime={}",
                     String::from_utf8_lossy(&socket_hint),
                     String::from_utf8_lossy(&runtime_hint)

@@ -1941,7 +1941,7 @@ fn write_python_shim(
         let shim_path = shim_dir.join("python.cmd");
         let contents = format!("@echo off\r\n\"{}\" %*\r\n", python3_path.display());
         std::fs::write(shim_path, contents)?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -1954,7 +1954,7 @@ fn write_python_shim(
         let mut perms = std::fs::metadata(&shim_path)?.permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&shim_path, perms)?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -1968,9 +1968,8 @@ fn prepend_path(dir: &std::path::Path) -> std::io::Result<()> {
         return Ok(());
     }
     entries.insert(0, dir.to_path_buf());
-    let joined = std::env::join_paths(entries).map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
-    })?;
+    let joined = std::env::join_paths(entries)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
     std::env::set_var("PATH", joined);
     Ok(())
 }

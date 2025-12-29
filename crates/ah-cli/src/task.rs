@@ -1557,7 +1557,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
     let debug_enabled = std::env::var_os("AH_DEBUG_AH_BINARY_PATH").is_some();
 
     if debug_enabled {
-        eprintln!(
+        tracing::info!(
             "[ah-cli::tests] get_ah_binary_path env: CARGO_BIN_EXE_ah={:?} CARGO_TARGET_DIR={:?} AGENTFS_CARGO_TARGET_DIR={:?} AGENTFS_BACKSTORE_ROOT={:?} AGENTFS_BRANCH_ID={:?} current_exe={:?}",
             std::env::var("CARGO_BIN_EXE_ah").ok(),
             std::env::var_os("CARGO_TARGET_DIR"),
@@ -1570,7 +1570,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
 
     if let Ok(bin) = std::env::var("CARGO_BIN_EXE_ah") {
         if debug_enabled {
-            eprintln!("[ah-cli::tests] get_ah_binary_path: using CARGO_BIN_EXE_ah={bin}");
+            tracing::info!("[ah-cli::tests] get_ah_binary_path: using CARGO_BIN_EXE_ah={bin}");
         }
         return std::path::PathBuf::from(bin);
     }
@@ -1587,22 +1587,22 @@ fn get_ah_binary_path() -> std::path::PathBuf {
                 .join(cargo_target_dir);
         }
 
-        let debug = cargo_target_dir.join("debug").join(bin_name);
+        let debug_candidate = cargo_target_dir.join("debug").join(bin_name);
         if debug_enabled {
-            eprintln!(
+            tracing::info!(
                 "[ah-cli::tests] get_ah_binary_path: probed CARGO_TARGET_DIR={} debug_candidate={} exists={}",
                 cargo_target_dir.display(),
-                debug.display(),
-                debug.exists()
+                debug_candidate.display(),
+                debug_candidate.exists()
             );
         }
-        if debug.exists() {
-            return debug;
+        if debug_candidate.exists() {
+            return debug_candidate;
         }
 
         let release = cargo_target_dir.join("release").join(bin_name);
         if debug_enabled {
-            eprintln!(
+            tracing::info!(
                 "[ah-cli::tests] get_ah_binary_path: probed release_candidate={} exists={}",
                 release.display(),
                 release.exists()
@@ -1612,7 +1612,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
             return release;
         }
 
-        return debug;
+        return debug_candidate;
     }
 
     if let (Some(backstore_root), Some(branch_id)) = (
@@ -1627,22 +1627,22 @@ fn get_ah_binary_path() -> std::path::PathBuf {
         }
 
         let wsbench_target = backstore_root.join("wsbench-target").join(branch_id);
-        let debug = wsbench_target.join("debug").join(bin_name);
+        let debug_candidate = wsbench_target.join("debug").join(bin_name);
         if debug_enabled {
-            eprintln!(
+            tracing::info!(
                 "[ah-cli::tests] get_ah_binary_path: probed wsbench_target={} debug_candidate={} exists={}",
                 wsbench_target.display(),
-                debug.display(),
-                debug.exists()
+                debug_candidate.display(),
+                debug_candidate.exists()
             );
         }
-        if debug.exists() {
-            return debug;
+        if debug_candidate.exists() {
+            return debug_candidate;
         }
 
         let release = wsbench_target.join("release").join(bin_name);
         if debug_enabled {
-            eprintln!(
+            tracing::info!(
                 "[ah-cli::tests] get_ah_binary_path: probed wsbench_release_candidate={} exists={}",
                 release.display(),
                 release.exists()
@@ -1663,7 +1663,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
                 if let Some(target_dir) = ancestor.parent() {
                     let candidate = target_dir.join(name).join(bin_name);
                     if debug_enabled {
-                        eprintln!(
+                        tracing::info!(
                             "[ah-cli::tests] get_ah_binary_path: inferred from current_exe={} candidate={} exists={}",
                             exe_path.display(),
                             candidate.display(),
@@ -1680,7 +1680,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
 
     let fallback = get_workspace_root().join("target").join("debug").join(bin_name);
     if debug_enabled {
-        eprintln!(
+        tracing::info!(
             "[ah-cli::tests] get_ah_binary_path: falling back to {} exists={}",
             fallback.display(),
             fallback.exists()

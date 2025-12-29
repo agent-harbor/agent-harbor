@@ -410,6 +410,14 @@
   - HEAD rerun (using `just wsbench-macos-cow-vs-worktree`, 1 instance, commit `41f089d8`):
     - AgentFS (ok=no): `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/summary.txt`
     - Git (ok=yes): `/tmp/wsbench-mac-head-i1-20251229-013004/git-i1/summary.txt`
+  - Fixpath rerun (2025-12-29, local fixes + macOS repro script):
+    - Fix: `agentfs-interpose-shim` now normalizes `/tmp/...` → `/private/tmp/...` before forwarding (avoids Cargo `ENOENT` when paths mix the two spellings).
+    - Fix: `workspace_bench` now uses `BASH_ENV` to re-prepend the wsbench PATH prefix for `bash -lc ...` workloads, so `git/cc/clang` resolve to CommandLineTools binaries instead of SIP-protected `/usr/bin/*` wrappers (which can drop/ignore `DYLD_INSERT_LIBRARIES` and break AgentFS interpose for child processes).
+    - Reruns (same workload/flags, `--no-du`, `--prime-base`, `--prime-fraction 0.5`, `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`):
+      - 1-instance (both ok=yes): `/tmp/wsbench-macos-fixpath-i1-20251229-082417/agentfs-i1/summary.txt`, `/tmp/wsbench-macos-fixpath-i1-20251229-082417/git-i1/summary.txt`
+      - 5-instance (both ok=yes): `/tmp/wsbench-macos-fixpath-i5-20251229-090140/agentfs-i5/summary.txt`, `/tmp/wsbench-macos-fixpath-i5-20251229-090140/git-i5/summary.txt`
+      - 5-instance results: disk delta ratio ~2.72 (Git ~36.5 GiB vs AgentFS ~13.4 GiB) and timing ratio ~1.50 (Git slower).
+    - Note: AgentFS snapshot-seeded priming is still opt-in (`AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1`); these reruns used hostfs priming only.
   - `workspace_bench` now auto-creates a shared AgentFS interpose runtime/socket on macOS if none is provided in the environment.
   - Branch/Snapshot ID generation now uses atomic counters (`crates/agentfs-core/src/types.rs`) to avoid collisions under concurrent branch creation.
   - Successful multi-instance AgentFS runs require a shared interpose socket/runtime:

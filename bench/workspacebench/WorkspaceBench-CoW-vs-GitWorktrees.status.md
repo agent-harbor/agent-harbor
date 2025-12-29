@@ -32,6 +32,13 @@
   - Completed: HEAD rerun of the macOS repro harness (1 instance, commit `41f089d8`) shows AgentFS still failing the same test set:
     - AgentFS (ok=no): `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/summary.txt`
     - Git (ok=yes): `/tmp/wsbench-mac-head-i1-20251229-013004/git-i1/summary.txt`
+  - Completed: fixed macOS AgentFS reruns (2025-12-29) by:
+    - Normalizing `/tmp/...` → `/private/tmp/...` in the macOS interpose shim before forwarding (avoids Cargo `ENOENT` when paths mix the two spellings).
+    - Using `BASH_ENV` for `bash -lc ...` workloads to keep CommandLineTools toolchain bins ahead of SIP-protected `/usr/bin/*` wrappers (so child processes don’t drop/ignore `DYLD_INSERT_LIBRARIES` under AgentFS).
+    - Reruns (both ok=yes, `--no-du`, `--prime-base`, `--prime-fraction 0.5`, `AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1`):
+      - 1-instance: `/tmp/wsbench-macos-fixpath-i1-20251229-082417/agentfs-i1/summary.txt`, `/tmp/wsbench-macos-fixpath-i1-20251229-082417/git-i1/summary.txt`
+      - 5-instance: `/tmp/wsbench-macos-fixpath-i5-20251229-090140/agentfs-i5/summary.txt`, `/tmp/wsbench-macos-fixpath-i5-20251229-090140/git-i5/summary.txt`
+      - 5-instance result: AgentFS ~2.7× lower disk growth and ~1.5× faster (exit) than Git worktrees for this workload.
   - Pending: rerun disk-usage passes (`--du-backstore`) for Git + AgentFS now that HostFs no-du is ok=yes; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS

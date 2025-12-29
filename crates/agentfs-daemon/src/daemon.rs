@@ -2646,8 +2646,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let src_dirfd = HandleId(fclonefileat_req.src_dirfd as u64);
                         let dst_dirfd = HandleId(fclonefileat_req.dst_dirfd as u64);
-                        let src_path = String::from_utf8_lossy(&fclonefileat_req.src_path).to_string();
-                        let dst_path = String::from_utf8_lossy(&fclonefileat_req.dst_path).to_string();
+                        let src_path =
+                            String::from_utf8_lossy(&fclonefileat_req.src_path).to_string();
+                        let dst_path =
+                            String::from_utf8_lossy(&fclonefileat_req.dst_path).to_string();
                         match daemon.lock().unwrap().core.lock().unwrap().fclonefileat(
                             &pid,
                             src_dirfd,
@@ -2661,10 +2663,8 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response = Response::error(
-                                    format!("fclonefileat failed: {}", e),
-                                    Some(2),
-                                );
+                                let response =
+                                    Response::error(format!("fclonefileat failed: {}", e), Some(2));
                                 send_response(&mut stream, &response);
                             }
                         }

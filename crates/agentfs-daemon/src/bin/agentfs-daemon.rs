@@ -130,15 +130,16 @@ fn main() {
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/tmp/agentfs-backstore"));
-            let prefer_native_snapshots = std::env::var("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
-                .ok()
-                .map(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
+            let prefer_native_snapshots =
+                std::env::var("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
+                    .ok()
+                    .map(|value| {
+                        matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false);
             agentfs_core::config::BackstoreMode::HostFs {
                 root,
                 prefer_native_snapshots,
@@ -1342,13 +1343,11 @@ fn handle_client_after_handshake(
                     Request::Unlinkat((_version, unlinkat_req)) => {
                         let path = String::from_utf8_lossy(&unlinkat_req.path).to_string();
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let result = daemon
-                            .lock()
-                            .unwrap()
-                            .core()
-                            .lock()
-                            .unwrap()
-                            .unlinkat(&pid, path.as_ref(), unlinkat_req.flags);
+                        let result = daemon.lock().unwrap().core().lock().unwrap().unlinkat(
+                            &pid,
+                            path.as_ref(),
+                            unlinkat_req.flags,
+                        );
                         match result {
                             Ok(()) => {
                                 let response = Response::unlinkat();
@@ -1516,8 +1515,10 @@ fn handle_client_after_handshake(
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let src_dirfd = agentfs_core::HandleId(fclonefileat_req.src_dirfd as u64);
                         let dst_dirfd = agentfs_core::HandleId(fclonefileat_req.dst_dirfd as u64);
-                        let src_path = String::from_utf8_lossy(&fclonefileat_req.src_path).to_string();
-                        let dst_path = String::from_utf8_lossy(&fclonefileat_req.dst_path).to_string();
+                        let src_path =
+                            String::from_utf8_lossy(&fclonefileat_req.src_path).to_string();
+                        let dst_path =
+                            String::from_utf8_lossy(&fclonefileat_req.dst_path).to_string();
                         let result = daemon.lock().unwrap().core().lock().unwrap().fclonefileat(
                             &pid,
                             src_dirfd,
@@ -1532,10 +1533,8 @@ fn handle_client_after_handshake(
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response = Response::error(
-                                    format!("fclonefileat failed: {}", e),
-                                    Some(2),
-                                );
+                                let response =
+                                    Response::error(format!("fclonefileat failed: {}", e), Some(2));
                                 send_response(&mut stream, &response);
                             }
                         }
