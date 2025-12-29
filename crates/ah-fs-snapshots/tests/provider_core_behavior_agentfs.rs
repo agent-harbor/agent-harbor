@@ -47,6 +47,7 @@ fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempf
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
+#[ignore = "Requires a working AgentFS daemon + interpose harness on macOS"]
 fn provider_core_behavior_agentfs() {
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;

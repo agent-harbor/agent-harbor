@@ -763,6 +763,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_open_window_with_title_and_cwd() {
         init_test_tracing();
         tracing::info!("Starting test_open_window_with_title_and_cwd");
@@ -801,6 +802,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_open_window_focus() {
         init_test_tracing();
         tracing::info!("Starting test_open_window_focus");
@@ -839,6 +841,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_split_pane() {
         init_test_tracing();
         tracing::info!("Starting test_split_pane");
@@ -903,6 +906,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_split_pane_with_initial_command() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -945,6 +949,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_run_command_and_send_text() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -986,6 +991,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_focus_window_and_pane() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1034,6 +1040,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_list_windows_filtering() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1102,6 +1109,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_current_window() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1157,6 +1165,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_error_handling_invalid_pane() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1207,6 +1216,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_complex_layout_creation() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1284,6 +1294,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_list_panes() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {
@@ -1336,6 +1347,7 @@ end extractUUID
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Requires iTerm2 + AppleScript automation permissions"]
     fn test_get_window_count() {
         // Skip if not on macOS or in CI
         if cfg!(not(target_os = "macos")) || std::env::var("CI").is_ok() {

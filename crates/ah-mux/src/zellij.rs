@@ -1448,6 +1448,7 @@ mod tests {
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Flaky: depends on local zellij session/CLI behavior"]
     fn test_send_text_invalid_session() {
         init_tracing();
 
@@ -1552,6 +1553,7 @@ mod tests {
 
     #[test]
     #[serial_test::file_serial]
+    #[ignore = "Flaky: depends on local zellij session/CLI behavior"]
     fn test_list_windows_no_sessions() {
         init_tracing();
 

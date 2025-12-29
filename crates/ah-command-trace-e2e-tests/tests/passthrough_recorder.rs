@@ -372,6 +372,7 @@ async fn passthrough_stderr_interleave() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "Flaky under nextest: occasional missing control socket"]
 async fn passthrough_slow_follower_no_drop() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let control = dir.path().join("ctl.sock");

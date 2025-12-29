@@ -429,6 +429,7 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
+#[ignore = "Requires a working AgentFS daemon + interpose harness on macOS"]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
