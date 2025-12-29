@@ -1,9 +1,11 @@
 # Research Methodology (Competitors + Agentic Coding UX)
 
+<!-- cspell:ignore llms jina -->
+
 This document defines a repeatable, token-efficient way to research:
 
 - **Competitors / adjacent products** (what they ship, how they work, why it matters)
-- **Agentic coding UX posts** (tweets/blogs/writeups about workflows, harnesses, and failure modes)
+- **Agentic coding UX posts** (tweets/blogs/write-ups about workflows, harnesses, and failure modes)
 
 The goal is to produce **durable artifacts** we can reference later (and that survive context loss), while keeping research grounded in **primary sources**.
 
@@ -12,7 +14,7 @@ The goal is to produce **durable artifacts** we can reference later (and that su
 ## Shared Principles (applies to all research)
 
 - **Primary sources first**: prefer docs, READMEs, repos, specs, changelogs, and direct screenshots over commentary.
-- **Post-first, then Agent Harbor**: capture what the author/product is *actually saying* before mapping to AH.
+- **Post-first, then Agent Harbor**: capture what the author/product is _actually saying_ before mapping to AH.
 - **Always record provenance**:
   - `Sources inspected` (URLs + repos)
   - `Fetch date`
@@ -22,16 +24,19 @@ The goal is to produce **durable artifacts** we can reference later (and that su
   - Don’t paste huge HTML/JS bundles into chat.
   - Keep raw extracts in files; keep chat summaries short.
 - **Artifacts > narration**: store facts, key primitives, workflows, and unknowns as structured notes.
+- **Always end with questions**: include 2–3 “Questions for supervisor” to clarify priorities, constraints, and what to validate next.
 
 ---
 
 ## Where Notes Live (file conventions)
 
 **Competitors**
+
 - Per competitor note: `competitors/<name>.md`
-- Keep notes “lightweight but updateable” (scanable sections, explicit open questions).
+- Keep notes “lightweight but updateable” (scannable sections, explicit open questions).
 
 **Agentic coding UX posts**
+
 - Per post/thread note: `research/YYYY-MM-DD-<slug>-vs-agent-harbor.md`
 - Optional short summary: `research/YYYY-MM-DD-<slug>-vs-agent-harbor.short.md`
 - If applicable: transcripts/snapshots in `research/*.transcript.md` (only if useful downstream).
@@ -41,12 +46,14 @@ The goal is to produce **durable artifacts** we can reference later (and that su
 ## Source Collection (token-efficient)
 
 Preferred source entrypoints (in order):
+
 - `llms.txt` (if present) and direct `.md` docs pages
 - `sitemap.xml` for doc discovery
 - `r.jina.ai/http(s)://…` to convert web pages to readable Markdown quickly
 - OSS repositories (shallow clone + grep/inspect)
 
 When content is behind login (X/Twitter, paywalls):
+
 - Save a screenshot and use OCR (or paste text) so the research remains reproducible.
 
 ---
@@ -56,6 +63,7 @@ When content is behind login (X/Twitter, paywalls):
 ### Step 0 — Define the “angle” (what we’re trying to learn)
 
 Examples:
+
 - Is this a **substrate competitor** (sandbox/snapshots/multi-OS) or an **app-layer harness/UX**?
 - What is their **core workflow** and how does it reduce verification cost?
 - What is their **differentiator** (benchmarks, UX, integrations, distribution)?
@@ -63,6 +71,7 @@ Examples:
 ### Step 1 — Capture “Angles” (product + tech)
 
 **Product angles (positioning + story)**
+
 - One-liner / category
 - Top 3–7 lead angles (what they emphasize first)
 - Differentiators (explicit contrasts)
@@ -71,6 +80,7 @@ Examples:
 - Constraints (platforms, stack, limits)
 
 **Tech stack angles (implementation + operational reality)**
+
 - Distribution: desktop vs web vs CLI; installer mechanics; auto-update model
 - Execution model: local vs cloud; what runs where; approvals model
 - Extensibility: plugins, agents, SDK, MCP, custom tools, templates
@@ -79,6 +89,7 @@ Examples:
 ### Step 2 — Find team / credibility signals
 
 Minimum:
+
 - Founders/maintainers
 - Hiring page / about page
 - OSS signals (contributors, commit velocity, responsiveness)
@@ -87,6 +98,7 @@ Minimum:
 ### Step 3 — If OSS exists: shallow clone and inspect
 
 Checklist:
+
 - Shallow clone into `/tmp/<name>_repo`
 - Record `Commit SHA`
 - Read `README.md` + architecture docs
@@ -104,6 +116,7 @@ Checklist:
 - Team / credibility
 - Agent Harbor learnings (actionable)
 - Open questions
+- Questions for supervisor (2–3)
 
 ---
 
@@ -117,6 +130,7 @@ Checklist:
 ### Step 1 — Pass A: “Post-first” analysis (no Agent Harbor yet)
 
 Capture:
+
 - **Claim** (1–2 sentences)
 - **Workflow** (actual steps, tools, artifacts)
 - **Mechanism** (why it should work)
@@ -127,6 +141,7 @@ Capture:
 ### Step 2 — Pass B: Agent Harbor mapping
 
 Answer:
+
 - **Alignment** (what AH already does that this reinforces)
 - **Gap** (what AH doesn’t yet provide)
 - **Adoptability** (can we ship it without changing thesis?)
@@ -135,6 +150,7 @@ Answer:
 ### Step 3 — Competitive read (explicit classification)
 
 Pick one:
+
 - `substrate-complement`
 - `app-layer`
 - `infra-competitor`
@@ -143,6 +159,7 @@ Pick one:
 ### Step 4 — Synthesis (across posts)
 
 Create:
+
 - An index table (posts × tags × quick conclusions)
 - A synthesis memo (themes, failure modes, what to build/ignore/watch)
 - Backlog candidates phrased as: “If we add X, we enable Y; measure by Z”
@@ -158,6 +175,7 @@ Create:
 - AH mapping (align/gap/adoptability):
 - Competitive read:
 - Actionable takeaway:
+- Questions for supervisor (2–3):
 
 ---
 
@@ -168,4 +186,3 @@ Create:
 - HTML → Markdown: `curl -sL https://r.jina.ai/https://example.com/page | sed -n '1,200p'`
 - Clone OSS: `git clone --depth 1 <repo-url> /tmp/<name>_repo`
 - Search repo: `rg -n "keyword" /tmp/<name>_repo -S | head`
-

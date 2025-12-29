@@ -17,6 +17,7 @@ ALWAYS use the `just test-*` targets which are configured to run the tests in th
 ## Research notes
 
 - When presenting a new research/competitor note in chat, ALWAYS include the TL;DR (prefer the corresponding `*.short.md` if it exists).
+- When presenting a new research/competitor note in chat, ALWAYS ask 2–3 targeted follow-up questions (similar to `AskUserQuestionTool`) to clarify priorities, constraints, and what to validate next.
 
 ## Managing dependencies
 
