@@ -141,13 +141,22 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
 
 - Ran the macOS repro harness (using `just wsbench-macos-cow-vs-worktree`, `--no-du`, `--prime-base`, `--prime-fraction 0.5`) and captured 1-instance + 5-instance artifacts:
   - 1-instance: `/tmp/wsbench-mac-fair-i1-20251228-122407/agentfs-i1/summary.txt`, `/tmp/wsbench-mac-fair-i1-20251228-122407/git-i1/summary.txt`
+    - Note: AgentFS is `ok=no` (12 failing `ah-cli --lib` tests, see instance log); timings are not comparable to Git `ok=yes`.
     - Result: Git is faster in this run (AgentFS `first_test_ms` ~715s / `exit_ms` ~729s vs Git ~478s / ~495s).
     - Disk deltas were inconsistent (`statvfs` “since prime” > “total”); treat these `fs_used_bytes_delta_*` numbers as noisy.
   - 5-instance: `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/summary.txt`, `/tmp/wsbench-mac-fair-i5-20251228-130754/git-i5/summary.txt`
+    - Note: AgentFS is `ok=no` (same 12 failing `ah-cli --lib` tests in every instance log); timings are not comparable to Git `ok=yes`.
     - Result: Git median is faster (~498s to first test / ~518s exit), but had a single straggler (~1,229s / ~1,246s) due to cargo package-cache lock contention; AgentFS is slower but consistent (~696–700s / ~710–712s).
     - Disk delta metric broke entirely on this host (Git reported negative `fs_used_bytes_delta_*`), consistent with APFS purgeable-space churn.
 - Observed multi-instance AgentFS stall: with in-workspace `CARGO_TARGET_DIR=<repo>/target`, cargo uses `target/.cargo-lock` to serialize; AgentFS branch isolation does not avoid this lock contention (see `Blocking waiting for file lock on build directory` in `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/instances/instance-*.log`).
 - Runner note: AgentFS snapshot-based priming is now opt-in via `AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1` (default is hostfs priming), because AgentFS-interposed priming currently fails on macOS with `E0463` in large priming sets.
+
+## Update (2025-12-29, HEAD rerun)
+
+- Reran the repro harness on `workspacebench-mac-rebased` HEAD (`41f089d8`) with 1 instance:
+  - Artifacts: `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/summary.txt`, `/tmp/wsbench-mac-head-i1-20251229-013004/git-i1/summary.txt`
+  - Result: Git is faster and AgentFS is still `ok=no` (same 12 failing `ah-cli --lib` tests; see `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/instances/instance-0.log`).
+  - Interpretation: this run is not comparable to the earlier “fair 5-instance” win (`/tmp/workspacebench/*20251228-02*/summary.txt`) because AgentFS is failing tests; also, 1-instance does not exercise the multi-instance disk duplication that drives large worktree deltas.
 
 ## Recommended runner invocation (avoid “hangs”)
 

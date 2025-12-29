@@ -399,12 +399,17 @@
     - Interpretation: AgentFS is ~3.2× faster to exit and ~12.7× lower disk growth (before cleanup) than Git worktrees for this workload.
   - Rebased rerun (using `just wsbench-macos-cow-vs-worktree`, same workload/flags, fresh /tmp dirs):
     - 1-instance: `/tmp/wsbench-mac-fair-i1-20251228-122407/agentfs-i1/summary.txt`, `/tmp/wsbench-mac-fair-i1-20251228-122407/git-i1/summary.txt`
+      - Note: AgentFS is `ok=no` (12 failing `ah-cli --lib` tests, see instance log); Git is `ok=yes`.
       - Git is faster in this run (AgentFS `first_test_ms` ~715s / `exit_ms` ~729s vs Git ~478s / ~495s).
       - `statvfs` deltas were inconsistent (`since_prime` > `total`), so treat `fs_used_bytes_delta_*` as noisy on APFS.
     - 5-instance: `/tmp/wsbench-mac-fair-i5-20251228-130754/agentfs-i5/summary.txt`, `/tmp/wsbench-mac-fair-i5-20251228-130754/git-i5/summary.txt`
+      - Note: AgentFS is `ok=no` (same 12 failing `ah-cli --lib` tests, in every instance log); Git is `ok=yes`.
       - Git median is faster (~498s to first test / ~518s exit), but had a single straggler (~1,229s / ~1,246s) due to cargo package-cache lock contention; AgentFS is slower but consistent (~696–700s / ~710–712s).
       - `statvfs` used-bytes deltas went negative for Git in this run (hundreds of GiB), consistent with APFS purgeable-space churn; ignore the disk metric and prefer explicit directory measurements (`--du-backstore`, worktree `du`, etc).
       - AgentFS multi-instance still shows `Blocking waiting for file lock on build directory` stalls with in-workspace `CARGO_TARGET_DIR=<repo>/target` (cargo’s `target/.cargo-lock`), suggesting file-lock isolation is not branch-scoped for this path.
+  - HEAD rerun (using `just wsbench-macos-cow-vs-worktree`, 1 instance, commit `41f089d8`):
+    - AgentFS (ok=no): `/tmp/wsbench-mac-head-i1-20251229-013004/agentfs-i1/summary.txt`
+    - Git (ok=yes): `/tmp/wsbench-mac-head-i1-20251229-013004/git-i1/summary.txt`
   - `workspace_bench` now auto-creates a shared AgentFS interpose runtime/socket on macOS if none is provided in the environment.
   - Branch/Snapshot ID generation now uses atomic counters (`crates/agentfs-core/src/types.rs`) to avoid collisions under concurrent branch creation.
   - Successful multi-instance AgentFS runs require a shared interpose socket/runtime:
