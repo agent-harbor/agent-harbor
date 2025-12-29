@@ -24,7 +24,10 @@ The goal is to produce **durable artifacts** we can reference later (and that su
   - Don’t paste huge HTML/JS bundles into chat.
   - Keep raw extracts in files; keep chat summaries short.
 - **Artifacts > narration**: store facts, key primitives, workflows, and unknowns as structured notes.
-- **Always end with questions**: include 2–3 “Questions for supervisor” to clarify priorities, constraints, and what to validate next.
+- **Interactive follow-ups**: when sharing a note in chat, ask 2–4 targeted questions after the TL;DR.
+  - Ask at least 1 question about product direction/priorities.
+  - Ask at least 1 question about what to validate next (facts to confirm / sources to inspect).
+  - Keep these questions in chat only (don’t add them to the note files).
 
 ---
 
@@ -116,7 +119,6 @@ Checklist:
 - Team / credibility
 - Agent Harbor learnings (actionable)
 - Open questions
-- Questions for supervisor (2–3)
 
 ---
 
@@ -175,7 +177,6 @@ Create:
 - AH mapping (align/gap/adoptability):
 - Competitive read:
 - Actionable takeaway:
-- Questions for supervisor (2–3):
 
 ---
 
