@@ -67,6 +67,10 @@ These are weak signals (just commit messages), but consistent with the research 
 - Capy/Scrapybara (cloud VM “jams” + computer-use infra): `competitors/capy.md`
 - Orchids (checkpointing + “AI IDE” + app integrations): `competitors/orchids.md`
 
+### Tooling (OSS/free)
+
+- Verifiers + review plumbing + spec/test tools survey: `research/2025-12-29-open-source-agentic-review-spec-test-tools.md`
+
 ### Agent Harbor specs (fit check)
 
 - Time-travel + snapshots: `specs/Public/Agent-Time-Travel.md`
