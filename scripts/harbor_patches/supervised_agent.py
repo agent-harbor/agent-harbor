@@ -329,9 +329,28 @@ class SupervisedCodexAgent(BaseAgent):
                 note=f"verify failed (consecutive={consecutive_failures}, local_available={monitor.verify_available}, black_box={black_box_result is not None})",
             )
 
-            failure_report = (attempt_dir_host / "verify-last.txt").read_text(
-                errors="replace"
-            )
+            failure_report_parts: list[str] = []
+            verify_last_path = attempt_dir_host / "verify-last.txt"
+            if verify_last_path.exists():
+                failure_report_parts.append(
+                    "# Local probes\n\n" + verify_last_path.read_text(errors="replace")
+                )
+
+            if self._cfg.black_box_verifier:
+                bb_path = attempt_dir_host / "verify-black-box-summary.txt"
+                if bb_path.exists():
+                    failure_report_parts.append(
+                        "# Hidden verifier (pass/fail only)\n\n"
+                        + bb_path.read_text(errors="replace")
+                    )
+                tb_path = attempt_dir_host / "verify-test-outputs-summary.txt"
+                if tb_path.exists():
+                    failure_report_parts.append(
+                        "# test_outputs.py (sanitized)\n\n"
+                        + tb_path.read_text(errors="replace")
+                    )
+
+            failure_report = "\n\n".join(p.strip() for p in failure_report_parts if p.strip())
             reviewer_hint = None
 
             if (
@@ -341,14 +360,18 @@ class SupervisedCodexAgent(BaseAgent):
                 and monitor.verify_available
             ):
                 reviewer_calls += 1
-                reviewer_hint = await self._run_reviewer(
-                    environment=environment,
-                    openai_key=openai_key,
-                    codex_auth_json_b64=codex_auth_json_b64,
-                    base_instruction=task_instruction,
-                    attempt_dir_host=attempt_dir_host,
-                    failure_report=_truncate(failure_report, 8000),
-                )
+                try:
+                    reviewer_hint = await self._run_reviewer(
+                        environment=environment,
+                        openai_key=openai_key,
+                        codex_auth_json_b64=codex_auth_json_b64,
+                        base_instruction=task_instruction,
+                        attempt_dir_host=attempt_dir_host,
+                        failure_report=_truncate(failure_report, 8000),
+                    )
+                except Exception as exc:
+                    (attempt_dir_host / "reviewer-exception.txt").write_text(f"{exc}\n")
+                    reviewer_hint = None
 
         # If we exhausted our revision budget, return without raising so Harbor still
         # runs the verifier and records the failure.
@@ -397,6 +420,10 @@ class SupervisedCodexAgent(BaseAgent):
                         f"""\
                         Hidden verifier summary (pass/fail only) is recorded under:
                         `/logs/agent/supervisor/attempt-{attempt-1:02d}/verify-black-box-summary.txt`.
+
+                        If it failed, the supervisor also records a *sanitized* summary of
+                        `test_outputs.py` failures (without expected outputs) under:
+                        `/logs/agent/supervisor/attempt-{attempt-1:02d}/verify-test-outputs-summary.txt`.
 
                         Note: the supervisor does not provide hidden-test output. If the
                         hidden verifier fails but local checks pass, re-read the task
@@ -558,17 +585,20 @@ class SupervisedCodexAgent(BaseAgent):
                 if status != _VerifyStatus.UNAVAILABLE:
                     verify_available = True
                 if status == _VerifyStatus.PASS:
-                    await self._stop_on_pass(environment, codex_pid, attempt_dir_env)
-                    status2 = await self._run_local_verify(
-                        environment, attempt_dir_host, attempt_dir_env
-                    )
-                    verify_available = (
-                        verify_available or status2 != _VerifyStatus.UNAVAILABLE
-                    )
-                    return _MonitorResult(
-                        passed=status2 == _VerifyStatus.PASS,
-                        verify_available=verify_available,
-                    )
+                    if not self._cfg.black_box_verifier:
+                        await self._stop_on_pass(
+                            environment, codex_pid, attempt_dir_env
+                        )
+                        status2 = await self._run_local_verify(
+                            environment, attempt_dir_host, attempt_dir_env
+                        )
+                        verify_available = (
+                            verify_available or status2 != _VerifyStatus.UNAVAILABLE
+                        )
+                        return _MonitorResult(
+                            passed=status2 == _VerifyStatus.PASS,
+                            verify_available=verify_available,
+                        )
 
             if not await self._is_pid_running(environment, codex_pid):
                 # Implementor ended. Run verify once more and return.
@@ -1185,6 +1215,7 @@ class SupervisedCodexAgent(BaseAgent):
         test_path = tests_dir / "test.sh"
 
         summary_path = attempt_dir_host / "verify-black-box-summary.txt"
+        test_outputs_summary_path = attempt_dir_host / "verify-test-outputs-summary.txt"
 
         hidden_root = environment.trial_paths.trial_dir / "supervisor_hidden"
         output_dir = hidden_root / "black-box-verifier" / f"attempt-{attempt:02d}"
@@ -1195,6 +1226,39 @@ class SupervisedCodexAgent(BaseAgent):
                 f"black_box_verifier: {'PASS' if passed else 'FAIL'}\n"
             )
 
+        def _write_test_outputs_summary(*, passed: bool, stdout: str, stderr: str) -> None:
+            summary_lines: list[str] = []
+            summary_lines.append(
+                f"test_outputs.py (sanitized): {'PASS' if passed else 'FAIL'}"
+            )
+
+            combined = "\n".join([stdout or "", stderr or ""]).strip("\n")
+            failed_nodes: list[str] = []
+
+            for line in combined.splitlines():
+                line = line.strip()
+                if not line.startswith("FAILED "):
+                    continue
+                if "test_outputs.py::" not in line:
+                    continue
+                # Strip assertion message (which can include expected outputs).
+                head = line.split(" - ", maxsplit=1)[0]
+                failed_nodes.append(head[len("FAILED ") :].strip())
+
+            if not passed:
+                if failed_nodes:
+                    summary_lines.append("failed_tests:")
+                    for node in failed_nodes[:10]:
+                        summary_lines.append(f"- {node}")
+                    if len(failed_nodes) > 10:
+                        summary_lines.append(f"- … ({len(failed_nodes) - 10} more)")
+                else:
+                    summary_lines.append(
+                        "failed_tests: (pytest failure; details redacted to avoid leaking expected outputs)"
+                    )
+
+            test_outputs_summary_path.write_text("\n".join(summary_lines).strip() + "\n")
+
         reward: float | None = None
         passed = False
 
@@ -1204,6 +1268,11 @@ class SupervisedCodexAgent(BaseAgent):
                     f"missing tests_dir={tests_dir} or test_path={test_path}\n"
                 )
                 _write_summary(passed=False)
+                _write_test_outputs_summary(
+                    passed=False,
+                    stdout="",
+                    stderr="missing tests directory or test.sh",
+                )
                 return _BlackBoxVerifierResult(
                     passed=False, reward=None, output_dir=output_dir
                 )
@@ -1226,9 +1295,11 @@ class SupervisedCodexAgent(BaseAgent):
                 command="bash /tests/test.sh",
                 timeout_sec=self._cfg.verify_timeout_sec,
             )
-            (output_dir / "stdout.txt").write_text((result.stdout or "") + "\n")
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
+            (output_dir / "stdout.txt").write_text(stdout + "\n")
             if result.stderr:
-                (output_dir / "stderr.txt").write_text(result.stderr + "\n")
+                (output_dir / "stderr.txt").write_text(stderr + "\n")
 
             # Ensure verifier artifacts exist on host for parsing / snapshotting.
             if not environment.is_mounted:
@@ -1285,12 +1356,14 @@ class SupervisedCodexAgent(BaseAgent):
                         continue
 
             _write_summary(passed=passed)
+            _write_test_outputs_summary(passed=passed, stdout=stdout, stderr=stderr)
             return _BlackBoxVerifierResult(
                 passed=passed, reward=reward, output_dir=output_dir
             )
         except Exception as exc:
             (output_dir / "exception.txt").write_text(f"{exc}\n")
             _write_summary(passed=False)
+            _write_test_outputs_summary(passed=False, stdout="", stderr=str(exc))
             return _BlackBoxVerifierResult(
                 passed=False, reward=reward, output_dir=output_dir
             )
@@ -1417,7 +1490,11 @@ class SupervisedCodexAgent(BaseAgent):
             """
         ).strip()
 
-        await environment.exec(command=command, cwd="/app", env=env, timeout_sec=1800)
+        try:
+            await environment.exec(command=command, cwd="/app", env=env, timeout_sec=1800)
+        except Exception as exc:
+            (reviewer_dir_host / "exception.txt").write_text(f"{exc}\n")
+            return None
 
         reviewer_out = reviewer_dir_host / "reviewer.txt"
         if not reviewer_out.exists():
