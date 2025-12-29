@@ -86,6 +86,7 @@ Examples:
 
 - Distribution: desktop vs web vs CLI; installer mechanics; auto-update model
 - Execution model: local vs cloud; what runs where; approvals model
+- Orchestration + long-horizon reliability: background jobs/subagents, session tree/job graph, cancellation/status/budgets, compaction/handoffs, anti-halting + resume/recovery
 - Extensibility: plugins, agents, SDK, MCP, custom tools, templates
 - Data/telemetry: analytics, logging, privacy/security signals (SOC2/SSO/etc.)
 
@@ -115,6 +116,7 @@ Checklist:
 - Commit SHA (if applicable)
 - What they lead with (product angles)
 - Tech stack angles
+- Orchestration + anti-halting (job graph, background tasks, resume/continuation, timeouts/recovery)
 - Pricing / packaging
 - Team / credibility
 - Agent Harbor learnings (actionable)
@@ -136,8 +138,10 @@ Capture:
 - **Claim** (1–2 sentences)
 - **Workflow** (actual steps, tools, artifacts)
 - **Mechanism** (why it should work)
+- **Orchestration primitives** (background tasks/job graph, handoffs, cancellation, budgets)
 - **Evidence** (metrics, screenshots, repo links, benchmarks)
 - **Failure modes / assumptions**
+- **Reliability primitives** (anti-halting triggers, timeouts, compaction/recovery, verifiers)
 - **Novel primitive** (new building block, not vibes)
 
 ### Step 2 — Pass B: Agent Harbor mapping
