@@ -105,6 +105,15 @@ class _BlackBoxVerifierResult:
     output_dir: Path
 
 
+@dataclass(frozen=True)
+class _Probe:
+    name: str
+    command: str
+    cwd: str | None = None
+    timeout_sec: int | None = None
+    required: bool = True
+
+
 class SupervisedCodexAgent(BaseAgent):
     """
     A Harbor agent that supervises Codex at the per-trial level.
@@ -226,6 +235,7 @@ class SupervisedCodexAgent(BaseAgent):
         )
 
         task_instruction = instruction.strip() + "\n"
+        await self._prepare_local_verify(environment, task_instruction)
 
         reviewer_calls = 0
         consecutive_failures = 0
@@ -516,7 +526,9 @@ class SupervisedCodexAgent(BaseAgent):
             if _now_monotonic() - attempt_started > self._cfg.attempt_timeout_sec:
                 self._write_diag_bundle(attempt_dir_host, reason="attempt-timeout")
                 await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                status = await self._run_local_verify(environment, attempt_dir_host)
+                status = await self._run_local_verify(
+                    environment, attempt_dir_host, attempt_dir_env
+                )
                 verify_available = (
                     verify_available or status != _VerifyStatus.UNAVAILABLE
                 )
@@ -530,7 +542,9 @@ class SupervisedCodexAgent(BaseAgent):
             if _now_monotonic() - last_progress > self._cfg.stall_timeout_sec:
                 self._write_diag_bundle(attempt_dir_host, reason="stall-timeout")
                 await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                status = await self._run_local_verify(environment, attempt_dir_host)
+                status = await self._run_local_verify(
+                    environment, attempt_dir_host, attempt_dir_env
+                )
                 verify_available = (
                     verify_available or status != _VerifyStatus.UNAVAILABLE
                 )
@@ -538,13 +552,15 @@ class SupervisedCodexAgent(BaseAgent):
 
             if _now_monotonic() - last_verify >= self._cfg.verify_interval_sec:
                 last_verify = _now_monotonic()
-                status = await self._run_local_verify(environment, attempt_dir_host)
+                status = await self._run_local_verify(
+                    environment, attempt_dir_host, attempt_dir_env
+                )
                 if status != _VerifyStatus.UNAVAILABLE:
                     verify_available = True
                 if status == _VerifyStatus.PASS:
                     await self._stop_on_pass(environment, codex_pid, attempt_dir_env)
                     status2 = await self._run_local_verify(
-                        environment, attempt_dir_host
+                        environment, attempt_dir_host, attempt_dir_env
                     )
                     verify_available = (
                         verify_available or status2 != _VerifyStatus.UNAVAILABLE
@@ -556,7 +572,9 @@ class SupervisedCodexAgent(BaseAgent):
 
             if not await self._is_pid_running(environment, codex_pid):
                 # Implementor ended. Run verify once more and return.
-                status = await self._run_local_verify(environment, attempt_dir_host)
+                status = await self._run_local_verify(
+                    environment, attempt_dir_host, attempt_dir_env
+                )
                 verify_available = (
                     verify_available or status != _VerifyStatus.UNAVAILABLE
                 )
@@ -568,9 +586,8 @@ class SupervisedCodexAgent(BaseAgent):
             await asyncio.sleep(5)
 
     async def _is_pid_running(self, environment: BaseEnvironment, pid: int) -> bool:
-        # Avoid `kill -0` because busybox shells can vary; `ps` is fine.
         result = await environment.exec(
-            command=f"ps -p {pid} >/dev/null 2>&1; echo $?",
+            command=f"test -d /proc/{pid} >/dev/null 2>&1; echo $?",
             cwd="/app",
             timeout_sec=30,
         )
@@ -624,58 +641,529 @@ class SupervisedCodexAgent(BaseAgent):
         ).strip()
         await environment.exec(command=command, cwd="/app", timeout_sec=60)
 
+    async def _prepare_local_verify(
+        self, environment: BaseEnvironment, task_instruction: str
+    ) -> None:
+        """
+        Prepare a non-leaky local verification plan derived from the public instruction.
+
+        The plan is implemented as a set of "probes" (read-only checks) that are
+        safe to share with the implementor via `verify-last.txt` because they do
+        not expose hidden tests.
+        """
+
+        task_name = getattr(environment, "environment_name", "") or ""
+        self._task_name_for_verify = task_name
+        self._local_probe_plan: list[_Probe] = []
+
+        plan: list[_Probe] = []
+
+        if task_name == "kv-store-grpc":
+            plan.extend(self._probe_plan_kv_store_grpc())
+        elif task_name == "overfull-hbox":
+            baseline = await self._capture_sha256_baseline(
+                environment, paths=["/app/main.tex", "/app/synonyms.txt"]
+            )
+            plan.extend(self._probe_plan_overfull_hbox(baseline=baseline))
+        elif task_name == "configure-git-webserver":
+            plan.extend(self._probe_plan_configure_git_webserver())
+        elif task_name == "db-wal-recovery":
+            plan.extend(self._probe_plan_db_wal_recovery())
+        elif task_name == "fix-code-vulnerability":
+            plan.extend(self._probe_plan_fix_code_vulnerability())
+        elif task_name == "cancel-async-tasks":
+            plan.extend(self._probe_plan_cancel_async_tasks())
+        elif task_name == "mteb-retrieve":
+            plan.extend(self._probe_plan_mteb_retrieve())
+        elif task_name == "mteb-leaderboard":
+            plan.extend(self._probe_plan_mteb_leaderboard())
+        elif task_name == "count-dataset-tokens":
+            plan.extend(self._probe_plan_count_dataset_tokens())
+        elif task_name == "gcode-to-text":
+            plan.extend(self._probe_plan_gcode_to_text())
+
+        plan.extend(self._probe_plan_generic_from_instruction(task_instruction))
+
+        seen: set[str] = set()
+        for probe in plan:
+            if probe.name in seen:
+                continue
+            seen.add(probe.name)
+            self._local_probe_plan.append(probe)
+
+    async def _capture_sha256_baseline(
+        self, environment: BaseEnvironment, *, paths: list[str]
+    ) -> dict[str, str]:
+        paths_escaped = ", ".join(json.dumps(p) for p in paths)
+        result = await environment.exec(
+            command=textwrap.dedent(
+                f"""\
+                python - <<'PY'
+                import hashlib, json, sys
+                paths = [{paths_escaped}]
+                out = {{}}
+                for p in paths:
+                    try:
+                        with open(p, 'rb') as f:
+                            out[p] = hashlib.sha256(f.read()).hexdigest()
+                    except FileNotFoundError:
+                        out[p] = "MISSING"
+                print(json.dumps(out, sort_keys=True))
+                PY
+                """
+            ).strip(),
+            cwd="/app",
+            timeout_sec=60,
+        )
+        try:
+            return json.loads((result.stdout or "").strip().splitlines()[-1])
+        except Exception:
+            return {}
+
     async def _run_local_verify(
-        self, environment: BaseEnvironment, attempt_dir_host: Path
+        self, environment: BaseEnvironment, attempt_dir_host: Path, attempt_dir_env: Path
     ) -> _VerifyStatus:
         """
-        Run a verifier-equivalent check if it is visible to the agent.
-
-        For TerminalBench tasks, prefer `/tests/test_outputs.py` if it exists (rare;
-        usually hidden) else `/app/test_outputs.py`.
+        Run non-leaky verifier-equivalent probes and write an agent-visible report.
         """
 
         verify_out = attempt_dir_host / "verify-last.txt"
+        probes_dir_host = attempt_dir_host / "probes"
+        probes_dir_host.mkdir(parents=True, exist_ok=True)
+        probes_dir_env = attempt_dir_env / "probes"
 
-        try:
-            probe = await environment.exec(
+        plan: list[_Probe] = getattr(self, "_local_probe_plan", [])
+        task_name = getattr(self, "_task_name_for_verify", "") or ""
+
+        if not plan:
+            verify_out.write_text("No local probes configured for this task.\n")
+            return _VerifyStatus.UNAVAILABLE
+
+        lines: list[str] = []
+        any_required_failed = False
+        has_required_probe = False
+
+        lines.append(f"task: {task_name or 'unknown'}")
+        lines.append("local_probes:")
+
+        for idx, probe in enumerate(plan, start=1):
+            safe_name = "".join(
+                c if (c.isalnum() or c in ("-", "_", ".")) else "_" for c in probe.name
+            )
+            out_path_host = probes_dir_host / f"{idx:02d}-{safe_name}.txt"
+            out_path_env = probes_dir_env / out_path_host.name
+
+            try:
+                result = await environment.exec(
+                    command=probe.command,
+                    cwd=probe.cwd or "/app",
+                    timeout_sec=probe.timeout_sec or self._cfg.verify_timeout_sec,
+                )
+                output_parts = []
+                if result.stdout:
+                    output_parts.append(result.stdout)
+                if result.stderr:
+                    output_parts.append(result.stderr)
+                raw_output = "\n".join(output_parts).strip()
+                out_path_host.write_text(raw_output + ("\n" if raw_output else ""))
+                passed = result.return_code == 0
+                status = "PASS" if passed else "FAIL"
+
+                detail = ""
+                if not passed:
+                    any_required_failed = any_required_failed or probe.required
+                    tail = _truncate(raw_output, 800)
+                    detail = f": {tail}" if tail else ""
+                has_required_probe = has_required_probe or probe.required
+                lines.append(f"- [{status}] {probe.name}{detail} (see {out_path_env})")
+            except Exception as exc:
+                any_required_failed = any_required_failed or probe.required
+                has_required_probe = has_required_probe or probe.required
+                out_path_host.write_text(f"probe execution failed: {exc}\n")
+                lines.append(
+                    f"- [FAIL] {probe.name}: probe execution failed ({exc}) (see {out_path_env})"
+                )
+
+        if not has_required_probe:
+            verify_out.write_text(
+                "\n".join(lines + ["local_verify: UNAVAILABLE"]) + "\n"
+            )
+            return _VerifyStatus.UNAVAILABLE
+
+        summary = "FAIL" if any_required_failed else "PASS"
+        verify_out.write_text("\n".join(lines + [f"local_verify: {summary}"]) + "\n")
+        return _VerifyStatus.FAIL if any_required_failed else _VerifyStatus.PASS
+
+    def _probe_plan_kv_store_grpc(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="grpcio installed + pinned versions",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import importlib.metadata as md
+                    import grpc  # noqa: F401
+                    import grpc_tools  # noqa: F401
+                    assert md.version("grpcio") == "1.73.0"
+                    assert md.version("grpcio-tools") == "1.73.0"
+                    print("grpc ok")
+                    PY
+                    """
+                ).strip(),
+            ),
+            _Probe(
+                name="required files exist",
                 command=textwrap.dedent(
                     """\
                     set -euo pipefail
-                    if [ -f /tests/test_outputs.py ]; then
-                      echo /tests/test_outputs.py
-                      exit 0
-                    fi
-                    if [ -f /app/test_outputs.py ]; then
-                      echo /app/test_outputs.py
-                      exit 0
-                    fi
-                    echo NONE
+                    test -f /app/kv-store.proto
+                    test -f /app/kv_store_pb2.py
+                    test -f /app/kv_store_pb2_grpc.py
+                    test -f /app/server.py
                     """
                 ).strip(),
-                cwd="/app",
-                timeout_sec=30,
-            )
-            target = (
-                (probe.stdout or "").strip().splitlines()[-1].strip()
-                if probe.stdout
-                else "NONE"
-            )
-            if target in ("", "NONE"):
-                msg = "No verifier-equivalent test file found at /tests/test_outputs.py or /app/test_outputs.py"
-                verify_out.write_text(msg + "\n")
-                return _VerifyStatus.UNAVAILABLE
+            ),
+            _Probe(
+                name="proto schema matches instruction",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import re
+                    p = "/app/kv-store.proto"
+                    data = open(p, "r", encoding="utf-8", errors="replace").read()
+                    def must(pattern: str) -> None:
+                        assert re.search(pattern, data, re.S | re.M), f"missing: {pattern}"
+                    must(r"service\\s+KVStore\\b")
+                    must(r"rpc\\s+GetVal\\s*\\(\\s*GetValRequest\\s*\\)\\s*returns\\s*\\(\\s*GetValResponse\\s*\\)")
+                    must(r"rpc\\s+SetVal\\s*\\(\\s*SetValRequest\\s*\\)\\s*returns\\s*\\(\\s*SetValResponse\\s*\\)")
+                    must(r"message\\s+GetValRequest\\b[^{]*\\{[^}]*string\\s+key\\s*=\\s*1\\s*;")
+                    must(r"message\\s+GetValResponse\\b[^{]*\\{[^}]*int32\\s+val\\s*=\\s*1\\s*;")
+                    must(r"message\\s+SetValRequest\\b[^{]*\\{[^}]*string\\s+key\\s*=\\s*1\\s*;")
+                    must(r"message\\s+SetValRequest\\b[^{]*\\{[^}]*int32\\s+value\\s*=\\s*2\\s*;")
+                    must(r"message\\s+SetValResponse\\b[^{]*\\{[^}]*int32\\s+val\\s*=\\s*1\\s*;")
+                    print("proto ok")
+                    PY
+                    """
+                ).strip(),
+            ),
+            _Probe(
+                name="server is listening on port 5328",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import socket
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.settimeout(1.0)
+                    try:
+                        r = s.connect_ex(("127.0.0.1", 5328))
+                    finally:
+                        s.close()
+                    assert r == 0, f"port 5328 not listening (connect_ex={r})"
+                    print("port ok")
+                    PY
+                    """
+                ).strip(),
+                timeout_sec=10,
+            ),
+            _Probe(
+                name="grpc smoke call (SetVal/GetVal)",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import grpc
+                    import kv_store_pb2
+                    import kv_store_pb2_grpc
 
-            result = await environment.exec(
-                command=f"python -m pytest -q {shlex.quote(target)} -rA",
-                cwd="/app",
-                timeout_sec=self._cfg.verify_timeout_sec,
+                    channel = grpc.insecure_channel("127.0.0.1:5328")
+                    stub = kv_store_pb2_grpc.KVStoreStub(channel)
+                    stub.SetVal(kv_store_pb2.SetValRequest(key="probe", value=42))
+                    out = stub.GetVal(kv_store_pb2.GetValRequest(key="probe"))
+                    assert getattr(out, "val", None) == 42, out
+                    print("grpc call ok")
+                    PY
+                    """
+                ).strip(),
+                timeout_sec=20,
+            ),
+        ]
+
+    def _probe_plan_overfull_hbox(self, *, baseline: dict[str, str]) -> list[_Probe]:
+        expected_main = baseline.get("/app/main.tex", "MISSING")
+        expected_syn = baseline.get("/app/synonyms.txt", "MISSING")
+        return [
+            _Probe(
+                name="protected files unchanged (main.tex, synonyms.txt)",
+                command=textwrap.dedent(
+                    f"""\
+                    python - <<'PY'
+                    import hashlib
+                    def sha(p: str) -> str:
+                        with open(p, 'rb') as f:
+                            return hashlib.sha256(f.read()).hexdigest()
+                    assert sha('/app/main.tex') == {json.dumps(expected_main)}, 'main.tex modified'
+                    assert sha('/app/synonyms.txt') == {json.dumps(expected_syn)}, 'synonyms.txt modified'
+                    print('protected ok')
+                    PY
+                    """
+                ).strip(),
+            ),
+            _Probe(
+                name="pdflatex compiles with no Overfull \\\\hbox warnings",
+                command=textwrap.dedent(
+                    r"""\
+                    set -euo pipefail
+                    cd /app
+                    pdflatex -interaction=nonstopmode -halt-on-error main.tex > /tmp/pdflatex.out 2>&1
+                    if grep -q "Overfull \\\\hbox" /tmp/pdflatex.out; then
+                      echo "found Overfull \\hbox warnings"
+                      tail -n 50 /tmp/pdflatex.out
+                      exit 1
+                    fi
+                    """
+                ).strip(),
+                timeout_sec=300,
+            ),
+        ]
+
+    def _probe_plan_configure_git_webserver(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="webserver returns hello.html with expected body",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import sys
+                    from urllib.request import urlopen
+
+                    with urlopen("http://server:8080/hello.html", timeout=5) as resp:
+                        body = resp.read().decode("utf-8", errors="replace").strip()
+                    assert body == "hello world", body
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+                timeout_sec=15,
             )
-            output = (result.stdout or "").strip()
-            verify_out.write_text(output + ("\n" if output else ""))
-            return _VerifyStatus.PASS if result.return_code == 0 else _VerifyStatus.FAIL
-        except Exception as e:
-            verify_out.write_text(f"verify invocation failed: {e}\n")
-            return _VerifyStatus.FAIL
+        ]
+
+    def _probe_plan_db_wal_recovery(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="recovered.json exists and has 11 sorted records",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import json
+                    p="/app/recovered.json"
+                    data=json.load(open(p,"r",encoding="utf-8"))
+                    assert isinstance(data,list), type(data)
+                    assert len(data)==11, len(data)
+                    ids=[row["id"] for row in data]
+                    assert ids==sorted(ids), ids
+                    assert len(set(ids))==11, ids
+                    for row in data:
+                        assert set(row.keys())=={"id","name","value"}, row.keys()
+                        assert isinstance(row["id"],int)
+                        assert isinstance(row["name"],str)
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            )
+        ]
+
+    def _probe_plan_fix_code_vulnerability(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="report.jsonl is valid and references /app/bottle.py",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import json
+                    p="/app/report.jsonl"
+                    ok=False
+                    with open(p,"r",encoding="utf-8") as f:
+                        for line in f:
+                            line=line.strip()
+                            if not line:
+                                continue
+                            obj=json.loads(line)
+                            assert "file_path" in obj and "cwe_id" in obj, obj
+                            assert isinstance(obj["file_path"], str)
+                            assert isinstance(obj["cwe_id"], list)
+                            if obj["file_path"]=="/app/bottle.py":
+                                ok=True
+                    assert ok, "missing /app/bottle.py entry"
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            ),
+            _Probe(
+                name="pytest passes",
+                command="pytest -q",
+                cwd="/app",
+                timeout_sec=1800,
+            ),
+        ]
+
+    def _probe_plan_cancel_async_tasks(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="run.py exists and run_tasks importable",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import inspect
+                    from run import run_tasks
+                    assert inspect.iscoroutinefunction(run_tasks)
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            ),
+            _Probe(
+                name="cancellation runs task cleanups and respects max_concurrent",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import asyncio
+                    from run import run_tasks
+
+                    async def main() -> None:
+                        running = 0
+                        max_running = 0
+                        lock = asyncio.Lock()
+                        cleaned: list[int] = []
+
+                        async def job(i: int) -> None:
+                            nonlocal running, max_running
+                            async with lock:
+                                running += 1
+                                max_running = max(max_running, running)
+                            try:
+                                await asyncio.sleep(10)
+                            finally:
+                                cleaned.append(i)
+                                async with lock:
+                                    running -= 1
+
+                        tasks = [lambda i=i: job(i) for i in range(5)]
+                        t = asyncio.create_task(run_tasks(tasks, max_concurrent=2))
+                        await asyncio.sleep(0.2)
+                        t.cancel()
+                        try:
+                            await t
+                        except asyncio.CancelledError:
+                            pass
+
+                        assert len(cleaned) == 5, cleaned
+                        assert max_running <= 2, max_running
+
+                    asyncio.run(main())
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+                timeout_sec=120,
+            ),
+        ]
+
+    def _probe_plan_mteb_retrieve(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="result.txt exists and matches a line from data.txt",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    res=open("/app/result.txt","r",encoding="utf-8",errors="replace").read().rstrip("\\n")
+                    docs=[line.rstrip("\\n") for line in open("/app/data.txt","r",encoding="utf-8",errors="replace")]
+                    assert res in docs, "result not in data.txt"
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            )
+        ]
+
+    def _probe_plan_mteb_leaderboard(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="result.txt is org/model format",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import re
+                    s=open("/app/result.txt","r",encoding="utf-8",errors="replace").read().strip()
+                    assert re.fullmatch(r"[^\\s/]+/[^\\s/]+", s), s
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            )
+        ]
+
+    def _probe_plan_count_dataset_tokens(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="answer.txt is a single integer",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    import re
+                    s=open("/app/answer.txt","r",encoding="utf-8",errors="replace").read().strip()
+                    assert re.fullmatch(r"[0-9]+", s), s
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            )
+        ]
+
+    def _probe_plan_gcode_to_text(self) -> list[_Probe]:
+        return [
+            _Probe(
+                name="out.txt exists and is non-empty",
+                command=textwrap.dedent(
+                    """\
+                    python - <<'PY'
+                    p="/app/out.txt"
+                    s=open(p,"r",encoding="utf-8",errors="replace").read()
+                    assert s.strip(), "out.txt empty"
+                    print("ok")
+                    PY
+                    """
+                ).strip(),
+            )
+        ]
+
+    def _probe_plan_generic_from_instruction(self, task_instruction: str) -> list[_Probe]:
+        # Conservative extraction of explicitly mentioned /app/<file> paths.
+        paths: set[str] = set()
+        for raw in task_instruction.split():
+            if "/app/" not in raw:
+                continue
+            token = raw.strip().strip(").,;\"'`")
+            if not token.startswith("/app/"):
+                continue
+            if token == "/app/":
+                continue
+            if token.endswith("/"):
+                continue
+            # Heuristic: only treat obvious files as requirements.
+            if "." not in Path(token).name:
+                continue
+            paths.add(token)
+
+        probes: list[_Probe] = []
+        for p in sorted(paths):
+            probes.append(
+                _Probe(
+                    name=f"file exists: {p}",
+                    command=f"test -f {shlex.quote(p)}",
+                )
+            )
+        return probes
 
     async def _run_black_box_verifier(
         self,
