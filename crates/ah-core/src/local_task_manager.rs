@@ -14,7 +14,7 @@ use crate::db::DatabaseManager;
 use crate::task_manager::{
     SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
-use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
+use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
 use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
 use ah_local_db::models::DraftRecord;
 use ah_mux_core::{Multiplexer, SplitMode};
@@ -185,6 +185,17 @@ fn resolve_user_shell(template: Option<&str>, working_dir: &Path) -> String {
     default_user_shell().unwrap_or_else(|| "bash".to_string())
 }
 
+fn unique_task_manager_socket_path() -> std::path::PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
+}
+
 /// Generic Local task manager implementation that executes tasks through a multiplexer
 ///
 /// This implementation runs agents directly from the current filesystem state,
@@ -196,6 +207,7 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     db_manager: DatabaseManager,
     multiplexer: AwMultiplexer<M>,
     tui_user_shell: Option<String>,
+    task_manager_socket_path: std::path::PathBuf,
     /// Single shared socket listener for all recording tasks
     shared_listener: Arc<Mutex<Option<Arc<UnixListener>>>>,
     /// Broadcast channels for distributing events to task subscribers
@@ -226,6 +238,7 @@ where
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = DatabaseManager::new()?;
         let multiplexer = AwMultiplexer::new(multiplexer);
+        let task_manager_socket_path = unique_task_manager_socket_path();
         let shared_listener = Arc::new(Mutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
@@ -236,6 +249,7 @@ where
             db_manager,
             multiplexer,
             tui_user_shell,
+            task_manager_socket_path,
             shared_listener,
             event_senders,
             recorder_senders,
@@ -258,7 +272,7 @@ where
             return Ok(());
         }
 
-        let socket_path = task_manager_socket_path();
+        let socket_path = self.task_manager_socket_path.clone();
         tracing::debug!(
             "Creating task manager socket listener: {}",
             socket_path.display()
@@ -760,7 +774,7 @@ where
 
                 // For recording, ensure the shared socket listener is set up
                 let task_manager_socket_path = if params.record() {
-                    let name = task_manager_socket_path().to_string_lossy().to_string();
+                    let name = self.task_manager_socket_path.to_string_lossy().to_string();
                     tracing::debug!("Using task manager socket: {}", name);
 
                     // Ensure the shared listener is created and accept loop is running
@@ -1185,7 +1199,7 @@ where
         }
 
         // Clean up the socket file
-        let socket_path = task_manager_socket_path();
+        let socket_path = self.task_manager_socket_path.clone();
         let _ = std::fs::remove_file(&socket_path);
     }
 }
