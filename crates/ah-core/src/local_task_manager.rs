@@ -457,6 +457,7 @@ where
 
         let sender = sender.unwrap();
         let mut pty_lines = PtyLineExtractor::default();
+        let mut exit_status_reported = false;
 
         // Now read events from the stream and broadcast them
         loop {
@@ -549,7 +550,7 @@ where
                 Ok(TaskManagerMessage::CommandChunk(_)) => {
                     // piped output not handled in local manager yet
                 }
-                Ok(TaskManagerMessage::PtyExit(_)) => {
+                Ok(TaskManagerMessage::PtyExit(code)) => {
                     // Flush any trailing output that didn't end with a newline.
                     if let Some(line) = pty_lines.flush_pending_line() {
                         let _ = sender.send(SessionEvent::Log {
@@ -559,12 +560,75 @@ where
                             ts: Utc::now(),
                         });
                     }
+                    if !exit_status_reported {
+                        exit_status_reported = true;
+                        let (status, level, message) = if code == 0 {
+                            (
+                                TaskState::Completed,
+                                LogLevel::Info,
+                                "Process completed successfully".to_string(),
+                            )
+                        } else if code == u32::MAX {
+                            (
+                                TaskState::Failed,
+                                LogLevel::Error,
+                                "Process exited with unknown status".to_string(),
+                            )
+                        } else {
+                            (
+                                TaskState::Failed,
+                                LogLevel::Error,
+                                format!("Process exited with status {}", code),
+                            )
+                        };
+                        let _ = sender.send(TaskEvent::Log {
+                            level,
+                            message,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        });
+                        let _ = sender.send(TaskEvent::Status {
+                            status,
+                            ts: Utc::now(),
+                        });
+                    }
                 }
                 Ok(TaskManagerMessage::Signal(_)) => {
                     // control path not used in local manager
                 }
-                Ok(TaskManagerMessage::ExitStatus(_)) => {
-                    // exit reporting not handled here
+                Ok(TaskManagerMessage::ExitStatus(code)) => {
+                    if !exit_status_reported {
+                        exit_status_reported = true;
+                        let (status, level, message) = if code == 0 {
+                            (
+                                TaskState::Completed,
+                                LogLevel::Info,
+                                "Process completed successfully".to_string(),
+                            )
+                        } else if code == u32::MAX {
+                            (
+                                TaskState::Failed,
+                                LogLevel::Error,
+                                "Process exited with unknown status".to_string(),
+                            )
+                        } else {
+                            (
+                                TaskState::Failed,
+                                LogLevel::Error,
+                                format!("Process exited with status {}", code),
+                            )
+                        };
+                        let _ = sender.send(TaskEvent::Log {
+                            level,
+                            message,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        });
+                        let _ = sender.send(TaskEvent::Status {
+                            status,
+                            ts: Utc::now(),
+                        });
+                    }
                 }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
@@ -959,12 +1023,10 @@ where
 
                 let layout_result = match self.multiplexer.create_task_layout(&layout_config) {
                     Ok(layout) => Ok(layout),
-                    Err(ah_tui_multiplexer::AwMuxError::Layout(error))
-                        if !matches!(layout_config.split_mode, SplitMode::None) =>
-                    {
+                    Err(err) if !matches!(layout_config.split_mode, SplitMode::None) => {
                         tracing::warn!(
                             session_id = %session_id,
-                            %error,
+                            error = %err,
                             "Split layout failed; falling back to a new window"
                         );
                         let fallback_config = LayoutConfig {

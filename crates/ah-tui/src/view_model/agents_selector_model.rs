@@ -83,6 +83,7 @@ use crossbeam_channel::Sender as UiSender;
 use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -2138,6 +2139,101 @@ impl ViewModel {
                 }
             }
         });
+    }
+
+    fn focus_task_window(&mut self, task_id: &str) -> bool {
+        if std::env::var_os("TMUX").is_none() {
+            self.status_bar.status_message = None;
+            self.status_bar.error_message = Some(
+                "Task focus requires tmux; use tmux attach-session to view task panes".to_string(),
+            );
+            self.needs_redraw = true;
+            return true;
+        }
+
+        let window_prefix = format!("ah-task-{}", task_id);
+        let list_output =
+            Command::new("tmux").args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
+
+        let list_output = match list_output {
+            Ok(output) => output,
+            Err(err) => {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message =
+                    Some(format!("Failed to query tmux windows: {}", err));
+                self.needs_redraw = true;
+                return true;
+            }
+        };
+
+        if !list_output.status.success() {
+            let stderr = String::from_utf8_lossy(&list_output.stderr).trim().to_string();
+            self.status_bar.status_message = None;
+            self.status_bar.error_message = Some(format!(
+                "tmux list-windows failed: {}",
+                if stderr.is_empty() {
+                    "unknown error"
+                } else {
+                    &stderr
+                }
+            ));
+            self.needs_redraw = true;
+            return true;
+        }
+
+        let mut target = None;
+        for line in String::from_utf8_lossy(&list_output.stdout).lines() {
+            let mut parts = line.splitn(3, ':');
+            let session = parts.next().unwrap_or("");
+            let index = parts.next().unwrap_or("");
+            let name = parts.next().unwrap_or("");
+            if name.starts_with(&window_prefix) {
+                target = Some(format!("{session}:{index}"));
+                break;
+            }
+        }
+
+        let Some(target) = target else {
+            self.status_bar.status_message = None;
+            self.status_bar.error_message = Some(
+                "Task window not found; if launched in split view, use tmux pane navigation"
+                    .to_string(),
+            );
+            self.needs_redraw = true;
+            return true;
+        };
+
+        let switch_output = Command::new("tmux").args(["switch-client", "-t", &target]).output();
+
+        match switch_output {
+            Ok(output) if output.status.success() => {
+                self.status_bar.error_message = None;
+                self.status_bar.status_message = Some("Focused task window".to_string());
+                self.needs_redraw = true;
+                true
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                self.status_bar.status_message = None;
+                self.status_bar.error_message = Some(format!(
+                    "tmux switch-client failed: {}",
+                    if stderr.is_empty() {
+                        "unknown error"
+                    } else {
+                        &stderr
+                    }
+                ));
+                self.needs_redraw = true;
+                true
+            }
+            Err(err) => {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message =
+                    Some(format!("Failed to switch tmux client: {}", err));
+                self.needs_redraw = true;
+                true
+            }
+        }
     }
 
     fn delete_task_card(&mut self, task_index: usize) -> bool {
@@ -5436,6 +5532,15 @@ impl ViewModel {
                                 return false;
                             }
                         }
+                    }
+                }
+                if let DashboardFocusState::ExistingTask(idx) = self.focus_element {
+                    let task_id = self
+                        .task_cards
+                        .get(idx)
+                        .and_then(|card_arc| card_arc.lock().ok().map(|card| card.id.clone()));
+                    if let Some(task_id) = task_id {
+                        return self.focus_task_window(&task_id);
                     }
                 }
                 false
