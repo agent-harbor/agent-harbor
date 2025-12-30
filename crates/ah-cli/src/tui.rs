@@ -600,7 +600,7 @@ impl TuiArgs {
         &self,
         _repo: Option<String>,
         multiplexer: &dyn Multiplexer,
-        _fs_snapshots: FsSnapshotsType,
+        fs_snapshots: FsSnapshotsType,
         _tui_config: TuiConfig,
     ) -> Result<()> {
         if !multiplexer.is_available() {
@@ -616,7 +616,7 @@ impl TuiArgs {
         );
 
         // Build the dashboard command that will run *inside* the session.
-        let dashboard_cmd = self.build_dashboard_command();
+        let dashboard_cmd = self.build_dashboard_command(&fs_snapshots);
         let cwd = std::env::current_dir()?;
 
         let window_opts = WindowOptions {
@@ -654,10 +654,11 @@ impl TuiArgs {
     /// 3. Including `--multiplexer` would trigger another
     ///    `create_and_enter_multiplexer_session` call, creating an
     ///    infinite nesting loop.
-    fn build_dashboard_command(&self) -> String {
+    fn build_dashboard_command(&self, fs_snapshots: &FsSnapshotsType) -> String {
         let mut cmd = format!(
-            "{} tui dashboard",
-            std::env::current_exe().unwrap().display()
+            "{} --fs-snapshots {} tui dashboard",
+            std::env::current_exe().unwrap().display(),
+            fs_snapshots.as_config_str()
         );
 
         if let Some(ref remote_server) = self.remote_server {
@@ -895,6 +896,7 @@ impl TuiArgs {
                     recording_disabled,
                     config_file: None, // Use default configuration
                     mcp_config_path,
+                    tui_user_shell: tui_config.editor.clone(),
                 },
                 multiplexer_preference,
             )
@@ -1079,6 +1081,12 @@ impl ah_core::TaskManager for NullTaskManager {
     ) -> ah_core::task_manager::SaveDraftResult {
         ah_core::task_manager::SaveDraftResult::Failure {
             error: "draft saving disabled in headless recorder".into(),
+        }
+    }
+
+    async fn stop_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "task stopping disabled in headless recorder".into(),
         }
     }
 

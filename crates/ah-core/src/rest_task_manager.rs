@@ -17,6 +17,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
 };
 use ah_domain_types::{LogLevel, ToolStatus};
 
@@ -85,6 +86,13 @@ pub trait RestApiClient: Send + Sync {
         repository: &str,
         branch: &str,
         models: &[ah_domain_types::AgentChoice],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Stop a running session
+    async fn stop_session(
+        &self,
+        session_id: &str,
+        reason: Option<&str>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     /// Get files for a repository
@@ -592,6 +600,15 @@ where
         }
     }
 
+    async fn stop_task(&self, task_id: &str) -> TaskStopResult {
+        match self.client.stop_session(task_id, None).await {
+            Ok(()) => TaskStopResult::Success,
+            Err(e) => TaskStopResult::Failure {
+                error: format!("Failed to stop session {}: {}", task_id, e),
+            },
+        }
+    }
+
     fn description(&self) -> &str {
         "REST API Task Manager (generic implementation)"
     }
@@ -677,6 +694,16 @@ impl RestApiClient for ah_rest_client::RestClient {
         models: &[ah_domain_types::AgentChoice],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.save_draft_task(draft_id, description, repository, branch, models)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    }
+
+    async fn stop_session(
+        &self,
+        session_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.stop_session(session_id, reason)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
     }

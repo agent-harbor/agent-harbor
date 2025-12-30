@@ -89,6 +89,7 @@ pub use ah_mux_core::SplitMode;
 /// Task manager abstraction for different execution modes (local, remote, mock).
 pub use task_manager::{
     PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
 };
 
 /// Task manager initialization utilities.

@@ -13,7 +13,7 @@
 use crate::db::DatabaseManager;
 use crate::task_manager::{
     PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult,
-    TaskManager,
+    TaskManager, TaskStopResult,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
@@ -24,11 +24,168 @@ use ah_local_db::models::DraftRecord;
 use ah_mux_core::Multiplexer;
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig};
 use async_trait::async_trait;
+use chrono::Utc;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiParseState {
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+}
+
+/// Extracts plain-text lines from streamed PTY bytes, stripping ANSI control sequences.
+///
+/// This is intentionally minimal and only needs to support "last N lines" style activity
+/// rendering in the dashboard. It does not attempt to reconstruct a full terminal screen.
+#[derive(Debug)]
+struct PtyLineExtractor {
+    state: AnsiParseState,
+    current: Vec<u8>,
+}
+
+impl Default for PtyLineExtractor {
+    fn default() -> Self {
+        Self {
+            state: AnsiParseState::Ground,
+            current: Vec::new(),
+        }
+    }
+}
+
+impl PtyLineExtractor {
+    fn push(&mut self, data: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+
+        for &byte in data {
+            match byte {
+                b'\n' => {
+                    if let Some(line) = self.finish_line() {
+                        lines.push(line);
+                    }
+                }
+                b'\r' => {
+                    // Treat carriage returns as "line updates": flush the current line if it has
+                    // meaningful content, then start a new line.
+                    if let Some(line) = self.finish_line() {
+                        lines.push(line);
+                    }
+                }
+                0x08 => {
+                    // Backspace: best-effort remove the last visible character.
+                    let _ = self.current.pop();
+                }
+                _ => self.push_byte(byte),
+            }
+        }
+
+        lines
+    }
+
+    fn flush_pending_line(&mut self) -> Option<String> {
+        self.finish_line()
+    }
+
+    fn finish_line(&mut self) -> Option<String> {
+        if self.current.is_empty() {
+            return None;
+        }
+        let mut line = String::from_utf8_lossy(&self.current).into_owned();
+        self.current.clear();
+        // Avoid embedding trailing whitespace noise in the dashboard.
+        const MAX_BYTES: usize = 4096;
+        if line.len() > MAX_BYTES {
+            let mut end = MAX_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+        }
+        let line = line.trim_end().to_string();
+        if line.is_empty() { None } else { Some(line) }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        match self.state {
+            AnsiParseState::Ground => {
+                if byte == 0x1b {
+                    self.state = AnsiParseState::Escape;
+                    return;
+                }
+                if byte.is_ascii_control() && byte != b'\t' {
+                    return;
+                }
+                self.current.push(byte);
+            }
+            AnsiParseState::Escape => {
+                self.state = match byte {
+                    b'[' => AnsiParseState::Csi,
+                    b']' => AnsiParseState::Osc,
+                    _ => AnsiParseState::Ground,
+                };
+            }
+            AnsiParseState::Csi => {
+                // CSI sequences end with a final byte in the range 0x40..=0x7E.
+                if (0x40..=0x7e).contains(&byte) {
+                    self.state = AnsiParseState::Ground;
+                }
+            }
+            AnsiParseState::Osc => {
+                // OSC sequences end with BEL, or ST (ESC \\).
+                match byte {
+                    0x07 => self.state = AnsiParseState::Ground,
+                    0x1b => self.state = AnsiParseState::OscEscape,
+                    _ => {}
+                }
+            }
+            AnsiParseState::OscEscape => {
+                self.state = if byte == b'\\' {
+                    AnsiParseState::Ground
+                } else {
+                    AnsiParseState::Osc
+                };
+            }
+        }
+    }
+}
+
+fn expand_user_shell_template(template: &str, working_dir: &Path) -> String {
+    let workspace =
+        crate::agent_executor::AgentExecutor::shell_escape(working_dir.to_string_lossy().as_ref());
+    template.replace("{workspace}", &workspace)
+}
+
+fn default_user_shell() -> Option<String> {
+    fn env_non_empty(key: &str) -> Option<String> {
+        std::env::var(key).ok().and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    }
+
+    env_non_empty("SHELL").or_else(|| env_non_empty("COMSPEC"))
+}
+
+fn resolve_user_shell(template: Option<&str>, working_dir: &Path) -> String {
+    if let Some(template) = template {
+        let trimmed = template.trim();
+        if !trimmed.is_empty() {
+            return expand_user_shell_template(trimmed, working_dir);
+        }
+    }
+
+    default_user_shell().unwrap_or_else(|| "bash".to_string())
+}
 
 /// Generic Local task manager implementation that executes tasks through a multiplexer
 ///
@@ -40,6 +197,7 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     agent_executor: std::sync::Arc<crate::AgentExecutor>,
     db_manager: DatabaseManager,
     multiplexer: AwMultiplexer<M>,
+    tui_user_shell: Option<String>,
     /// Single shared socket listener for all recording tasks
     shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
     /// Broadcast channels for distributing events to task subscribers
@@ -62,7 +220,11 @@ where
     }
 
     /// Create a new generic local task manager with the specified multiplexer
-    pub async fn new(config: crate::AgentExecutionConfig, multiplexer: M) -> anyhow::Result<Self> {
+    pub async fn new(
+        config: crate::AgentExecutionConfig,
+        multiplexer: M,
+        tui_user_shell: Option<String>,
+    ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = DatabaseManager::new().await?;
         let multiplexer = AwMultiplexer::new(multiplexer);
@@ -75,6 +237,7 @@ where
             agent_executor,
             db_manager,
             multiplexer,
+            tui_user_shell,
             shared_listener,
             event_senders,
             recorder_senders,
@@ -161,8 +324,8 @@ where
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
-        // Accept connections and spawn handlers concurrently to support multiple
-        // simultaneous connections (e.g., one for recording, one for control)
+        // Accept connections and spawn handlers concurrently so multiple sessions can stream
+        // events at the same time.
 
         while *accept_loop_running.lock().unwrap() {
             let listener_opt = {
@@ -293,6 +456,7 @@ where
         }
 
         let sender = sender.unwrap();
+        let mut pty_lines = PtyLineExtractor::default();
 
         // Now read events from the stream and broadcast them
         loop {
@@ -366,8 +530,18 @@ where
                         session_id
                     );
                 }
-                Ok(TaskManagerMessage::PtyData(_)) => {
-                    // follower plumbing not yet wired; ignore PTY bytes
+                Ok(TaskManagerMessage::PtyData(data)) => {
+                    // Convert raw PTY bytes into best-effort plaintext log lines so the dashboard
+                    // can display "last N lines" live activity, even when no structured
+                    // SessionEvent::Log events are emitted by the agent.
+                    for line in pty_lines.push(&data) {
+                        let _ = sender.send(SessionEvent::Log {
+                            level: LogLevel::Info,
+                            message: line,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        });
+                    }
                 }
                 Ok(TaskManagerMessage::PtyResize(_)) => {
                     // follower plumbing not yet wired; ignore resize
@@ -376,7 +550,15 @@ where
                     // piped output not handled in local manager yet
                 }
                 Ok(TaskManagerMessage::PtyExit(_)) => {
-                    // Exit notification for followers; local manager doesn't need this
+                    // Flush any trailing output that didn't end with a newline.
+                    if let Some(line) = pty_lines.flush_pending_line() {
+                        let _ = sender.send(SessionEvent::Log {
+                            level: LogLevel::Info,
+                            message: line,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        });
+                    }
                 }
                 Ok(TaskManagerMessage::Signal(_)) => {
                     // control path not used in local manager
@@ -404,6 +586,15 @@ where
                     }
                 }
             }
+        }
+
+        if let Some(line) = pty_lines.flush_pending_line() {
+            let _ = sender.send(SessionEvent::Log {
+                level: LogLevel::Info,
+                message: line,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            });
         }
 
         // Ensure sender mapping is cleaned up if writer task hasn't already
@@ -755,10 +946,11 @@ where
                 );
 
                 // Create a multiplexer layout for the task
+                let editor_cmd = resolve_user_shell(self.tui_user_shell.as_deref(), &working_dir);
                 let layout_config = LayoutConfig {
                     task_id: &session_id,
                     working_dir: &working_dir,
-                    editor_cmd: Some("lazygit"), // Launch lazygit in the editor pane
+                    editor_cmd: Some(editor_cmd.as_str()),
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now
                     split_mode: *params.split_mode(),
@@ -920,6 +1112,38 @@ where
                 error: format!("Failed to save draft: {}", e),
             },
         }
+    }
+
+    async fn stop_task(&self, task_id: &str) -> TaskStopResult {
+        let sender = {
+            let guard = self.recorder_senders.lock().unwrap();
+            guard.get(task_id).cloned()
+        };
+
+        let Some(sender) = sender else {
+            return TaskStopResult::Failure {
+                error: format!(
+                    "No recorder connection available for task {}; cannot send stop signal",
+                    task_id
+                ),
+            };
+        };
+
+        // Send Ctrl+C to request a graceful stop inside the PTY.
+        if let Err(e) = sender.send(TaskManagerMessage::InjectInput(vec![0x03])) {
+            return TaskStopResult::Failure {
+                error: format!("Failed to send stop signal to task {}: {}", task_id, e),
+            };
+        }
+
+        if let Some(sender) = self.event_senders.lock().unwrap().get(task_id) {
+            let _ = sender.send(SessionEvent::Status {
+                status: TaskState::Stopping,
+                ts: Utc::now(),
+            });
+        }
+
+        TaskStopResult::Success
     }
 
     fn description(&self) -> &str {
@@ -1184,3 +1408,141 @@ where
 
 /// Type alias for the most common usage: GenericLocalTaskManager with a dynamic multiplexer
 pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send + Sync>>;
+
+#[cfg(test)]
+mod tests {
+    use super::{PtyLineExtractor, expand_user_shell_template, resolve_user_shell};
+    use crate::agent_executor::AgentExecutor;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_core_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn new(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var(key).ok();
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.original {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn pty_line_extractor_splits_lines_and_strips_ansi() {
+        let mut log = TestLog::new("pty_line_extractor_splits_lines_and_strips_ansi");
+        let mut extractor = PtyLineExtractor::default();
+        let input = b"\x1b[31mred\x1b[0m one\nplain two\n";
+        let lines = extractor.push(input);
+        let _ = writeln!(log.file, "input: {:?}", input);
+        let _ = writeln!(log.file, "lines: {lines:?}");
+        assert_eq!(lines, vec!["red one".to_string(), "plain two".to_string()]);
+    }
+
+    #[test]
+    fn pty_line_extractor_handles_partial_lines_across_chunks() {
+        let mut log = TestLog::new("pty_line_extractor_handles_partial_lines_across_chunks");
+        let mut extractor = PtyLineExtractor::default();
+        let first = b"hello ";
+        let second = b"world\nnext\n";
+        let first_lines = extractor.push(first);
+        let lines = extractor.push(second);
+        let _ = writeln!(log.file, "first: {:?}", first);
+        let _ = writeln!(log.file, "first_lines: {first_lines:?}");
+        let _ = writeln!(log.file, "second: {:?}", second);
+        let _ = writeln!(log.file, "lines: {lines:?}");
+        assert!(first_lines.is_empty());
+        assert_eq!(lines, vec!["hello world".to_string(), "next".to_string()]);
+    }
+
+    #[test]
+    fn expand_user_shell_template_replaces_workspace() {
+        let mut log = TestLog::new("expand_user_shell_template_replaces_workspace");
+        let workspace = PathBuf::from("workspace with space");
+        let expanded = expand_user_shell_template("lazygit {workspace}", &workspace);
+        let expected_workspace = AgentExecutor::shell_escape(workspace.to_string_lossy().as_ref());
+        let expected = format!("lazygit {}", expected_workspace);
+        let _ = writeln!(log.file, "expanded: {expanded}");
+        let _ = writeln!(log.file, "expected: {expected}");
+        assert_eq!(expanded, expected);
+    }
+
+    #[test]
+    fn resolve_user_shell_prefers_template() {
+        let mut log = TestLog::new("resolve_user_shell_prefers_template");
+        let _guard = EnvVarGuard::new("SHELL", Some("/bin/should-not-use"));
+        let workspace = PathBuf::from("workspace");
+        let resolved = resolve_user_shell(Some("lazygit {workspace}"), &workspace);
+        let expected_workspace = AgentExecutor::shell_escape(workspace.to_string_lossy().as_ref());
+        let expected = format!("lazygit {}", expected_workspace);
+        let _ = writeln!(log.file, "resolved: {resolved}");
+        let _ = writeln!(log.file, "expected: {expected}");
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn resolve_user_shell_falls_back_to_env() {
+        let mut log = TestLog::new("resolve_user_shell_falls_back_to_env");
+        let _guard = EnvVarGuard::new("SHELL", Some("/bin/fish"));
+        let workspace = PathBuf::from("workspace");
+        let resolved = resolve_user_shell(None, &workspace);
+        let _ = writeln!(log.file, "resolved: {resolved}");
+        assert_eq!(resolved, "/bin/fish");
+    }
+}

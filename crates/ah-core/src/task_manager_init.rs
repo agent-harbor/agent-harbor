@@ -44,13 +44,13 @@ use std::sync::Arc;
 // and format a backend-specific error. This replaces ~150 lines of duplication in preference
 // match arms. (Addressing reviewer comment about repetition.)
 macro_rules! build_task_manager_for {
-    ($agent_config:expr, $mux_ty:ident, $cfg:meta, $name:literal) => {{
+    ($agent_config:expr, $mux_ty:ident, $cfg:meta, $name:literal, $tui_user_shell:expr) => {{
         #[cfg($cfg)]
         {
             async {
                 let mux = $mux_ty::new()
                     .map_err(|e| format!("{} multiplexer is not available: {}", $name, e))?;
-                let tm = GenericLocalTaskManager::new($agent_config, mux).await.map_err(|e| {
+                let tm = GenericLocalTaskManager::new($agent_config, mux, $tui_user_shell).await.map_err(|e| {
                     format!("Failed to create local task manager with {}: {}", $name, e)
                 })?;
                 Ok(Arc::new(tm) as Arc<dyn TaskManager>)
@@ -112,6 +112,8 @@ pub struct TaskManagerConfig {
     pub config_file: Option<String>,
     /// Optional path to MCP configuration file
     pub mcp_config_path: Option<String>,
+    /// Optional command template for the left multiplexer pane (e.g., shell/editor).
+    pub tui_user_shell: Option<String>,
 }
 
 /// Result of terminal environment analysis for multiplexer choice
@@ -234,6 +236,7 @@ pub async fn create_dashboard_task_manager() -> Result<Arc<dyn TaskManager>, Str
         recording_disabled: false,
         config_file: None,
         mcp_config_path: None,
+        tui_user_shell: None,
     })
     .await
 }
@@ -244,6 +247,7 @@ pub async fn create_session_viewer_task_manager() -> Result<Arc<dyn TaskManager>
         recording_disabled: false,
         config_file: None,
         mcp_config_path: None,
+        tui_user_shell: None,
     })
     .await
 }
@@ -349,17 +353,23 @@ pub async fn create_local_task_manager_with_multiplexer(
     config: TaskManagerConfig,
     multiplexer_preference: MultiplexerType,
 ) -> Result<Arc<dyn TaskManager>, String> {
+    let TaskManagerConfig {
+        recording_disabled,
+        config_file,
+        mcp_config_path,
+        tui_user_shell,
+    } = config;
     let agent_config = AgentExecutionConfig {
-        config_file: config.config_file,
-        mcp_config_path: config.mcp_config_path,
-        recording_disabled: config.recording_disabled,
+        config_file,
+        mcp_config_path,
+        recording_disabled,
     };
 
     #[allow(unreachable_patterns)] // Feature-gated match arms may create unreachable patterns
     match multiplexer_preference {
         MultiplexerType::Tmux => {
             let tm =
-                GenericLocalTaskManager::new(agent_config, TmuxMultiplexer::default())
+                GenericLocalTaskManager::new(agent_config, TmuxMultiplexer::default(), tui_user_shell.clone())
                     .await
                     .map_err(|e| format!("Failed to create local task manager with Tmux: {}", e))?;
             Ok(Arc::new(tm) as Arc<dyn TaskManager>)
@@ -368,14 +378,14 @@ pub async fn create_local_task_manager_with_multiplexer(
         MultiplexerType::ITerm2 => {
             let mux = ITerm2Multiplexer::new()
                 .map_err(|e| format!("iTerm2 multiplexer is not available: {}", e))?;
-            let tm = GenericLocalTaskManager::new(agent_config, mux)
+            let tm = GenericLocalTaskManager::new(agent_config, mux, tui_user_shell.clone())
                 .await
                 .map_err(|e| format!("Failed to create local task manager with iTerm2: {}", e))?;
             Ok(Arc::new(tm) as Arc<dyn TaskManager>)
         }
         #[cfg(feature = "kitty")]
         MultiplexerType::Kitty => {
-            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty")
+            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty", tui_user_shell.clone())
                 .await
         }
         #[cfg(feature = "wezterm")]
@@ -384,7 +394,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 WezTermMultiplexer,
                 feature = "wezterm",
-                "WezTerm"
+                "WezTerm",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -394,7 +405,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 ZellijMultiplexer,
                 feature = "zellij",
-                "Zellij"
+                "Zellij",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -404,7 +416,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 ScreenMultiplexer,
                 feature = "screen",
-                "Screen"
+                "Screen",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -414,7 +427,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 TilixMultiplexer,
                 all(feature = "tilix", target_os = "linux"),
-                "Tilix"
+                "Tilix",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -424,7 +438,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 WindowsTerminalMultiplexer,
                 feature = "windows-terminal",
-                "Windows Terminal"
+                "Windows Terminal",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -434,13 +449,14 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 GhosttyMultiplexer,
                 feature = "ghostty",
-                "Ghostty"
+                "Ghostty",
+                tui_user_shell.clone()
             )
             .await
         }
         #[cfg(feature = "vim")]
         MultiplexerType::Vim => {
-            build_task_manager_for!(agent_config, VimMultiplexer, feature = "vim", "Vim").await
+            build_task_manager_for!(agent_config, VimMultiplexer, feature = "vim", "Vim", tui_user_shell.clone()).await
         }
         #[cfg(feature = "neovim")]
         MultiplexerType::Neovim => {
@@ -448,13 +464,14 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 NeovimMultiplexer,
                 feature = "neovim",
-                "Neovim"
+                "Neovim",
+                tui_user_shell.clone()
             )
             .await
         }
         #[cfg(feature = "emacs")]
         MultiplexerType::Emacs => {
-            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs")
+            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs", tui_user_shell.clone())
                 .await
         }
         // Fallback cases for when features are disabled
@@ -492,7 +509,7 @@ pub async fn create_local_task_manager_with_multiplexer(
                 let iterm2_mux = ITerm2Multiplexer::new()
                     .map_err(|e| format!("iTerm2 multiplexer is not available: {}", e))?;
                 let tm =
-                    GenericLocalTaskManager::new(agent_config, iterm2_mux).await.map_err(|e| {
+                    GenericLocalTaskManager::new(agent_config, iterm2_mux, tui_user_shell.clone()).await.map_err(|e| {
                         format!("Failed to create local task manager with iTerm2: {}", e)
                     })?;
                 Ok(Arc::new(tm) as Arc<dyn TaskManager>)
@@ -506,15 +523,22 @@ pub async fn create_local_task_manager_with_multiplexer(
             }
         }
         MultiplexerType::Kitty => {
-            build_task_manager_for!(agent_config, KittyMultiplexer, feature = "kitty", "Kitty")
-                .await
+            build_task_manager_for!(
+                agent_config,
+                KittyMultiplexer,
+                feature = "kitty",
+                "Kitty",
+                tui_user_shell.clone()
+            )
+            .await
         }
         MultiplexerType::WezTerm => {
             build_task_manager_for!(
                 agent_config,
                 WezTermMultiplexer,
                 feature = "wezterm",
-                "WezTerm"
+                "WezTerm",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -523,7 +547,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 ZellijMultiplexer,
                 feature = "zellij",
-                "Zellij"
+                "Zellij",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -532,7 +557,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 ScreenMultiplexer,
                 feature = "screen",
-                "Screen"
+                "Screen",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -541,7 +567,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 TilixMultiplexer,
                 all(feature = "tilix", target_os = "linux"),
-                "Tilix"
+                "Tilix",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -550,7 +577,8 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 WindowsTerminalMultiplexer,
                 feature = "windows-terminal",
-                "Windows Terminal"
+                "Windows Terminal",
+                tui_user_shell.clone()
             )
             .await
         }
@@ -559,25 +587,40 @@ pub async fn create_local_task_manager_with_multiplexer(
                 agent_config,
                 GhosttyMultiplexer,
                 feature = "ghostty",
-                "Ghostty"
+                "Ghostty",
+                tui_user_shell.clone()
             )
             .await
         }
         MultiplexerType::Vim => {
-            build_task_manager_for!(agent_config, VimMultiplexer, feature = "vim", "Vim").await
+            build_task_manager_for!(
+                agent_config,
+                VimMultiplexer,
+                feature = "vim",
+                "Vim",
+                tui_user_shell.clone()
+            )
+            .await
         }
         MultiplexerType::Neovim => {
             build_task_manager_for!(
                 agent_config,
                 NeovimMultiplexer,
                 feature = "neovim",
-                "Neovim"
+                "Neovim",
+                tui_user_shell.clone()
             )
             .await
         }
         MultiplexerType::Emacs => {
-            build_task_manager_for!(agent_config, EmacsMultiplexer, feature = "emacs", "Emacs")
-                .await
+            build_task_manager_for!(
+                agent_config,
+                EmacsMultiplexer,
+                feature = "emacs",
+                "Emacs",
+                tui_user_shell.clone()
+            )
+            .await
         }
     }
 }
@@ -588,6 +631,7 @@ pub async fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, 
         recording_disabled: true,
         config_file: None,
         mcp_config_path: None,
+        tui_user_shell: None,
     })
     .await
 }
@@ -603,6 +647,7 @@ mod tests {
             recording_disabled: true,
             config_file: None,
             mcp_config_path: None,
+            tui_user_shell: None,
         };
 
         // Tmux should always work (it's the default fallback)
@@ -632,6 +677,7 @@ mod tests {
             recording_disabled: true,
             config_file: None,
             mcp_config_path: None,
+            tui_user_shell: None,
         };
 
         // Test with a multiplexer that's likely not available
@@ -696,6 +742,7 @@ mod tests {
             recording_disabled: true,
             config_file: None,
             mcp_config_path: None,
+            tui_user_shell: None,
         };
 
         // Auto should always succeed by falling back to tmux
@@ -720,6 +767,7 @@ mod tests {
             recording_disabled: true,
             config_file: None,
             mcp_config_path: None,
+            tui_user_shell: None,
         };
 
         // Test each variant to ensure they don't panic

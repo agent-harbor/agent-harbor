@@ -50,6 +50,16 @@ impl TmuxMultiplexer {
         }
     }
 
+    fn has_clients(&self) -> bool {
+        let output = Command::new("tmux").args(["list-clients", "-F", "#{client_tty}"]).output();
+        match output {
+            Ok(output) if output.status.success() => {
+                !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
     /// Create a tmux multiplexer that assumes the session already exists
     /// (useful for testing with continuous sessions)
     pub fn with_existing_session(session_name: String) -> Self {
@@ -306,6 +316,12 @@ impl Multiplexer for TmuxMultiplexer {
         // available index after the target, which works across all tmux
         // versions.  See: https://man.openbsd.org/tmux.1#new-window
         let mut args = vec!["new-window".to_string(), "-a".to_string(), "-P".to_string()];
+        // When no clients are attached, create the window in detached mode to
+        // avoid errors from tmux trying to draw to a non-existent terminal.
+        let has_clients = self.has_clients();
+        if !has_clients {
+            args.push("-d".to_string());
+        }
 
         // Add title if specified
         if let Some(title) = opts.title {
@@ -317,8 +333,8 @@ impl Multiplexer for TmuxMultiplexer {
             args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
         }
 
-        // Target the session
-        args.extend_from_slice(&["-t".to_string(), self.session_name.clone()]);
+        // Target the session explicitly (trailing ":" avoids pinning a window index).
+        args.extend_from_slice(&["-t".to_string(), format!("{}:", self.session_name)]);
 
         // Convert to slice of &str for the command
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -338,7 +354,7 @@ impl Multiplexer for TmuxMultiplexer {
         debug!(window_id = %window_id, pane_id = %pane_id, "tmux window created");
 
         // Focus the window if requested
-        if opts.focus {
+        if opts.focus && has_clients {
             debug!("Focusing newly created window");
             self.focus_window(&window_id)?;
         }

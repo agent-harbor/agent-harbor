@@ -5390,6 +5390,9 @@ impl ViewModel {
                     advanced_options,
                 );
             }
+            MouseAction::StopTask(_idx) => {
+                // Legacy dashboard model does not handle task controls.
+            }
             MouseAction::FocusDraftTextarea(_idx) => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                 self.change_focus(DashboardFocusState::DraftTask(0));

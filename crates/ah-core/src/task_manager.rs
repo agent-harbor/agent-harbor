@@ -783,6 +783,15 @@ pub enum TaskLaunchResult {
     Failure { error: String },
 }
 
+/// Result of a task stop operation
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskStopResult {
+    /// Task stop request was accepted
+    Success,
+    /// Task stop request failed with an error message
+    Failure { error: String },
+}
+
 impl TaskLaunchResult {
     /// Check if the launch was successful
     pub fn is_success(&self) -> bool {
@@ -1156,6 +1165,9 @@ pub trait TaskManager: Send + Sync {
         branch: &str,
         models: &[AgentChoice],
     ) -> SaveDraftResult;
+
+    /// Stop a running task/session
+    async fn stop_task(&self, task_id: &str) -> TaskStopResult;
 
     /// Get a human-readable description of this task manager
     fn description(&self) -> &str;

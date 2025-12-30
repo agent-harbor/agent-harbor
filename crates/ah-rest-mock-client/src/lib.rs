@@ -10,6 +10,7 @@
 
 use ah_core::{
     SessionEvent, SplitMode, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState,
+    TaskStopResult,
 };
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, TaskExecution, TaskInfo,
@@ -391,6 +392,18 @@ impl TaskManager for MockRestClient {
 
         self.drafts.write().await.insert(draft_id.to_string(), draft_info);
         SaveDraftResult::Success
+    }
+
+    async fn stop_task(&self, task_id: &str) -> TaskStopResult {
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.get_mut(task_id) {
+            task.status = "stopping".to_string();
+            TaskStopResult::Success
+        } else {
+            TaskStopResult::Failure {
+                error: format!("Task {} not found", task_id),
+            }
+        }
     }
 
     fn description(&self) -> &str {
@@ -1052,6 +1065,18 @@ impl ah_core::RestApiClient for MockRestClient {
         }
 
         // Mock successful save - in a real implementation, this would persist to the server
+        Ok(())
+    }
+
+    async fn stop_session(
+        &self,
+        session_id: &str,
+        _reason: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.get_mut(session_id) {
+            task.status = "stopping".to_string();
+        }
         Ok(())
     }
 
