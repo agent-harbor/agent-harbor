@@ -39,3 +39,5 @@ Source: `competitors/droid.md`
 - System-notification injection: a harness tier for re-injecting low-level guidance at the right moments (recency-bias countermeasure).
 - Stop/idle hooks as anti-halting: idle-triggered notifications and stop hooks that can block termination and force continuation with a reason.
 - Model-specific tool scaffolding: per-model adaptations for edit formats and path handling rather than one-size-fits-all tools.
+- System-notification triggers (doc-backed): custom slash commands render into system notifications; hooks can inject context at `SessionStart` (`source`: startup/resume/clear/compact) and `UserPromptSubmit`.
+- Resume primitives (doc-backed): `session_id` continuation + JSONL `tool_call`/`tool_result` streams + `/rewind`/fork points + persistent background process state tracking.

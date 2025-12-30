@@ -1,6 +1,6 @@
 # Factory Droid (“Droid”) — Competitor Notes
 
-<!-- cspell:ignore Droid droids tbench tbbench tb_rc2 Opus Sonnet Haiku SCIM SSO MCP -->
+<!-- cspell:ignore AIRS Droid OTEL Prisma droids jsonl rewinds tbench tbbench tb_rc2 Opus Sonnet Haiku SCIM SSO MCP -->
 
 Sources inspected (fetched `2025-12-30`):
 
@@ -12,7 +12,12 @@ Sources inspected (fetched `2025-12-30`):
     - `docs/snippets/leaderboards/terminal-bench.mdx`
     - `docs/cli/droid-exec/overview.mdx`
     - `docs/cli/configuration/settings.mdx`
+    - `docs/cli/configuration/custom-slash-commands.mdx`
     - `docs/cli/configuration/custom-droids.mdx`
+    - `docs/cli/account/droid-shield.mdx`
+    - `docs/cli/account/droid-shield-plus.mdx`
+    - `docs/changelog/cli-updates.mdx`
+    - `docs/reference/cli-reference.mdx`
     - `docs/reference/hooks-reference.mdx`
     - `docs/guides/power-user/evaluating-context-compression.mdx`
 - GitHub Actions integrations (implementation signals, not Terminal-Bench-specific):
@@ -65,6 +70,20 @@ High-signal “how work is structured” primitives visible in public docs:
 
 ## Reliability primitives (explicit)
 
+### System-notification injection (what’s actually documented)
+
+Factory’s Terminal-Bench post describes “system notifications” as a core lever, but does not publish the concrete trigger logic. Public docs do expose several _real_ injection mechanisms that look like the same underlying primitive:
+
+- **Custom slash commands → system notification**:
+  - Markdown custom commands render into a **system notification** that “seeds droid’s next turn” (`docs/cli/configuration/custom-slash-commands.mdx`).
+  - This is an explicit, user-triggered “prompt injection” surface intended for reliability (“next turn immediately sees the prompt”).
+- **Hooks → deterministic context injection**:
+  - `UserPromptSubmit` and `SessionStart` hooks can inject stdout directly into the model context (`docs/reference/hooks-reference.mdx`).
+  - `SessionStart` includes a `source` label (`startup`, `resume`, `clear`, `compact`), which is a concrete trigger taxonomy for “inject the right reminder at the right moment” (`docs/reference/hooks-reference.mdx`).
+- **Tool-call recovery injection via hooks**:
+  - `PreToolUse` exit code 2 blocks the tool call and feeds stderr back to Droid to recover automatically (`docs/reference/hooks-reference.mdx`).
+  - `PostToolUse` can emit a `decision: "block"` + `reason` that automatically prompts Droid after tool execution (`docs/reference/hooks-reference.mdx`).
+
 ### Harness-level reliability (anti-halting + guardrails)
 
 - **Stop hooks can block termination** and force continuation with a reason; includes a `stop_hook_active` flag to prevent infinite “stop-hook loops” (`docs/reference/hooks-reference.mdx`).
@@ -99,6 +118,31 @@ Factory claims timeouts are tight and speed is a major determinant of success:
 - Factory publishes an evaluation of compaction strategies and argues the key KPI is **tokens per task**, not tokens per request; they report structured “anchored iterative summarization” outperforming OpenAI `/responses/compact` and Anthropic SDK compression (Factory post + `docs/guides/power-user/evaluating-context-compression.mdx`).
 - Importantly, they report **artifact trail** is weak for all compression methods, implying “summary-only memory” is insufficient and agents need explicit artifact/state tracking (Factory post + `docs/guides/power-user/evaluating-context-compression.mdx`).
 - `PreCompact` hooks provide a programmable interception point before compaction (e.g., “dump key artifacts to disk before compressing”) (`docs/reference/hooks-reference.mdx`).
+
+### Resume / recovery semantics (what’s documented)
+
+Concrete “continuation” and “time travel” primitives visible in public docs/changelog:
+
+- **Session continuation is first-class**:
+  - `droid exec` returns a `session_id` in structured output and supports continuing an existing session via `--session-id` (`docs/cli/droid-exec/overview.mdx`, `docs/reference/cli-reference.mdx`).
+  - `droid exec` supports streaming JSONL output (`tool_call` / `tool_result`) and a multi-turn JSON-RPC mode, which makes it practical to persist run artifacts outside the model context (`docs/cli/droid-exec/overview.mdx`).
+- **Interactive session navigation**:
+  - `/sessions` lists and selects prior sessions; can “continue work from where you left off” and open in web UI when cloud sync is enabled (`docs/reference/cli-reference.mdx`, `docs/cli/getting-started/video-walkthrough.mdx`).
+  - Sessions are “stored per directory” and loading a session switches to the correct working directory; `/sessions` filters to current directory + favorites (`docs/changelog/cli-updates.mdx`).
+- **Rewind / fork workflow**:
+  - Changelog calls out an improved `/rewind` command and later a “rewind and fork from previous points in conversation sessions” workflow (`docs/changelog/cli-updates.mdx`).
+- **Background processes with persisted state**:
+  - CLI added background process management (list/kill/cleanup) with “persistent process state tracking” (`docs/changelog/cli-updates.mdx`).
+- **Hook stability as a security/recovery feature**:
+  - Hooks are snapshotted at startup and do not hot-reload without explicit review in `/hooks`, preventing mid-session tampering and reducing “state drift” within a run (`docs/reference/hooks-reference.mdx`).
+
+### Other techniques (publicly documented)
+
+- **Droid Shield**: blocks `git commit`/`git push` (when run through Droid) if secret patterns are detected; uses pattern matching + randomness validation (`docs/cli/account/droid-shield.mdx`).
+- **Droid Shield Plus** (enterprise): scans every prompt for prompt injection + DLP + malicious code; also AI-based commit scanning via Prisma AIRS (`docs/cli/account/droid-shield-plus.mdx`).
+- **Long-run UX + stability improvements** (changelog highlights):
+  - prompt-cache warmup while you type, execute-tool output streaming, and more retries in exec mode (`docs/changelog/cli-updates.mdx`).
+  - truncation of large MCP tool results to avoid context overflow and explicit “output transforms before compaction/caching” fixes (`docs/changelog/cli-updates.mdx`).
 
 ## Tech stack angles (what’s visible publicly)
 
