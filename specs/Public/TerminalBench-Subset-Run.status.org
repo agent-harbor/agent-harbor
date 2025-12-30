@@ -237,3 +237,14 @@
       - Infra error: `mteb-retrieve` hit a supervisor RuntimeError (`environment.exec` timeout inside `_is_pid_running`), recorded under `jobs/tbench-codex-supervised-v39-blackbox-probes-testoutputs-10tasks-localregistry-20251229-183316/mteb-retrieve__QfHVUSP/exception.txt`
       - Key insight: `mteb-leaderboard` local probe script was broken by a here-doc delimiter collision (a literal `PY` line inside the probe content terminated the outer here-doc); fixed by switching the probe delimiter to `PROBE_PY`.
       - Key insight: `db-wal-recovery` can “cheat” by rewriting `main.db` to contain 11 rows; local probes should pin a baseline hash of `main.db` to force real WAL repair + extraction.
+
+    - Supervised fair-mode pilot (v1, 5 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-078b3fa1315f4376addbfb297a6ed865`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-5tasks-localregistry-20251230-082740.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-5tasks-localregistry-20251230-082740`
+      - Logs: `.ah/output/sup-078b3fa1315f4376addbfb297a6ed865.log`, `.ah/output/sup-078b3fa1315f4376addbfb297a6ed865.supervisor.log`
+      - Result summary: mean=1.0, passed=5, n_errors=1 (`jobs/tbench-codex-supervised-fair-v1-5tasks-localregistry-20251230-082740/result.json`)
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+        - `n_errors=1` is `AgentTimeoutError` on `db-wal-recovery`, but verifier reward is still `1.0` (trial output was correct before timeout).
