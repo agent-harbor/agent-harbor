@@ -248,3 +248,17 @@
         - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
         - `n_errors=1` is `AgentTimeoutError` on `db-wal-recovery`, but verifier reward is still `1.0` (trial output was correct before timeout).
+
+    - Supervised fair-mode run (v1, 10 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-eebc655fbdfc46069640a0b9c25910c3`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-10tasks-localregistry-20251230-101751.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-10tasks-localregistry-20251230-101751`
+      - Logs: `.ah/output/sup-eebc655fbdfc46069640a0b9c25910c3.log`, `.ah/output/sup-eebc655fbdfc46069640a0b9c25910c3.supervisor.log`
+      - Result summary: mean=0.5, passed=5, failed=5, n_errors=2 (`jobs/tbench-codex-supervised-fair-v1-10tasks-localregistry-20251230-101751/result.json`)
+      - Passes: `cancel-async-tasks`, `configure-git-webserver`, `db-wal-recovery`, `kv-store-grpc`, `overfull-hbox`
+      - Failures: `count-dataset-tokens`, `fix-code-vulnerability`, `gcode-to-text`, `mteb-leaderboard`, `mteb-retrieve`
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+        - `n_errors=2` are `AgentTimeoutError` on `db-wal-recovery` and `overfull-hbox`, but verifier reward is still `1.0` for both.
+        - `cancel-async-tasks` local probes were false-negative (`verify-last.txt` showed FAIL repeatedly) while hidden verifier reward was `1.0`; local probe should be tightened to avoid penalizing correct solutions.
