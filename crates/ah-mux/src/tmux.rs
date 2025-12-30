@@ -50,16 +50,6 @@ impl TmuxMultiplexer {
         }
     }
 
-    fn has_clients(&self) -> bool {
-        let output = Command::new("tmux").args(["list-clients", "-F", "#{client_tty}"]).output();
-        match output {
-            Ok(output) if output.status.success() => {
-                !String::from_utf8_lossy(&output.stdout).trim().is_empty()
-            }
-            _ => false,
-        }
-    }
-
     /// Create a tmux multiplexer that assumes the session already exists
     /// (useful for testing with continuous sessions)
     pub fn with_existing_session(session_name: String) -> Self {
@@ -308,8 +298,7 @@ impl Multiplexer for TmuxMultiplexer {
         self.ensure_session()?;
 
         let mut args = vec!["new-window".to_string(), "-P".to_string()];
-        let has_clients = self.has_clients();
-        if !has_clients {
+        if !opts.focus {
             args.push("-d".to_string());
         }
 
@@ -325,6 +314,10 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Target the session explicitly (trailing ":" avoids pinning a window index).
         args.extend_from_slice(&["-t".to_string(), format!("{}:", self.session_name)]);
+
+        if let Some(init_cmd) = opts.init_command {
+            args.push(init_cmd.to_string());
+        }
 
         // Convert to slice of &str for the command
         let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -343,10 +336,15 @@ impl Multiplexer for TmuxMultiplexer {
 
         debug!(window_id = %window_id, pane_id = %pane_id, "tmux window created");
 
-        // Focus the window if requested
-        if opts.focus && has_clients {
-            debug!("Focusing newly created window");
-            self.focus_window(&window_id)?;
+        // Focus the window if requested (best-effort when detached).
+        if opts.focus {
+            if let Err(err) = self.focus_window(&window_id) {
+                warn!(
+                    window_id = %window_id,
+                    error = %err,
+                    "Failed to focus tmux window"
+                );
+            }
         }
 
         info!(window_id = %window_id, "tmux window opened successfully");
