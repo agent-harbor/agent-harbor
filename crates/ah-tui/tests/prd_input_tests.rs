@@ -280,6 +280,7 @@ mod keyboard {
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -354,6 +355,7 @@ mod keyboard {
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -912,6 +914,7 @@ mod keyboard {
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -1114,6 +1117,7 @@ mod keyboard {
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -2004,6 +2008,7 @@ mod mouse {
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -2462,6 +2467,7 @@ mod mouse {
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
@@ -3662,6 +3668,7 @@ mod mouse {
                 card_type: TaskCardType::Completed {
                     delivery_indicators: String::new(),
                 },
+                recent_output: Vec::new(),
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),

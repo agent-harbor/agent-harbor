@@ -465,7 +465,8 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType, // Active, Completed, or Merged
+    pub card_type: TaskCardType,    // Active, Completed, or Merged
+    pub recent_output: Vec<String>, // Last N output lines for completed cards
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
     pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
     /// Token usage tracking for this task's session.
@@ -507,6 +508,16 @@ impl TaskExecutionViewModel {
             );
             self.task.working_dir = Some(working_dir.clone());
             self.needs_redraw = true;
+        }
+
+        // Handle Log events to update recent output display
+        if let SessionEvent::Log { message, .. } = &event {
+            self.recent_output.push(message.clone());
+            let max_rows = settings.activity_rows();
+            if self.recent_output.len() > max_rows {
+                let excess = self.recent_output.len() - max_rows;
+                self.recent_output.drain(0..excess);
+            }
         }
 
         // Handle status changes that affect the entire task

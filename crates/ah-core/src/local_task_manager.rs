@@ -581,13 +581,13 @@ where
                                 format!("Process exited with status {}", code),
                             )
                         };
-                        let _ = sender.send(TaskEvent::Log {
+                        let _ = sender.send(SessionEvent::Log {
                             level,
                             message,
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        let _ = sender.send(TaskEvent::Status {
+                        let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
                         });
@@ -618,13 +618,13 @@ where
                                 format!("Process exited with status {}", code),
                             )
                         };
-                        let _ = sender.send(TaskEvent::Log {
+                        let _ = sender.send(SessionEvent::Log {
                             level,
                             message,
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        let _ = sender.send(TaskEvent::Status {
+                        let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
                         });
@@ -1630,5 +1630,28 @@ mod tests {
         let resolved = resolve_user_shell(None, &workspace);
         let _ = writeln!(log.file, "resolved: {resolved}");
         assert_eq!(resolved, "/bin/fish");
+    }
+
+    #[test]
+    fn shell_escape_handles_special_characters() {
+        let mut log = TestLog::new("shell_escape_handles_special_characters");
+
+        let simple = AgentExecutor::shell_escape("simple-path");
+        let _ = writeln!(log.file, "simple: {simple}");
+        assert_eq!(simple, "simple-path");
+
+        let empty = AgentExecutor::shell_escape("");
+        let _ = writeln!(log.file, "empty: {empty}");
+        assert_eq!(empty, "''");
+
+        let complex_input = "line1\nline2 $HOME 'quote'";
+        let complex = AgentExecutor::shell_escape(complex_input);
+        let _ = writeln!(log.file, "complex: {complex}");
+        assert!(complex.starts_with('\''));
+        assert!(complex.ends_with('\''));
+        assert!(
+            complex.contains("'\\''"),
+            "escaped string should include a quote-escape sequence"
+        );
     }
 }

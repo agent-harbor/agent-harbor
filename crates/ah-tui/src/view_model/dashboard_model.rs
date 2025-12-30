@@ -1525,14 +1525,21 @@ impl ViewModel {
                                 // Update this specific task card to show failure state
                                 if let Ok(mut task_card) = task_card_arc.lock() {
                                     use ah_domain_types::task::TaskState;
-                                    // Update the domain task state to completed (since it failed)
-                                    task_card.task.state = TaskState::Completed;
+                                    // Update the domain task state to failed
+                                    task_card.task.state = TaskState::Failed;
                                     // Change card type to completed to show it as finished
                                     task_card.card_type = TaskCardType::Completed {
                                         delivery_indicators: format!("Failed: {}", error),
                                     };
                                     // Update metadata to reflect failure
-                                    task_card.metadata.state = TaskState::Completed;
+                                    task_card.metadata.state = TaskState::Failed;
+                                    // Add failure message to recent output so it stays visible after completion
+                                    task_card.recent_output.push(format!("Launch failed: {}", error));
+                                    let max_rows = settings_clone.activity_rows();
+                                    if task_card.recent_output.len() > max_rows {
+                                        let excess = task_card.recent_output.len() - max_rows;
+                                        task_card.recent_output.drain(0..excess);
+                                    }
                                 }
                             }
                         }
@@ -6495,6 +6502,14 @@ fn create_task_card_from_execution(
     settings: &Settings,
 ) -> TaskExecutionViewModel {
     let title = format_title_from_execution(&task);
+    let recent_output = task
+        .activity
+        .iter()
+        .rev()
+        .take(settings.activity_rows())
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>();
 
     let metadata = TaskMetadataViewModel {
         repository: task.repository.clone(),
@@ -6600,6 +6615,7 @@ fn create_task_card_from_execution(
         info,
         height: 1, // Will be calculated in the view layer
         card_type,
+        recent_output,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -6778,6 +6794,14 @@ fn create_task_card_view_models(
                         model: model_name,
                         ..Default::default()
                     };
+                    let recent_output = task_execution
+                        .activity
+                        .iter()
+                        .rev()
+                        .take(settings.activity_rows())
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<_>>();
 
                     TaskExecutionViewModel {
                         id: task_execution.id.clone(),
@@ -6787,6 +6811,7 @@ fn create_task_card_view_models(
                         info,
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
+                        recent_output,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -6808,10 +6833,9 @@ fn format_title_from_execution(task: &TaskExecution) -> String {
 }
 
 #[allow(unused)]
-fn calculate_card_height(task: &TaskExecution, settings: &Settings) -> u16 {
-    // Calculate height based on activity lines + fixed overhead
-    let activity_lines = settings.activity_rows().min(task.activity.len()) as u16;
-    3 + activity_lines // Header + metadata + activity
+fn calculate_card_height(_task: &TaskExecution, settings: &Settings) -> u16 {
+    let activity_lines = settings.activity_rows() as u16;
+    7 + activity_lines // Title + metadata + ID + activity + borders/padding
 }
 
 #[allow(clippy::too_many_arguments)]
