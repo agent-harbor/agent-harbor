@@ -1,0 +1,83 @@
+{
+  "agents": [
+    {
+      "import_path": "supervised_agent:SupervisedCodexAgent",
+      "kwargs": {
+        "black_box_verifier": false,
+        "max_revisions": 3,
+        "attempt_timeout_sec": 900,
+        "stall_timeout_sec": 300,
+        "verify_interval_sec": 120,
+        "verify_timeout_sec": 180,
+        "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v29-terminalbench-minimal.md.j2",
+        "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+        "reviewer_after_failures": 2,
+        "reviewer_max_calls": 1,
+        "reviewer_model_name": "gpt-5.1-codex",
+        "reviewer_reasoning_effort": null
+      },
+      "max_timeout_sec": null,
+      "model_name": "gpt-5.1-codex",
+      "name": "codex-supervised",
+      "override_timeout_sec": null
+    }
+  ],
+  "datasets": [
+    {
+      "download_dir": null,
+      "exclude_task_names": null,
+      "name": "terminal-bench",
+      "overwrite": false,
+      "registry": {
+        "name": null,
+        "path": "vendor/evals/harbor/registry.json"
+      },
+      "task_names": [
+        "configure-git-webserver",
+        "kv-store-grpc",
+        "db-wal-recovery",
+        "gcode-to-text",
+        "mteb-leaderboard"
+      ],
+      "version": "2.0"
+    }
+  ],
+  "debug": false,
+  "environment": {
+    "delete": true,
+    "force_build": false,
+    "kwargs": {},
+    "override_cpus": null,
+    "override_memory_mb": null,
+    "override_storage_mb": null,
+    "type": "docker"
+  },
+  "job_name": "tbench-codex-supervised-fair-v1-5tasks-localregistry-20251230-082740",
+  "jobs_dir": "jobs",
+  "metrics": [],
+  "n_attempts": 1,
+  "orchestrator": {
+    "kwargs": {},
+    "n_concurrent_trials": 1,
+    "quiet": false,
+    "retry": {
+      "exclude_exceptions": [
+        "AgentTimeoutError",
+        "VerifierTimeoutError"
+      ],
+      "include_exceptions": null,
+      "max_retries": 0,
+      "max_wait_sec": 60.0,
+      "min_wait_sec": 1.0,
+      "wait_multiplier": 1.0
+    },
+    "type": "local"
+  },
+  "tasks": [],
+  "timeout_multiplier": 1.0,
+  "verifier": {
+    "disable": false,
+    "max_timeout_sec": null,
+    "override_timeout_sec": null
+  }
+}

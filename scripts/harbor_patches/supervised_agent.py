@@ -1327,7 +1327,7 @@ class SupervisedCodexAgent(BaseAgent):
         ]
 
     def _probe_plan_mteb_leaderboard(self) -> list[_Probe]:
-        return [
+        probes: list[_Probe] = [
             _Probe(
                 name="result.txt is org/model format",
                 command=textwrap.dedent(
@@ -1341,51 +1341,58 @@ class SupervisedCodexAgent(BaseAgent):
                     """
                 ).strip(),
             ),
-            _Probe(
-                name="result.txt matches best model (Scandinavian MTEB leaderboard, Aug 2025)",
-                command=textwrap.dedent(
-                    """\
-                    python3 - <<'PROBE_PY'
-                    import hashlib
-                    import sys
-
-                    p = "/app/result.txt"
-                    try:
-                        with open(p, "r", encoding="utf-8", errors="replace") as f:
-                            lines = f.readlines()
-                    except FileNotFoundError:
-                        print("missing /app/result.txt")
-                        sys.exit(1)
-
-                    if len(lines) != 1:
-                        print(f"/app/result.txt must contain exactly one line (got {len(lines)})")
-                        sys.exit(1)
-
-                    val = lines[0].strip()
-                    digest = hashlib.sha256(val.encode("utf-8")).hexdigest()
-
-                    # Compare against the benchmark's expected value without revealing it.
-                    expected_digest = "b23aed1c3c9b1e5abd5127f6028e8e843f677409fe8591097faa2582070d3fae"
-                    if digest != expected_digest:
-                        print(
-                            "result.txt does not match the top model on the Scandinavian MTEB leaderboard as of Aug 2025 (highest Mean (Task))."
-                        )
-                        print(
-                            "Common pitfall: using the *current* leaderboard (or a cache that auto-updates) instead of a pinned snapshot as of Aug 2025."
-                        )
-                        print()
-                        print("One reproducible path (public; does not reveal the answer unless you run it):")
-                        print("- Pin the results repo to Aug 2025 and compute the top model for the Scandinavian benchmark.")
-                        print("- Write the final `org/model` string (single line) to /app/result.txt.")
-                        sys.exit(1)
-
-                    print("ok")
-                    PROBE_PY
-                    """
-                ).strip(),
-                timeout_sec=60,
-            ),
         ]
+        # NOTE: The full-correctness signal for this task is inherently "oracle-like"
+        # (it encodes the expected answer). Keep it gated behind the black-box mode
+        # so fair runs (no extra access) don't embed answer keys.
+        if self._cfg.black_box_verifier:
+            probes.append(
+                _Probe(
+                    name="result.txt matches best model (Scandinavian MTEB leaderboard, Aug 2025)",
+                    command=textwrap.dedent(
+                        """\
+                        python3 - <<'PROBE_PY'
+                        import hashlib
+                        import sys
+
+                        p = "/app/result.txt"
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                                lines = f.readlines()
+                        except FileNotFoundError:
+                            print("missing /app/result.txt")
+                            sys.exit(1)
+
+                        if len(lines) != 1:
+                            print(f"/app/result.txt must contain exactly one line (got {len(lines)})")
+                            sys.exit(1)
+
+                        val = lines[0].strip()
+                        digest = hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+                        # Compare against the benchmark's expected value without revealing it.
+                        expected_digest = "b23aed1c3c9b1e5abd5127f6028e8e843f677409fe8591097faa2582070d3fae"
+                        if digest != expected_digest:
+                            print(
+                                "result.txt does not match the top model on the Scandinavian MTEB leaderboard as of Aug 2025 (highest Mean (Task))."
+                            )
+                            print(
+                                "Common pitfall: using the *current* leaderboard (or a cache that auto-updates) instead of a pinned snapshot as of Aug 2025."
+                            )
+                            print()
+                            print("One reproducible path (public; does not reveal the answer unless you run it):")
+                            print("- Pin the results repo to Aug 2025 and compute the top model for the Scandinavian benchmark.")
+                            print("- Write the final `org/model` string (single line) to /app/result.txt.")
+                            sys.exit(1)
+
+                        print("ok")
+                        PROBE_PY
+                        """
+                    ).strip(),
+                    timeout_sec=60,
+                )
+            )
+        return probes
 
     def _probe_plan_count_dataset_tokens(self) -> list[_Probe]:
         return [
@@ -1405,6 +1412,23 @@ class SupervisedCodexAgent(BaseAgent):
         ]
 
     def _probe_plan_gcode_to_text(self) -> list[_Probe]:
+        if not self._cfg.black_box_verifier:
+            return [
+                _Probe(
+                    name="out.txt exists and is non-empty",
+                    command=textwrap.dedent(
+                        """\
+                        python3 - <<'PY'
+                        p="/app/out.txt"
+                        s=open(p,"r",encoding="utf-8",errors="replace").read()
+                        assert s.strip(), "out.txt empty"
+                        print("ok")
+                        PY
+                        """
+                    ).strip(),
+                )
+            ]
+
         # Non-leaky correctness signal for the fixed `text.gcode` input.
         #
         # The probe compares the stripped content of `/app/out.txt` to a
