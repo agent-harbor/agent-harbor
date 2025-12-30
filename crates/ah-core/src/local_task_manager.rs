@@ -17,7 +17,7 @@ use crate::task_manager::{
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
 use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::Multiplexer;
+use ah_mux_core::{Multiplexer, SplitMode};
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -774,7 +774,31 @@ where
                     focus: params.focus(),
                 };
 
-                match self.multiplexer.create_task_layout(&layout_config) {
+                let layout_result = match self.multiplexer.create_task_layout(&layout_config) {
+                    Ok(layout) => Ok(layout),
+                    Err(ah_tui_multiplexer::AwMuxError::Layout(error))
+                        if !matches!(layout_config.split_mode, SplitMode::None) =>
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            %error,
+                            "Split layout failed; falling back to a new window"
+                        );
+                        let fallback_config = LayoutConfig {
+                            task_id: &session_id,
+                            working_dir: &current_dir,
+                            editor_cmd: Some(editor_cmd.as_str()),
+                            agent_cmd: &agent_cmd_inner,
+                            log_cmd: None,
+                            split_mode: SplitMode::None,
+                            focus: true,
+                        };
+                        self.multiplexer.create_task_layout(&fallback_config)
+                    }
+                    Err(err) => Err(err),
+                };
+
+                match layout_result {
                     Ok(_layout_handle) => {
                         // Task layout created successfully in multiplexer
                         tracing::info!("Task launched successfully with ID: {}", session_id);
