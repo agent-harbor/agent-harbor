@@ -274,3 +274,16 @@
       - Notes:
         - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+
+    - Supervised fair-mode run (v1, alt2 20 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-da6c9cdf015746aa8e709da325152f04`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-20tasks-alt2-localregistry-20251230-145535.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-20tasks-alt2-localregistry-20251230-145535`
+      - Logs: `.ah/output/sup-da6c9cdf015746aa8e709da325152f04.log`, `.ah/output/sup-da6c9cdf015746aa8e709da325152f04.supervisor.log`
+      - Result summary: mean=0.35, passed=7, failed=13, n_errors=1 (`jobs/tbench-codex-supervised-fair-v1-20tasks-alt2-localregistry-20251230-145535/result.json`)
+      - Passes: `bn-fit-modify`, `constraints-scheduling`, `crack-7z-hash`, `distribution-search`, `fix-ocaml-gc`, `headless-terminal`, `multi-source-data-merger`
+      - Failures: `adaptive-rejection-sampler`, `break-filter-js-from-html`, `build-cython-ext`, `circuit-fibsqrt`, `custom-memory-heap-crash`, `extract-elf`, `mailman`, `password-recovery`, `polyglot-c-py`, `polyglot-rust-c`, `query-optimize`, `regex-chess`, `sqlite-with-gcov`
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+        - `n_errors=1` is `AgentTimeoutError` on `polyglot-rust-c` (trial still scored `0.0`).
