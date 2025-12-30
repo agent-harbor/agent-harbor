@@ -916,7 +916,7 @@ fn render_active_task_card(
         agent_strings.join(", ")
     };
 
-    let title_line = Line::from(vec![
+    let metadata_line = Line::from(vec![
         Span::styled(
             "● ",
             Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
@@ -928,6 +928,11 @@ fn render_active_task_card(
         Span::styled(&agents_text, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
+    ]);
+
+    let id_line = Line::from(vec![
+        Span::styled("ID: ", Style::default().fg(theme.muted)),
+        Span::styled(card.id.clone(), Style::default().fg(theme.text)),
     ]);
 
     // Activity lines - display activity entries
@@ -1155,8 +1160,8 @@ fn render_active_task_card(
         ])]
     };
 
-    // Build all_lines: title + separator + activity lines + spacing + padding to fill inner area
-    let mut all_lines = vec![title_line, Line::from("")]; // Title + empty separator line
+    // Build all_lines: metadata, ID, and activity rows.
+    let mut all_lines = vec![metadata_line, id_line];
 
     // Add activity lines (up to 3)
     let activity_count = activity_lines.len().min(3);
@@ -1164,16 +1169,13 @@ fn render_active_task_card(
         all_lines.push(line.clone());
     }
 
-    // Add spacing line
-    all_lines.push(Line::from(""));
-
-    // Pad with empty lines to fill the inner area (9 - 2 = 7 lines total)
-    while all_lines.len() < 7 {
+    // Pad with empty lines to fill the inner area
+    while all_lines.len() < area.height as usize {
         all_lines.push(Line::from(""));
     }
 
-    // Render all lines (7 lines to fill inner area)
-    for (i, line) in all_lines.iter().enumerate() {
+    // Render all lines (match inner area height)
+    for (i, line) in all_lines.iter().take(area.height as usize).enumerate() {
         let line_area = Rect {
             x: area.x, // ACTIVE_TASK_LEFT_PADDING = 0
             y: area.y + i as u16,
@@ -1199,12 +1201,10 @@ fn calculate_change_summary(activity: &[String]) -> String {
 }
 
 /// Calculate the appropriate height for a task card based on its content
-fn calculate_task_card_height(card: &TaskExecutionViewModel) -> u16 {
-    match card.card_type {
-        TaskCardType::Active { .. } => 9, // Title + separator + 3 activity lines + 1 spacing + borders/padding
-        TaskCardType::Completed { .. } => 5, // Title + metadata + borders/padding
-        TaskCardType::Merged { .. } => 5, // Title + metadata + borders/padding
-    }
+fn calculate_task_card_height(_card: &TaskExecutionViewModel) -> u16 {
+    let activity_lines: u16 = 3;
+    let meta_lines: u16 = 2; // Metadata + ID
+    meta_lines + activity_lines + 5
 }
 
 /// Render completed/merged task card (exact same as main.rs TaskCard::render_completed_card)
@@ -1215,7 +1215,14 @@ fn render_completed_task_card(
     theme: &Theme,
 ) {
     // Parse delivery indicators and apply proper colors
-    let delivery_spans = if card.metadata.delivery_indicators.is_empty() {
+    let delivery_spans = if matches!(card.task.state, TaskState::Failed) {
+        vec![Span::styled("Failed", Style::default().fg(theme.error))]
+    } else if matches!(card.task.state, TaskState::Cancelled) {
+        vec![Span::styled(
+            "Cancelled",
+            Style::default().fg(theme.warning),
+        )]
+    } else if card.metadata.delivery_indicators.is_empty() {
         vec![Span::styled("⎇ br", Style::default().fg(theme.primary))]
     } else {
         card.metadata
@@ -1286,9 +1293,42 @@ fn render_completed_task_card(
 
     let metadata_line = Line::from(metadata_spans);
 
-    let paragraph = Paragraph::new(vec![metadata_line]).wrap(Wrap { trim: true });
+    let id_line = Line::from(vec![
+        Span::styled("ID: ", Style::default().fg(theme.muted)),
+        Span::styled(card.id.clone(), Style::default().fg(theme.text)),
+    ]);
 
-    frame.render_widget(paragraph, area);
+    let output_lines = card
+        .recent_output
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(|line| {
+            Line::from(vec![Span::styled(
+                line.clone(),
+                Style::default().fg(theme.text),
+            )])
+        })
+        .collect::<Vec<_>>();
+
+    let mut all_lines = vec![metadata_line, id_line];
+    all_lines.extend(output_lines);
+
+    while all_lines.len() < area.height as usize {
+        all_lines.push(Line::from(""));
+    }
+
+    for (i, line) in all_lines.iter().take(area.height as usize).enumerate() {
+        let line_area = Rect {
+            x: area.x,
+            y: area.y + i as u16,
+            width: area.width,
+            height: 1,
+        };
+        let para = Paragraph::new(line.clone());
+        frame.render_widget(para, line_area);
+    }
 }
 
 fn render_filter_bar(

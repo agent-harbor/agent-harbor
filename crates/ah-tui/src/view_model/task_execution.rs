@@ -465,14 +465,10 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType, // Active, Completed, or Merged
+    pub card_type: TaskCardType,    // Active, Completed, or Merged
+    pub recent_output: Vec<String>, // Last N output lines for completed cards
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
-    pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
-    /// Token usage tracking for this task's session.
-    ///
-    /// Accumulates input/output tokens from TurnComplete events to display
-    /// context usage percentage in the footer.
-    pub token_usage: crate::view_model::token_usage::TokenUsageVM,
+    pub needs_redraw: bool,         // Flag indicating if the task card needs to be redrawn
 }
 
 impl TaskExecutionViewModel {
@@ -484,29 +480,13 @@ impl TaskExecutionViewModel {
             self.id, event
         );
 
-        // Handle TurnComplete events to accumulate token usage
-        if let SessionEvent::TurnComplete {
-            input_tokens,
-            output_tokens,
-            ..
-        } = &event
-        {
-            debug!(
-                "Accumulating token usage for task {}: input={}, output={}",
-                self.id, input_tokens, output_tokens
-            );
-            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
-            self.needs_redraw = true;
-        }
-
-        // Handle workspace preparation event to store working directory
-        if let SessionEvent::WorkspacePrepared { working_dir, .. } = &event {
-            debug!(
-                "Updating working directory for task {}: {:?}",
-                self.id, working_dir
-            );
-            self.task.working_dir = Some(working_dir.clone());
-            self.needs_redraw = true;
+        if let SessionEvent::Log { message, .. } = &event {
+            self.recent_output.push(message.clone());
+            let max_rows = settings.activity_rows();
+            if self.recent_output.len() > max_rows {
+                let excess = self.recent_output.len() - max_rows;
+                self.recent_output.drain(0..excess);
+            }
         }
 
         // Handle status changes that affect the entire task

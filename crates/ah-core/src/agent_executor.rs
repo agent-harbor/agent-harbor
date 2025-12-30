@@ -492,16 +492,29 @@ impl AgentExecutor {
 
     /// Escape a string for safe use in shell commands
     pub fn shell_escape(s: &str) -> String {
-        // If the string contains no special characters, return as-is
-        if s.chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
-        {
-            s.to_string()
-        } else {
-            // Escape double quotes and backslashes, then wrap in double quotes
-            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{}\"", escaped)
+        if s.is_empty() {
+            return "''".to_string();
         }
+
+        // If the string contains only safe characters, return as-is.
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        {
+            return s.to_string();
+        }
+
+        // Single-quote escape for safe shell usage (prevents expansion and preserves newlines).
+        let mut escaped = String::with_capacity(s.len() + 2);
+        escaped.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                escaped.push_str("'\\''");
+            } else {
+                escaped.push(ch);
+            }
+        }
+        escaped.push('\'');
+        escaped
     }
 
     /// Spawn the agent process using `ah agent record` wrapping `ah agent start`

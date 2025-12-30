@@ -180,6 +180,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
         },
+        recent_output: Vec::new(),
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
     }
