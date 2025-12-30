@@ -577,15 +577,19 @@ impl TuiArgs {
             "Starting multiplexer session for agent-harbor"
         );
 
-        // Build the dashboard command that will run *inside* the session.
-        let dashboard_cmd = self.build_dashboard_command();
-        let cwd = std::env::current_dir()?;
+        let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
+        let is_tmux = multiplexer.id() == "tmux";
 
+        // Create a new window with the dashboard command
         let window_opts = WindowOptions {
             title: Some("ah-dashboard"),
             cwd: Some(&cwd),
             profile: None,
-            init_command: None,
+            init_command: if is_tmux {
+                Some(dashboard_cmd.as_str())
+            } else {
+                None
+            },
             focus: true,
         };
 
@@ -596,18 +600,25 @@ impl TuiArgs {
             .start_session("agent-harbor", Some(&dashboard_cmd), &window_opts)
             .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
-        // Run the dashboard command in the new window
-        let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
-        multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
+        // Run the dashboard command in the new window (non-tmux)
+        if !is_tmux {
+            multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
+        }
 
         // For tmux, auto-attach/switch to the session so the user immediately lands inside the
         // multiplexer environment. This is required for split-view workflows to work since
         // they depend on `current_pane()` and `current_window()`.
-        if multiplexer.id() == "tmux" {
+        if is_tmux {
             let session_name = window_id.split(':').next().unwrap_or("ah");
+            let tmux_target = if window_id.contains(':') {
+                window_id.clone()
+            } else {
+                session_name.to_string()
+            };
             tracing::info!(
                 multiplexer_id = %multiplexer.id(),
                 session_name,
+                tmux_target = %tmux_target,
                 "Attaching to tmux session"
             );
 
@@ -621,13 +632,13 @@ impl TuiArgs {
                 tracing::warn!(
                     multiplexer_id = %multiplexer.id(),
                     session_name,
-                    manual_attach_cmd = %format!("tmux attach-session -t {}", session_name),
+                    manual_attach_cmd = %format!("tmux attach-session -t {}", tmux_target),
                     "Skipping tmux attach: no usable TTY available"
                 );
                 #[allow(clippy::disallowed_methods)]
                 {
                     eprintln!("tmux auto-attach skipped: no usable TTY available");
-                    eprintln!("Run: tmux attach-session -t {}", session_name);
+                    eprintln!("Run: tmux attach-session -t {}", tmux_target);
                 }
                 return Ok(());
             }
@@ -655,7 +666,7 @@ impl TuiArgs {
             };
             let run_tmux = |target: TtyTarget, set_ctty: bool| -> Result<std::process::Output> {
                 let mut cmd = std::process::Command::new("tmux");
-                cmd.args([tmux_action, "-t", session_name]);
+                cmd.args([tmux_action, "-t", tmux_target.as_str()]);
                 match target {
                     TtyTarget::Inherit => {
                         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
@@ -747,7 +758,7 @@ impl TuiArgs {
                     #[allow(clippy::disallowed_methods)]
                     {
                         eprintln!("tmux auto-attach skipped: {err}");
-                        eprintln!("Run: tmux attach-session -t {}", session_name);
+                        eprintln!("Run: tmux attach-session -t {}", tmux_target);
                     }
                     return Ok(());
                 }
@@ -796,7 +807,7 @@ controlling TTY is available for tmux."
                         if !hint.is_empty() {
                             eprintln!("{hint}");
                         }
-                        eprintln!("Run: tmux attach-session -t {}", session_name);
+                        eprintln!("Run: tmux attach-session -t {}", tmux_target);
                     }
                     return Ok(());
                 }
