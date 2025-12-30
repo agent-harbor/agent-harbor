@@ -41,3 +41,12 @@ Source: `competitors/droid.md`
 - Model-specific tool scaffolding: per-model adaptations for edit formats and path handling rather than one-size-fits-all tools.
 - System-notification triggers (doc-backed): custom slash commands render into system notifications; hooks can inject context at `SessionStart` (`source`: startup/resume/clear/compact) and `UserPromptSubmit`.
 - Resume primitives (doc-backed): `session_id` continuation + JSONL `tool_call`/`tool_result` streams + `/rewind`/fork points + persistent background process state tracking.
+
+## 2025-08-01 — Claude Code “subagent workflows” (AI LABS)
+
+Source: `research/2025-08-01-ai-labs-claude-code-workflow-vs-agent-harbor.md`
+
+- Subagents as a workflow graph: chain specialized agents and (claimed) run them in parallel, with each agent maintaining its own large context window.
+- Doc-first context passing: avoid “context too large to pass” by writing intermediate outputs to Markdown artifacts and having later agents consume files.
+- Checkpointing/time-travel UX: “escape twice” menu to jump between prompt checkpoints represented as “branches”.
+- “Verifier agents” as workflow stages: dedicated test runner + performance benchmarking steps after implementation.
