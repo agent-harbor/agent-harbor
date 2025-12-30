@@ -76,7 +76,9 @@ The `ah-mux` crate supports the following backends (12 total):
 
 **Implementation Details:**
 
-_(To be filled as implementation progresses)_
+- `ah tui` now auto-attaches when using tmux (`tmux attach-session` outside tmux, `tmux switch-client` inside) after creating the dashboard window (`crates/ah-cli/src/tui.rs`).
+- This makes split-view workflows reliable because `current_pane()`/`current_window()` are available once inside the multiplexer.
+- The left pane command now comes from the TUI config (defaults to `$SHELL`; supports `{workspace}` substitution) instead of a hardcoded editor.
 
 **Key Source Files:**
 

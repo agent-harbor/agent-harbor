@@ -75,7 +75,7 @@ const BOLD_UNSELECTED_BUTTONS: bool = false;
 // ============================================================================
 
 /// Display item types (exact same as main.rs)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DisplayItem {
     Task(String), // Task ID
     FilterBar,
@@ -269,113 +269,14 @@ pub fn render(
         height
     };
 
-    // ---------------------------------------------------------------------
-    // Layout strategy:
-    // - Keep the draft "new task" card and filter bar pinned at the top
-    //   of the tasks area.
-    // - Only the list of existing task cards scrolls within the remaining
-    //   vertical space.
-    // ---------------------------------------------------------------------
-
-    // Header: draft cards + optional spacer(s) + filter bar (+ spacer).
-    let mut header_items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
-    for card in &view_model.draft_cards {
-        let height = card.height;
-        header_items_with_heights.push((DisplayItem::Task(card.id.clone()), height));
-        if DRAW_FILTER_BAR_SPACING {
-            header_items_with_heights.push((DisplayItem::Spacer, 1));
-        }
-    }
-
-    // Filter bar is also part of the pinned header section.
-    header_items_with_heights.push((DisplayItem::FilterBar, filter_bar_height));
-    if DRAW_FILTER_BAR_SPACING {
-        header_items_with_heights.push((DisplayItem::Spacer, 1));
-    }
-
-    // Scrollable task list: existing task cards and their spacers.
-    let mut task_items_with_heights: Vec<(DisplayItem, u16)> = Vec::new();
-    for card in &view_model.task_cards {
-        if let Ok(card_guard) = card.lock() {
-            let height = calculate_task_card_height(&card_guard);
-            task_items_with_heights.push((DisplayItem::Task(card_guard.task.id.clone()), height));
-            task_items_with_heights.push((DisplayItem::Spacer, 1));
-        }
-    }
-
-    // Remove trailing spacer from the scrollable list if present.
-    if task_items_with_heights
-        .last()
-        .map(|(item, _)| matches!(item, DisplayItem::Spacer))
-        .unwrap_or(false)
-    {
-        task_items_with_heights.pop();
-    }
-
-    let viewport_height = tasks_area.height;
-    if viewport_height == 0 {
-        return;
-    }
-
-    // Compute total height of pinned header content.
-    let mut header_height: u16 = 0;
-    for (_, h) in &header_items_with_heights {
-        header_height = header_height.saturating_add(*h);
-    }
-
-    // Define the scrollable area below the header.
-    let scroll_area_height = viewport_height.saturating_sub(header_height);
-    let scroll_area = Rect {
-        x: tasks_area.x,
-        y: tasks_area.y.saturating_add(header_height),
-        width: tasks_area.width,
-        height: scroll_area_height,
-    };
-
-    // First, materialize rects for the pinned header items (no scrolling).
-    let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
-    let mut y = tasks_area.y;
-    for (item, height) in &header_items_with_heights {
-        if y >= tasks_area.y.saturating_add(viewport_height) {
-            break;
-        }
-        let remaining = tasks_area.y.saturating_add(viewport_height).saturating_sub(y);
-        if remaining == 0 {
-            break;
-        }
-        let clamped_height = (*height).min(remaining);
-        let rect = Rect {
-            x: tasks_area.x,
-            y,
-            width: tasks_area.width,
-            height: clamped_height,
-        };
-        item_rects.push((item.clone(), rect));
-        y = y.saturating_add(*height);
-    }
-
-    // Then, materialize rects for the scrollable task list within scroll_area.
-    if scroll_area_height > 0 && !task_items_with_heights.is_empty() {
-        // Compute total content height and basic scrollbar hints for ViewModel.
-        let mut total_content_height: u16 = 0;
-        let mut prefix_sums: Vec<u16> = Vec::with_capacity(task_items_with_heights.len() + 1);
-        prefix_sums.push(0);
-        for (_, h) in &task_items_with_heights {
-            total_content_height = total_content_height.saturating_add(*h);
-            prefix_sums.push(total_content_height);
-        }
-        view_model.total_content_height = total_content_height;
-        view_model.visible_area_height = scroll_area_height;
-        view_model.needs_scrollbar = total_content_height > scroll_area_height;
-
-        // Determine current scroll offset in rows, clamped to valid range.
-        let max_offset = total_content_height.saturating_sub(scroll_area_height);
-        let mut row_offset = view_model.scroll_offset.min(max_offset);
-
-        // Find index and vertical span of the focused task card, if any.
-        let mut focused_index: Option<usize> = None;
-        for (idx, (item, _)) in task_items_with_heights.iter().enumerate() {
-            if let DisplayItem::Task(id) = item {
+    // Stack items with focus-aware scrolling (card-level, no partial rendering).
+    let mut items_with_height: Vec<(DisplayItem, u16)> = Vec::new();
+    for item in &display_items {
+        let item_height = match item {
+            DisplayItem::Spacer => 1,
+            DisplayItem::FilterBar => filter_bar_height,
+            DisplayItem::Task(id) => {
+                // Calculate height based on card content and presentation needs
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
                     if matches!(card_info.card_type, TaskCardTypeEnum::Task)
                         && matches!(
@@ -389,66 +290,94 @@ pub fn render(
                     }
                 }
             }
+        };
+        items_with_height.push((item.clone(), item_height));
+    }
+
+    let total_content_height: u16 = items_with_height.iter().map(|(_, h)| *h).sum();
+    view_model.total_content_height = total_content_height;
+    view_model.visible_area_height = tasks_area.height;
+    view_model.needs_scrollbar = total_content_height > tasks_area.height;
+
+    let focused_item_index = match view_model.focus_element {
+        DashboardFocusState::FilterBarSeparator
+        | DashboardFocusState::FilterBarLine
+        | DashboardFocusState::Filter(_) => {
+            display_items.iter().position(|item| matches!(item, DisplayItem::FilterBar))
         }
-
-        if let Some(f_idx) = focused_index {
-            let focused_top = prefix_sums[f_idx];
-            let focused_bottom = prefix_sums[f_idx + 1];
-
-            // Adjust row_offset minimally to keep the focused card visible.
-            if focused_top < row_offset {
-                // Focused card is above the viewport; scroll up just enough.
-                row_offset = focused_top;
-            } else if focused_bottom > row_offset.saturating_add(scroll_area_height) {
-                // Focused card is below the viewport; scroll down just enough.
-                row_offset = focused_bottom.saturating_sub(scroll_area_height);
-            }
-
-            // Clamp again to valid range.
-            row_offset = row_offset.min(max_offset);
-        }
-
-        // Snap row_offset to the start of an item so cards are not partially
-        // cut off at the top edge.
-        let mut start_index = 0usize;
-        let mut accumulated: u16 = 0;
-        for (idx, (_, h)) in task_items_with_heights.iter().enumerate() {
-            if accumulated.saturating_add(*h) > row_offset {
-                start_index = idx;
-                break;
-            }
-            accumulated = accumulated.saturating_add(*h);
-        }
-        row_offset = accumulated;
-        view_model.scroll_offset = row_offset;
-
-        // Materialize rects for the visible window of task items within scroll_area.
-        let mut y_scroll = scroll_area.y;
-        for (item, height) in task_items_with_heights.iter().skip(start_index) {
-            if y_scroll >= scroll_area.y.saturating_add(scroll_area_height) {
-                break;
-            }
-            let remaining =
-                scroll_area.y.saturating_add(scroll_area_height).saturating_sub(y_scroll);
-            if remaining == 0 {
-                break;
-            }
-            let clamped_height = (*height).min(remaining);
-            let rect = Rect {
-                x: scroll_area.x,
-                y: y_scroll,
-                width: scroll_area.width,
-                height: clamped_height,
+        DashboardFocusState::DraftTask(_)
+        | DashboardFocusState::RepositoryButton
+        | DashboardFocusState::BranchButton
+        | DashboardFocusState::ModelButton => {
+            let draft_id = match view_model.focus_element {
+                DashboardFocusState::DraftTask(idx) => {
+                    view_model.draft_cards.get(idx).map(|card| card.id.clone())
+                }
+                _ => view_model.draft_cards.first().map(|card| card.id.clone()),
             };
-            item_rects.push((item.clone(), rect));
-            y_scroll = y_scroll.saturating_add(*height);
+            draft_id.and_then(|id| {
+                display_items
+                    .iter()
+                    .position(|item| matches!(item, DisplayItem::Task(task_id) if task_id == &id))
+            })
         }
-    } else {
-        // No scrollable area or no tasks: keep scrollbar hints coherent.
-        view_model.total_content_height = 0;
-        view_model.visible_area_height = scroll_area_height;
-        view_model.needs_scrollbar = false;
-        view_model.scroll_offset = 0;
+        DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => view_model
+            .task_cards
+            .get(idx)
+            .and_then(|card| card.lock().ok())
+            .map(|card| card.task.id.clone())
+            .and_then(|id| {
+                display_items
+                    .iter()
+                    .position(|item| matches!(item, DisplayItem::Task(task_id) if task_id == &id))
+            }),
+        _ => None,
+    };
+
+    let mut scroll_index = view_model.scroll_offset as usize;
+    if scroll_index >= items_with_height.len() {
+        scroll_index = 0;
+    }
+
+    if let Some(focused_index) = focused_item_index {
+        if focused_index < scroll_index {
+            scroll_index = focused_index;
+        } else {
+            let mut height_sum: u16 = 0;
+            let mut last_visible = scroll_index.saturating_sub(1);
+            for (idx, (_, height)) in items_with_height.iter().enumerate().skip(scroll_index) {
+                if height_sum.saturating_add(*height) > tasks_area.height {
+                    break;
+                }
+                height_sum = height_sum.saturating_add(*height);
+                last_visible = idx;
+            }
+            if focused_index > last_visible {
+                scroll_index = focused_index;
+            }
+        }
+    }
+    view_model.scroll_offset = scroll_index as u16;
+
+    let mut item_rects: Vec<(DisplayItem, Rect)> = Vec::new();
+    let mut screen_y = tasks_area.y;
+    let max_y = tasks_area.y.saturating_add(tasks_area.height);
+
+    for (item, item_height) in items_with_height.into_iter().skip(scroll_index) {
+        if screen_y >= max_y {
+            break;
+        }
+        if screen_y.saturating_add(item_height) > max_y {
+            break;
+        }
+        let rect = Rect {
+            x: tasks_area.x,
+            y: screen_y,
+            width: tasks_area.width,
+            height: item_height,
+        };
+        item_rects.push((item, rect));
+        screen_y = screen_y.saturating_add(item_height);
     }
 
     // Render display items
@@ -466,7 +395,9 @@ pub fn render(
             DisplayItem::Task(id) => {
                 // Find and render the card using fast lookup
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    let (card_index, draft_layout) = match card_info.card_type {
+                    let (card_index, draft_layout, stop_rect, task_state) = match card_info
+                        .card_type
+                    {
                         TaskCardTypeEnum::Draft => {
                             let card = &view_model.draft_cards[card_info.index];
                             let is_selected = matches!(view_model.focus_element, DashboardFocusState::DraftTask(idx) if idx == card_info.index);
@@ -485,21 +416,33 @@ pub fn render(
 
                             // Store textarea area for autocomplete positioning
                             view_model.last_textarea_area = Some(layout.textarea);
-                            (0, Some(layout)) // Draft card is always at index 0
+                            (0, Some(layout), None, None) // Draft card is always at index 0
                         }
                         TaskCardTypeEnum::Task => {
                             if let Ok(card_guard) = view_model.task_cards[card_info.index].lock() {
                                 let is_selected = matches!(view_model.focus_element, DashboardFocusState::ExistingTask(idx) if idx == card_info.index);
-                                render_task_card(frame, rect, &card_guard, &theme, is_selected);
-                                (card_info.index + 1, None) // Task cards start at index 1 (after draft)
+                                let task_state = card_guard.task.state;
+                                let stop_rect =
+                                    render_task_card(frame, rect, &card_guard, &theme, is_selected);
+                                (card_info.index + 1, None, stop_rect, Some(task_state)) // Task cards start at index 1 (after draft)
                             } else {
-                                (card_info.index + 1, None)
+                                (card_info.index + 1, None, None, None)
                             }
                         }
                     };
 
                     // Add interactive area for the card (registered first so textarea/buttons can override)
                     hit_registry.register(rect, MouseAction::SelectCard(card_index));
+                    if let Some(stop_rect) = stop_rect {
+                        let action = match task_state {
+                            Some(TaskState::Completed)
+                            | Some(TaskState::Failed)
+                            | Some(TaskState::Cancelled)
+                            | Some(TaskState::Merged) => MouseAction::DeleteTask(card_info.index),
+                            _ => MouseAction::StopTask(card_info.index),
+                        };
+                        hit_registry.register(stop_rect, action);
+                    }
 
                     // For regular task cards, also register a small info button
                     // region in the header that opens the read-only Task Info
@@ -689,7 +632,7 @@ fn render_task_card(
     card: &TaskExecutionViewModel,
     theme: &Theme,
     is_selected: bool,
-) {
+) -> Option<Rect> {
     // Clear the area and set background
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
@@ -751,8 +694,8 @@ fn render_task_card(
     );
     x += title_width;
 
-    // 3) For active cards, render Stop button box on the right
-    let is_active = matches!(
+    // 3) Render action button (Stop for active, Clear for completed)
+    let is_stop_action = matches!(
         card.task.state,
         TaskState::Queued
             | TaskState::Provisioning
@@ -763,11 +706,21 @@ fn render_task_card(
             | TaskState::Stopping
             | TaskState::Stopped
     );
+    let action_label = if is_stop_action {
+        Some(" Stop ")
+    } else if matches!(
+        card.task.state,
+        TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+    ) {
+        Some(" Clear ")
+    } else {
+        None
+    };
 
-    if is_active {
-        // Build Stop button control box
-        let stop_label = " Stop ";
-        let stop_width = stop_label.len();
+    let mut stop_rect = None;
+    if let Some(action_label) = action_label {
+        // Build action button control box
+        let stop_width = action_label.len();
         let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
         // Calculate remaining space between title and Stop button
@@ -781,6 +734,7 @@ fn render_task_card(
         draw_string_at(frame, x, main_y, &"─".repeat(separator_width), border_fg);
         draw_string_at(frame, x, bottom_y, &" ".repeat(separator_width), border_fg);
         x += separator_width as u16;
+        let stop_x = x;
 
         // Render Info button box (3 lines) if there's enough space
         if let Some(info_rect) = task_info_button_rect(area) {
@@ -817,20 +771,25 @@ fn render_task_card(
         }
 
         // Render Stop button box (3 lines)
-        let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-            Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD)
+        let action_color = if is_stop_action {
+            theme.error
         } else {
-            Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
+            theme.primary
+        };
+        let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
+            Style::default().fg(theme.bg).bg(action_color).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(action_color).add_modifier(Modifier::BOLD)
         };
 
         // Top: ╭──────╮
         let top_cap = format!("╭{}╮", "─".repeat(stop_width));
         draw_string_at(frame, x, top_y, &top_cap, border_fg);
 
-        // Mid: ┤ Stop ├
+        // Mid: ┤ Action ├
         draw_string_at(frame, x, main_y, "┤", border_fg);
         // Render Stop label with styling (need to set cell properties manually)
-        for (i, ch) in stop_label.chars().enumerate() {
+        for (i, ch) in action_label.chars().enumerate() {
             if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
                 cell.set_char(ch);
                 cell.set_style(stop_style);
@@ -842,6 +801,12 @@ fn render_task_card(
         let bot_cap = format!("╰{}╯", "─".repeat(stop_width));
         draw_string_at(frame, x, bottom_y, &bot_cap, border_fg);
 
+        stop_rect = Some(Rect {
+            x: stop_x,
+            y: top_y,
+            width: stop_box_width as u16,
+            height: 3,
+        });
         x += stop_box_width as u16;
 
         // Add connecting line to closing corner
@@ -922,6 +887,8 @@ fn render_task_card(
         border_fg,
     );
     draw_string_at(frame, area.x + area.width - 1, bottom_y, "╯", border_fg);
+
+    stop_rect
 }
 
 /// Render active task card content (metadata and activity)

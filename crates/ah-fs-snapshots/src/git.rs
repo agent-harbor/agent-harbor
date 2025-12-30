@@ -471,10 +471,19 @@ impl GitProvider {
         let tree_hash = String::from_utf8_lossy(&tree_output.stdout).trim().to_string();
         commit_tree_args.push(&tree_hash);
 
-        let mut commit_cmd = Command::new("git");
-        commit_cmd
+        // `git commit-tree` requires author/committer identity even though these commits are
+        // internal implementation details (not user-authored). Provide a stable identity so
+        // snapshot creation doesn't depend on global git config in developer/CI environments.
+        const SNAPSHOT_IDENTITY_NAME: &str = "Agent Harbor";
+        const SNAPSHOT_IDENTITY_EMAIL: &str = "agent-harbor@localhost";
+
+        let commit_output = Command::new("git")
             .args(&commit_tree_args)
             .current_dir(shadow_repo)
+            .env("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)
+            .env("GIT_AUTHOR_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
+            .env("GIT_COMMITTER_NAME", SNAPSHOT_IDENTITY_NAME)
+            .env("GIT_COMMITTER_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         apply_default_git_identity(&mut commit_cmd);

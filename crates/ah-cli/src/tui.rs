@@ -23,6 +23,11 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
+use std::fs::{File, OpenOptions};
+use std::io::IsTerminal;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -591,30 +596,229 @@ impl TuiArgs {
             .start_session("agent-harbor", Some(&dashboard_cmd), &window_opts)
             .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
-        tracing::info!(
-            multiplexer_id = %multiplexer.id(),
-            "Multiplexer session ended"
-        );
+        // Run the dashboard command in the new window
+        let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
+        multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
+
+        // For tmux, auto-attach/switch to the session so the user immediately lands inside the
+        // multiplexer environment. This is required for split-view workflows to work since
+        // they depend on `current_pane()` and `current_window()`.
+        if multiplexer.id() == "tmux" {
+            let session_name = window_id.split(':').next().unwrap_or("ah");
+            tracing::info!(
+                multiplexer_id = %multiplexer.id(),
+                session_name,
+                "Attaching to tmux session"
+            );
+
+            let stdin_tty = std::io::stdin().is_terminal();
+            let stdout_tty = std::io::stdout().is_terminal();
+            let tty_path = std::env::var("SSH_TTY").ok().filter(|val| !val.is_empty());
+            let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
+            let tty_available = tty.as_ref().is_some_and(|tty| tty.is_terminal());
+            let has_any_tty = stdin_tty || stdout_tty || tty_available || tty_path.is_some();
+            if !has_any_tty {
+                tracing::warn!(
+                    multiplexer_id = %multiplexer.id(),
+                    session_name,
+                    manual_attach_cmd = %format!("tmux attach-session -t {}", session_name),
+                    "Skipping tmux attach: no usable TTY available"
+                );
+                #[allow(clippy::disallowed_methods)]
+                {
+                    eprintln!("tmux auto-attach skipped: no usable TTY available");
+                    eprintln!("Run: tmux attach-session -t {}", session_name);
+                }
+                return Ok(());
+            }
+
+            #[derive(Clone, Debug)]
+            enum TtyTarget {
+                Inherit,
+                DevTty,
+                Path(String),
+            }
+
+            let open_tty = |path: &str| -> Result<File> {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .with_context(|| format!("Failed to open tty {}", path))
+            };
+
+            let inside_tmux = std::env::var_os("TMUX").is_some();
+            let tmux_action = if inside_tmux {
+                "switch-client"
+            } else {
+                "attach-session"
+            };
+            let run_tmux = |target: TtyTarget, set_ctty: bool| -> Result<std::process::Output> {
+                let mut cmd = std::process::Command::new("tmux");
+                cmd.args([tmux_action, "-t", session_name]);
+                match target {
+                    TtyTarget::Inherit => {
+                        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+                    }
+                    TtyTarget::DevTty => {
+                        let tty = open_tty("/dev/tty")?;
+                        let stdin = tty.try_clone().context("Failed to clone /dev/tty")?;
+                        let stdout = tty.try_clone().context("Failed to clone /dev/tty")?;
+                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
+                    }
+                    TtyTarget::Path(path) => {
+                        let tty = open_tty(&path)?;
+                        let stdin = tty.try_clone().context("Failed to clone tty")?;
+                        let stdout = tty.try_clone().context("Failed to clone tty")?;
+                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
+                    }
+                }
+                if set_ctty {
+                    #[cfg(unix)]
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            let sid = libc::setsid();
+                            if sid == -1 {
+                                let err = std::io::Error::last_os_error();
+                                if err.raw_os_error() != Some(libc::EPERM) {
+                                    return Err(err);
+                                }
+                            }
+                            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                                let err = std::io::Error::last_os_error();
+                                // EPERM means we already have a controlling terminal; keep going.
+                                if err.raw_os_error() != Some(libc::EPERM) {
+                                    return Err(err);
+                                }
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                cmd.stderr(Stdio::piped())
+                    .spawn()
+                    .with_context(|| {
+                        if inside_tmux {
+                            "Failed to switch tmux client"
+                        } else {
+                            "Failed to attach to tmux session"
+                        }
+                    })?
+                    .wait_with_output()
+                    .with_context(|| {
+                        if inside_tmux {
+                            "Failed to wait for tmux switch"
+                        } else {
+                            "Failed to wait for tmux attach"
+                        }
+                    })
+            };
+            let is_terminal_permission_error = |err: &anyhow::Error| {
+                err.chain()
+                    .find_map(|cause| {
+                        cause.downcast_ref::<std::io::Error>().filter(|io_err| {
+                            io_err.kind() == std::io::ErrorKind::PermissionDenied
+                                || io_err.raw_os_error() == Some(libc::EPERM)
+                                || io_err.raw_os_error() == Some(libc::ENOTTY)
+                        })
+                    })
+                    .is_some()
+            };
+
+            let output = if stdin_tty && stdout_tty {
+                run_tmux(TtyTarget::Inherit, false)
+            } else if tty_available {
+                run_tmux(TtyTarget::DevTty, false)
+            } else if let Some(path) = tty_path.as_ref() {
+                run_tmux(TtyTarget::Path(path.clone()), true)
+            } else {
+                run_tmux(TtyTarget::Inherit, false)
+            };
+
+            let output = match output {
+                Ok(output) => output,
+                Err(err) if is_terminal_permission_error(&err) => {
+                    tracing::warn!(
+                        multiplexer_id = %multiplexer.id(),
+                        session_name,
+                        error = %err,
+                        "Skipping tmux attach: terminal unavailable"
+                    );
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!("tmux auto-attach skipped: {err}");
+                        eprintln!("Run: tmux attach-session -t {}", session_name);
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+
+            if !output.status.success() {
+                let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                let mut terminal_error =
+                    stderr.contains("not a terminal") || stderr.contains("open terminal failed");
+                if terminal_error {
+                    if let Some(path) = tty_path.as_ref() {
+                        let fallback = run_tmux(TtyTarget::Path(path.clone()), true)?;
+                        if fallback.status.success() {
+                            return Ok(());
+                        }
+                        stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
+                        terminal_error = stderr.contains("not a terminal")
+                            || stderr.contains("open terminal failed");
+                    } else if (stdin_tty && stdout_tty) && tty_available {
+                        let fallback = run_tmux(TtyTarget::DevTty, false)?;
+                        if fallback.status.success() {
+                            return Ok(());
+                        }
+                        stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
+                        terminal_error = stderr.contains("not a terminal")
+                            || stderr.contains("open terminal failed");
+                    }
+                }
+                if terminal_error {
+                    let hint = if stderr.contains("not a terminal") {
+                        "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
+controlling TTY is available for tmux."
+                    } else {
+                        ""
+                    };
+                    tracing::warn!(
+                        multiplexer_id = %multiplexer.id(),
+                        session_name,
+                        stderr = %stderr.trim(),
+                        "Skipping tmux attach: terminal unavailable"
+                    );
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!("tmux auto-attach skipped: {}", stderr.trim());
+                        if !hint.is_empty() {
+                            eprintln!("{hint}");
+                        }
+                        eprintln!("Run: tmux attach-session -t {}", session_name);
+                    }
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "tmux attach failed with status: {} ({})",
+                    output.status,
+                    stderr.trim()
+                );
+            }
+
+            return Ok(());
+        }
 
         Ok(())
     }
 
-    /// Build the command to run the dashboard inside a multiplexer session.
-    ///
-    /// The returned command uses the `tui dashboard` subcommand which
-    /// launches the TUI directly without multiplexer session management.
-    /// The multiplexer flag is intentionally **not** included because:
-    ///
-    /// 1. The `dashboard` subcommand does not accept `--multiplexer`.
-    /// 2. The dashboard running inside the session auto-detects the
-    ///    multiplexer environment (e.g. `$TMUX`, `$ZELLIJ_SESSION_NAME`).
-    /// 3. Including `--multiplexer` would trigger another
-    ///    `create_and_enter_multiplexer_session` call, creating an
-    ///    infinite nesting loop.
-    fn build_dashboard_command(&self) -> String {
+    /// Build the command to run the dashboard
+    fn build_dashboard_command_with_globals(&self, fs_snapshots: &FsSnapshotsType) -> String {
         let mut cmd = format!(
-            "{} tui dashboard",
-            std::env::current_exe().unwrap().display()
+            "{} --fs-snapshots {} tui dashboard",
+            std::env::current_exe().unwrap().display(),
+            fs_snapshots.as_config_str()
         );
 
         if let Some(ref remote_server) = self.remote_server {
@@ -852,6 +1056,7 @@ impl TuiArgs {
                     recording_disabled,
                     config_file: None, // Use default configuration
                     mcp_config_path,
+                    tui_user_shell: tui_config.editor.clone(),
                 },
                 multiplexer_preference,
             )
@@ -1036,6 +1241,12 @@ impl ah_core::TaskManager for NullTaskManager {
     ) -> ah_core::task_manager::SaveDraftResult {
         ah_core::task_manager::SaveDraftResult::Failure {
             error: "draft saving disabled in headless recorder".into(),
+        }
+    }
+
+    async fn stop_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "task stopping disabled in headless recorder".into(),
         }
     }
 

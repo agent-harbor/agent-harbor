@@ -87,9 +87,7 @@ pub use db::{
 /// Re-export SplitMode from ah-mux-core for convenience
 pub use ah_mux_core::SplitMode;
 /// Task manager abstraction for different execution modes (local, remote, mock).
-pub use task_manager::{
-    PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
-};
+pub use task_manager::{SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult};
 
 /// Task manager initialization utilities.
 pub use task_manager_init::{

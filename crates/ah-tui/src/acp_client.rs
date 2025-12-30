@@ -45,7 +45,7 @@ use crate::{
 };
 use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
-    TaskManager,
+    TaskManager, TaskStopResult,
 };
 use ah_core::task_manager_ipc::connect as ipc_connect;
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -532,6 +532,12 @@ impl TaskManager for NullTaskManager {
     ) -> SaveDraftResult {
         SaveDraftResult::Failure {
             error: "draft saving not supported in ACP client stub".into(),
+        }
+    }
+
+    async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+        TaskStopResult::Failure {
+            error: "task stopping not supported in ACP client stub".into(),
         }
     }
 

@@ -253,6 +253,14 @@ impl RestApiClient for RecordingClient {
         panic!("save_draft_task should not be called in repository enumerator test");
     }
 
+    async fn stop_session(
+        &self,
+        _session_id: &str,
+        _reason: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        panic!("stop_session should not be called in repository enumerator test");
+    }
+
     async fn get_repository_files(
         &self,
         _repository_id: &str,
