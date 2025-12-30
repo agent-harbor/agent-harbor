@@ -226,3 +226,14 @@
       - Passes: `cancel-async-tasks`, `configure-git-webserver`, `count-dataset-tokens`, `fix-code-vulnerability`, `gcode-to-text`, `kv-store-grpc`
       - Failure: `db-wal-recovery`
       - Blocking: `mteb-leaderboard` spun to attempt 10, repeatedly failing `../tests/test_outputs.py::test_data_matches` (sanitized summary), so the run was stopped before reaching `mteb-retrieve` / `overfull-hbox`.
+
+    - Supervised black-box + probes + sanitized `test_outputs.py` signal (v39, completed):
+      - Supervisor session id: `sup-1f5ea3aca55b4808afdfb3194ec64f45`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-v39-blackbox-probes-testoutputs-10tasks-localregistry-20251229-183316.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-v39-blackbox-probes-testoutputs-10tasks-localregistry-20251229-183316`
+      - Result summary: mean=0.7, passed=7, failed=2, infra_errors=1 (`jobs/tbench-codex-supervised-v39-blackbox-probes-testoutputs-10tasks-localregistry-20251229-183316/result.json`)
+      - Passes: `cancel-async-tasks`, `configure-git-webserver`, `count-dataset-tokens`, `fix-code-vulnerability`, `gcode-to-text`, `kv-store-grpc`, `overfull-hbox`
+      - Failures: `db-wal-recovery`, `mteb-leaderboard`
+      - Infra error: `mteb-retrieve` hit a supervisor RuntimeError (`environment.exec` timeout inside `_is_pid_running`), recorded under `jobs/tbench-codex-supervised-v39-blackbox-probes-testoutputs-10tasks-localregistry-20251229-183316/mteb-retrieve__QfHVUSP/exception.txt`
+      - Key insight: `mteb-leaderboard` local probe script was broken by a here-doc delimiter collision (a literal `PY` line inside the probe content terminated the outer here-doc); fixed by switching the probe delimiter to `PROBE_PY`.
+      - Key insight: `db-wal-recovery` can “cheat” by rewriting `main.db` to contain 11 rows; local probes should pin a baseline hash of `main.db` to force real WAL repair + extraction.
