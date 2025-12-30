@@ -86,7 +86,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     cwd: Some(config.working_dir),
                     profile: None,
                     init_command: None,
-                    focus: true,
+                    focus: config.focus,
                 };
                 let window_id = self.mux.open_window(&window_opts)?;
 
@@ -218,7 +218,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     cwd: Some(config.working_dir),
                     profile: None,
                     init_command: Some(editor_cmd), // Use init_command for the initial command
-                    focus: true,
+                    focus: config.focus,
                 };
                 let wid = self.mux.open_window(&window_opts)?;
 
