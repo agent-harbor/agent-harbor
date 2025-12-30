@@ -70,7 +70,7 @@ use crate::view_model::{
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
-use ah_core::task_manager::{SessionEvent, TaskLaunchParams, TaskManager};
+use ah_core::task_manager::{SessionEvent, TaskManager, TaskStopResult};
 use ah_core::{WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DEFAULT_AGENT_UI_STYLE_STR,
@@ -1671,7 +1671,7 @@ impl ViewModel {
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
 
-            let base_params = match builder.build() {
+            let params = match builder.build() {
                 Ok(params) => params,
                 Err(e) => {
                     self.status_bar.error_message = Some(format!("Invalid task parameters: {}", e));
@@ -1679,266 +1679,152 @@ impl ViewModel {
                 }
             };
 
-            // Create one task card per agent instance that will be launched
-            // Expand each AgentChoice based on its count field
-            let mut task_launch_info: Vec<(Arc<Mutex<TaskExecutionViewModel>>, TaskLaunchParams)> =
-                Vec::new();
-            for agent in &card_agents {
-                // Create `count` task cards for this agent (e.g., if count=3, create 3 cards)
-                for _instance_idx in 0..agent.count {
-                    // Create a TaskExecution for each agent instance
-                    // Use UUID to ensure each task has a truly unique ID
-                    let unique_task_id = uuid::Uuid::new_v4().to_string();
-                    let task_execution = TaskExecution {
-                        id: unique_task_id.clone(),
-                        repository: card_repository.clone(),
-                        branch: card_branch.clone(),
-                        agents: vec![agent.clone()], // Each card tracks its own agent
-                        state: TaskState::Queued,
-                        timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                        activity: vec![],
-                        delivery_status: vec![],
-                    };
+            let task_id = card.id.clone();
 
-                    // Create and add a task card for this agent instance
-                    //
-                    // We start with a best-effort info view model constructed from the
-                    // task execution and current settings via
-                    // create_task_card_from_execution, then enrich it with the
-                    // concrete launch parameters so the Task Info modal can display
-                    // the effective working copy mode, snapshot provider and
-                    // target branch instead of generic "<not available>" placeholders.
-                    let mut task_card =
-                        create_task_card_from_execution(task_execution, &self.settings);
+            // Create TaskExecution for the launched task (assume success for now).
+            let task_execution = TaskExecution {
+                id: task_id.clone(), // Use the draft card's stable ID to avoid collisions
+                repository: card_repository.clone(),
+                branch: card_branch.clone(),
+                agents: card_agents.clone(),
+                state: TaskState::Queued,
+                timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+            };
 
-                    // Enrich task info for the info modal using launch parameters
-                    // and current settings.
-                    //
-                    // - working_dir / project_workspace / source_branch are
-                    //   initialized inside create_task_card_from_execution
-                    // - working_copy_mode reflects the core WorkingCopyMode used
-                    //   for this launch (Snapshots vs InPlace, Worktree, etc.)
-                    // - fs_snapshot_mode comes from the advanced fs_snapshots
-                    //   option when present, otherwise from agent defaults in
-                    //   Settings when available
-                    // - target_branch comes from launch parameters when set
-                    let working_copy_mode_label = format!("{:?}", base_params.working_copy_mode());
-                    task_card.info.working_copy_mode = Some(working_copy_mode_label);
+            // Default mapping: assume `task_id == session_id` until launch completes.
+            self.task_session_ids
+                .insert(task_id.clone(), vec![task_id.clone()]);
 
-                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
-                        let value = fs_snapshots.trim();
-                        if !value.is_empty() {
-                            task_card.info.fs_snapshot_mode = Some(value.to_string());
-                        }
-                    } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
-                        let value = provider.trim();
-                        if !value.is_empty() {
-                            task_card.info.fs_snapshot_mode = Some(value.to_string());
-                        }
-                    }
+            // Add the task to the UI
+            let mut task_card =
+                create_task_card_from_execution(task_execution.clone(), &self.settings);
 
-                    if let Some(target_branch) = base_params.target_branch() {
-                        let value = target_branch.trim();
-                        if !value.is_empty() {
-                            task_card.info.target_branch = Some(value.to_string());
-                        }
-                    }
+            // Enrich task info for the info modal using launch parameters and current settings.
+            //
+            // - working_dir / project_workspace / source_branch are initialized inside
+            //   create_task_card_from_execution
+            // - working_copy_mode reflects the core WorkingCopyMode used for this launch
+            // - fs_snapshot_mode comes from the advanced fs_snapshots option when present,
+            //   otherwise from agent defaults in Settings when available
+            // - target_branch comes from launch parameters when set
+            let working_copy_mode_label = format!("{:?}", params.working_copy_mode());
+            task_card.info.working_copy_mode = Some(working_copy_mode_label);
 
-                    let task_card_arc = Arc::new(Mutex::new(task_card));
-                    self.task_cards.push(task_card_arc.clone());
-
-                    // Build params for this specific agent instance by recreating the builder
-                    // with just this one agent
-                    // IMPORTANT: Set count to 1 since we're already creating separate task cards
-                    // for each instance. If we keep the original count, local_task_manager will
-                    // spawn agent.count instances again, doubling the number of agents!
-                    let mut single_instance_agent = agent.clone();
-                    single_instance_agent.count = 1;
-
-                    let mut agent_builder = ah_core::task_manager::TaskLaunchParams::builder()
-                        .starting_point(base_params.starting_point().clone())
-                        .working_copy_mode(*base_params.working_copy_mode())
-                        .description(base_params.description().to_string())
-                        .agents(vec![single_instance_agent]) // Only this agent with count=1
-                        .agent_type(*base_params.agent_type())
-                        .split_mode(*base_params.split_mode())
-                        .focus(base_params.focus())
-                        .record(base_params.record())
-                        .output_config(*base_params.output_config())
-                        .task_id(unique_task_id.clone());
-
-                    // Copy over all advanced options if they were set
-                    if let Some(sandbox_profile) = base_params.sandbox_profile() {
-                        agent_builder = agent_builder.sandbox_profile(sandbox_profile.to_string());
-                    }
-                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
-                        agent_builder = agent_builder.fs_snapshots(fs_snapshots.to_string());
-                    }
-                    if let Some(devcontainer_path) = base_params.devcontainer_path() {
-                        agent_builder =
-                            agent_builder.devcontainer_path(devcontainer_path.to_string());
-                    }
-                    if let Some(allow_egress) = base_params.allow_egress() {
-                        agent_builder = agent_builder.allow_egress(allow_egress);
-                    }
-                    if let Some(allow_containers) = base_params.allow_containers() {
-                        agent_builder = agent_builder.allow_containers(allow_containers);
-                    }
-                    if let Some(allow_vms) = base_params.allow_vms() {
-                        agent_builder = agent_builder.allow_vms(allow_vms);
-                    }
-                    if let Some(allow_web_search) = base_params.allow_web_search() {
-                        agent_builder = agent_builder.allow_web_search(allow_web_search);
-                    }
-                    if let Some(interactive_mode) = base_params.interactive_mode() {
-                        agent_builder = agent_builder.interactive_mode(interactive_mode);
-                    }
-                    if let Some(record_output) = base_params.record_output() {
-                        agent_builder = agent_builder.record_output(record_output);
-                    }
-                    if let Some(timeout) = base_params.timeout() {
-                        agent_builder = agent_builder.timeout(timeout.to_string());
-                    }
-                    if let Some(llm_provider) = base_params.llm_provider() {
-                        agent_builder = agent_builder.llm_provider(llm_provider.to_string());
-                    }
-                    if let Some(env_vars) = base_params.environment_variables() {
-                        agent_builder = agent_builder.environment_variables(env_vars.to_vec());
-                    }
-                    if let Some(delivery_method) = base_params.delivery_method() {
-                        agent_builder = agent_builder.delivery_method(delivery_method.to_string());
-                    }
-                    if let Some(target_branch) = base_params.target_branch() {
-                        agent_builder = agent_builder.target_branch(target_branch.to_string());
-                    }
-                    if let Some(create_task_files) = base_params.create_task_files() {
-                        agent_builder = agent_builder.create_task_files(create_task_files);
-                    }
-                    if let Some(create_metadata_commits) = base_params.create_metadata_commits() {
-                        agent_builder =
-                            agent_builder.create_metadata_commits(create_metadata_commits);
-                    }
-                    if let Some(notifications) = base_params.notifications() {
-                        agent_builder = agent_builder.notifications(notifications);
-                    }
-                    if let Some(labels) = base_params.labels() {
-                        agent_builder = agent_builder.labels(labels.to_vec());
-                    }
-                    if let Some(fleet) = base_params.fleet() {
-                        agent_builder = agent_builder.fleet(fleet.to_string());
-                    }
-
-                    let agent_params = match agent_builder.build() {
-                        Ok(params) => params,
-                        Err(e) => {
-                            self.status_bar.error_message =
-                                Some(format!("Invalid agent task parameters: {}", e));
-                            return false;
-                        }
-                    };
-
-                    task_launch_info.push((task_card_arc, agent_params));
+            if let Some(fs_snapshots) = params.fs_snapshots() {
+                let value = fs_snapshots.trim();
+                if !value.is_empty() {
+                    task_card.info.fs_snapshot_mode = Some(value.to_string());
+                }
+            } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
+                let value = provider.trim();
+                if !value.is_empty() {
+                    task_card.info.fs_snapshot_mode = Some(value.to_string());
                 }
             }
 
+            if let Some(target_branch) = params.target_branch() {
+                let value = target_branch.trim();
+                if !value.is_empty() {
+                    task_card.info.target_branch = Some(value.to_string());
+                }
+            }
+
+            let task_card_arc = Arc::new(Mutex::new(task_card));
+            self.task_cards.push(task_card_arc.clone());
             // Trigger UI redraw to show the newly created task cards
             self.needs_redraw = true;
 
-            // Launch each agent as a separate task asynchronously (only if runtime is available)
+            // Launch the task asynchronously (only if runtime is available)
             if tokio::runtime::Handle::try_current().is_ok() {
                 let task_manager_for_events = Arc::clone(&self.task_manager);
+                let task_card_for_events: Arc<Mutex<TaskExecutionViewModel>> =
+                    Arc::clone(&task_card_arc);
                 let settings_for_events = self.settings.clone();
+                let ui_tx = self.ui_tx.clone();
+                let task_id_for_sessions = task_id.clone();
 
                 tokio::spawn(async move {
-                    // Launch each agent instance as a separate task SEQUENTIALLY
-                    // This prevents race conditions where multiple agents try to split
-                    // the same "current pane" simultaneously and end up in the same tab
-                    for (task_card_arc, agent_params) in task_launch_info {
-                        let task_manager_clone = Arc::clone(&task_manager_for_events);
-                        let settings_clone = settings_for_events.clone();
+                    match task_manager_for_events.launch_task(params).await {
+                        ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                            debug!("Task launched successfully: {:?}", session_ids);
+                            let _ = ui_tx.send(Msg::TaskSessionsUpdated {
+                                task_id: task_id_for_sessions.clone(),
+                                session_ids: session_ids.clone(),
+                            });
+                            // Handle events for all launched sessions
+                            for session_id in session_ids {
+                                let task_manager_for_session = Arc::clone(&task_manager_for_events);
+                                let task_card_for_session = Arc::clone(&task_card_for_events);
+                                let settings_for_session = settings_for_events.clone();
 
-                        // Launch synchronously (await) to ensure each task gets its own tab
-                        match task_manager_clone.launch_task(agent_params).await {
-                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
-                                debug!("Agent task launched successfully: {:?}", session_ids);
-                                // Each launch should return exactly one session_id since we're launching one agent
-                                if let Some(session_id) = session_ids.first() {
-                                    let task_manager_for_session = Arc::clone(&task_manager_clone);
-                                    let task_card_for_session = Arc::clone(&task_card_arc);
-                                    let settings_for_session = settings_clone.clone();
-                                    let session_id = session_id.clone();
+                                tokio::spawn(async move {
+                                    tracing::info!(
+                                        "Setting up event handling for session: {}",
+                                        session_id
+                                    );
 
-                                    tokio::spawn(async move {
-                                        tracing::info!(
-                                            "Setting up event handling for session: {}",
-                                            session_id
-                                        );
+                                    // Get the receiver for this session and start consuming events
+                                    let mut receiver =
+                                        task_manager_for_session.task_events_receiver(&session_id);
 
-                                        // Get the receiver for this session and start consuming events
-                                        let mut receiver = task_manager_for_session
-                                            .task_events_receiver(&session_id);
-
-                                        // Start a loop to consume events and directly update the task card
-                                        loop {
-                                            match receiver.recv().await {
-                                        Ok(event) => {
-                                            trace!(
-                                                "Received event for session {}: {:?}",
-                                                session_id, event
-                                            );
-                                            // Directly update the task card
-                                            if let Ok(mut task_card) =
-                                                task_card_for_session.lock()
-                                            {
-                                                task_card.process_task_event(
-                                                    event,
-                                                    &settings_for_session,
+                                    // Start a loop to consume events and directly update the task card
+                                    loop {
+                                        match receiver.recv().await {
+                                            Ok(event) => {
+                                                trace!(
+                                                    "Received event for session {}: {:?}",
+                                                    session_id, event
                                                 );
+                                                // Directly update the task card
+                                                if let Ok(mut task_card) =
+                                                    task_card_for_session.lock()
+                                                {
+                                                    task_card.process_task_event(
+                                                        event,
+                                                        &settings_for_session,
+                                                    );
+                                                }
                                             }
-                                        }
-                                        Err(
-                                            tokio::sync::broadcast::error::RecvError::Closed,
-                                        ) => {
-                                            debug!(
-                                                "Event receiver closed for session {}",
-                                                session_id
-                                            );
-                                            break;
-                                        }
-                                        Err(
-                                            tokio::sync::broadcast::error::RecvError::Lagged(_),
-                                        ) => {
-                                            debug!(
-                                                "Event receiver lagged for session {}, continuing",
-                                                session_id
-                                            );
-                                            continue;
-                                        } // Removed unreachable catch-all Err(e) arm; specific variants handled above.
+                                            Err(
+                                                tokio::sync::broadcast::error::RecvError::Closed,
+                                            ) => {
+                                                debug!(
+                                                    "Event receiver closed for session {}",
+                                                    session_id
+                                                );
+                                                break;
                                             }
+                                            Err(
+                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
+                                            ) => {
+                                                debug!(
+                                                    "Event receiver lagged for session {}, continuing",
+                                                    session_id
+                                                );
+                                                continue;
+                                            } // Removed unreachable catch-all Err(e) arm; specific variants handled above.
                                         }
-                                    });
-                                }
-                            }
-                            ah_core::task_manager::TaskLaunchResult::Failure { error } => {
-                                tracing::error!("Agent task launch failed: {}", error);
-                                // Update this specific task card to show failure state
-                                if let Ok(mut task_card) = task_card_arc.lock() {
-                                    use ah_domain_types::task::TaskState;
-                                    // Update the domain task state to completed (since it failed)
-                                    task_card.task.state = TaskState::Completed;
-                                    // Change card type to completed to show it as finished
-                                    task_card.card_type = TaskCardType::Completed {
-                                        delivery_indicators: format!("Failed: {}", error),
-                                    };
-                                    // Update metadata to reflect failure
-                                    task_card.metadata.state = TaskState::Completed;
-                                }
+                                    }
+                                });
                             }
                         }
-
-                        // Small delay to give multiplexer time to create tab/window
-                        // before next agent tries to find "current pane"
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                            tracing::error!("Task launch failed: {}", error);
+                            // Update the task card to show failure state
+                            if let Ok(mut task_card) = task_card_for_events.lock() {
+                                use ah_domain_types::task::TaskState;
+                                // Update the domain task state to completed (since it failed)
+                                task_card.task.state = TaskState::Completed;
+                                // Change card type to completed to show it as finished
+                                task_card.card_type = TaskCardType::Completed {
+                                    delivery_indicators: format!("Failed: {}", error),
+                                };
+                                // Update metadata to reflect failure
+                                task_card.metadata.state = TaskState::Completed;
+                            }
+                        }
                     }
                 });
             }
@@ -1990,6 +1876,103 @@ impl ViewModel {
             return true; // Success
         }
         false
+    }
+
+    fn request_stop_task(&mut self, task_index: usize) {
+        let Some(task_card) = self.task_cards.get(task_index) else {
+            tracing::warn!(task_index, "Stop requested for missing task card");
+            return;
+        };
+
+        let task_id = match task_card.lock() {
+            Ok(card) => card.id.clone(),
+            Err(_) => {
+                tracing::warn!(task_index, "Stop requested for locked task card");
+                return;
+            }
+        };
+
+        let mut session_ids = self.task_session_ids.get(&task_id).cloned().unwrap_or_default();
+        if session_ids.is_empty() {
+            session_ids.push(task_id.clone());
+        }
+
+        self.change_focus(DashboardFocusState::ExistingTask(task_index));
+        self.status_bar.status_message = Some(format!(
+            "Stop requested for {} session{}",
+            session_ids.len(),
+            if session_ids.len() == 1 { "" } else { "s" }
+        ));
+        self.status_bar.error_message = None;
+        self.needs_redraw = true;
+
+        let task_manager = Arc::clone(&self.task_manager);
+        let task_id_for_logs = task_id.clone();
+        tokio::spawn(async move {
+            for session_id in session_ids {
+                match task_manager.stop_task(&session_id).await {
+                    TaskStopResult::Success => {
+                        tracing::info!(
+                            task_id = %task_id_for_logs,
+                            session_id = %session_id,
+                            "Stop requested for task session"
+                        );
+                    }
+                    TaskStopResult::Failure { error } => {
+                        tracing::warn!(
+                            task_id = %task_id_for_logs,
+                            session_id = %session_id,
+                            error = %error,
+                            "Stop request failed"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn delete_task_card(&mut self, task_index: usize) -> bool {
+        let Some(task_card) = self.task_cards.get(task_index) else {
+            tracing::warn!(task_index, "Delete requested for missing task card");
+            return false;
+        };
+
+        let (task_state, task_id) = match task_card.lock() {
+            Ok(card) => (card.metadata.state, card.id.clone()),
+            Err(_) => {
+                tracing::warn!(task_index, "Delete requested for locked task card");
+                return false;
+            }
+        };
+
+        let should_remove = matches!(
+            task_state,
+            TaskState::Running
+                | TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Merged
+        );
+
+        if !should_remove {
+            return false;
+        }
+
+        self.task_cards.remove(task_index);
+        self.task_session_ids.remove(&task_id);
+
+        if self.task_cards.is_empty() {
+            if !self.draft_cards.is_empty() {
+                self.focus_element = DashboardFocusState::DraftTask(0);
+            } else {
+                self.focus_element = DashboardFocusState::FilterBarLine;
+            }
+        } else if task_index >= self.task_cards.len() {
+            self.focus_element = DashboardFocusState::ExistingTask(self.task_cards.len() - 1);
+        }
+
+        self.needs_redraw = true;
+        true
     }
 
     /// Launch a task with the selected launch option
@@ -2254,6 +2237,7 @@ pub enum MouseAction {
     /// (index is the 0-based index into the task_cards vector, not including
     /// the draft card).
     OpenTaskInfo(usize),
+    DeleteTask(usize),
     OpenSettings,
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -2346,6 +2330,11 @@ pub enum Msg {
         request_id: u64,
         generation: u64,
         result: SaveDraftResult,
+    },
+    /// Session IDs returned for a launched task
+    TaskSessionsUpdated {
+        task_id: String,
+        session_ids: Vec<String>,
     },
     /// Periodic timer tick for animations/updates
     Tick,
@@ -2663,6 +2652,8 @@ pub struct ViewModel {
     // Task collections - cards contain the domain objects
     pub draft_cards: Vec<TaskEntryViewModel>, // Draft tasks (editable)
     pub task_cards: Vec<Arc<Mutex<TaskExecutionViewModel>>>, // Regular tasks (active/completed/merged)
+    // Track live session IDs per task so stop actions target the right sessions.
+    task_session_ids: std::collections::HashMap<String, Vec<String>>,
 
     // UI interaction state
     pub selected_card: usize,
@@ -2834,6 +2825,7 @@ impl ViewModel {
             Some(Arc::clone(&branches_enumerator)),
         )];
         let task_cards = vec![]; // Start with no task cards
+        let task_session_ids = std::collections::HashMap::new();
 
         // Extract the initial draft task for modal initialization
         let initial_draft_task = DraftTask {
@@ -2908,6 +2900,7 @@ impl ViewModel {
 
             draft_cards: draft_cards.clone(),
             task_cards: task_cards.clone(),
+            task_session_ids,
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
@@ -3044,6 +3037,14 @@ impl ViewModel {
                 result,
             } => {
                 self.apply_save_result(draft_id, request_id, generation, result);
+            }
+            Msg::TaskSessionsUpdated {
+                task_id,
+                session_ids,
+            } => {
+                if !session_ids.is_empty() {
+                    self.task_session_ids.insert(task_id, session_ids);
+                }
             }
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)
@@ -5723,57 +5724,8 @@ impl ViewModel {
                     }
                     DashboardFocusState::ExistingTask(card_index) => {
                         // Delete existing task (active or completed/merged)
-                        if let Some(task_card) = self.task_cards.get(card_index) {
-                            let task_state = {
-                                let card = task_card.lock().unwrap();
-                                card.metadata.state
-                            };
-
-                            match task_state {
-                                TaskState::Running => {
-                                    // For active tasks, abort any running agents
-                                    // TODO: Implement agent abortion logic when available
-                                    // For now, just remove the card
-                                    self.task_cards.remove(card_index);
-                                    // Adjust focus after removal
-                                    if self.task_cards.is_empty() {
-                                        // No more tasks, go to filter bar or first draft
-                                        if !self.draft_cards.is_empty() {
-                                            self.focus_element = DashboardFocusState::DraftTask(0);
-                                        } else {
-                                            self.focus_element = DashboardFocusState::FilterBarLine;
-                                        }
-                                    } else if card_index >= self.task_cards.len() {
-                                        self.focus_element = DashboardFocusState::ExistingTask(
-                                            self.task_cards.len() - 1,
-                                        );
-                                    }
-                                    self.needs_redraw = true;
-                                    return true;
-                                }
-                                TaskState::Completed | TaskState::Merged => {
-                                    // For completed/merged tasks, archive them (hide from listings)
-                                    // TODO: Implement archiving logic when available
-                                    // For now, just remove from display
-                                    self.task_cards.remove(card_index);
-                                    // Adjust focus after removal
-                                    if self.task_cards.is_empty() {
-                                        // No more tasks, go to filter bar or first draft
-                                        if !self.draft_cards.is_empty() {
-                                            self.focus_element = DashboardFocusState::DraftTask(0);
-                                        } else {
-                                            self.focus_element = DashboardFocusState::FilterBarLine;
-                                        }
-                                    } else if card_index >= self.task_cards.len() {
-                                        self.focus_element = DashboardFocusState::ExistingTask(
-                                            self.task_cards.len() - 1,
-                                        );
-                                    }
-                                    self.needs_redraw = true;
-                                    return true;
-                                }
-                                _ => {} // Other states not handled
-                            }
+                        if self.delete_task_card(card_index) {
+                            return true;
                         }
                     }
                     _ => {} // Other focus states don't support deletion
@@ -6639,6 +6591,12 @@ impl ViewModel {
                 self.close_autocomplete_if_leaving_textarea(new_focus);
                 self.focus_element = new_focus;
             }
+            MouseAction::StopTask(task_index) => {
+                self.request_stop_task(task_index);
+            }
+            MouseAction::DeleteTask(task_index) => {
+                let _ = self.delete_task_card(task_index);
+            }
             MouseAction::SelectFilterBarLine => {
                 self.close_autocomplete_if_leaving_textarea(DashboardFocusState::FilterBarLine);
                 self.change_focus(DashboardFocusState::FilterBarLine);
@@ -7464,6 +7422,8 @@ impl ViewModel {
             let task_card = create_task_card_from_execution(task_execution.clone(), &self.settings);
             let task_card_arc = Arc::new(Mutex::new(task_card));
             self.task_cards.push(task_card_arc);
+            self.task_session_ids
+                .insert(task_execution.id.clone(), vec![task_execution.id.clone()]);
         }
 
         // UI is already updated since we pushed the cards directly

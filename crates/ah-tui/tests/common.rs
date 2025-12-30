@@ -3,6 +3,7 @@
 
 //! Shared test utilities for TUI tests
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -102,6 +103,14 @@ pub fn create_test_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
     dir.push(file_name);
     let file = std::fs::File::create(&dir).expect("create log file");
     (file, dir)
+}
+
+/// Format a log hint with file path and size for failure messages.
+#[allow(dead_code)] // Only used by tests that need explicit log size reporting.
+pub fn format_log_hint(log_path: &std::path::Path, log: &mut std::fs::File) -> String {
+    let _ = log.flush();
+    let size = std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    format!("{} ({} bytes)", log_path.display(), size)
 }
 
 /// Build a ViewModel with test enumerators for predictable test data

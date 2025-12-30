@@ -1,0 +1,281 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tests for stopping tasks from the dashboard UI.
+
+mod common;
+
+use ah_core::agent_catalog::{MockAgentsEnumerator, RemoteAgentCatalog};
+use ah_core::{
+    BranchesEnumerator, DefaultWorkspaceTermsEnumerator, RepositoriesEnumerator, SessionEvent,
+    TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult, WorkspaceFilesEnumerator,
+    WorkspaceTermsEnumerator,
+};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
+use ah_rest_mock_client::MockRestClient;
+use ah_tui::settings::Settings;
+use ah_tui::tui_config::TuiConfig;
+use ah_tui::view_model::agents_selector_model::MouseAction;
+use ah_tui::view_model::task_execution::{
+    TaskCardType, TaskExecutionFocusState, TaskExecutionViewModel, TaskMetadataViewModel,
+};
+use ah_tui::view_model::{Msg, ViewModel};
+use ah_workflows::WorkspaceWorkflowsEnumerator;
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Duration, timeout};
+
+#[derive(Debug)]
+struct StopTrackingTaskManager {
+    stop_tx: mpsc::UnboundedSender<String>,
+    events_tx: broadcast::Sender<SessionEvent>,
+}
+
+impl StopTrackingTaskManager {
+    fn new(stop_tx: mpsc::UnboundedSender<String>) -> Self {
+        let (events_tx, _rx) = broadcast::channel(1);
+        Self { stop_tx, events_tx }
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskManager for StopTrackingTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {
+        // Not needed for stop-button behavior tests.
+    }
+
+    async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
+        TaskLaunchResult::Failure {
+            error: "launch not supported in stop test".to_string(),
+        }
+    }
+
+    fn task_events_receiver(&self, _task_id: &str) -> broadcast::Receiver<SessionEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn get_initial_tasks(&self) -> (Vec<ah_domain_types::TaskInfo>, Vec<TaskExecution>) {
+        (Vec::new(), Vec::new())
+    }
+
+    async fn save_draft_task(
+        &self,
+        _draft_id: &str,
+        _description: &str,
+        _repository: &str,
+        _branch: &str,
+        _models: &[AgentChoice],
+    ) -> ah_core::task_manager::SaveDraftResult {
+        ah_core::task_manager::SaveDraftResult::Success
+    }
+
+    async fn stop_task(&self, task_id: &str) -> TaskStopResult {
+        if let Err(err) = self.stop_tx.send(task_id.to_string()) {
+            return TaskStopResult::Failure {
+                error: format!("stop channel failed: {}", err),
+            };
+        }
+        TaskStopResult::Success
+    }
+
+    fn description(&self) -> &str {
+        "stop-tracking-task-manager"
+    }
+}
+
+fn build_view_model_with_task_manager(task_manager: Arc<dyn TaskManager>) -> ViewModel {
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(common::TestWorkspaceFilesEnumerator::new(vec![
+            "src/main.rs".to_string(),
+            "Cargo.toml".to_string(),
+        ]));
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(common::TestWorkspaceWorkflowsEnumerator::new(vec![
+            "test-workflow".to_string(),
+            "another-workflow".to_string(),
+        ]));
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let mock_client = MockRestClient::new();
+    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> = Arc::new(
+        ah_core::RemoteRepositoriesEnumerator::new(mock_client.clone(), "http://test".to_string()),
+    );
+    let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(
+        ah_core::RemoteBranchesEnumerator::new(mock_client, "http://test".to_string()),
+    );
+    let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = Arc::new(
+        MockAgentsEnumerator::new(RemoteAgentCatalog::default_catalog()),
+    );
+    let settings = Settings::from_config().unwrap_or_else(|_| Settings::default());
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        TuiConfig::default(),
+        None,
+        ui_tx,
+    );
+
+    let catalog = RemoteAgentCatalog::default_catalog();
+    vm.available_models =
+        catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
+
+    vm
+}
+
+fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let task = TaskExecution {
+        id: task_id.to_string(),
+        repository: "repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![agent.clone()],
+        state,
+        timestamp: "2025-01-01T00:00:00Z".to_string(),
+        activity: Vec::new(),
+        delivery_status: Vec::new(),
+    };
+
+    TaskExecutionViewModel {
+        id: task_id.to_string(),
+        task: task.clone(),
+        title: task_id.to_string(),
+        metadata: TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: task.timestamp.clone(),
+            delivery_indicators: String::new(),
+        },
+        height: 1,
+        card_type: match state {
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged => {
+                TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                }
+            }
+            _ => TaskCardType::Active {
+                activity_entries: Vec::new(),
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            },
+        },
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+    }
+}
+
+#[tokio::test]
+async fn stop_button_invokes_task_manager_stop() {
+    let (mut log, log_path) = common::create_test_log("stop_button_invokes_task_manager_stop");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-stop-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+
+    vm.perform_mouse_action(MouseAction::StopTask(0));
+
+    let stopped = timeout(Duration::from_secs(1), stop_rx.recv())
+        .await
+        .expect("stop request timed out")
+        .expect("stop channel closed");
+
+    writeln!(log, "stop requested for task_id={}", stopped).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        stopped, task_id,
+        "stop should target the selected task (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
+async fn stop_button_targets_session_ids_from_mapping() {
+    let (mut log, log_path) =
+        common::create_test_log("stop_button_targets_session_ids_from_mapping");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-stop-2";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: task_id.to_string(),
+        session_ids: vec!["session-a".to_string(), "session-b".to_string()],
+    })
+    .expect("session mapping update ok");
+
+    vm.perform_mouse_action(MouseAction::StopTask(0));
+
+    let mut stopped = Vec::new();
+    for _ in 0..2 {
+        let id = timeout(Duration::from_secs(1), stop_rx.recv())
+            .await
+            .expect("stop request timed out")
+            .expect("stop channel closed");
+        stopped.push(id);
+    }
+    stopped.sort();
+
+    writeln!(log, "stop requested for sessions={:?}", stopped).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        stopped,
+        vec!["session-a".to_string(), "session-b".to_string()],
+        "stop should target mapped session IDs (log: {log_hint})"
+    );
+}
+
+#[tokio::test]
+async fn delete_button_removes_completed_task() {
+    let (mut log, log_path) = common::create_test_log("delete_button_removes_completed_task");
+    let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(StopTrackingTaskManager::new(stop_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-delete-1";
+    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
+        task_id,
+        TaskState::Completed,
+    ))));
+
+    vm.perform_mouse_action(MouseAction::DeleteTask(0));
+
+    writeln!(log, "remaining_task_cards={}", vm.task_cards.len()).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        vm.task_cards.is_empty(),
+        "delete should remove the completed task (log: {log_hint})"
+    );
+}

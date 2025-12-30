@@ -578,10 +578,21 @@ impl Multiplexer for ZellijMultiplexer {
                 })?;
 
         if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = format!("{}{}", stdout, stderr);
+
+            // `zellij list-sessions` exits non-zero when there are no sessions.
+            // Treat that as "no windows" instead of an error.
+            if combined.contains("No active zellij sessions found")
+                || combined.contains("No active sessions found")
+                || combined.contains("No sessions found")
+            {
+                return Ok(Vec::new());
+            }
+
             return Err(MuxError::CommandFailed(format!(
-                "zellij list-sessions failed: {}",
-                stderr
+                "zellij list-sessions failed (stdout: {stdout}, stderr: {stderr})",
             )));
         }
 
