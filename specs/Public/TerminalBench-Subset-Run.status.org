@@ -287,3 +287,16 @@
         - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
         - `n_errors=1` is `AgentTimeoutError` on `polyglot-rust-c` (trial still scored `0.0`).
+
+    - Supervised fair-mode run (v1, alt3 20 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-61b1c601822c4c1aa8ec2b6c102c770a`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-20tasks-alt3-localregistry-20251230-163511.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-20tasks-alt3-localregistry-20251230-163511`
+      - Logs: `.ah/output/sup-61b1c601822c4c1aa8ec2b6c102c770a.log`, `.ah/output/sup-61b1c601822c4c1aa8ec2b6c102c770a.supervisor.log`
+      - Result summary: mean=0.4, passed=8, failed=12, n_errors=2 (`jobs/tbench-codex-supervised-fair-v1-20tasks-alt3-localregistry-20251230-163511/result.json`)
+      - Passes: `build-pmars`, `build-pov-ray`, `cobol-modernization`, `code-from-image`, `feal-linear-cryptanalysis`, `financial-document-processor`, `hf-model-inference`, `large-scale-text-editing`
+      - Failures: `caffe-cifar-10`, `chess-best-move`, `compile-compcert`, `dna-assembly`, `dna-insert`, `extract-moves-from-video`, `feal-differential-cryptanalysis`, `gpt2-codegolf`, `install-windows-3.11`, `largest-eigenval`, `llm-inference-batching-scheduler`, `make-doom-for-mips`
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+        - `n_errors=2` are `AgentTimeoutError` on `gpt2-codegolf` and `make-doom-for-mips` (both trials scored `0.0`).
