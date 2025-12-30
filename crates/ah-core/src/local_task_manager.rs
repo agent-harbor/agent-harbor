@@ -974,7 +974,7 @@ where
                             agent_cmd: &agent_cmd_inner,
                             log_cmd: None,
                             split_mode: SplitMode::None,
-                            focus: true,
+                            focus: layout_config.focus,
                         };
                         self.multiplexer.create_task_layout(&fallback_config)
                     }
