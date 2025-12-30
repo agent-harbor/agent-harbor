@@ -262,3 +262,15 @@
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
         - `n_errors=2` are `AgentTimeoutError` on `db-wal-recovery` and `overfull-hbox`, but verifier reward is still `1.0` for both.
         - `cancel-async-tasks` local probes were false-negative (`verify-last.txt` showed FAIL repeatedly) while hidden verifier reward was `1.0`; local probe should be tightened to avoid penalizing correct solutions.
+
+    - Supervised fair-mode run (v1, alt 10 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-e40fcd0624a44338a5ab48ca9deddea8`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-10tasks-alt-localregistry-20251230-115741.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-10tasks-alt-localregistry-20251230-115741`
+      - Logs: `.ah/output/sup-e40fcd0624a44338a5ab48ca9deddea8.log`, `.ah/output/sup-e40fcd0624a44338a5ab48ca9deddea8.supervisor.log`
+      - Result summary: mean=0.9, passed=9, failed=1, n_errors=0 (`jobs/tbench-codex-supervised-fair-v1-10tasks-alt-localregistry-20251230-115741/result.json`)
+      - Passes: `fix-git`, `git-multibranch`, `git-leak-recovery`, `nginx-request-logging`, `openssl-selfsigned-cert`, `sqlite-db-truncate`, `sanitize-git-repo`, `regex-log`, `log-summary-date-ranges`
+      - Failure: `filter-js-from-html`
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
