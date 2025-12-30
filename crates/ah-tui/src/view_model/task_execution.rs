@@ -157,9 +157,10 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType, // Active, Completed, or Merged
+    pub card_type: TaskCardType,    // Active, Completed, or Merged
+    pub recent_output: Vec<String>, // Last N output lines for completed cards
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
-    pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
+    pub needs_redraw: bool,         // Flag indicating if the task card needs to be redrawn
 }
 
 impl TaskExecutionViewModel {
@@ -170,6 +171,15 @@ impl TaskExecutionViewModel {
             "Processing task event directly on active task {}: {:?}",
             self.id, event
         );
+
+        if let SessionEvent::Log { message, .. } = &event {
+            self.recent_output.push(message.clone());
+            let max_rows = settings.activity_rows();
+            if self.recent_output.len() > max_rows {
+                let excess = self.recent_output.len() - max_rows;
+                self.recent_output.drain(0..excess);
+            }
+        }
 
         // Handle status changes that affect the entire task
         if let SessionEvent::Status { status, .. } = &event {

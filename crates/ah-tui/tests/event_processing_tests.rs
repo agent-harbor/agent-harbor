@@ -6,6 +6,8 @@
 //! This file contains tests organized by functional area:
 //! - Task Events: SessionEvent processing and activity line generation
 
+mod common;
+
 use ah_core::{
     BranchesEnumerator, DefaultWorkspaceTermsEnumerator, LogLevel, RepositoriesEnumerator,
     SessionEvent, TaskManager, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
@@ -24,6 +26,7 @@ use ah_tui::tui_config::TuiConfig;
 #[cfg(test)]
 mod event_processing_tests {
     use super::*;
+    use std::io::Write;
 
     // Helper function to create a test ViewModel with a running task
     fn create_test_view_model_with_active_task() -> ViewModel {
@@ -118,11 +121,12 @@ mod event_processing_tests {
                 delivery_indicators: "".to_string(),
             },
             info: TaskExecutionInfoViewModel::default(),
-            height: 5,
+            height: 10,
             card_type: TaskCardType::Active {
                 activity_entries: vec![],
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
+            recent_output: Vec::new(),
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
         };
@@ -789,5 +793,42 @@ mod event_processing_tests {
                 _ => panic!("Expected ToolUse activity entry"),
             }
         }
+    }
+
+    #[test]
+    fn recent_output_persists_after_completion() {
+        let (mut log, log_path) =
+            common::create_test_log("recent_output_persists_after_completion");
+        let mut vm = create_test_view_model_with_active_task();
+
+        writeln!(log, "Sending log event to task test_task_1").expect("write log");
+        let log_event = SessionEvent::Log {
+            level: LogLevel::Info,
+            message: "line 1".to_string(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", log_event);
+
+        writeln!(log, "Sending completion status event").expect("write log");
+        let status_event = SessionEvent::Status {
+            status: TaskState::Completed,
+            ts: Utc::now(),
+        };
+        vm.process_task_event("test_task_1", status_event);
+
+        let task_card = vm.task_cards.first().expect("task card exists");
+        let card_guard = task_card.lock().expect("lock task card");
+        assert!(
+            matches!(card_guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            card_guard.recent_output,
+            vec!["line 1".to_string()],
+            "recent_output mismatch; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
     }
 }

@@ -152,11 +152,12 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         title: "Implement JWT authentication".to_string(),
         metadata,
         info: TaskExecutionInfoViewModel::default(),
-        height: 9,
+        height: 10,
         card_type: TaskCardType::Active {
             activity_entries: activity,
             pause_delete_buttons: "".to_string(),
         },
+        recent_output: vec![],
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }
@@ -202,10 +203,11 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         title: "Add payment processing".to_string(),
         metadata,
         info: TaskExecutionInfoViewModel::default(),
-        height: 5,
+        height: 10,
         card_type: TaskCardType::Completed {
             delivery_indicators: "⎇ feature/payments".to_string(),
         },
+        recent_output: vec!["edit1".to_string(), "edit2".to_string()],
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }
