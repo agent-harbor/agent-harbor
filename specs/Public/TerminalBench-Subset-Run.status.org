@@ -194,6 +194,7 @@
 *** Deliverables
     - [x] Keep the black-box verifier loop, but add a non-leaky `test_outputs.py` signal and avoid stopping on weak local-probe PASS.
     - [x] Rerun a 10-task subset with the chosen strategy and compare against a pure-Codex baseline.
+    - [x] Run a fair-mode v2 mixed 10-task subset with the cwd-agnostic harness and record results.
     - [ ] Improve `mteb-leaderboard` / `db-wal-recovery` probe-guidance so repeated revisions converge instead of spinning.
 
 *** Verification
@@ -313,3 +314,18 @@
         - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
         - `n_errors=1` is a `RuntimeError` on `prove-plus-comm` (trial counted as an error and not included in reward stats).
+
+    - Supervised fair-mode run (v2, mixed 10 tasks; cwd-agnostic harness; no hidden verifier access):
+      - Supervisor session id: `sup-041d56e77bcf48cf8808ee662c3a52e4`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500`
+      - Logs: `.ah/output/sup-041d56e77bcf48cf8808ee662c3a52e4.log`, `.ah/output/sup-041d56e77bcf48cf8808ee662c3a52e4.supervisor.log`
+      - Result summary: mean=0.6, passed=6, failed=4, n_errors=2 (`jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500/result.json`)
+      - Passes: `build-pov-ray`, `code-from-image`, `compile-compcert`, `db-wal-recovery`, `kv-store-grpc`, `prove-plus-comm`
+      - Failures: `extract-moves-from-video`, `make-mips-interpreter`, `mteb-leaderboard`, `overfull-hbox`
+      - Notes:
+        - Fairness constraints: `black_box_verifier=false`, `override_timeout_sec=null`, reviewer model pinned to implementor model (`gpt-5.1-codex`).
+        - Achieved >57% (0.6 mean) on this 10-task subset.
+        - `n_errors=2` are `AgentTimeoutError` on `db-wal-recovery` (reward still `1.0`) and `make-mips-interpreter` (reward `0.0`).
+        - `mteb-leaderboard` is still under-probed in fair mode (format-only local check); needs a sharper, non-oracle probe derived from public data/snapshots.
+        - `overfull-hbox` local probe currently assumes `python3` exists (it didn’t in this container); probe should be rewritten to use `sha256sum` (or another portable hash path) so “protected files unchanged” is a reliable signal.

@@ -817,6 +817,7 @@
     "loadSession",
     "LOCALAPPDATA",
     "localds",
+    "localregistry",
     "lockdown",
     "lockfiles",
     "LOCKPRG",
