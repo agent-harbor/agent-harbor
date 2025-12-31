@@ -108,6 +108,10 @@ pub struct SnapshotOptions {
     /// Recorder IPC socket path for notification (optional)
     #[arg(long)]
     recorder_socket: Option<String>,
+
+    /// Rollout hook payload appended by Codex/Claude hooks (ignored).
+    #[arg(value_name = "ROLLOUT_PAYLOAD", trailing_var_arg = true)]
+    rollout_payload: Vec<String>,
 }
 
 #[derive(Subcommand, Clone)]
