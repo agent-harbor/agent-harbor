@@ -934,6 +934,7 @@ fn render_active_task_card(
         Span::styled("ID: ", Style::default().fg(theme.muted)),
         Span::styled(card.id.clone(), Style::default().fg(theme.text)),
     ]);
+    let launch_line = build_launch_line(card, theme);
 
     // Activity lines - display activity entries
     let activity_lines: Vec<Line> = if let TaskCardType::Active {
@@ -1161,7 +1162,7 @@ fn render_active_task_card(
     };
 
     // Build all_lines: metadata, ID, and activity rows.
-    let mut all_lines = vec![metadata_line, id_line];
+    let mut all_lines = vec![metadata_line, id_line, launch_line];
 
     // Add activity lines (up to 3)
     let activity_count = activity_lines.len().min(3);
@@ -1200,10 +1201,24 @@ fn calculate_change_summary(activity: &[String]) -> String {
     }
 }
 
+fn build_launch_line(card: &TaskExecutionViewModel, theme: &Theme) -> Line<'static> {
+    let label = Span::styled("Launch: ", Style::default().fg(theme.muted));
+    match &card.launch_command {
+        Some(command) => Line::from(vec![
+            label,
+            Span::styled(command.clone(), Style::default().fg(theme.text)),
+        ]),
+        None => Line::from(vec![
+            label,
+            Span::styled("unavailable", Style::default().fg(theme.dim_text)),
+        ]),
+    }
+}
+
 /// Calculate the appropriate height for a task card based on its content
 fn calculate_task_card_height(_card: &TaskExecutionViewModel) -> u16 {
     let activity_lines: u16 = 3;
-    let meta_lines: u16 = 2; // Metadata + ID
+    let meta_lines: u16 = 3; // Metadata + ID + launch line
     meta_lines + activity_lines + 5
 }
 
@@ -1297,6 +1312,7 @@ fn render_completed_task_card(
         Span::styled("ID: ", Style::default().fg(theme.muted)),
         Span::styled(card.id.clone(), Style::default().fg(theme.text)),
     ]);
+    let launch_line = build_launch_line(card, theme);
 
     let output_lines = card
         .recent_output
@@ -1312,7 +1328,7 @@ fn render_completed_task_card(
         })
         .collect::<Vec<_>>();
 
-    let mut all_lines = vec![metadata_line, id_line];
+    let mut all_lines = vec![metadata_line, id_line, launch_line];
     all_lines.extend(output_lines);
 
     while all_lines.len() < area.height as usize {

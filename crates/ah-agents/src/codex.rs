@@ -151,6 +151,29 @@ impl CodexAgent {
         }
     }
 
+    async fn supports_rollout_hook(&self, needs_exec: bool) -> bool {
+        let mut cmd = Command::new(&self.binary_path);
+        if needs_exec {
+            cmd.arg("exec");
+        }
+        cmd.arg("--help");
+
+        match cmd.output().await {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                stdout.contains("--rollout-hook") || stderr.contains("--rollout-hook")
+            }
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "Failed to probe Codex CLI help; skipping rollout hook"
+                );
+                false
+            }
+        }
+    }
+
     fn extract_env_reference(value: &str) -> Option<&str> {
         value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
     }
@@ -541,9 +564,14 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--full-auto");
         }
 
-        // Codex `exec` no longer accepts `--rollout-hook` in current releases.
-        // Snapshot triggering is handled internally by the launcher when consuming
-        // the JSON event stream.
+        if let Some(snapshot_cmd) = &config.snapshot_cmd {
+            if self.supports_rollout_hook(needs_exec).await {
+                cmd.arg("--rollout-hook");
+                cmd.arg(crate::snapshot::build_snapshot_command(snapshot_cmd));
+            } else {
+                warn!("Codex CLI does not support --rollout-hook; skipping snapshot hook");
+            }
+        }
 
         // Add model specification
         let model = config.model.as_deref().unwrap_or("gpt-5-codex");
