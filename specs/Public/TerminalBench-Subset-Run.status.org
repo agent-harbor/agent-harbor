@@ -300,3 +300,16 @@
         - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
         - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
         - `n_errors=2` are `AgentTimeoutError` on `gpt2-codegolf` and `make-doom-for-mips` (both trials scored `0.0`).
+
+    - Supervised fair-mode run (v1, alt4 20 tasks; no hidden verifier access):
+      - Supervisor session id: `sup-afd08b04389d4e7fb5277e49e325ebad`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v1-20tasks-alt4-localregistry-20251231-033037.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v1-20tasks-alt4-localregistry-20251231-033037`
+      - Logs: `.ah/output/sup-afd08b04389d4e7fb5277e49e325ebad.log`, `.ah/output/sup-afd08b04389d4e7fb5277e49e325ebad.supervisor.log`
+      - Result summary: mean=0.5, passed=10, failed=9, n_errors=1 (`jobs/tbench-codex-supervised-fair-v1-20tasks-alt4-localregistry-20251231-033037/result.json`)
+      - Passes: `mcmc-sampling-stan`, `modernize-scientific-stack`, `path-tracing-reverse`, `portfolio-optimization`, `protein-assembly`, `pytorch-model-cli`, `pytorch-model-recovery`, `reshard-c4-data`, `rstan-to-pystan`, `schemelike-metacircular-eval`
+      - Failures: `make-mips-interpreter`, `merge-diff-arc-agi-task`, `model-extraction-relu-logits`, `path-tracing`, `pypi-server`, `qemu-alpine-ssh`, `qemu-startup`, `raman-fitting`, `sam-cell-seg`
+      - Notes:
+        - `black_box_verifier=false` and `override_timeout_sec=null` (no extra oracle access, no inflated trial timeout).
+        - Reviewer model pinned to the same model as implementor (`gpt-5.1-codex`).
+        - `n_errors=1` is a `RuntimeError` on `prove-plus-comm` (trial counted as an error and not included in reward stats).
