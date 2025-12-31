@@ -74,7 +74,7 @@ fn new_view_model_with_mock_client() -> (ViewModel, MockRestClient) {
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let settings = Settings::from_config().unwrap_or_else(|_| Settings::default());
+    let settings = Settings::default();
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let vm = ViewModel::new_with_background_loading_and_current_repo(
@@ -280,6 +280,7 @@ mod keyboard {
                     delivery_indicators: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -353,6 +354,7 @@ mod keyboard {
                     pause_delete_buttons: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -910,6 +912,7 @@ mod keyboard {
                     delivery_indicators: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -1111,6 +1114,7 @@ mod keyboard {
                     pause_delete_buttons: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -2000,6 +2004,7 @@ mod mouse {
                     delivery_indicators: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -2457,6 +2462,7 @@ mod mouse {
                     delivery_indicators: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },
@@ -3656,6 +3662,7 @@ mod mouse {
                     delivery_indicators: String::new(),
                 },
                 recent_output: Vec::new(),
+                launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
             },

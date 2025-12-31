@@ -158,6 +158,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             pause_delete_buttons: "".to_string(),
         },
         recent_output: vec![],
+        launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }
@@ -208,6 +209,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
             delivery_indicators: "⎇ feature/payments".to_string(),
         },
         recent_output: vec!["edit1".to_string(), "edit2".to_string()],
+        launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
     }

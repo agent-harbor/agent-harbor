@@ -608,6 +608,9 @@ impl TuiArgs {
         // they depend on `current_pane()` and `current_window()`.
         if is_tmux {
             let session_name = window_id.split(':').next().unwrap_or("ah");
+            if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
+                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
+            }
             let tmux_target = if window_id.contains(':') {
                 window_id.clone()
             } else {
@@ -872,6 +875,42 @@ controlling TTY is available for tmux."
         }
 
         cmd
+    }
+
+    fn install_tmux_dashboard_shortcut(session_name: &str, window_id: &str) -> Result<()> {
+        let dashboard_target = if window_id.contains(':') {
+            window_id.to_string()
+        } else {
+            format!("{session_name}:{window_id}")
+        };
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "set-option",
+                "-t",
+                session_name,
+                "@ah_dashboard_window",
+                &dashboard_target,
+            ])
+            .status()
+            .context("Failed to set tmux dashboard window option")?;
+        if !status.success() {
+            anyhow::bail!("tmux set-option failed for dashboard window");
+        }
+
+        let condition = "#{!=:#{@ah_dashboard_window},}";
+        let select_cmd = "select-window -t #{@ah_dashboard_window}";
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key", "-n", "F1", "if-shell", "-F", condition, select_cmd,
+            ])
+            .status()
+            .context("Failed to bind tmux dashboard key")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for dashboard shortcut");
+        }
+
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

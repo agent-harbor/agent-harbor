@@ -157,10 +157,11 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType,    // Active, Completed, or Merged
-    pub recent_output: Vec<String>, // Last N output lines for completed cards
+    pub card_type: TaskCardType,        // Active, Completed, or Merged
+    pub recent_output: Vec<String>,     // Last N output lines for completed cards
+    pub launch_command: Option<String>, // Debug launch command for this task
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
-    pub needs_redraw: bool,         // Flag indicating if the task card needs to be redrawn
+    pub needs_redraw: bool,             // Flag indicating if the task card needs to be redrawn
 }
 
 impl TaskExecutionViewModel {

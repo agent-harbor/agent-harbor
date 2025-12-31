@@ -127,6 +127,7 @@ mod event_processing_tests {
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
             recent_output: Vec::new(),
+            launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
         };

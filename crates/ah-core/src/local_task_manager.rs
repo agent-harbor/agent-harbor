@@ -12,13 +12,14 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
 };
 use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
 use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::{Multiplexer, SplitMode};
-use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig};
+use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, SplitMode};
+use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -745,6 +746,7 @@ where
         let mut launched_task_ids = Vec::new();
         let mut errors = Vec::new();
         let mut global_instance_index = 0;
+        let mut session_plans = Vec::new();
 
         for (model_index, model) in params.models().iter().enumerate() {
             for instance_index in 0..model.count {
@@ -840,12 +842,33 @@ where
                     agent_cmd_inner
                 );
 
-                // Create a multiplexer layout for the task
-                let editor_cmd = resolve_user_shell(self.tui_user_shell.as_deref(), &current_dir);
+                session_plans.push((session_id, agent_cmd_inner));
+            }
+        }
+
+        if let Some(shell_template) = self.tui_user_shell.as_deref() {
+            let resolved = resolve_user_shell(Some(shell_template), &current_dir);
+            tracing::info!(
+                command = %resolved,
+                "TUI shell pane command configured but disabled (agent-only layout)"
+            );
+        }
+
+        let split_direction = match *params.split_mode() {
+            SplitMode::Horizontal => SplitDirection::Horizontal,
+            SplitMode::Vertical => SplitDirection::Vertical,
+            SplitMode::Auto | SplitMode::None => SplitDirection::Auto,
+        };
+
+        let mut window_id: Option<String> = None;
+        let mut split_source: Option<String> = None;
+
+        for (session_id, agent_cmd_inner) in session_plans {
+            if window_id.is_none() {
                 let layout_config = LayoutConfig {
-                    task_id: &session_id,
+                    task_id: &base_task_id,
                     working_dir: &current_dir,
-                    editor_cmd: Some(editor_cmd.as_str()),
+                    editor_cmd: None,
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now
                     split_mode: *params.split_mode(),
@@ -861,9 +884,9 @@ where
                             "Split layout failed; falling back to a new window"
                         );
                         let fallback_config = LayoutConfig {
-                            task_id: &session_id,
+                            task_id: &base_task_id,
                             working_dir: &current_dir,
-                            editor_cmd: Some(editor_cmd.as_str()),
+                            editor_cmd: None,
                             agent_cmd: &agent_cmd_inner,
                             log_cmd: None,
                             split_mode: SplitMode::None,
@@ -875,8 +898,14 @@ where
                 };
 
                 match layout_result {
-                    Ok(_layout_handle) => {
-                        // Task layout created successfully in multiplexer
+                    Ok(layout_handle) => {
+                        let agent_pane = layout_handle
+                            .panes
+                            .get(&PaneRole::Agent)
+                            .cloned()
+                            .unwrap_or_else(|| layout_handle.window_id.clone());
+                        window_id = Some(layout_handle.window_id);
+                        split_source = Some(agent_pane);
                         tracing::info!("Task launched successfully with ID: {}", session_id);
                         launched_task_ids.push(session_id);
                     }
@@ -892,6 +921,50 @@ where
                             session_id, e
                         ));
                     }
+                }
+                continue;
+            }
+
+            let Some(active_window) = window_id.as_ref() else {
+                errors.push(format!(
+                    "Missing multiplexer window for session {}",
+                    session_id
+                ));
+                if params.record() {
+                    let mut event_senders = self.event_senders.lock().unwrap();
+                    event_senders.remove(&session_id);
+                }
+                continue;
+            };
+
+            let split_result = self.multiplexer.inner().split_pane(
+                Some(active_window),
+                split_source.as_ref(),
+                split_direction,
+                Some(50),
+                &CommandOptions {
+                    cwd: Some(&current_dir),
+                    env: None,
+                },
+                Some(&agent_cmd_inner),
+            );
+
+            match split_result {
+                Ok(pane_id) => {
+                    split_source = Some(pane_id);
+                    tracing::info!("Task launched successfully with ID: {}", session_id);
+                    launched_task_ids.push(session_id);
+                }
+                Err(e) => {
+                    if params.record() {
+                        let mut event_senders = self.event_senders.lock().unwrap();
+                        event_senders.remove(&session_id);
+                    }
+                    tracing::error!("Task launch failed for {}: {}", session_id, e);
+                    errors.push(format!(
+                        "Failed to create task layout for {}: {}",
+                        session_id, e
+                    ));
                 }
             }
         }
@@ -909,6 +982,79 @@ where
                 session_ids: launched_task_ids,
             }
         }
+    }
+
+    fn launch_commands(&self, params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
+        let base_task_id = params.task_id().to_string();
+        let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+        let (_working_copy_mode, snapshot_id) = match params.starting_point() {
+            crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
+                (*params.working_copy_mode(), None)
+            }
+            crate::task_manager::StartingPoint::RepositoryCommit { .. } => {
+                (crate::WorkingCopyMode::InPlace, None)
+            }
+            crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                (crate::WorkingCopyMode::Snapshots, Some(snapshot_id.clone()))
+            }
+        };
+
+        let task_manager_socket_path = if params.record() {
+            Some(self.task_manager_socket_path.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let mut commands = Vec::new();
+        let mut global_instance_index = 0;
+
+        for (model_index, model) in params.models().iter().enumerate() {
+            for _instance_index in 0..model.count {
+                let session_id = if params.models().len() == 1 && model.count == 1 {
+                    base_task_id.clone()
+                } else if model.count == 1 {
+                    format!("{}-{}", base_task_id, model_index)
+                } else {
+                    format!("{}-{}", base_task_id, global_instance_index)
+                };
+
+                global_instance_index += 1;
+
+                let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
+                    params,
+                    model,
+                    &session_id,
+                    Some(&current_dir),
+                    snapshot_id.clone(),
+                    task_manager_socket_path.as_deref(),
+                    None,
+                ) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "Failed to build launch command"
+                        );
+                        continue;
+                    }
+                };
+
+                let command = agent_cmd_args
+                    .iter()
+                    .map(|arg| crate::agent_executor::AgentExecutor::shell_escape(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                commands.push(TaskLaunchCommand {
+                    session_id,
+                    command,
+                });
+            }
+        }
+
+        commands
     }
 
     fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<SessionEvent> {
