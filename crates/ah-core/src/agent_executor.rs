@@ -387,15 +387,16 @@ impl AgentExecutor {
             }
         }
 
+        // Output configuration (maps to --output-format, --output-flavor, --non-interactive flags)
+        let output_config = params.output_config();
+        let mut non_interactive_requested = output_config.non_interactive;
+
         // Interactive mode (inverse of non-interactive)
         if let Some(interactive_mode) = params.interactive_mode() {
             if !interactive_mode {
-                agent_args.push("--non-interactive".to_string());
+                non_interactive_requested = true;
             }
         }
-
-        // Output configuration (maps to --output-format, --output-flavor, --non-interactive flags)
-        let output_config = params.output_config();
 
         // Output format (text, basic-text, json, stream-json)
         match output_config.output_format {
@@ -423,7 +424,7 @@ impl AgentExecutor {
         }
 
         // Non-interactive mode
-        if output_config.non_interactive {
+        if non_interactive_requested {
             agent_args.push("--non-interactive".to_string());
         }
 

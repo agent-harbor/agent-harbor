@@ -181,6 +181,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
             },
         },
         recent_output: Vec::new(),
+        launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
     }

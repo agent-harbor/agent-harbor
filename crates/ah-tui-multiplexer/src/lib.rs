@@ -28,7 +28,7 @@ pub enum PaneRole {
 pub struct LayoutConfig<'a> {
     pub task_id: &'a str,
     pub working_dir: &'a std::path::Path,
-    pub editor_cmd: Option<&'a str>, // Default: $EDITOR or preferred editor
+    pub editor_cmd: Option<&'a str>, // None disables the editor pane.
     pub agent_cmd: &'a str,
     pub log_cmd: Option<&'a str>, // Optional separate log command
     pub split_mode: SplitMode,    // How to split the view
@@ -63,8 +63,8 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         &mut self.mux
     }
 
-    /// Create a standard AH task layout with editor (left) and agent (right) panes
-    /// The split_mode determines how the view is split
+    /// Create a standard AH task layout with optional editor and agent panes.
+    /// The split_mode determines how the view is split.
     pub fn create_task_layout(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
         let title = format!("ah-task-{}", config.task_id);
         let mux_id = self.mux.id();
@@ -76,6 +76,10 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         // 3. The first window must be created with the initial command
         if is_tilix {
             return self.create_task_layout_tilix(config);
+        }
+
+        if config.editor_cmd.is_none() {
+            return self.create_agent_only_layout(config, &title);
         }
 
         let (window_id, editor_pane) = match config.split_mode {
@@ -205,6 +209,66 @@ impl<M: Multiplexer> AwMultiplexer<M> {
     /// - Must specify commands at pane creation time via --command parameter
     fn create_task_layout_tilix(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
         let title = format!("ah-task-{}", config.task_id);
+        if config.editor_cmd.is_none() {
+            let mut panes = HashMap::new();
+            let (window_id, _agent_pane) = match config.split_mode {
+                SplitMode::None => {
+                    let window_opts = WindowOptions {
+                        title: Some(&title),
+                        cwd: Some(config.working_dir),
+                        profile: None,
+                        init_command: Some(config.agent_cmd),
+                        focus: config.focus,
+                    };
+                    let wid = self.mux.open_window(&window_opts)?;
+                    let agent_pane = wid.clone();
+                    panes.insert(PaneRole::Agent, agent_pane.clone());
+
+                    (wid, agent_pane)
+                }
+                SplitMode::Auto | SplitMode::Horizontal | SplitMode::Vertical => {
+                    let split_direction = match config.split_mode {
+                        SplitMode::Horizontal => SplitDirection::Horizontal,
+                        SplitMode::Vertical => SplitDirection::Vertical,
+                        SplitMode::Auto => SplitDirection::Auto,
+                        SplitMode::None => unreachable!(),
+                    };
+
+                    let agent_pane = self.mux.split_pane(
+                        None,
+                        None,
+                        split_direction,
+                        None,
+                        &CommandOptions {
+                            cwd: Some(config.working_dir),
+                            env: None,
+                        },
+                        Some(config.agent_cmd),
+                    )?;
+                    panes.insert(PaneRole::Agent, agent_pane.clone());
+
+                    (agent_pane.clone(), agent_pane)
+                }
+            };
+
+            if let Some(log_cmd) = config.log_cmd {
+                let log_pane = self.mux.split_pane(
+                    None,
+                    None,
+                    SplitDirection::Vertical,
+                    None,
+                    &CommandOptions {
+                        cwd: Some(config.working_dir),
+                        env: None,
+                    },
+                    Some(log_cmd),
+                )?;
+                panes.insert(PaneRole::Logs, log_pane);
+            }
+
+            return Ok(LayoutHandle { window_id, panes });
+        }
+
         let editor_cmd = config.editor_cmd.unwrap_or("bash");
 
         let mut panes = HashMap::new();
@@ -313,6 +377,14 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         // Try to identify panes by role (this is best-effort)
         let mut pane_map = HashMap::new();
 
+        if panes.len() == 1 {
+            pane_map.insert(PaneRole::Agent, panes[0].clone());
+            return Ok(Some(LayoutHandle {
+                window_id,
+                panes: pane_map,
+            }));
+        }
+
         // For now, assume standard layout: pane .1 = editor, .2 = agent
         for pane in panes {
             if pane.ends_with(".1") {
@@ -351,6 +423,98 @@ impl<M: Multiplexer> AwMultiplexer<M> {
             self.mux.send_text(pane_id, text)?;
         }
         Ok(())
+    }
+
+    fn create_agent_only_layout(
+        &self,
+        config: &LayoutConfig,
+        title: &str,
+    ) -> Result<LayoutHandle, AwMuxError> {
+        let (window_id, agent_pane) = match config.split_mode {
+            SplitMode::None => {
+                let window_opts = WindowOptions {
+                    title: Some(title),
+                    cwd: Some(config.working_dir),
+                    profile: None,
+                    init_command: None,
+                    focus: config.focus,
+                };
+                let window_id = self.mux.open_window(&window_opts)?;
+                let agent_pane = window_id.clone();
+                self.mux.run_command(
+                    &agent_pane,
+                    config.agent_cmd,
+                    &CommandOptions {
+                        cwd: Some(config.working_dir),
+                        env: None,
+                    },
+                )?;
+
+                (window_id, agent_pane)
+            }
+            SplitMode::Auto | SplitMode::Horizontal | SplitMode::Vertical => {
+                let current_pane = self.mux.current_pane()?.ok_or_else(|| {
+                    AwMuxError::Layout(
+                        "Not running in a multiplexer pane, cannot create split view".to_string(),
+                    )
+                })?;
+
+                let window_id = self.mux.current_window()?.ok_or_else(|| {
+                    AwMuxError::Layout(
+                        "Not running in a multiplexer window, cannot create split view".to_string(),
+                    )
+                })?;
+
+                let split_direction = match config.split_mode {
+                    SplitMode::Horizontal => SplitDirection::Horizontal,
+                    SplitMode::Vertical => SplitDirection::Vertical,
+                    SplitMode::Auto => SplitDirection::Auto,
+                    SplitMode::None => unreachable!(),
+                };
+
+                let agent_pane = self.mux.split_pane(
+                    None,
+                    Some(&current_pane),
+                    split_direction,
+                    Some(50),
+                    &CommandOptions {
+                        cwd: Some(config.working_dir),
+                        env: None,
+                    },
+                    Some(config.agent_cmd),
+                )?;
+
+                (window_id, agent_pane)
+            }
+        };
+
+        let mut panes = HashMap::new();
+        panes.insert(PaneRole::Agent, agent_pane.clone());
+
+        if let Some(log_cmd) = config.log_cmd {
+            let log_pane = self.mux.split_pane(
+                None,
+                Some(&agent_pane),
+                SplitDirection::Vertical,
+                Some(70),
+                &CommandOptions {
+                    cwd: Some(config.working_dir),
+                    env: None,
+                },
+                Some(log_cmd),
+            )?;
+            panes.insert(PaneRole::Logs, log_pane);
+        }
+
+        if config.focus {
+            if let Some(agent_pane) = panes.get(&PaneRole::Agent) {
+                let _ = self.mux.focus_pane(agent_pane);
+            } else {
+                let _ = self.mux.focus_window(&window_id);
+            }
+        }
+
+        Ok(LayoutHandle { window_id, panes })
     }
 }
 

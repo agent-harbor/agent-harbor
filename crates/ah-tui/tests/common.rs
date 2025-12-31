@@ -141,7 +141,7 @@ pub fn build_view_model() -> ViewModel {
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let settings = Settings::from_config().unwrap_or_else(|_| Settings::default());
+    let settings = Settings::default();
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
     let mut vm = ViewModel::new_with_background_loading_and_current_repo(

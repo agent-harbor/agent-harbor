@@ -1840,7 +1840,7 @@ impl ViewModel {
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
                     agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
-                    non_interactive: options.non_interactive,
+                    non_interactive: options.non_interactive || !options.interactive_mode,
                 };
 
                 builder = builder
@@ -1881,6 +1881,9 @@ impl ViewModel {
             let task_id = card.id.clone();
 
             // Create TaskExecution for the launched task (assume success for now).
+            let launch_command_line =
+                format_launch_command_line(&self.task_manager.launch_commands(&params));
+
             let task_execution = TaskExecution {
                 id: task_id.clone(), // Use the draft card's stable ID to avoid collisions
                 repository: card_repository.clone(),
@@ -1931,6 +1934,7 @@ impl ViewModel {
                 }
             }
 
+            task_card.launch_command = launch_command_line;
             let task_card_arc = Arc::new(Mutex::new(task_card));
             self.task_cards.push(task_card_arc.clone());
             // Trigger UI redraw to show the newly created task cards
@@ -2805,8 +2809,8 @@ impl Default for AdvancedLaunchOptions {
             allow_containers: false,
             allow_vms: false,
             allow_web_search: false,
-            interactive_mode: true,
-            non_interactive: false,
+            interactive_mode: false,
+            non_interactive: true,
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
@@ -4027,7 +4031,9 @@ impl ViewModel {
                                     }
                                     10 => {
                                         view_model.config.interactive_mode =
-                                            !view_model.config.interactive_mode
+                                            !view_model.config.interactive_mode;
+                                        view_model.config.non_interactive =
+                                            !view_model.config.interactive_mode;
                                     }
                                     // Index 15 is "Record Session" (was 13)
                                     15 => {
@@ -9571,6 +9577,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -9767,6 +9774,7 @@ fn create_task_card_view_models(
                             .rev()
                             .cloned()
                             .collect(),
+                        launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -9787,10 +9795,31 @@ fn format_title_from_execution(task: &TaskExecution) -> String {
     format!("Task {}", task.id)
 }
 
+fn format_launch_command_line(
+    commands: &[ah_core::task_manager::TaskLaunchCommand],
+) -> Option<String> {
+    let first = commands.first()?;
+    let command = sanitize_launch_command(&first.command);
+    if commands.len() == 1 {
+        Some(command)
+    } else {
+        Some(format!(
+            "{} (1/{}): {}",
+            first.session_id,
+            commands.len(),
+            command
+        ))
+    }
+}
+
+fn sanitize_launch_command(command: &str) -> String {
+    command.replace('\r', "\\r").replace('\n', "\\n").replace('\t', "\\t")
+}
+
 #[allow(dead_code)] // Height calculation will be replaced by dynamic layout metrics; kept for transition.
 fn calculate_card_height(_task: &TaskExecution, settings: &Settings) -> u16 {
     let activity_lines = settings.activity_rows() as u16;
-    7 + activity_lines // Title + metadata + ID + activity + borders/padding
+    8 + activity_lines // Title + metadata + ID + launch + activity + borders/padding
 }
 
 #[allow(clippy::too_many_arguments)] // Modal factory needs separate slices & flags; wrapping would add unnecessary indirection currently.

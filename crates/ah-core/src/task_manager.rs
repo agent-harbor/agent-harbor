@@ -783,6 +783,15 @@ pub enum TaskLaunchResult {
     Failure { error: String },
 }
 
+/// Debug information about the command used to launch a task session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLaunchCommand {
+    /// Session ID associated with this command line.
+    pub session_id: String,
+    /// Fully rendered command line used to launch the session.
+    pub command: String,
+}
+
 /// Result of a task stop operation
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskStopResult {
@@ -1171,4 +1180,12 @@ pub trait TaskManager: Send + Sync {
 
     /// Get a human-readable description of this task manager
     fn description(&self) -> &str;
+
+    /// Return the launch command lines for the provided parameters, if available.
+    ///
+    /// Local task managers can surface the exact commands they will run. Remote
+    /// task managers typically return an empty list.
+    fn launch_commands(&self, _params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
+        Vec::new()
+    }
 }

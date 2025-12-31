@@ -1228,7 +1228,7 @@ impl ViewModel {
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
                     agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
-                    non_interactive: options.non_interactive,
+                    non_interactive: options.non_interactive || !options.interactive_mode,
                 };
 
                 builder = builder
@@ -6616,6 +6616,7 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
+        launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
         needs_redraw: false,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -6812,6 +6813,7 @@ fn create_task_card_view_models(
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         recent_output,
+                        launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
                         needs_redraw: false,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -6835,7 +6837,7 @@ fn format_title_from_execution(task: &TaskExecution) -> String {
 #[allow(unused)]
 fn calculate_card_height(_task: &TaskExecution, settings: &Settings) -> u16 {
     let activity_lines = settings.activity_rows() as u16;
-    7 + activity_lines // Title + metadata + ID + activity + borders/padding
+    8 + activity_lines // Title + metadata + ID + launch + activity + borders/padding
 }
 
 #[allow(clippy::too_many_arguments)]
