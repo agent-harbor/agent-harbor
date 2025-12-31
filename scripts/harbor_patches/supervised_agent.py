@@ -530,7 +530,7 @@ class SupervisedCodexAgent(BaseAgent):
             """
         ).strip()
 
-        result = await environment.exec(command=command, cwd="/app", env=env)
+        result = await environment.exec(command=command, env=env)
         stdout = (result.stdout or "").strip()
 
         pid_str = stdout.splitlines()[-1].strip() if stdout else ""
@@ -561,86 +561,112 @@ class SupervisedCodexAgent(BaseAgent):
         last_progress = _now_monotonic()
         attempt_started = _now_monotonic()
 
+        # If we cannot run verifier-equivalent checks (required probes), do not
+        # aggressively time-slice the implementor; let it run until it exits or the
+        # task-level timeout triggers.
+        plan: list[_Probe] = getattr(self, "_local_probe_plan", [])
+        has_required_probe = any(probe.required for probe in plan)
+        enforce_timeouts = self._cfg.black_box_verifier or has_required_probe
+
         last_verify = 0.0
         last_size: int | None = None
         verify_available = False
 
-        while True:
-            if _now_monotonic() - attempt_started > self._cfg.attempt_timeout_sec:
-                self._write_diag_bundle(attempt_dir_host, reason="attempt-timeout")
-                await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                status = await self._run_local_verify(
-                    environment, attempt_dir_host, attempt_dir_env
-                )
-                verify_available = (
-                    verify_available or status != _VerifyStatus.UNAVAILABLE
-                )
-                return _MonitorResult(passed=False, verify_available=verify_available)
+        try:
+            while True:
+                if (
+                    enforce_timeouts
+                    and _now_monotonic() - attempt_started > self._cfg.attempt_timeout_sec
+                ):
+                    self._write_diag_bundle(attempt_dir_host, reason="attempt-timeout")
+                    await self._terminate_pid(environment, codex_pid, attempt_dir_env)
+                    status = await self._run_local_verify(
+                        environment, attempt_dir_host, attempt_dir_env
+                    )
+                    verify_available = (
+                        verify_available or status != _VerifyStatus.UNAVAILABLE
+                    )
+                    return _MonitorResult(
+                        passed=False, verify_available=verify_available
+                    )
 
-            size = codex_log_host.stat().st_size if codex_log_host.exists() else None
-            if size != last_size and size is not None:
-                last_progress = _now_monotonic()
-                last_size = size
+                size = codex_log_host.stat().st_size if codex_log_host.exists() else None
+                if size != last_size and size is not None:
+                    last_progress = _now_monotonic()
+                    last_size = size
 
-            if _now_monotonic() - last_progress > self._cfg.stall_timeout_sec:
-                self._write_diag_bundle(attempt_dir_host, reason="stall-timeout")
-                await self._terminate_pid(environment, codex_pid, attempt_dir_env)
-                status = await self._run_local_verify(
-                    environment, attempt_dir_host, attempt_dir_env
-                )
-                verify_available = (
-                    verify_available or status != _VerifyStatus.UNAVAILABLE
-                )
-                return _MonitorResult(passed=False, verify_available=verify_available)
+                if (
+                    enforce_timeouts
+                    and _now_monotonic() - last_progress > self._cfg.stall_timeout_sec
+                ):
+                    self._write_diag_bundle(attempt_dir_host, reason="stall-timeout")
+                    await self._terminate_pid(environment, codex_pid, attempt_dir_env)
+                    status = await self._run_local_verify(
+                        environment, attempt_dir_host, attempt_dir_env
+                    )
+                    verify_available = (
+                        verify_available or status != _VerifyStatus.UNAVAILABLE
+                    )
+                    return _MonitorResult(
+                        passed=False, verify_available=verify_available
+                    )
 
-            if _now_monotonic() - last_verify >= self._cfg.verify_interval_sec:
-                last_verify = _now_monotonic()
-                status = await self._run_local_verify(
-                    environment, attempt_dir_host, attempt_dir_env
-                )
-                if status != _VerifyStatus.UNAVAILABLE:
-                    verify_available = True
-                if status == _VerifyStatus.PASS:
-                    if not self._cfg.black_box_verifier:
-                        await self._stop_on_pass(
-                            environment, codex_pid, attempt_dir_env
-                        )
-                        status2 = await self._run_local_verify(
-                            environment, attempt_dir_host, attempt_dir_env
-                        )
-                        verify_available = (
-                            verify_available or status2 != _VerifyStatus.UNAVAILABLE
-                        )
-                        return _MonitorResult(
-                            passed=status2 == _VerifyStatus.PASS,
-                            verify_available=verify_available,
-                        )
+                if _now_monotonic() - last_verify >= self._cfg.verify_interval_sec:
+                    last_verify = _now_monotonic()
+                    status = await self._run_local_verify(
+                        environment, attempt_dir_host, attempt_dir_env
+                    )
+                    if status != _VerifyStatus.UNAVAILABLE:
+                        verify_available = True
+                    if status == _VerifyStatus.PASS:
+                        if not self._cfg.black_box_verifier:
+                            await self._stop_on_pass(
+                                environment, codex_pid, attempt_dir_env
+                            )
+                            status2 = await self._run_local_verify(
+                                environment, attempt_dir_host, attempt_dir_env
+                            )
+                            verify_available = (
+                                verify_available or status2 != _VerifyStatus.UNAVAILABLE
+                            )
+                            return _MonitorResult(
+                                passed=status2 == _VerifyStatus.PASS,
+                                verify_available=verify_available,
+                            )
 
+                try:
+                    pid_running = await self._is_pid_running(environment, codex_pid)
+                except Exception as exc:
+                    (attempt_dir_host / "is-pid-running-failed.txt").write_text(
+                        f"{exc}\n"
+                    )
+                    pid_running = True
+
+                if not pid_running:
+                    # Implementor ended. Run verify once more and return.
+                    status = await self._run_local_verify(
+                        environment, attempt_dir_host, attempt_dir_env
+                    )
+                    verify_available = (
+                        verify_available or status != _VerifyStatus.UNAVAILABLE
+                    )
+                    return _MonitorResult(
+                        passed=status == _VerifyStatus.PASS,
+                        verify_available=verify_available,
+                    )
+
+                await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            self._write_diag_bundle(attempt_dir_host, reason="cancelled")
             try:
-                pid_running = await self._is_pid_running(environment, codex_pid)
-            except Exception as exc:
-                (attempt_dir_host / "is-pid-running-failed.txt").write_text(f"{exc}\n")
-                pid_running = True
-
-            if not pid_running:
-                # Implementor ended. Run verify once more and return.
-                status = await self._run_local_verify(
-                    environment, attempt_dir_host, attempt_dir_env
-                )
-                verify_available = (
-                    verify_available or status != _VerifyStatus.UNAVAILABLE
-                )
-                return _MonitorResult(
-                    passed=status == _VerifyStatus.PASS,
-                    verify_available=verify_available,
-                )
-
-            await asyncio.sleep(5)
+                await self._stop_on_pass(environment, codex_pid, attempt_dir_env)
+            except Exception:
+                pass
+            raise
 
     async def _is_pid_running(self, environment: BaseEnvironment, pid: int) -> bool:
         result = await environment.exec(
             command=f"test -d /proc/{pid} >/dev/null 2>&1; echo $?",
-            cwd="/app",
             timeout_sec=30,
         )
         code = (result.stdout or "").strip().splitlines()[-1] if result.stdout else "1"
@@ -668,7 +694,7 @@ class SupervisedCodexAgent(BaseAgent):
             rm -rf /tmp/ah-supervised-codex/{shlex.quote(attempt_dir_env.name)} >/dev/null 2>&1 || true
             """
         ).strip()
-        await environment.exec(command=command, cwd="/app", timeout_sec=60)
+        await environment.exec(command=command, timeout_sec=60)
 
     async def _stop_on_pass(
         self, environment: BaseEnvironment, pid: int, attempt_dir_env: Path
@@ -691,7 +717,7 @@ class SupervisedCodexAgent(BaseAgent):
             rm -rf /tmp/ah-supervised-codex/{shlex.quote(attempt_dir_env.name)} >/dev/null 2>&1 || true
             """
         ).strip()
-        await environment.exec(command=command, cwd="/app", timeout_sec=60)
+        await environment.exec(command=command, timeout_sec=60)
 
     async def _prepare_local_verify(
         self, environment: BaseEnvironment, task_instruction: str
@@ -732,7 +758,6 @@ class SupervisedCodexAgent(BaseAgent):
                     cp -f /app/main.db-wal {shlex.quote(self._db_wal_baseline_dir_env)}/main.db-wal.encrypted
                     """
                 ).strip(),
-                cwd="/app",
                 timeout_sec=60,
             )
             baseline = await self._capture_sha256_baseline(
@@ -782,7 +807,6 @@ class SupervisedCodexAgent(BaseAgent):
                 PY
                 """
             ).strip(),
-            cwd="/app",
             timeout_sec=60,
         )
         try:
@@ -826,7 +850,7 @@ class SupervisedCodexAgent(BaseAgent):
             try:
                 result = await environment.exec(
                     command=probe.command,
-                    cwd=probe.cwd or "/app",
+                    cwd=probe.cwd,
                     timeout_sec=probe.timeout_sec or self._cfg.verify_timeout_sec,
                 )
                 output_parts = []
@@ -1340,6 +1364,7 @@ class SupervisedCodexAgent(BaseAgent):
                     PY
                     """
                 ).strip(),
+                required=self._cfg.black_box_verifier,
             ),
         ]
         # NOTE: The full-correctness signal for this task is inherently "oracle-like"
@@ -1408,6 +1433,7 @@ class SupervisedCodexAgent(BaseAgent):
                     PY
                     """
                 ).strip(),
+                required=self._cfg.black_box_verifier,
             )
         ]
 
@@ -1426,6 +1452,7 @@ class SupervisedCodexAgent(BaseAgent):
                         PY
                         """
                     ).strip(),
+                    required=False,
                 )
             ]
 
@@ -1487,6 +1514,7 @@ class SupervisedCodexAgent(BaseAgent):
                 _Probe(
                     name=f"file exists: {p}",
                     command=f"test -f {shlex.quote(p)}",
+                    required=False,
                 )
             )
         return probes
@@ -1787,7 +1815,7 @@ class SupervisedCodexAgent(BaseAgent):
         ).strip()
 
         try:
-            await environment.exec(command=command, cwd="/app", env=env, timeout_sec=1800)
+            await environment.exec(command=command, env=env, timeout_sec=1800)
         except Exception as exc:
             (reviewer_dir_host / "exception.txt").write_text(f"{exc}\n")
             return None
