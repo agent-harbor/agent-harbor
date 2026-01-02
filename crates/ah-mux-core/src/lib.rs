@@ -39,6 +39,9 @@ pub struct WindowOptions<'a> {
     pub profile: Option<&'a str>, // implementation-defined (e.g., iTerm2 profile)
     pub init_command: Option<&'a str>, // optional command to run when window is created
     pub focus: bool,
+    /// Environment variables to inject into the new window.
+    /// This is particularly important for PATH to ensure agent binaries are found.
+    pub env: Option<&'a [(&'a str, &'a str)]>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -583,6 +583,13 @@ impl TuiArgs {
         let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
         let is_tmux = multiplexer.id() == "tmux";
 
+        // Capture current PATH to inject into the multiplexer session so agent binaries can be found.
+        // This is critical when running inside a nix-shell or direnv that adds agent binaries
+        // (codex, claude, etc.) to PATH - multiplexer sessions don't inherit these by default.
+        let path_var = std::env::var("PATH").ok();
+        let env_vars: Vec<(&str, &str)> =
+            path_var.as_ref().map(|p| vec![("PATH", p.as_str())]).unwrap_or_default();
+
         // Create a new window with the dashboard command
         let window_opts = WindowOptions {
             title: Some("agent-harbor"),
@@ -594,6 +601,11 @@ impl TuiArgs {
                 None
             },
             focus: true,
+            env: if env_vars.is_empty() {
+                None
+            } else {
+                Some(&env_vars)
+            },
         };
 
         let window_id = multiplexer.open_window(&window_opts)?;
@@ -768,8 +780,9 @@ impl TuiArgs {
 
             if !output.status.success() {
                 let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let mut terminal_error =
-                    stderr.contains("not a terminal") || stderr.contains("open terminal failed");
+                let mut terminal_error = stderr.contains("not a terminal")
+                    || stderr.contains("open terminal failed")
+                    || stderr.contains("missing or unsuitable terminal");
                 if terminal_error {
                     if let Some(path) = tty_path.as_ref() {
                         let fallback = run_tmux(TtyTarget::Path(path.clone()), true)?;
@@ -778,7 +791,8 @@ impl TuiArgs {
                         }
                         stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
                         terminal_error = stderr.contains("not a terminal")
-                            || stderr.contains("open terminal failed");
+                            || stderr.contains("open terminal failed")
+                            || stderr.contains("missing or unsuitable terminal");
                     } else if (stdin_tty && stdout_tty) && tty_available {
                         let fallback = run_tmux(TtyTarget::DevTty, false)?;
                         if fallback.status.success() {
@@ -786,13 +800,17 @@ impl TuiArgs {
                         }
                         stderr = String::from_utf8_lossy(&fallback.stderr).to_string();
                         terminal_error = stderr.contains("not a terminal")
-                            || stderr.contains("open terminal failed");
+                            || stderr.contains("open terminal failed")
+                            || stderr.contains("missing or unsuitable terminal");
                     }
                 }
                 if terminal_error {
                     let hint = if stderr.contains("not a terminal") {
                         "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
 controlling TTY is available for tmux."
+                    } else if stderr.contains("missing or unsuitable terminal") {
+                        "Hint: install terminfo for your terminal (e.g. Ghostty), or attach with \
+`TERM=xterm-256color tmux attach-session -t <target>`."
                     } else {
                         ""
                     };
@@ -855,25 +873,6 @@ controlling TTY is available for tmux."
             cmd.push_str(&format!(" --bearer-token {}", bearer_token));
         }
 
-        if let Some(ref multiplexer) = self.multiplexer {
-            let multiplexer_str = match multiplexer {
-                CliMultiplexerArg::Auto => "auto",
-                CliMultiplexerArg::Tmux => "tmux",
-                CliMultiplexerArg::Zellij => "zellij",
-                CliMultiplexerArg::Screen => "screen",
-                CliMultiplexerArg::ITerm2 => "iterm2",
-                CliMultiplexerArg::Kitty => "kitty",
-                CliMultiplexerArg::Wezterm => "wezterm",
-                CliMultiplexerArg::Tilix => "tilix",
-                CliMultiplexerArg::WindowsTerminal => "windows-terminal",
-                CliMultiplexerArg::Ghostty => "ghostty",
-                CliMultiplexerArg::Neovim => "neovim",
-                CliMultiplexerArg::Vim => "vim",
-                CliMultiplexerArg::Emacs => "emacs",
-            };
-            cmd.push_str(&format!(" --multiplexer {}", multiplexer_str));
-        }
-
         cmd
     }
 
@@ -898,12 +897,36 @@ controlling TTY is available for tmux."
             anyhow::bail!("tmux set-option failed for dashboard window");
         }
 
-        let condition = "#{!=:#{@ah_dashboard_window},}";
-        let select_cmd = "select-window -t #{@ah_dashboard_window}";
-        let status = std::process::Command::new("tmux")
+        // Best-effort: keep the dashboard window name stable so keybindings and heuristics
+        // work even when tmux automatic renaming is enabled.
+        let _ = std::process::Command::new("tmux")
             .args([
-                "bind-key", "-n", "F1", "if-shell", "-F", condition, select_cmd,
+                "set-window-option",
+                "-t",
+                &dashboard_target,
+                "automatic-rename",
+                "off",
             ])
+            .status();
+        let _ = std::process::Command::new("tmux")
+            .args([
+                "set-window-option",
+                "-t",
+                &dashboard_target,
+                "allow-rename",
+                "off",
+            ])
+            .status();
+
+        // NOTE: We intentionally use a `run-shell` wrapper instead of tmux format expansion in the
+        // `select-window -t ...` argument. In practice, tmux doesn't reliably expand `#{@user_opts}`
+        // in key-bound commands, resulting in errors like:
+        //   "command select-window: -t expects an argument"
+        // The shell wrapper reads the option via `show-option` and falls back to the dashboard
+        // window name in the current session.
+        let shell_cmd = r#"target="$(tmux show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target=":agent-harbor"; fi; tmux select-window -t "$target" 2>/dev/null || true"#;
+        let status = std::process::Command::new("tmux")
+            .args(["bind-key", "-n", "F1", "run-shell", shell_cmd])
             .status()
             .context("Failed to bind tmux dashboard key")?;
         if !status.success() {

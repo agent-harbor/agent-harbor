@@ -962,6 +962,7 @@ mod tests {
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("test-window"),
             cwd: None,
             focus: false,
@@ -1007,6 +1008,7 @@ mod tests {
 
         let tmp_dir = std::path::Path::new("/tmp");
         let window_opts = WindowOptions {
+            env: None,
             title: Some("cwd-test"),
             cwd: Some(tmp_dir),
             focus: false,
@@ -1041,6 +1043,7 @@ mod tests {
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("existing-test"),
             cwd: None,
             focus: false,
@@ -1900,6 +1903,7 @@ mod tests {
 
         // 4. Open multiple windows/tabs
         let window_opts1 = WindowOptions {
+            env: None,
             title: Some("lifecycle-window-1"),
             cwd: None,
             focus: false,
@@ -1910,6 +1914,7 @@ mod tests {
         assert_eq!(window_id1, session);
 
         let window_opts2 = WindowOptions {
+            env: None,
             title: Some("lifecycle-window-2"),
             cwd: None,
             focus: false,
