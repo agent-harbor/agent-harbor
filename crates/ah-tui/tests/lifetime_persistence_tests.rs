@@ -265,7 +265,7 @@ fn split_mode_preference_remembered_in_session() {
 
 /// Verifies default split mode is None at session start.
 #[test]
-fn split_mode_none_is_session_default() {
+fn split_mode_auto_is_session_default() {
     let (mut log, log_path) = create_test_log("split_mode_default");
     let log_hint = log_path.display().to_string();
 
@@ -277,11 +277,11 @@ fn split_mode_none_is_session_default() {
 
     assert_eq!(
         default_split_mode,
-        SplitMode::None,
-        "Default split mode should be None at session start (log: {log_hint})"
+        SplitMode::Auto,
+        "Default split mode should be Auto at session start (log: {log_hint})"
     );
 
-    writeln!(log, "✓ Default split mode is None").expect("write log");
+    writeln!(log, "✓ Default split mode is Auto").expect("write log");
 }
 
 /// Verifies each draft card maintains independent advanced options.

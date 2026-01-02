@@ -1855,7 +1855,9 @@ impl Default for Settings {
             workspace_terms_menu: Some(true),
             keymap: Some(KeymapConfig::default()),
             default_agents: None,
-            default_split_mode: Some(SplitMode::None), // Default to no splitting
+            // Default to split view so multiple task panes can be visible in a single window.
+            // Users can override this in config via `default-split-mode`.
+            default_split_mode: Some(SplitMode::Auto),
             mouse_enabled: Some(true),
             mcp_config_path: None,
             agent_sandbox_profile: None,

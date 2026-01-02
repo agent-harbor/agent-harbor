@@ -663,6 +663,7 @@ mod tests {
         let temp_path = temp_dir.path().to_path_buf();
 
         let opts_with_all = WindowOptions {
+            env: None,
             title: Some("test-title"),
             cwd: Some(&temp_path),
             focus: false,
@@ -671,6 +672,7 @@ mod tests {
         };
 
         let opts_minimal = WindowOptions {
+            env: None,
             title: None,
             cwd: None,
             focus: false,

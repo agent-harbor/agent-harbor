@@ -18,7 +18,9 @@ use crate::task_manager::{
 use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
 use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, SplitMode};
+use ah_mux_core::{
+    CommandOptions, Multiplexer, PaneId, SplitDirection, SplitMode, WindowId, WindowOptions,
+};
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -195,6 +197,35 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
     socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
 }
 
+const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
+
+#[derive(Debug, Clone)]
+struct SharedTasksWindowState {
+    window_id: WindowId,
+    split_source: PaneId,
+}
+
+fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
+    let _ = std::process::Command::new("tmux")
+        .args(["select-pane", "-t", pane_id, "-T", title])
+        .status();
+}
+
+fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
+    let _ = std::process::Command::new("tmux")
+        .args([
+            "set-window-option",
+            "-t",
+            window_id,
+            "automatic-rename",
+            "off",
+        ])
+        .status();
+    let _ = std::process::Command::new("tmux")
+        .args(["set-window-option", "-t", window_id, "allow-rename", "off"])
+        .status();
+}
+
 /// Generic Local task manager implementation that executes tasks through a multiplexer
 ///
 /// This implementation runs agents directly from the current filesystem state,
@@ -206,6 +237,8 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     db_manager: DatabaseManager,
     multiplexer: AwMultiplexer<M>,
     tui_user_shell: Option<String>,
+    /// Shared tasks window for tmux split-mode launches. Keeps the dashboard window separate.
+    shared_tasks_window: Arc<Mutex<Option<SharedTasksWindowState>>>,
     task_manager_socket_path: std::path::PathBuf,
     /// Single shared socket listener for all recording tasks
     shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
@@ -243,11 +276,13 @@ where
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
+        let shared_tasks_window = Arc::new(Mutex::new(None));
         Ok(Self {
             agent_executor,
             db_manager,
             multiplexer,
             tui_user_shell,
+            shared_tasks_window,
             task_manager_socket_path,
             shared_listener,
             event_senders,
@@ -1039,16 +1074,188 @@ where
         let mut window_id: Option<String> = None;
         let mut split_source: Option<String> = None;
 
+        // Capture current PATH to inject into tmux panes so agent binaries can be found.
+        // This is critical when the TUI runs inside a nix-shell or direnv that adds
+        // agent binaries (codex, claude, etc.) to PATH - tmux panes don't inherit
+        // these by default.
+        let env_vars: Option<Vec<(String, String)>> =
+            std::env::var("PATH").ok().map(|path| vec![("PATH".to_string(), path)]);
+
+        // Convert env vars to borrowed slices for multiplexer calls that need &str pairs.
+        let env_owned: Vec<(String, String)> = env_vars.clone().unwrap_or_default();
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let env_slice: Option<&[(&str, &str)]> = if env_refs.is_empty() {
+            None
+        } else {
+            Some(env_refs.as_slice())
+        };
+
+        // For tmux: all task launches should NOT split the dashboard window. Instead, put all
+        // tasks into a single shared "ah-tasks" window (with panes per task/agent).
+        let use_shared_tasks_window = self.multiplexer.inner().id() == "tmux";
+
         for (session_id, agent_cmd_inner) in session_plans {
             if window_id.is_none() {
+                let mut layout_split_mode = *params.split_mode();
+
+                if use_shared_tasks_window {
+                    let shared_snapshot = self.shared_tasks_window.lock().unwrap().clone();
+
+                    let (tasks_window_id, first_agent_pane) = match shared_snapshot {
+                        None => {
+                            // First task in this TUI session:
+                            // - If an `ah-tasks` window already exists, split a new pane there.
+                            // - Otherwise create it and start the agent in the initial pane.
+                            let existing_window = self
+                                .multiplexer
+                                .inner()
+                                .list_windows(Some(TMUX_TASKS_WINDOW_TITLE))
+                                .ok()
+                                .and_then(|mut windows| windows.pop());
+
+                            if let Some(window_id) = existing_window {
+                                best_effort_disable_tmux_window_auto_rename(&window_id);
+                                let split_source = self
+                                    .multiplexer
+                                    .inner()
+                                    .list_panes(&window_id)
+                                    .ok()
+                                    .and_then(|mut panes| panes.pop())
+                                    .unwrap_or_else(|| window_id.clone());
+
+                                match self.multiplexer.inner().split_pane(
+                                    Some(&window_id),
+                                    Some(&split_source),
+                                    split_direction,
+                                    Some(50),
+                                    &CommandOptions {
+                                        cwd: Some(&current_dir),
+                                        env: env_slice,
+                                    },
+                                    Some(&agent_cmd_inner),
+                                ) {
+                                    Ok(pane_id) => {
+                                        let mut shared = self.shared_tasks_window.lock().unwrap();
+                                        *shared = Some(SharedTasksWindowState {
+                                            window_id: window_id.clone(),
+                                            split_source: pane_id.clone(),
+                                        });
+
+                                        (window_id, pane_id)
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "Failed to split existing shared tmux tasks window; falling back to per-task window"
+                                        );
+                                        (String::new(), String::new())
+                                    }
+                                }
+                            } else {
+                                let window_opts = WindowOptions {
+                                    title: Some(TMUX_TASKS_WINDOW_TITLE),
+                                    cwd: Some(&current_dir),
+                                    profile: None,
+                                    init_command: Some(&agent_cmd_inner),
+                                    // Keep the dashboard focused unless explicitly requested.
+                                    focus: params.focus(),
+                                    env: env_slice,
+                                };
+
+                                match self.multiplexer.inner().open_window(&window_opts) {
+                                    Ok(window_id) => {
+                                        best_effort_disable_tmux_window_auto_rename(&window_id);
+                                        let first_pane = self
+                                            .multiplexer
+                                            .inner()
+                                            .list_panes(&window_id)
+                                            .ok()
+                                            .and_then(|panes| panes.into_iter().next())
+                                            .unwrap_or_else(|| window_id.clone());
+
+                                        let mut shared = self.shared_tasks_window.lock().unwrap();
+                                        *shared = Some(SharedTasksWindowState {
+                                            window_id: window_id.clone(),
+                                            split_source: first_pane.clone(),
+                                        });
+
+                                        (window_id, first_pane)
+                                    }
+                                    Err(err) => {
+                                        // Fall back to per-task window creation below.
+                                        tracing::warn!(
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "Failed to create shared tmux tasks window; falling back to per-task window"
+                                        );
+                                        (String::new(), String::new())
+                                    }
+                                }
+                            }
+                        }
+                        Some(shared) => {
+                            // Subsequent task: create a new pane in the shared tasks window.
+                            match self.multiplexer.inner().split_pane(
+                                Some(&shared.window_id),
+                                Some(&shared.split_source),
+                                split_direction,
+                                Some(50),
+                                &CommandOptions {
+                                    cwd: Some(&current_dir),
+                                    env: env_slice,
+                                },
+                                Some(&agent_cmd_inner),
+                            ) {
+                                Ok(pane_id) => {
+                                    best_effort_disable_tmux_window_auto_rename(&shared.window_id);
+                                    let mut shared_state = self.shared_tasks_window.lock().unwrap();
+                                    if let Some(ref mut state) = *shared_state {
+                                        state.split_source = pane_id.clone();
+                                    }
+                                    (shared.window_id, pane_id)
+                                }
+                                Err(err) => {
+                                    // Clear cached state and fall back to per-task window creation below.
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        error = %err,
+                                        "Failed to split shared tmux tasks window; falling back to per-task window"
+                                    );
+                                    let mut shared_state = self.shared_tasks_window.lock().unwrap();
+                                    *shared_state = None;
+                                    (String::new(), String::new())
+                                }
+                            }
+                        }
+                    };
+
+                    if !tasks_window_id.is_empty() && !first_agent_pane.is_empty() {
+                        let pane_title = format!("ah-task-{}", base_task_id);
+                        best_effort_set_tmux_pane_title(&first_agent_pane, &pane_title);
+
+                        window_id = Some(tasks_window_id);
+                        split_source = Some(first_agent_pane);
+                        tracing::info!("Task launched successfully with ID: {}", session_id);
+                        launched_task_ids.push(session_id);
+                        continue;
+                    }
+
+                    // Shared-window attempt failed. Never split the dashboard window as a
+                    // fallback; use a dedicated task window instead.
+                    layout_split_mode = SplitMode::None;
+                }
+
                 let layout_config = LayoutConfig {
                     task_id: &base_task_id,
                     working_dir: &current_dir,
                     editor_cmd: None,
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now
-                    split_mode: *params.split_mode(),
+                    split_mode: layout_split_mode,
                     focus: params.focus(),
+                    env: env_vars.clone(),
                 };
 
                 let layout_result = match self.multiplexer.create_task_layout(&layout_config) {
@@ -1067,6 +1274,7 @@ where
                             log_cmd: None,
                             split_mode: SplitMode::None,
                             focus: layout_config.focus,
+                            env: env_vars.clone(),
                         };
                         self.multiplexer.create_task_layout(&fallback_config)
                     }
@@ -1143,13 +1351,23 @@ where
                 Some(50),
                 &CommandOptions {
                     cwd: Some(&current_dir),
-                    env: None,
+                    env: env_slice,
                 },
                 Some(&agent_cmd_inner),
             );
 
             match split_result {
                 Ok(pane_id) => {
+                    if use_shared_tasks_window {
+                        let pane_title = format!("ah-task-{}", base_task_id);
+                        best_effort_set_tmux_pane_title(&pane_id, &pane_title);
+
+                        let mut shared_state = self.shared_tasks_window.lock().unwrap();
+                        if let Some(ref mut state) = *shared_state {
+                            state.split_source = pane_id.clone();
+                        }
+                    }
+
                     split_source = Some(pane_id);
                     tracing::info!("Task launched successfully with ID: {}", session_id);
                     launched_task_ids.push(session_id);

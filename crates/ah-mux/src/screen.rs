@@ -1189,6 +1189,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("escape-test"),
             cwd: None,
             focus: false,
@@ -1233,6 +1234,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("dollar-test"),
             cwd: None,
             focus: false,
@@ -1277,6 +1279,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("backslash-test"),
             cwd: None,
             focus: false,
@@ -1321,6 +1324,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("mixed-test"),
             cwd: None,
             focus: false,
@@ -1365,6 +1369,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("split-escape-test"),
             cwd: None,
             focus: false,
@@ -1416,6 +1421,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("cwd-test"),
             cwd: None,
             focus: false,
@@ -1479,6 +1485,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("cwd-cmd-test"),
             cwd: None,
             focus: false,
@@ -1531,6 +1538,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("cwd-special-test"),
             cwd: None,
             focus: false,
@@ -1574,6 +1582,7 @@ mod tests {
 
         if let Ok(mux) = ScreenMultiplexer::new() {
             let window_opts = WindowOptions {
+                env: None,
                 title: Some("test-window"),
                 cwd: None,
                 focus: false,
@@ -1611,6 +1620,7 @@ mod tests {
 
         // Test: Open window with custom title
         let window_opts = WindowOptions {
+            env: None,
             title: Some("custom-window-title"),
             cwd: None,
             focus: false,
@@ -1648,6 +1658,7 @@ mod tests {
 
         // Test: Open window without title (should use default)
         let window_opts = WindowOptions {
+            env: None,
             title: None,
             cwd: None,
             focus: false,
@@ -1685,6 +1696,7 @@ mod tests {
 
         // Test: Open window first time
         let window_opts = WindowOptions {
+            env: None,
             title: Some("reusable-window"),
             cwd: None,
             focus: false,
@@ -1727,6 +1739,7 @@ mod tests {
 
         // Test: Open multiple windows with different titles
         let window_opts1 = WindowOptions {
+            env: None,
             title: Some("window-one"),
             cwd: None,
             focus: false,
@@ -1737,6 +1750,7 @@ mod tests {
         assert_eq!(window_id1, "window-one");
 
         let window_opts2 = WindowOptions {
+            env: None,
             title: Some("window-two"),
             cwd: None,
             focus: false,
@@ -1747,6 +1761,7 @@ mod tests {
         assert_eq!(window_id2, "window-two");
 
         let window_opts3 = WindowOptions {
+            env: None,
             title: Some("window-three"),
             cwd: None,
             focus: false,
@@ -1791,6 +1806,7 @@ mod tests {
 
         // Test: Open window with special characters in title
         let window_opts = WindowOptions {
+            env: None,
             title: Some("task-123-test"),
             cwd: None,
             focus: false,
@@ -1827,6 +1843,7 @@ mod tests {
         let mux = ScreenMultiplexer::new().expect("Failed to create ScreenMultiplexer");
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("idempotent-test"),
             cwd: None,
             focus: false,
@@ -1979,6 +1996,7 @@ mod tests {
 
         // 6. Test: Open a new window (Task Layout)
         let window_opts = WindowOptions {
+            env: None,
             title: Some("integration-task"),
             cwd: None,
             focus: false,
@@ -2063,6 +2081,7 @@ mod tests {
 
         // Test: Multiple window creation
         let window_opts2 = WindowOptions {
+            env: None,
             title: Some("integration-task-2"),
             cwd: None,
             focus: false,

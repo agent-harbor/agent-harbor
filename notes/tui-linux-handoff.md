@@ -1,48 +1,55 @@
 # TUI Linux Handoff (tmux workflow)
 
-Context:
+**Last Updated**: January 2, 2026  
+**Branch**: `tui-linux-dashboard`  
+**Tests**: `just test-rust`, `just lint-rust`, `pre-commit run` green on this branch
 
-- Branch: `tui-linux-dashboard`
-- Latest commit: `cdc650ef` (tmux task workflow improvements + dashboard launch command line)
-- Tests: `just test-rust` green on this branch
+## Current tmux UX (intended)
 
-What was changed recently:
+- Dashboard runs in its own tmux window named `agent-harbor`.
+- All launched tasks run in a shared `ah-tasks` tmux window:
+  - Each task session is a tmux pane.
+  - Multi-agent tasks add more panes in the same window.
+- `F1` jumps back to the dashboard window.
+- From the dashboard, focusing a task selects the matching tmux pane (pane titles are tagged
+  `ah-task-<task_id>`).
+- Stop buttons send Ctrl-C into the recorder PTY; failures are surfaced in the dashboard status bar.
 
-- tmux dashboard auto-attach already in place; added `F1` binding to jump back to dashboard (`crates/ah-cli/src/tui.rs`).
-- Task panes are now agent-only (no editor shell pane); multi-agent launches split into panes in a single task window (`crates/ah-core/src/local_task_manager.rs`, `crates/ah-tui-multiplexer/src/lib.rs`).
-- Dashboard task cards show a `Launch:` line with the exact command used (`crates/ah-tui/src/view/dashboard_view.rs` + launch command plumbing in core).
-- Default launch options now prefer non-interactive output; dedupe `--non-interactive` flags (`crates/ah-tui/src/view_model/*`, `crates/ah-core/src/agent_executor.rs`).
-- Codex `--rollout-hook` is gated by help detection to avoid CLI failures (`crates/ah-agents/src/codex.rs`).
+## Implementation notes
 
-Current blocker:
+### PATH injection (fixes "os error 2")
 
-- On Linux, creating a new task from the dashboard can error with:
-  "Failed to spawn agent process (os error 2)"
-  "no such file or directory (os error 2)"
-- This happens after the recent mux/layout and non-interactive changes; tmux panes open but the agent does not start.
+- `ah-mux-core`: `WindowOptions`/`CommandOptions` support per-pane env injection.
+- `ah-mux` tmux backend uses `-e KEY=VALUE` on `new-window` / `split-window`.
+- `ah-tui-multiplexer`: threads env through `LayoutConfig` into all pane operations.
+- `ah-core`: captures `PATH` and injects it into task layouts.
+- `ah-cli`: injects `PATH` when creating the initial tmux dashboard window.
 
-Repro:
+### tmux windowing
 
-1. `cargo build -p ah-cli`
-2. `./target/debug/ah tui --multiplexer tmux`
-3. Create a task from the dashboard (e.g., Codex). Observe spawn error in the task output.
+- `GenericLocalTaskManager` uses a shared `ah-tasks` window for tmux (never splits the dashboard
+  window).
+- Best-effort disables tmux automatic renaming for both dashboard and tasks windows.
+- Pane titles are set via `tmux select-pane -T` to make refocus reliable.
 
-Debug tips:
+## Operator tips
 
-- The dashboard now prints the exact `Launch:` command per task card. Use it to sanity-check.
-- Compare PATH in tmux panes vs. shell; `codex`/`claude` binaries might be missing in tmux.
-- Check whether the failing binary is `codex`/`codex-acp` or the wrapper `ah agent record` and whether the `--` separator is correct.
+- Switch between agent panes with normal tmux keys: `prefix o`, `prefix <arrow>`, `prefix ;`,
+  `prefix q`.
+- Don’t use `EscEsc` as “back to dashboard” (it exits the dashboard TUI); use `F1`.
 
-Files to focus:
+## Quick verification
 
-- `crates/ah-core/src/local_task_manager.rs` (layout + split behavior, agent command)
-- `crates/ah-core/src/agent_executor.rs` (command assembly + non-interactive flags)
-- `crates/ah-tui-multiplexer/src/lib.rs` (agent-only layout, tilix path)
-- `crates/ah-cli/src/tui.rs` (tmux dashboard shortcut binding)
-- `crates/ah-tui/src/view/dashboard_view.rs` (launch command display)
+```bash
+tmux list-windows -a -F "#S:#I:#W" | rg 'agent-harbor|ah-tasks'
+tmux list-panes -a -F "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}" | rg 'ah-task-'
+```
 
-Next steps:
+## Key files
 
-- Confirm which binary is missing (use Launch line + `which <binary>` inside tmux).
-- If PATH mismatch is confirmed, decide whether to inject PATH into tmux panes or surface a clearer error in the dashboard.
-- If the command is malformed, adjust `AgentExecutor::get_agent_command_with_options` or mux `split_pane`/`run_command` invocation.
+- `crates/ah-cli/src/tui.rs`
+- `crates/ah-core/src/local_task_manager.rs`
+- `crates/ah-tui/src/view_model/agents_selector_model.rs`
+- `crates/ah-mux-core/src/lib.rs`
+- `crates/ah-mux/src/tmux.rs`
+- `crates/ah-tui-multiplexer/src/lib.rs`

@@ -619,6 +619,7 @@ fn test_multiplexer_comprehensive_workflow(
     // Test 2: Create a window
     let window_title = generate_test_name("test-window", &config.name);
     let window_opts = WindowOptions {
+        env: None,
         title: Some(&window_title),
         cwd: config.custom_cwd.as_deref(),
         focus: false,

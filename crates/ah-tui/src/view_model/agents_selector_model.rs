@@ -2119,6 +2119,7 @@ impl ViewModel {
 
         let task_manager = Arc::clone(&self.task_manager);
         let task_id_for_logs = task_id.clone();
+        let ui_tx = self.ui_tx.clone();
         tokio::spawn(async move {
             for session_id in session_ids {
                 match task_manager.stop_task(&session_id).await {
@@ -2136,6 +2137,11 @@ impl ViewModel {
                             error = %error,
                             "Stop request failed"
                         );
+                        let _ = ui_tx.send(Msg::TaskStopFailed {
+                            task_id: task_id_for_logs.clone(),
+                            session_id,
+                            error,
+                        });
                     }
                 }
             }
@@ -2151,6 +2157,12 @@ impl ViewModel {
             self.needs_redraw = true;
             return true;
         }
+
+        // Prefer focusing the dedicated task window when tasks are launched in "new tab" mode.
+        // When tasks are launched in split-view mode, there may be no task-specific window name,
+        // so we fall back to locating the pane by matching the (recorded) session IDs in the
+        // pane start command.
+        let session_ids = self.task_session_ids.get(task_id).cloned();
 
         let window_prefix = format!("ah-task-{}", task_id);
         let list_output =
@@ -2194,30 +2206,160 @@ impl ViewModel {
             }
         }
 
-        let Some(target) = target else {
+        if let Some(target) = target {
+            let switch_output =
+                Command::new("tmux").args(["select-window", "-t", &target]).output();
+
+            match switch_output {
+                Ok(output) if output.status.success() => {
+                    self.status_bar.error_message = None;
+                    self.status_bar.status_message = Some("Focused task window".to_string());
+                    self.needs_redraw = true;
+                    return true;
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(format!(
+                        "tmux select-window failed: {}",
+                        if stderr.is_empty() {
+                            "unknown error"
+                        } else {
+                            &stderr
+                        }
+                    ));
+                    self.needs_redraw = true;
+                    return true;
+                }
+                Err(err) => {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message =
+                        Some(format!("Failed to select tmux window: {}", err));
+                    self.needs_redraw = true;
+                    return true;
+                }
+            }
+        }
+
+        let mut match_terms = Vec::new();
+        match_terms.push(task_id.to_string());
+        if let Some(ids) = session_ids {
+            for id in ids {
+                if !match_terms.contains(&id) {
+                    match_terms.push(id);
+                }
+            }
+        }
+
+        let panes_output = Command::new("tmux")
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}",
+            ])
+            .output();
+
+        let panes_output = match panes_output {
+            Ok(output) => output,
+            Err(err) => {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message =
+                    Some(format!("Failed to query tmux panes: {}", err));
+                self.needs_redraw = true;
+                return true;
+            }
+        };
+
+        if !panes_output.status.success() {
+            let stderr = String::from_utf8_lossy(&panes_output.stderr).trim().to_string();
+            self.status_bar.status_message = None;
+            self.status_bar.error_message = Some(format!(
+                "tmux list-panes failed: {}",
+                if stderr.is_empty() {
+                    "unknown error"
+                } else {
+                    &stderr
+                }
+            ));
+            self.needs_redraw = true;
+            return true;
+        }
+
+        let mut pane_target: Option<(String, String)> = None;
+        for line in String::from_utf8_lossy(&panes_output.stdout).lines() {
+            let mut parts = line.splitn(4, '\t');
+            let pane_id = parts.next().unwrap_or("").to_string();
+            let window_target = parts.next().unwrap_or("").to_string();
+            let pane_title = parts.next().unwrap_or("");
+            let start_command = parts.next().unwrap_or("");
+
+            if pane_id.is_empty() || window_target.is_empty() {
+                continue;
+            }
+
+            if match_terms
+                .iter()
+                .any(|term| pane_title.contains(term) || start_command.contains(term))
+            {
+                pane_target = Some((window_target, pane_id));
+                break;
+            }
+        }
+
+        let Some((window_target, pane_id)) = pane_target else {
             self.status_bar.status_message = None;
             self.status_bar.error_message = Some(
-                "Task window not found; if launched in split view, use tmux pane navigation"
+                "Task window/pane not found; if launched in split view, use tmux pane navigation"
                     .to_string(),
             );
             self.needs_redraw = true;
             return true;
         };
 
-        let switch_output = Command::new("tmux").args(["switch-client", "-t", &target]).output();
+        let switch_output =
+            Command::new("tmux").args(["select-window", "-t", &window_target]).output();
 
         match switch_output {
             Ok(output) if output.status.success() => {
-                self.status_bar.error_message = None;
-                self.status_bar.status_message = Some("Focused task window".to_string());
-                self.needs_redraw = true;
-                true
+                let select_output =
+                    Command::new("tmux").args(["select-pane", "-t", &pane_id]).output();
+
+                match select_output {
+                    Ok(output) if output.status.success() => {
+                        self.status_bar.error_message = None;
+                        self.status_bar.status_message = Some("Focused task pane".to_string());
+                        self.needs_redraw = true;
+                        true
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        self.status_bar.status_message = None;
+                        self.status_bar.error_message = Some(format!(
+                            "tmux select-pane failed: {}",
+                            if stderr.is_empty() {
+                                "unknown error"
+                            } else {
+                                &stderr
+                            }
+                        ));
+                        self.needs_redraw = true;
+                        true
+                    }
+                    Err(err) => {
+                        self.status_bar.status_message = None;
+                        self.status_bar.error_message =
+                            Some(format!("Failed to select tmux pane: {}", err));
+                        self.needs_redraw = true;
+                        true
+                    }
+                }
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 self.status_bar.status_message = None;
                 self.status_bar.error_message = Some(format!(
-                    "tmux switch-client failed: {}",
+                    "tmux select-window failed: {}",
                     if stderr.is_empty() {
                         "unknown error"
                     } else {
@@ -2230,7 +2372,7 @@ impl ViewModel {
             Err(err) => {
                 self.status_bar.status_message = None;
                 self.status_bar.error_message =
-                    Some(format!("Failed to switch tmux client: {}", err));
+                    Some(format!("Failed to select tmux window: {}", err));
                 self.needs_redraw = true;
                 true
             }
@@ -2295,7 +2437,8 @@ impl ViewModel {
         if let Some(draft_index) = self.draft_cards.iter().position(|card| card.id == draft_id) {
             // Parse the selected option to determine split mode and focus
             let (split_mode, focus) = match selected_option.as_str() {
-                "Launch in new tab (t)" | "Go (Enter)" => (ah_core::SplitMode::None, false),
+                "Launch in new tab (t)" => (ah_core::SplitMode::None, false),
+                "Go (Enter)" => (self.settings.default_split_mode(), false),
                 "Launch in split view (s)" => (ah_core::SplitMode::Auto, false),
                 "Launch in horizontal split (h)" => (ah_core::SplitMode::Horizontal, false),
                 "Launch in vertical split (v)" => (ah_core::SplitMode::Vertical, false),
@@ -2706,6 +2849,12 @@ pub enum Msg {
         task_id: String,
         session_ids: Vec<String>,
     },
+    /// Stop request failed for a specific session.
+    TaskStopFailed {
+        task_id: String,
+        session_id: String,
+        error: String,
+    },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
@@ -2792,8 +2941,8 @@ impl Default for AdvancedLaunchOptions {
             allow_containers: false,
             allow_vms: false,
             allow_web_search: false,
-            interactive_mode: false,
-            non_interactive: true,
+            interactive_mode: true,
+            non_interactive: false,
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
@@ -3469,6 +3618,18 @@ impl ViewModel {
                 if !session_ids.is_empty() {
                     self.task_session_ids.insert(task_id, session_ids);
                 }
+            }
+            Msg::TaskStopFailed {
+                task_id,
+                session_id,
+                error,
+            } => {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message = Some(format!(
+                    "Stop failed for {} ({}): {}",
+                    task_id, session_id, error
+                ));
+                self.needs_redraw = true;
             }
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)

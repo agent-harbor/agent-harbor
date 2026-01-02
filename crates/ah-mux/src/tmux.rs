@@ -312,11 +312,24 @@ impl Multiplexer for TmuxMultiplexer {
             args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
         }
 
+        // Add environment variables if specified (using tmux's -e flag)
+        // Format: -e "VAR=value" for each variable
+        if let Some(env_vars) = opts.env {
+            for (key, value) in env_vars.iter() {
+                args.push("-e".to_string());
+                args.push(format!("{}={}", key, value));
+            }
+        }
+
         // Target the session explicitly (trailing ":" avoids pinning a window index).
         args.extend_from_slice(&["-t".to_string(), format!("{}:", self.session_name)]);
 
         if let Some(init_cmd) = opts.init_command {
-            args.push(init_cmd.to_string());
+            // Wrap command to set remain-on-exit so we can see errors if the process fails.
+            // The window will show "Pane is dead" with the exit status if the command fails.
+            // Use a shell wrapper to set the option after the pane is created.
+            let wrapped_cmd = format!("tmux set-option -p remain-on-exit on; {}", init_cmd);
+            args.push(wrapped_cmd);
         }
 
         // Convert to slice of &str for the command
@@ -382,6 +395,15 @@ impl Multiplexer for TmuxMultiplexer {
             args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
         }
 
+        // Add environment variables if specified (using tmux's -e flag)
+        // Format: -e "VAR=value" for each variable
+        if let Some(env_vars) = opts.env {
+            for (key, value) in env_vars.iter() {
+                args.push("-e".to_string());
+                args.push(format!("{}={}", key, value));
+            }
+        }
+
         // Target the specific pane or window (or current window if None)
         if let Some(target_spec) = target {
             args.extend_from_slice(&["-t".to_string(), target_spec.clone()]);
@@ -392,7 +414,10 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Add initial command if specified
         if let Some(cmd) = initial_cmd {
-            args.push(cmd.to_string());
+            // Wrap command to set remain-on-exit so we can see errors if the process fails.
+            // The window will show "Pane is dead" with the exit status if the command fails.
+            let wrapped_cmd = format!("tmux set-option -p remain-on-exit on; {}", cmd);
+            args.push(wrapped_cmd);
         }
 
         // Convert to slice of &str for the command
@@ -853,6 +878,7 @@ mod tests {
             let _ = tmux.run_tmux_command(&["kill-session", "-t", "test-win-create-001"]);
 
             let opts = WindowOptions {
+                env: None,
                 title: Some("my-test-window-001"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -885,6 +911,7 @@ mod tests {
             let _ = tmux.run_tmux_command(&["kill-session", "-t", "test-win-focus-002"]);
 
             let opts = WindowOptions {
+                env: None,
                 title: Some("focus-test-002"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -928,6 +955,7 @@ mod tests {
 
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("split-test-003"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1009,6 +1037,7 @@ mod tests {
 
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("split-v-test-004"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1055,6 +1084,7 @@ mod tests {
 
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("split-cmd-test"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1112,6 +1142,7 @@ mod tests {
 
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("cmd-text-test"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1165,6 +1196,7 @@ mod tests {
             // Create first window
             let window1 = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("window1-005"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1176,6 +1208,7 @@ mod tests {
             // Create second window
             let window2 = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("window2-005"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1229,6 +1262,7 @@ mod tests {
 
             // Create windows with different titles
             tmux.open_window(&WindowOptions {
+                env: None,
                 title: Some("alpha-window-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1238,6 +1272,7 @@ mod tests {
             .unwrap();
 
             tmux.open_window(&WindowOptions {
+                env: None,
                 title: Some("beta-window-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1247,6 +1282,7 @@ mod tests {
             .unwrap();
 
             tmux.open_window(&WindowOptions {
+                env: None,
                 title: Some("alpha-other-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1303,6 +1339,7 @@ mod tests {
 
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("error-test"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1348,6 +1385,7 @@ mod tests {
             // Create window
             let window_id = tmux
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("complex-layout-008"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1449,6 +1487,7 @@ mod tests {
             // Create windows in different sessions
             let _window1 = tmux1
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("session1-win-007"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,
@@ -1459,6 +1498,7 @@ mod tests {
 
             let _window2 = tmux2
                 .open_window(&WindowOptions {
+                    env: None,
                     title: Some("session2-win-007"),
                     cwd: Some(Path::new("/tmp")),
                     profile: None,

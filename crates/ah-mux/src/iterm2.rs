@@ -830,6 +830,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let opts = WindowOptions {
+            env: None,
             title: Some("iterm2-test-window-001"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -871,6 +872,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let opts = WindowOptions {
+            env: None,
             title: Some("focus-test-002"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -913,6 +915,7 @@ end extractUUID
 
         // Create a window to split from
         let window_opts = WindowOptions {
+            env: None,
             title: Some("split-test-003"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -976,6 +979,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("split-cmd-test"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1021,6 +1025,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("cmd-text-test"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1065,6 +1070,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts1 = WindowOptions {
+            env: None,
             title: Some("window1-005"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1073,6 +1079,7 @@ end extractUUID
         };
 
         let window_opts2 = WindowOptions {
+            env: None,
             title: Some("window2-005"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1118,6 +1125,7 @@ end extractUUID
         // Create test windows with different titles
         let window_opts = vec![
             WindowOptions {
+                env: None,
                 title: Some("alpha-window-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1125,6 +1133,7 @@ end extractUUID
                 init_command: None,
             },
             WindowOptions {
+                env: None,
                 title: Some("beta-window-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1132,6 +1141,7 @@ end extractUUID
                 init_command: None,
             },
             WindowOptions {
+                env: None,
                 title: Some("alpha-other-006"),
                 cwd: Some(Path::new("/tmp")),
                 profile: None,
@@ -1187,6 +1197,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("current-window-test"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1300,6 +1311,7 @@ end extractUUID
 
         // Create a main window
         let window_opts = WindowOptions {
+            env: None,
             title: Some("complex-layout-008"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
@@ -1379,6 +1391,7 @@ end extractUUID
         let mux = ITerm2Multiplexer::new().unwrap();
 
         let window_opts = WindowOptions {
+            env: None,
             title: Some("list-panes-test"),
             cwd: Some(Path::new("/tmp")),
             profile: None,
