@@ -1514,7 +1514,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
         assert_eq!(
             vm.status_bar.status_message.as_deref(),
-            Some("Task launched successfully")
+            Some("Task launched in split view successfully")
         );
     }
 

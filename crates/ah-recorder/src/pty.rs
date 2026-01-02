@@ -127,6 +127,9 @@ impl PtyRecorder {
         // Build command
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.args(args);
+        if let Ok(cwd) = std::env::current_dir() {
+            cmd_builder.cwd(cwd.as_os_str());
+        }
 
         // Set environment variables
         for (key, value) in &config.env_vars {

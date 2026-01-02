@@ -33,6 +33,9 @@ pub struct LayoutConfig<'a> {
     pub log_cmd: Option<&'a str>, // Optional separate log command
     pub split_mode: SplitMode,    // How to split the view
     pub focus: bool,              // Whether to switch focus to the new task window/pane
+    /// Environment variables to inject into the new panes.
+    /// This is particularly important for PATH to ensure agent binaries are found.
+    pub env: Option<Vec<(String, String)>>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -63,6 +66,23 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         &mut self.mux
     }
 
+    /// Build CommandOptions with environment variables from LayoutConfig.
+    /// Converts owned (String, String) pairs to borrowed (&str, &str) for CommandOptions.
+    fn build_command_options<'a>(
+        &self,
+        config: &'a LayoutConfig<'a>,
+        env_slice: &'a [(&'a str, &'a str)],
+    ) -> CommandOptions<'a> {
+        CommandOptions {
+            cwd: Some(config.working_dir),
+            env: if env_slice.is_empty() {
+                None
+            } else {
+                Some(env_slice)
+            },
+        }
+    }
+
     /// Create a standard AH task layout with optional editor and agent panes.
     /// The split_mode determines how the view is split.
     pub fn create_task_layout(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
@@ -82,29 +102,34 @@ impl<M: Multiplexer> AwMultiplexer<M> {
             return self.create_agent_only_layout(config, &title);
         }
 
+        // Convert owned env vars to borrowed slices for CommandOptions
+        let env_owned: Vec<(String, String)> = config.env.clone().unwrap_or_default();
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let env_slice: &[(&str, &str)] = &env_refs;
+        let cmd_opts = self.build_command_options(config, env_slice);
+
         let (window_id, editor_pane) = match config.split_mode {
             SplitMode::None => {
-                // Create new window
+                // Create new window with editor command via init_command
+                // Using init_command ensures environment variables are properly injected
+                let editor_cmd = config.editor_cmd.unwrap_or("bash");
                 let window_opts = WindowOptions {
                     title: Some(&title),
                     cwd: Some(config.working_dir),
                     profile: None,
-                    init_command: None,
+                    init_command: Some(editor_cmd),
                     focus: config.focus,
+                    env: if env_slice.is_empty() {
+                        None
+                    } else {
+                        Some(env_slice)
+                    },
                 };
                 let window_id = self.mux.open_window(&window_opts)?;
 
                 // The window_id is the initial pane ID for new windows
                 let editor_pane = window_id.clone();
-                let editor_cmd = config.editor_cmd.unwrap_or("bash");
-                self.mux.run_command(
-                    &editor_pane,
-                    editor_cmd,
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
-                )?;
 
                 (window_id, editor_pane)
             }
@@ -138,10 +163,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     Some(&current_pane), // Split from the current pane
                     split_direction,
                     Some(50), // 50/50 split initially
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
+                    &cmd_opts,
                     Some(editor_cmd),
                 )?;
 
@@ -164,10 +186,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
             Some(&editor_pane), // Split from the editor pane
             split_direction,
             Some(30), // 70% for editor, 30% for agent
-            &CommandOptions {
-                cwd: Some(config.working_dir),
-                env: None,
-            },
+            &cmd_opts,
             Some(config.agent_cmd),
         )?;
         panes.insert(PaneRole::Agent, agent_pane);
@@ -179,10 +198,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                 Some(&panes[&PaneRole::Agent]),
                 SplitDirection::Vertical, // Always vertical for logs (bottom)
                 Some(70),                 // 70% agent, 30% logs
-                &CommandOptions {
-                    cwd: Some(config.working_dir),
-                    env: None,
-                },
+                &cmd_opts,
                 Some(log_cmd),
             )?;
             panes.insert(PaneRole::Logs, log_pane);
@@ -209,6 +225,14 @@ impl<M: Multiplexer> AwMultiplexer<M> {
     /// - Must specify commands at pane creation time via --command parameter
     fn create_task_layout_tilix(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
         let title = format!("ah-task-{}", config.task_id);
+
+        // Convert owned env vars to borrowed slices for CommandOptions
+        let env_owned: Vec<(String, String)> = config.env.clone().unwrap_or_default();
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let env_slice: &[(&str, &str)] = &env_refs;
+        let cmd_opts = self.build_command_options(config, env_slice);
+
         if config.editor_cmd.is_none() {
             let mut panes = HashMap::new();
             let (window_id, _agent_pane) = match config.split_mode {
@@ -219,6 +243,11 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                         profile: None,
                         init_command: Some(config.agent_cmd),
                         focus: config.focus,
+                        env: if env_slice.is_empty() {
+                            None
+                        } else {
+                            Some(env_slice)
+                        },
                     };
                     let wid = self.mux.open_window(&window_opts)?;
                     let agent_pane = wid.clone();
@@ -239,10 +268,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                         None,
                         split_direction,
                         None,
-                        &CommandOptions {
-                            cwd: Some(config.working_dir),
-                            env: None,
-                        },
+                        &cmd_opts,
                         Some(config.agent_cmd),
                     )?;
                     panes.insert(PaneRole::Agent, agent_pane.clone());
@@ -257,10 +283,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     None,
                     SplitDirection::Vertical,
                     None,
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
+                    &cmd_opts,
                     Some(log_cmd),
                 )?;
                 panes.insert(PaneRole::Logs, log_pane);
@@ -283,6 +306,11 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     profile: None,
                     init_command: Some(editor_cmd), // Use init_command for the initial command
                     focus: config.focus,
+                    env: if env_slice.is_empty() {
+                        None
+                    } else {
+                        Some(env_slice)
+                    },
                 };
                 let wid = self.mux.open_window(&window_opts)?;
 
@@ -307,10 +335,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     None, // Split from the current active pane
                     split_direction,
                     None, // Tilix doesn't support percentage sizing via CLI
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
+                    &cmd_opts,
                     Some(editor_cmd), // Must provide command at split time for Tilix
                 )?;
                 panes.insert(PaneRole::Editor, editor_pane.clone());
@@ -332,10 +357,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
             None,
             split_direction,
             None, // Tilix doesn't support percentage sizing via CLI
-            &CommandOptions {
-                cwd: Some(config.working_dir),
-                env: None,
-            },
+            &cmd_opts,
             Some(config.agent_cmd), // Must provide command at split time for Tilix
         )?;
         panes.insert(PaneRole::Agent, agent_pane);
@@ -347,10 +369,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                 None,
                 SplitDirection::Vertical, // Always vertical for logs (bottom)
                 None,                     // Tilix doesn't support percentage sizing via CLI
-                &CommandOptions {
-                    cwd: Some(config.working_dir),
-                    env: None,
-                },
+                &cmd_opts,
                 Some(log_cmd), // Must provide command at split time for Tilix
             )?;
             panes.insert(PaneRole::Logs, log_pane);
@@ -430,25 +449,32 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         config: &LayoutConfig,
         title: &str,
     ) -> Result<LayoutHandle, AwMuxError> {
+        // Convert owned env vars to borrowed slices for CommandOptions and WindowOptions
+        let env_owned: Vec<(String, String)> = config.env.clone().unwrap_or_default();
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let env_slice: &[(&str, &str)] = &env_refs;
+        let cmd_opts = self.build_command_options(config, env_slice);
+
         let (window_id, agent_pane) = match config.split_mode {
             SplitMode::None => {
+                // Use init_command instead of run_command so environment variables are
+                // properly injected via tmux's -e flag. run_command uses send-keys which
+                // doesn't support environment injection.
                 let window_opts = WindowOptions {
                     title: Some(title),
                     cwd: Some(config.working_dir),
                     profile: None,
-                    init_command: None,
+                    init_command: Some(config.agent_cmd),
                     focus: config.focus,
+                    env: if env_slice.is_empty() {
+                        None
+                    } else {
+                        Some(env_slice)
+                    },
                 };
                 let window_id = self.mux.open_window(&window_opts)?;
                 let agent_pane = window_id.clone();
-                self.mux.run_command(
-                    &agent_pane,
-                    config.agent_cmd,
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
-                )?;
 
                 (window_id, agent_pane)
             }
@@ -477,10 +503,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                     Some(&current_pane),
                     split_direction,
                     Some(50),
-                    &CommandOptions {
-                        cwd: Some(config.working_dir),
-                        env: None,
-                    },
+                    &cmd_opts,
                     Some(config.agent_cmd),
                 )?;
 
@@ -497,10 +520,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                 Some(&agent_pane),
                 SplitDirection::Vertical,
                 Some(70),
-                &CommandOptions {
-                    cwd: Some(config.working_dir),
-                    env: None,
-                },
+                &cmd_opts,
                 Some(log_cmd),
             )?;
             panes.insert(PaneRole::Logs, log_pane);
