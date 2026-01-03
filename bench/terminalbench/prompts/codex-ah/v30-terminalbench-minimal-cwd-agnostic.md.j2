@@ -11,6 +11,7 @@ Hidden tests may exist at `/tests` (don't create/modify `/tests`).
 - Prefer the simplest solution that satisfies the verifier.
 - Install only minimal dependencies if something is missing.
 - Verify your work before stopping.
+- Keep context small: redirect long command output to files (e.g. `cmd > /tmp/out.txt`) and inspect with `tail`, `sed -n`, `grep -n`/`rg`.
 
 ## Verification
 
@@ -20,7 +21,8 @@ Prefer verifier-equivalent checks:
 2. Else if `./test_outputs.py` exists: `python -m pytest -q ./test_outputs.py -rA`
 3. Else search for it in the workspace and run it if found.
 
+After substantive edits, re-run the best available verifier-equivalent check above (or an equivalent self-check). If `/logs/agent/supervisor/attempt-*/verify-last.txt` exists, read it to see supervisor-run local probe status.
+
 # TASK INSTRUCTION
 
 {{ instruction }}
-

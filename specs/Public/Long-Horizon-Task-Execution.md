@@ -1200,6 +1200,78 @@ If abandonment is detected:
 3. It creates a **forked session** via the REST API (using `POST /api/v1/sessions` with `from_snapshot` parameter) from the "best moment" (the branch point) where the implementation agent took a wrong turn.
 4. It injects targeted, helpful instructions to unstuck the agent.
 
+### Continuity Artifacts (Domain Memory)
+
+Long-horizon tasks routinely require multiple _revisions_ (restarts, retries, or time-travel forks). Continuity across revisions is one of the highest-leverage reliability improvements: it prevents the implementation agent from repeatedly re-deriving basic “domain facts” (paths, ports, formats, contract constraints) and keeps the context window small by offloading details to files.
+
+This spec therefore standardizes a minimal, supervisor-generated “domain memory” bundle, scoped to a single milestone (or single benchmark trial), that is persisted across revisions and referenced by pointer in the next revision’s prompt.
+
+#### Artifacts
+
+The supervisor SHOULD write the following artifacts in a stable, agent-readable location (e.g. `.ah/supervisor/<session>/<milestone>/...` or the per-trial logs mount):
+
+1. `task_contract.json` (per milestone/trial)
+   - Purpose: a compact, machine-readable contract extracted from the public task instruction and/or milestone spec.
+   - Inputs MUST be limited to agent-visible sources (e.g. milestone text, repository files, explicit CLI flags).
+   - MUST NOT include hidden verifier output, hidden tests, or “answer keys”.
+
+2. `attempt_summary.json` (per revision attempt)
+   - Purpose: record what changed, what failed, and what to do next, with file pointers (logs, local verification).
+   - SHOULD include a small set of structured fields that are stable across tasks so other tooling can consume it.
+
+#### Minimal Schema (Recommended)
+
+`task_contract.json`:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-01-02T00:00:00Z",
+  "milestone_or_task": "M3",
+  "instruction_sha256": "…",
+  "paths": ["/app/result.txt"],
+  "ports": [5328],
+  "format_tokens": ["jsonl", "csv"]
+}
+```
+
+`attempt_summary.json`:
+
+```json
+{
+  "schema_version": 1,
+  "attempt": 2,
+  "started_at": "2026-01-02T00:00:00Z",
+  "finished_at": "2026-01-02T00:10:00Z",
+  "outcome": "failed",
+  "files": {
+    "instruction": "/logs/agent/supervisor/attempt-02/instruction.txt",
+    "codex_log": "/logs/agent/supervisor/attempt-02/codex.txt",
+    "verify_last": "/logs/agent/supervisor/attempt-02/verify-last.txt"
+  },
+  "probes": [{ "name": "file exists: /app/result.txt", "required": false, "status": "FAIL" }],
+  "next_step": "Create /app/result.txt and rerun local verification."
+}
+```
+
+#### Prompt Injection Contract
+
+When launching a new revision, the supervisor SHOULD prepend a bounded “DOMAIN MEMORY” block (≤ ~1–2k chars) that:
+
+- Points to `task_contract.json`.
+- Points to the prior attempt’s `attempt_summary.json` and `verify-last.txt` (or equivalent verifier-output summary).
+- Includes only a _short_ human-readable summary (no large logs inline).
+
+This enables continuity even if the implementation agent must be restarted each revision.
+
+#### Non-Leaky Invariants
+
+To keep the method general and evaluation-safe, supervisors MUST follow these rules:
+
+- `task_contract.json` MUST be derivable from agent-visible inputs (task instruction, repository files, explicit run config).
+- `attempt_summary.json` MUST NOT include hidden verifier stdout/stderr or expected outputs from hidden tests.
+- If a “black-box verifier” exists, the supervisor MAY surface only sanitized signals (e.g. pass/fail and non-revealing metadata), but MUST NOT expose hidden test content.
+
 ### Coordinator Decision Flow (Step 2)
 
 The Coordinator examines the implementation agent's work and decides the next action:

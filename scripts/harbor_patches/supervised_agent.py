@@ -34,13 +34,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import textwrap
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
@@ -60,6 +63,8 @@ class _SupervisorConfig:
     attempt_timeout_sec: int
     black_box_verifier: bool
 
+    model_reasoning_effort: str | None
+
     reviewer_after_failures: int
     reviewer_max_calls: int
     reviewer_model_name: str | None
@@ -73,6 +78,10 @@ def _now_monotonic() -> float:
     return time.monotonic()
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def _model_arg(model_name: str) -> str:
     # Harbor's `model_name` is often "provider/model"; Codex wants just the model.
     return model_name.split("/", maxsplit=1)[-1]
@@ -84,6 +93,62 @@ def _truncate(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 1] + "…"
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _clean_path_token(token: str) -> str:
+    cleaned = token.strip().strip("`'\"")
+    while cleaned and cleaned[0] in "([{<":
+        cleaned = cleaned[1:]
+    while cleaned and cleaned[-1] in ")]}>,.;:":
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
+def _extract_contract(instruction: str) -> dict[str, object]:
+    paths: set[str] = set()
+    for match in re.finditer(r"(?P<path>(?:/|\\./)[^\\s`'\"<>]+)", instruction):
+        raw = match.group("path")
+        cleaned = _clean_path_token(raw)
+        if cleaned in ("/", "./"):
+            continue
+        if cleaned.startswith("/tests"):
+            continue
+        paths.add(cleaned)
+
+    ports: set[int] = set()
+    port_patterns = [
+        r"(?i)\\bport\\s+(?P<port>\\d{2,5})\\b",
+        r"(?i)--port(?:=|\\s+)(?P<port>\\d{2,5})\\b",
+        r"\\b(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0):(?P<port>\\d{2,5})\\b",
+    ]
+    for pattern in port_patterns:
+        for match in re.finditer(pattern, instruction):
+            try:
+                port = int(match.group("port"))
+            except ValueError:
+                continue
+            if 1 <= port <= 65535:
+                ports.add(port)
+
+    format_tokens: set[str] = set()
+    for path in paths:
+        name = Path(path).name
+        suffix = Path(name).suffix.lower().lstrip(".")
+        if suffix:
+            format_tokens.add(suffix)
+    for word in ("jsonl", "json", "yaml", "yml", "toml", "csv", "tsv", "proto", "sqlite"):
+        if re.search(rf"\\b{re.escape(word)}\\b", instruction, flags=re.IGNORECASE):
+            format_tokens.add(word)
+
+    return {
+        "paths": sorted(paths),
+        "ports": sorted(ports),
+        "format_tokens": sorted(format_tokens),
+    }
 
 
 class _VerifyStatus(str, Enum):
@@ -145,6 +210,7 @@ class SupervisedCodexAgent(BaseAgent):
         *,
         prompt_template_path: str | Path | None = None,
         instruction_preamble: str | None = None,
+        model_reasoning_effort: str | None = None,
         max_revisions: int = 3,
         verify_interval_sec: int = 120,
         verify_timeout_sec: int = 600,
@@ -169,6 +235,7 @@ class SupervisedCodexAgent(BaseAgent):
             stall_timeout_sec=max(60, int(stall_timeout_sec)),
             attempt_timeout_sec=max(60, int(attempt_timeout_sec)),
             black_box_verifier=bool(black_box_verifier),
+            model_reasoning_effort=(model_reasoning_effort or "").strip() or None,
             reviewer_after_failures=max(1, int(reviewer_after_failures)),
             reviewer_max_calls=max(0, int(reviewer_max_calls)),
             reviewer_model_name=reviewer_model_name,
@@ -222,6 +289,7 @@ class SupervisedCodexAgent(BaseAgent):
                   :PROPERTIES:
                   :agent: {self.name()}
                   :model: {self.model_name}
+                  :model_reasoning_effort: {self._cfg.model_reasoning_effort}
                   :max_revisions: {self._cfg.max_revisions}
                   :black_box_verifier: {self._cfg.black_box_verifier}
                   :verify_interval_sec: {self._cfg.verify_interval_sec}
@@ -236,6 +304,7 @@ class SupervisedCodexAgent(BaseAgent):
 
         task_instruction = instruction.strip() + "\n"
         await self._prepare_local_verify(environment, task_instruction)
+        self._write_task_contract(task_instruction)
 
         reviewer_calls = 0
         consecutive_failures = 0
@@ -247,6 +316,7 @@ class SupervisedCodexAgent(BaseAgent):
             attempt_dir_env = (
                 EnvironmentPaths.agent_dir / "supervisor" / attempt_dir_host.name
             )
+            attempt_started_at = _utc_now_iso()
 
             attempt_instruction = self._compose_attempt_instruction(
                 task_instruction,
@@ -294,6 +364,18 @@ class SupervisedCodexAgent(BaseAgent):
                         state="passed",
                         note="hidden verifier ok",
                     )
+                    await self._write_attempt_summary(
+                        environment=environment,
+                        attempt_dir_host=attempt_dir_host,
+                        attempt_dir_env=attempt_dir_env,
+                        attempt=attempt,
+                        attempt_started_at=attempt_started_at,
+                        attempt_finished_at=_utc_now_iso(),
+                        codex_pid=pid,
+                        monitor=monitor,
+                        black_box_result=black_box_result,
+                        outcome="passed",
+                    )
                     self._maybe_populate_usage_context(context, attempt_dir_host)
                     return
             else:
@@ -304,6 +386,18 @@ class SupervisedCodexAgent(BaseAgent):
                         attempt=attempt,
                         state="passed",
                         note="local verify ok",
+                    )
+                    await self._write_attempt_summary(
+                        environment=environment,
+                        attempt_dir_host=attempt_dir_host,
+                        attempt_dir_env=attempt_dir_env,
+                        attempt=attempt,
+                        attempt_started_at=attempt_started_at,
+                        attempt_finished_at=_utc_now_iso(),
+                        codex_pid=pid,
+                        monitor=monitor,
+                        black_box_result=None,
+                        outcome="passed",
                     )
                     self._maybe_populate_usage_context(context, attempt_dir_host)
                     return
@@ -317,6 +411,18 @@ class SupervisedCodexAgent(BaseAgent):
                         attempt=attempt,
                         state="unverified",
                         note="no local verifier-equivalent check available; deferring to Harbor verifier",
+                    )
+                    await self._write_attempt_summary(
+                        environment=environment,
+                        attempt_dir_host=attempt_dir_host,
+                        attempt_dir_env=attempt_dir_env,
+                        attempt=attempt,
+                        attempt_started_at=attempt_started_at,
+                        attempt_finished_at=_utc_now_iso(),
+                        codex_pid=pid,
+                        monitor=monitor,
+                        black_box_result=None,
+                        outcome="unverified",
                     )
                     self._maybe_populate_usage_context(context, attempt_dir_host)
                     return
@@ -351,6 +457,18 @@ class SupervisedCodexAgent(BaseAgent):
                     )
 
             failure_report = "\n\n".join(p.strip() for p in failure_report_parts if p.strip())
+            await self._write_attempt_summary(
+                environment=environment,
+                attempt_dir_host=attempt_dir_host,
+                attempt_dir_env=attempt_dir_env,
+                attempt=attempt,
+                attempt_started_at=attempt_started_at,
+                attempt_finished_at=_utc_now_iso(),
+                codex_pid=pid,
+                monitor=monitor,
+                black_box_result=black_box_result,
+                outcome="failed",
+            )
             reviewer_hint = None
 
             if (
@@ -391,6 +509,314 @@ class SupervisedCodexAgent(BaseAgent):
 
         return render_prompt_template(self._cfg.prompt_template_path, attempt_instruction)
 
+    def _write_task_contract(self, task_instruction: str) -> None:
+        task_name = getattr(self, "_task_name_for_verify", "") or "unknown"
+
+        contract_env_path = EnvironmentPaths.agent_dir / "supervisor" / "task_contract.json"
+        contract_host_path = self._supervisor_dir / "task_contract.json"
+
+        contract = {
+            "schema_version": 1,
+            "generated_at": _utc_now_iso(),
+            "task_name": task_name,
+            "instruction_sha256": _sha256_hex(task_instruction),
+            "agent_visible_path": contract_env_path.as_posix(),
+            **_extract_contract(task_instruction),
+        }
+
+        self._task_contract = contract
+        contract_host_path.write_text(
+            json.dumps(contract, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        )
+
+    @staticmethod
+    def _parse_verify_last(
+        verify_last_path: Path,
+    ) -> tuple[str | None, list[dict[str, str]]]:
+        if not verify_last_path.exists():
+            return None, []
+
+        local_verify: str | None = None
+        probes: list[dict[str, str]] = []
+
+        for raw_line in verify_last_path.read_text(errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            if line.startswith("local_verify:"):
+                local_verify = line.split(":", maxsplit=1)[-1].strip()
+                continue
+
+            if not line.startswith("- ["):
+                continue
+
+            status_end = line.find("]")
+            if status_end < 0:
+                continue
+            status = line[3:status_end].strip()
+            if status not in ("PASS", "FAIL"):
+                continue
+
+            rest = line[status_end + 1 :].strip()
+            output_path = ""
+            marker = " (see "
+            if marker in rest:
+                before, after = rest.rsplit(marker, maxsplit=1)
+                if after.endswith(")"):
+                    output_path = after[:-1].strip()
+                rest = before.strip()
+
+            name = rest.split(":", maxsplit=1)[0].strip()
+            if not name:
+                continue
+
+            probes.append({"name": name, "status": status, "output_path": output_path})
+
+        return local_verify, probes
+
+    async def _check_paths_presence(
+        self, environment: BaseEnvironment, paths: list[str]
+    ) -> dict[str, bool]:
+        if not paths:
+            return {}
+
+        command_lines = ["set +e"]
+        for path in paths:
+            quoted = shlex.quote(path)
+            command_lines.append(
+                f"if [ -e {quoted} ]; then printf '%s\\tPRESENT\\n' {quoted}; else printf '%s\\tMISSING\\n' {quoted}; fi"
+            )
+        command_lines.append("exit 0")
+
+        try:
+            result = await environment.exec(
+                command="\n".join(command_lines), timeout_sec=60
+            )
+        except Exception:
+            return {}
+
+        presence: dict[str, bool] = {}
+        for raw_line in (result.stdout or "").splitlines():
+            parts = raw_line.split("\t", maxsplit=1)
+            if len(parts) != 2:
+                continue
+            path, status = parts[0], parts[1]
+            presence[path] = status.strip() == "PRESENT"
+        return presence
+
+    async def _write_attempt_summary(
+        self,
+        *,
+        environment: BaseEnvironment,
+        attempt_dir_host: Path,
+        attempt_dir_env: Path,
+        attempt: int,
+        attempt_started_at: str,
+        attempt_finished_at: str,
+        codex_pid: int,
+        monitor: _MonitorResult,
+        black_box_result: _BlackBoxVerifierResult | None,
+        outcome: str,
+    ) -> None:
+        task_name = getattr(self, "_task_name_for_verify", "") or "unknown"
+        contract_env_path = EnvironmentPaths.agent_dir / "supervisor" / "task_contract.json"
+
+        verify_last_path_host = attempt_dir_host / "verify-last.txt"
+        local_verify, probe_results = self._parse_verify_last(verify_last_path_host)
+
+        required_by_name = {
+            probe.name: bool(probe.required)
+            for probe in getattr(self, "_local_probe_plan", [])
+        }
+
+        probes = []
+        failing_required_probes: list[str] = []
+        for probe in probe_results:
+            name = probe.get("name", "")
+            status = probe.get("status", "")
+            required = required_by_name.get(name, False)
+            if required and status == "FAIL":
+                failing_required_probes.append(name)
+            probes.append(
+                {
+                    "name": name,
+                    "required": required,
+                    "status": status,
+                    "output_path": probe.get("output_path", ""),
+                }
+            )
+
+        contract = getattr(self, "_task_contract", None)
+        contract_paths = (
+            list(contract.get("paths", []))
+            if isinstance(contract, dict) and isinstance(contract.get("paths"), list)
+            else []
+        )
+        contract_paths_checked = [
+            p for p in contract_paths if isinstance(p, str) and p.startswith("/")
+        ][:30]
+        presence = await self._check_paths_presence(environment, contract_paths_checked)
+        present_paths = [p for p in contract_paths_checked if presence.get(p)]
+        missing_paths = [p for p in contract_paths_checked if p not in present_paths]
+
+        termination_reason = ""
+        reason_path = attempt_dir_host / "diagnostics" / "reason.txt"
+        if reason_path.exists():
+            termination_reason = reason_path.read_text(errors="replace").strip()
+
+        local_verify_normalized: str | None = None
+        if local_verify in ("PASS", "FAIL", "UNAVAILABLE"):
+            local_verify_normalized = local_verify.lower()
+
+        next_step = "Review the task instruction and verify your artifacts directly."
+        if outcome == "passed":
+            next_step = "Done (verification passed)."
+        elif failing_required_probes:
+            next_step = (
+                "Fix failing required probes: "
+                + ", ".join(failing_required_probes[:6])
+                + ". Re-run local verification."
+            )
+        elif not monitor.verify_available:
+            next_step = (
+                "No supervisor verifier-equivalent checks were available. "
+                "Self-verify against the instruction."
+            )
+
+        summary = {
+            "schema_version": 1,
+            "attempt": attempt,
+            "task_name": task_name,
+            "started_at": attempt_started_at,
+            "finished_at": attempt_finished_at,
+            "codex_pid": codex_pid,
+            "outcome": outcome,
+            "monitor": {
+                "passed": monitor.passed,
+                "verify_available": monitor.verify_available,
+                "termination_reason": termination_reason,
+                "local_verify": local_verify_normalized,
+            },
+            "black_box_verifier": {
+                "enabled": bool(self._cfg.black_box_verifier),
+                "passed": black_box_result.passed if black_box_result else None,
+                "reward": black_box_result.reward if black_box_result else None,
+            },
+            "files": {
+                "task_contract": contract_env_path.as_posix(),
+                "instruction": (attempt_dir_env / "instruction.txt").as_posix(),
+                "codex_log": (attempt_dir_env / "codex.txt").as_posix(),
+                "verify_last": (attempt_dir_env / "verify-last.txt").as_posix(),
+                "attempt_summary": (attempt_dir_env / "attempt_summary.json").as_posix(),
+            },
+            "contract_paths": {
+                "checked_limit": len(contract_paths_checked),
+                "present": present_paths,
+                "missing": missing_paths,
+            },
+            "probes": probes,
+            "failing_required_probes": failing_required_probes,
+            "next_step": next_step,
+        }
+
+        (attempt_dir_host / "attempt_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        )
+
+    def _domain_memory_preamble(self, *, attempt: int) -> str | None:
+        contract = getattr(self, "_task_contract", None)
+        if not isinstance(contract, dict):
+            return None
+
+        contract_env_path = EnvironmentPaths.agent_dir / "supervisor" / "task_contract.json"
+
+        paths = contract.get("paths") if isinstance(contract.get("paths"), list) else []
+        ports = contract.get("ports") if isinstance(contract.get("ports"), list) else []
+        formats = (
+            contract.get("format_tokens")
+            if isinstance(contract.get("format_tokens"), list)
+            else []
+        )
+
+        path_list = [p for p in paths if isinstance(p, str)]
+        port_list = [p for p in ports if isinstance(p, int)]
+        fmt_list = [p for p in formats if isinstance(p, str)]
+
+        path_examples = path_list[:8]
+        extra_paths = len(path_list) - len(path_examples)
+
+        contract_line = (
+            f"- Contract tokens: {len(path_list)} paths"
+            + (f" (e.g. {', '.join(path_examples)})" if path_examples else "")
+            + (f" (+{extra_paths} more)" if extra_paths > 0 else "")
+        )
+        if port_list:
+            contract_line += f"; ports={port_list}"
+        if fmt_list:
+            contract_line += f"; formats={fmt_list[:8]}"
+
+        lines = [
+            "# DOMAIN MEMORY (supervisor-generated; non-leaky)",
+            f"- Task contract: `{contract_env_path.as_posix()}`",
+            contract_line,
+        ]
+
+        if attempt > 1:
+            prev_attempt = attempt - 1
+            prev_dir_host = self._supervisor_dir / f"attempt-{prev_attempt:02d}"
+            prev_summary_host = prev_dir_host / "attempt_summary.json"
+            prev_verify_env = (
+                EnvironmentPaths.agent_dir
+                / "supervisor"
+                / f"attempt-{prev_attempt:02d}"
+                / "verify-last.txt"
+            )
+            prev_summary_env = (
+                EnvironmentPaths.agent_dir
+                / "supervisor"
+                / f"attempt-{prev_attempt:02d}"
+                / "attempt_summary.json"
+            )
+
+            summary_line = f"- Previous attempt summary: `{prev_summary_env.as_posix()}` (see also `{prev_verify_env.as_posix()}`)"
+            details: list[str] = []
+
+            if prev_summary_host.exists():
+                try:
+                    prev = json.loads(prev_summary_host.read_text())
+                except json.JSONDecodeError:
+                    prev = {}
+                if isinstance(prev, dict):
+                    outcome = prev.get("outcome")
+                    if isinstance(outcome, str):
+                        details.append(f"outcome={outcome}")
+                    monitor = prev.get("monitor")
+                    if isinstance(monitor, dict):
+                        lv = monitor.get("local_verify")
+                        if isinstance(lv, str):
+                            details.append(f"local_verify={lv}")
+                    failing = prev.get("failing_required_probes")
+                    if isinstance(failing, list):
+                        failing_names = [p for p in failing if isinstance(p, str)][:6]
+                        if failing_names:
+                            details.append(f"failing_required_probes={failing_names}")
+                    contract_paths = prev.get("contract_paths")
+                    if isinstance(contract_paths, dict):
+                        missing = contract_paths.get("missing")
+                        if isinstance(missing, list):
+                            missing_paths = [
+                                p for p in missing if isinstance(p, str)
+                            ][:6]
+                            if missing_paths:
+                                details.append(f"missing_paths={missing_paths}")
+
+            if details:
+                summary_line += "\n  - " + "; ".join(details)
+            lines.append(summary_line)
+
+        return _truncate("\n".join(lines).strip() + "\n", 1400)
+
     def _compose_attempt_instruction(
         self,
         task_instruction: str,
@@ -402,6 +828,10 @@ class SupervisedCodexAgent(BaseAgent):
 
         if self._cfg.instruction_preamble:
             parts.append(self._cfg.instruction_preamble)
+
+        domain_memory = self._domain_memory_preamble(attempt=attempt)
+        if domain_memory:
+            parts.append(domain_memory)
 
         if attempt > 1:
             parts.append(
@@ -506,6 +936,11 @@ class SupervisedCodexAgent(BaseAgent):
                     fi
                     """
                 ).strip()
+
+        codex_config_flags = ""
+        if self._cfg.model_reasoning_effort:
+            config_str = f'model_reasoning_effort="{self._cfg.model_reasoning_effort}"'
+            codex_config_flags = f" --config {shlex.quote(config_str)}"
         command = textwrap.dedent(
             f"""\
             set -euo pipefail
@@ -519,7 +954,7 @@ class SupervisedCodexAgent(BaseAgent):
             setsid codex exec \
               --dangerously-bypass-approvals-and-sandbox \
               --skip-git-repo-check \
-              --model {shlex.quote(model)} \
+              --model {shlex.quote(model)}{codex_config_flags} \
               --json \
               -- - < {shlex.quote(instruction_path_env.as_posix())} \
               > {shlex.quote(output_path_env.as_posix())} 2>&1 &

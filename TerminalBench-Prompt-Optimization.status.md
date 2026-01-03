@@ -430,6 +430,44 @@ We do **not overwrite** prompts or results: benchmark prompt templates are versi
 
 ---
 
+## M11. Supervised fair-mode v2 harness continuity (“domain memory”) — DONE
+
+- **Deliverables**
+  - Add per-trial “domain memory” artifacts written by the supervisor and reused across revisions:
+    - `task_contract.json` (paths/ports/format tokens extracted from the public instruction).
+    - `attempt_summary.json` (what changed, what failed, next step + file pointers).
+  - Make continuity explicit across revisions by prepending a bounded “DOMAIN MEMORY” block pointing to those artifacts.
+  - Tighten the minimal TerminalBench prompt to encourage context offloading to files and to re-run verifier-equivalent checks after edits.
+  - Run a full TerminalBench 2.0 suite (89 tasks) under fair-mode constraints using the supervised harness.
+
+- **Verification**
+  - [x] Domain memory artifacts are written per trial/attempt under `jobs/**/agent/supervisor/`.
+  - [x] Configs committed for the full 89-task coverage run (split into disjoint subsets).
+  - [x] Aggregate tally for the disjoint 89-task coverage run is **63/89 passed** (mean **0.7079**).
+
+- **Implementation Status**
+  - Completed: the “continuity artifacts” pattern is implemented in the supervised harness and validated on a full 89-task TerminalBench coverage run.
+
+- **Implementation Details**
+  - Prompt template:
+    - `bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2`
+  - Harness code:
+    - `scripts/harbor_patches/supervised_agent.py` now writes `task_contract.json` and per-attempt `attempt_summary.json`, and prepends a bounded `# DOMAIN MEMORY` block on attempt 2+.
+  - Fair-mode v2 runs (disjoint coverage; local registry; no hidden verifier output in prompts):
+    - 10 tasks: `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh` (7/10 passed; mean 0.7)
+    - 20 tasks: `jobs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh` (14/20 passed; mean 0.7)
+    - 30 tasks: `jobs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh` (23/30 passed; mean 0.7667)
+    - remaining 29: `jobs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh` (19/29 passed; mean 0.6552)
+  - Aggregate tally across the disjoint 89 tasks: **63/89 passed**, mean **0.7078651685**.
+
+- **Key Source Files**
+  - `scripts/harbor_patches/supervised_agent.py`
+  - `bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2`
+  - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh.json`
+  - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh.json`
+  - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh.json`
+  - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh.json`
+
 ## Prompt version timeline (so far)
 
 - **v0 (repo guidance):** `AGENTS.md` (commit `4f1afb5e`) — comprehensive SDD methodology prompt.

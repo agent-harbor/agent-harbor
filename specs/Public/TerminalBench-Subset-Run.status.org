@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Improve the supervised-agent inner loop signal for the remaining hard tasks (notably `mteb-leaderboard`, `db-wal-recovery`) while keeping outputs non-leaky; rerun the 10-task subset to completion with the v36 config and compare to pure-Codex baseline.
-  :last_updated: 2025-12-29
+  :next_steps: Triage the fair-mode v2 full 89-task results (focus: timeout-heavy failures); then decide whether to (a) add a small allowlist of non-leaky local probes, or (b) adjust time budgets/model settings for the worst offenders, and rerun a targeted subset.
+  :last_updated: 2026-01-03
   :current_milestone: M7
   :END:
 
@@ -195,6 +195,8 @@
     - [x] Keep the black-box verifier loop, but add a non-leaky `test_outputs.py` signal and avoid stopping on weak local-probe PASS.
     - [x] Rerun a 10-task subset with the chosen strategy and compare against a pure-Codex baseline.
     - [x] Run a fair-mode v2 mixed 10-task subset with the cwd-agnostic harness and record results.
+    - [x] Run larger fair-mode v2 subsets (10/20/30) with disjoint task coverage and record results.
+    - [x] Run the remaining 29 tasks to complete full coverage (89/89) and record an aggregate tally.
     - [ ] Improve `mteb-leaderboard` / `db-wal-recovery` probe-guidance so repeated revisions converge instead of spinning.
 
 *** Verification
@@ -329,3 +331,33 @@
         - `n_errors=2` are `AgentTimeoutError` on `db-wal-recovery` (reward still `1.0`) and `make-mips-interpreter` (reward `0.0`).
         - `mteb-leaderboard` is still under-probed in fair mode (format-only local check); needs a sharper, non-oracle probe derived from public data/snapshots.
         - `overfull-hbox` local probe currently assumes `python3` exists (it didn’t in this container); probe should be rewritten to use `sha256sum` (or another portable hash path) so “protected files unchanged” is a reliable signal.
+
+    - Supervised fair-mode run (v2, mixed 10 tasks; local registry; model=gpt-5.1-codex):
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-055232.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-055232`
+      - Result summary: mean=0.6, passed=6, failed=4, n_errors=2 (`jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-055232/result.json`)
+
+    - Supervised fair-mode run (v2, mixed 10 tasks; local registry; model=gpt-5.2, reasoning_effort=xhigh):
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh`
+      - Result summary: mean=0.7, passed=7, failed=3, n_errors=3 (`jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh/result.json`)
+
+    - Supervised fair-mode run (v2, different 20 tasks; local registry; model=gpt-5.2-codex, reasoning_effort=xhigh):
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh`
+      - Result summary: mean=0.7, passed=14, failed=6, n_errors=5 (`jobs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh/result.json`)
+
+    - Supervised fair-mode run (v2, different 30 tasks; local registry; model=gpt-5.2-codex, reasoning_effort=xhigh):
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh`
+      - Result summary: mean=0.7666666667, passed=23, failed=7, n_errors=2 (`jobs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh/result.json`)
+
+    - Supervised fair-mode run (v2, remaining 29 tasks; local registry; model=gpt-5.2-codex, reasoning_effort=xhigh):
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh`
+      - Finished: `2026-01-03T10:57:45.674380` (`jobs/.../result.json`)
+      - Result summary: mean=0.6551724138, passed=19, failed=10, n_errors=4 (`jobs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh/result.json`)
+      - Timeout errors: `caffe-cifar-10`, `make-doom-for-mips`, `regex-chess`, `train-fasttext` (all `AgentTimeoutError`).
+
+    - Aggregate tally (disjoint coverage across 10+20+30+29 = 89 tasks; model=gpt-5.2-codex, reasoning_effort=xhigh):
+      - 63/89 passed (mean=0.7078651685).
