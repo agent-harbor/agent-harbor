@@ -7,7 +7,7 @@
 use libc::{c_int, c_void};
 use once_cell::sync::{Lazy, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use core_foundation::{base::TCFType, declare_TCFType, impl_TCFType};
 use scopeguard::guard;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use stackable_hooks::sip_rewrite::SipRewriteState;
 
 // SSZ imports
 use agentfs_client::{AgentFsClient, AllowlistConfig, ClientConfig, ProcessConfig};
@@ -28,11 +30,11 @@ use ssz::{Decode, Encode};
 use agentfs_proto::messages::{
     AclDeleteDefFileRequest, AclGetFdRequest, AclGetFileRequest, AclSetFdRequest,
     AclSetFileRequest, ChflagsRequest, ClonefileRequest, CopyfileRequest, DirEntry,
-    FchflagsRequest, FclonefileatRequest, FcopyfileRequest, FgetxattrRequest, FlistxattrRequest,
-    FremovexattrRequest, FsEventBroadcastRequest, FsetxattrRequest, GetattrlistRequest,
-    GetattrlistbulkRequest, GetxattrRequest, LchflagsRequest, ListxattrRequest, RemovexattrRequest,
-    Request, Response, SetattrlistRequest, SetxattrRequest, StatData, StatfsData,
-    SynthesizedKevent, TimespecData, WatchRegisterFSEventsRequest,
+    FchflagsRequest, FcopyfileRequest, FgetxattrRequest, FlistxattrRequest, FremovexattrRequest,
+    FsEventBroadcastRequest, FsetxattrRequest, GetattrlistRequest, GetattrlistbulkRequest,
+    GetxattrRequest, LchflagsRequest, ListxattrRequest, RemovexattrRequest, Request, Response,
+    SetattrlistRequest, SetxattrRequest, StatData, StatfsData, SynthesizedKevent, TimespecData,
+    WatchRegisterFSEventsRequest,
 };
 
 // Error codes for interpose forwarding failures
@@ -323,6 +325,9 @@ const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
 const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
 const ENV_ALLOWLIST: &str = "AGENTFS_INTERPOSE_ALLOWLIST";
 const ENV_LOG_LEVEL: &str = "AGENTFS_INTERPOSE_LOG";
+const ENV_SPAWN_LOG: &str = "AGENTFS_INTERPOSE_SPAWN_LOG";
+const ENV_SPAWN_BIND: &str = "AGENTFS_INTERPOSE_SPAWN_BIND";
+const ENV_TRACE_COPYFILE: &str = "AGENTFS_INTERPOSE_TRACE_COPYFILE";
 const ENV_FAIL_FAST: &str = "AGENTFS_INTERPOSE_FAIL_FAST";
 const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
@@ -1200,6 +1205,19 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     normalize_tmp_prefix_path(&resolved).unwrap_or(resolved)
 }
 
+fn resolve_realpath_candidate(path: &CStr) -> Option<PathBuf> {
+    let path_str = path.to_str().ok()?;
+    let path_buf = PathBuf::from(path_str);
+    let resolved = if path_buf.is_absolute() {
+        path_buf
+    } else {
+        let base = resolve_dirfd(libc::AT_FDCWD).or_else(|| std::env::current_dir().ok())?;
+        base.join(path_buf)
+    };
+    let resolved = normalize_tmp_prefix_path(&resolved).unwrap_or(resolved);
+    Some(normalize_absolute_path(&resolved).unwrap_or(resolved))
+}
+
 fn resolve_backstore_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -1354,7 +1372,23 @@ fn canonicalize_path_via_fd(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(cstr.to_string_lossy().as_ref()))
 }
 
+fn resolve_fd_path(fd: c_int) -> Option<PathBuf> {
+    if fd < 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_char) };
+    if rc != 0 {
+        return None;
+    }
+
+    let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
+    Some(PathBuf::from(cstr.to_string_lossy().as_ref()))
+}
+
 static REPO_ROOT_PATHS: OnceCell<Option<(PathBuf, PathBuf)>> = OnceCell::new();
+static SELF_DYLD_INSERT_LIBRARIES: OnceCell<Option<OsString>> = OnceCell::new();
 
 fn repo_root_paths() -> Option<(PathBuf, PathBuf)> {
     REPO_ROOT_PATHS
@@ -1390,6 +1424,17 @@ fn infer_cargo_target_dir_from_current_exe() -> Option<PathBuf> {
     }
 
     None
+}
+
+fn resolve_self_dylib_path() -> Option<OsString> {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let symbol = agentfs_interpose_force_reconnect as *const () as *const c_void;
+    let rc = unsafe { libc::dladdr(symbol, &mut info) };
+    if rc == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    let cstr = unsafe { CStr::from_ptr(info.dli_fname) };
+    Some(OsString::from(OsStr::from_bytes(cstr.to_bytes())))
 }
 
 fn resolve_cargo_target_dir_alias(path: &CStr) -> Option<CString> {
@@ -1506,6 +1551,16 @@ fn should_forward_path_to_agentfs(path: &CStr) -> bool {
     )
 }
 
+fn agentfs_error_is_not_found(err: &str) -> bool {
+    let err_lower = err.to_ascii_lowercase();
+    err_lower.contains("code 2")
+        || err_lower.contains("os error 2")
+        || err_lower.contains("enoent")
+        || err_lower.contains("notfound")
+        || err_lower.contains("not found")
+        || err_lower.contains("no such file")
+}
+
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -1570,6 +1625,12 @@ fn initialize() {
     if INIT_GUARD.set(()).is_err() {
         return;
     }
+
+    let _ = SELF_DYLD_INSERT_LIBRARIES.get_or_init(|| {
+        resolve_self_dylib_path()
+            .filter(|val| !val.is_empty())
+            .or_else(|| std::env::var_os("DYLD_INSERT_LIBRARIES").filter(|val| !val.is_empty()))
+    });
 
     if !is_enabled() {
         stackable_hooks::disable_auto_propagation();
@@ -1678,6 +1739,98 @@ fn log_message(message: &str) {
         .as_deref()
         .is_some_and(|v| matches!(v.to_str(), Some("0" | "false" | "FALSE" | "False")))
     {
+        return;
+    }
+    let pid = std::process::id();
+    // Avoid clippy::disallowed_methods (eprintln). Write directly to stderr.
+    {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "{LOG_PREFIX} [pid={pid}] {message}");
+    }
+}
+
+fn log_message_force(message: &str) {
+    let pid = std::process::id();
+    // Avoid clippy::disallowed_methods (eprintln). Write directly to stderr.
+    {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "{LOG_PREFIX} [pid={pid}] {message}");
+    }
+}
+
+fn spawn_log_enabled() -> bool {
+    std::env::var_os(ENV_SPAWN_LOG)
+        .as_deref()
+        .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "TRUE" | "True")))
+        || trace_copyfile_enabled()
+}
+
+fn spawn_bind_enabled() -> bool {
+    std::env::var_os(ENV_SPAWN_BIND)
+        .as_deref()
+        .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "TRUE" | "True")))
+}
+
+fn trace_copyfile_enabled() -> bool {
+    std::env::var_os(ENV_TRACE_COPYFILE)
+        .as_deref()
+        .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "TRUE" | "True")))
+}
+
+const BUILD_SCRIPT_TAGS: [&[u8]; 4] = [
+    b"build-script-build",
+    b"build_script_build",
+    b"build-script-main",
+    b"build_script_main",
+];
+const TRACE_BUILD_ARTIFACT_TAGS: [&[u8]; 6] = [
+    b"bindgen.rs",
+    b"build-script-build",
+    b"build_script_build",
+    b"build-script-main",
+    b"build_script_main",
+    b".rustc_info.json",
+];
+const TRACE_BUILD_OUTPUT_TAGS: [&[u8]; 2] = [b"/root-output", b"/output"];
+const TRACE_TARGET_DIR_TAG: &[u8] = b"/target";
+
+fn should_trace_build_artifact(bytes: &[u8]) -> bool {
+    if TRACE_BUILD_ARTIFACT_TAGS
+        .iter()
+        .any(|tag| bytes.windows(tag.len()).any(|window| window == *tag))
+    {
+        return true;
+    }
+
+    if !should_trace_target_dir(bytes) {
+        return false;
+    }
+
+    TRACE_BUILD_OUTPUT_TAGS
+        .iter()
+        .any(|tag| bytes.windows(tag.len()).any(|window| window == *tag))
+}
+
+fn should_trace_target_dir(bytes: &[u8]) -> bool {
+    bytes
+        .windows(TRACE_TARGET_DIR_TAG.len())
+        .any(|window| window == TRACE_TARGET_DIR_TAG)
+}
+
+fn is_build_script_basename(file_name: &[u8]) -> bool {
+    BUILD_SCRIPT_TAGS.iter().any(|tag| file_name.starts_with(tag))
+}
+
+fn contains_build_script(bytes: &[u8]) -> bool {
+    BUILD_SCRIPT_TAGS
+        .iter()
+        .any(|tag| bytes.windows(tag.len()).any(|window| window == *tag))
+}
+
+fn spawn_log(message: &str) {
+    if !spawn_log_enabled() {
         return;
     }
     let pid = std::process::id();
@@ -1827,12 +1980,27 @@ where
 
     // Decode the response
     match decode_ssz::<Response>(&msg_buf) {
+        Ok(Response::Error(err)) => {
+            let error_text = String::from_utf8_lossy(&err.error);
+            match err.code {
+                Some(code) => Err(format!("AgentFS daemon error (code {code}): {error_text}")),
+                None => Err(format!("AgentFS daemon error: {error_text}")),
+            }
+        }
         Ok(response) => match extract_response(response) {
             Some(result) => Ok(result),
             None => Err("unexpected response type".to_string()),
         },
         Err(e) => Err(format!("decode response failed: {}", e)),
     }
+}
+
+fn send_branch_bind_request(branch_id: &str, pid: u32) -> Result<(), String> {
+    let request = Request::branch_bind(branch_id.to_string(), Some(pid));
+    send_request(request, |response| match response {
+        Response::BranchBind(_) => Some(()),
+        _ => None,
+    })
 }
 
 /// Try to reconnect to the daemon and re-register all watches
@@ -1990,6 +2158,15 @@ fn attempt_handshake(
     log_message(&format!(
         "handshake acknowledged by {socket_display}: {acknowledgement}"
     ));
+    if spawn_log_enabled() {
+        spawn_log(&format!(
+            "handshake ok exe={} pid={} socket={} branch_env={:?}",
+            exe_name_owned,
+            pid,
+            socket_display,
+            std::env::var_os(ENV_BRANCH_ID)
+        ));
+    }
 
     // Bind the current process to the branch specified in the environment
     if let Some(branch_id_str) = std::env::var_os(ENV_BRANCH_ID) {
@@ -2000,12 +2177,24 @@ fn attempt_handshake(
                         "bound current process to branch {} via AgentFS control socket: {}",
                         branch_id_str, socket_display
                     ));
+                    if spawn_log_enabled() {
+                        spawn_log(&format!(
+                            "branch_bind ok exe={} pid={} branch={} socket={}",
+                            exe_name_owned, pid, branch_id_str, socket_display
+                        ));
+                    }
                 }
                 Err(err) => {
                     log_message(&format!(
                         "failed to bind current process to branch {}: {}",
                         branch_id_str, err
                     ));
+                    if spawn_log_enabled() {
+                        spawn_log(&format!(
+                            "branch_bind failed exe={} pid={} branch={} socket={} err={}",
+                            exe_name_owned, pid, branch_id_str, socket_display, err
+                        ));
+                    }
                     // Don't fail the handshake if branch binding fails
                 }
             }
@@ -2554,8 +2743,33 @@ mod interpose {
         result
     }
 
+    #[derive(Debug)]
+    struct DaemonOpError {
+        message: String,
+        code: Option<i32>,
+    }
+
+    impl DaemonOpError {
+        fn errno_or(&self, fallback: i32) -> i32 {
+            self.code.filter(|code| *code > 0).unwrap_or(fallback)
+        }
+    }
+
+    impl std::fmt::Display for DaemonOpError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.code {
+                Some(code) => write!(f, "AgentFS daemon error (code {code}): {}", self.message),
+                None => write!(f, "AgentFS daemon error: {}", self.message),
+            }
+        }
+    }
+
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
-    fn send_fd_open_request(path: &CStr, flags: c_int, mode: mode_t) -> Result<RawFd, String> {
+    fn send_fd_open_request(
+        path: &CStr,
+        flags: c_int,
+        mode: mode_t,
+    ) -> Result<RawFd, DaemonOpError> {
         let stream_arc = {
             let stream_guard = STREAM.lock().unwrap();
             log_message(&format!(
@@ -2577,7 +2791,10 @@ mod interpose {
                         std::process::exit(1);
                     } else {
                         log_message("STREAM not set, falling back to original open");
-                        return Err("not connected to AgentFS control socket".to_string());
+                        return Err(DaemonOpError {
+                            message: "not connected to AgentFS control socket".to_string(),
+                            code: Some(libc::EIO),
+                        });
                     }
                 }
             }
@@ -2593,9 +2810,16 @@ mod interpose {
         stream_guard
             .write_all(&ssz_len.to_le_bytes())
             .and_then(|_| stream_guard.write_all(&ssz_bytes))
-            .map_err(|e| format!("send fd_open request: {e}"))?;
+            .map_err(|e| DaemonOpError {
+                message: format!("send fd_open request: {e}"),
+                code: Some(libc::EIO),
+            })?;
 
-        let (response, received_fd) = recv_fd_open_response(&mut stream_guard)?;
+        let (response, received_fd) =
+            recv_fd_open_response(&mut stream_guard).map_err(|err| DaemonOpError {
+                message: err,
+                code: Some(libc::EIO),
+            })?;
 
         match response {
             Response::FdOpen(fd_response) => {
@@ -2608,22 +2832,31 @@ mod interpose {
                 log_message(&format!("received fd {} from daemon", fd));
 
                 if fd < 0 {
-                    return Err("invalid file descriptor received".to_string());
+                    return Err(DaemonOpError {
+                        message: "invalid file descriptor received".to_string(),
+                        code: Some(libc::EIO),
+                    });
                 }
 
                 // Duplicate the file descriptor to avoid issues with the received fd
                 let dup_fd = unsafe { libc::dup(fd) };
                 if dup_fd < 0 {
-                    return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
+                    return Err(DaemonOpError {
+                        message: format!("dup failed: {}", std::io::Error::last_os_error()),
+                        code: Some(libc::EIO),
+                    });
                 }
 
                 Ok(dup_fd as RawFd)
             }
-            Response::Error(err) => Err(format!(
-                "daemon error: {}",
-                String::from_utf8_lossy(&err.error)
-            )),
-            _ => Err("unexpected response type".to_string()),
+            Response::Error(err) => Err(DaemonOpError {
+                message: String::from_utf8_lossy(&err.error).into_owned(),
+                code: err.code.map(|code| code as i32),
+            }),
+            _ => Err(DaemonOpError {
+                message: "unexpected response type".to_string(),
+                code: Some(libc::EIO),
+            }),
         }
     }
 
@@ -2812,248 +3045,1906 @@ mod interpose {
         }
     }
 
+    unsafe fn agentfs_open_impl(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+        if path.is_null() {
+            return -1;
+        }
+
+        let c_path = unsafe { CStr::from_ptr(path) };
+        // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may still
+        // receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
+        let mode = sanitize_open_mode(flags, mode);
+
+        log_message(&format!(
+            "interposing open({}, {:#x}, {:#o})",
+            c_path.to_string_lossy(),
+            flags,
+            mode
+        ));
+
+        let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+            .then(|| {
+                let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                CString::new(resolved.as_os_str().as_bytes()).ok()
+            })
+            .flatten();
+        let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
+
+        let should_forward = should_forward_path_to_agentfs(daemon_path);
+        if trace_copyfile_enabled() && should_trace_build_artifact(daemon_path.to_bytes()) {
+            spawn_log(&format!(
+                "open trace path={} daemon_path={} should_forward={} repo_root={:?}",
+                c_path.to_string_lossy(),
+                daemon_path.to_string_lossy(),
+                should_forward,
+                std::env::var_os("AGENTFS_REPO_ROOT")
+            ));
+        }
+        if trace_copyfile_enabled()
+            && (flags & libc::O_CREAT) != 0
+            && should_trace_target_dir(daemon_path.to_bytes())
+        {
+            log_message_force(&format!(
+                "open create trace path={} daemon_path={} flags={:#x} mode={:#o} should_forward={}",
+                c_path.to_string_lossy(),
+                daemon_path.to_string_lossy(),
+                flags,
+                mode,
+                should_forward
+            ));
+        }
+
+        if !should_forward {
+            // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
+            let mut fallback_path = daemon_path;
+            let mut _fallback_storage: Option<CString> = None;
+            let mut result = libc::syscall(
+                SYS_OPEN,
+                fallback_path.as_ptr(),
+                flags,
+                mode as libc::c_uint,
+            ) as c_int;
+            if result < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
+                        _fallback_storage = Some(mapped);
+                        fallback_path = _fallback_storage
+                            .as_ref()
+                            .expect("fallback path storage set")
+                            .as_c_str();
+                        result = libc::syscall(
+                            SYS_OPEN,
+                            fallback_path.as_ptr(),
+                            flags,
+                            mode as libc::c_uint,
+                        ) as c_int;
+                    }
+                }
+            }
+            return result;
+        }
+
+        if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
+            let result =
+                libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint) as c_int;
+            if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                if let Ok(path_str) = mapped.to_str() {
+                    let path_buf = PathBuf::from(path_str);
+                    let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                    with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
+                }
+            }
+            return result;
+        }
+
+        // First try fd_open request
+        match send_fd_open_request(daemon_path, flags, mode) {
+            Ok(fd) => {
+                // Track directory fd if needed
+                if (flags & libc::O_DIRECTORY) != 0 {
+                    if let Ok(path_str) = daemon_path.to_str() {
+                        let path_buf = PathBuf::from(path_str);
+                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                        with_dirfd_mapping(|mapping| mapping.set_path(fd, canonical_path));
+                    }
+                }
+                log_message(&format!("fd_open succeeded, returning fd {}", fd));
+                fd as c_int
+            }
+            Err(err) => {
+                let fail_fast = std::env::var_os(ENV_FAIL_FAST).map(|s| s == "1").unwrap_or(false);
+                let message = format!(
+                    "fd_open failed for open({}, {:#x}, {:#o}): {}; no syscall fallback",
+                    daemon_path.to_string_lossy(),
+                    flags,
+                    mode,
+                    err
+                );
+                if trace_copyfile_enabled() || fail_fast {
+                    log_message_force(&message);
+                } else {
+                    log_message(&message);
+                }
+                unsafe { *libc::__error() = err.errno_or(libc::EIO) };
+                -1
+            }
+        }
+    }
+
+    unsafe fn agentfs_openat_impl(
+        dirfd: c_int,
+        path: *const c_char,
+        flags: c_int,
+        mode: mode_t,
+    ) -> c_int {
+        if path.is_null() {
+            return -1;
+        }
+
+        let c_path = unsafe { CStr::from_ptr(path) };
+        let mode = sanitize_open_mode(flags, mode);
+        log_message(&format!(
+            "interposing openat({}, {}, {:#x}, {:#o})",
+            dirfd,
+            c_path.to_string_lossy(),
+            flags,
+            mode
+        ));
+
+        let resolved_path = resolve_at_path(dirfd, c_path);
+        let resolved_cstring = match CString::new(resolved_path.as_os_str().as_bytes()) {
+            Ok(path) => path,
+            Err(_) => {
+                return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint)
+                    as c_int;
+            }
+        };
+
+        if let Some(mapped) = resolve_cargo_target_dir_alias(resolved_cstring.as_c_str()) {
+            let result =
+                libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint) as c_int;
+            if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
+                if let Ok(path_str) = mapped.to_str() {
+                    let path_buf = PathBuf::from(path_str);
+                    let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
+                    with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
+                }
+            }
+            return result;
+        }
+        let should_forward = should_forward_path_to_agentfs(resolved_cstring.as_c_str());
+        if trace_copyfile_enabled() && should_trace_build_artifact(resolved_cstring.as_bytes()) {
+            spawn_log(&format!(
+                "openat trace dirfd={} path={} resolved_path={} should_forward={} repo_root={:?}",
+                dirfd,
+                c_path.to_string_lossy(),
+                resolved_cstring.to_string_lossy(),
+                should_forward,
+                std::env::var_os("AGENTFS_REPO_ROOT")
+            ));
+        }
+        if trace_copyfile_enabled()
+            && (flags & libc::O_CREAT) != 0
+            && should_trace_target_dir(resolved_cstring.as_bytes())
+        {
+            log_message_force(&format!(
+                "openat create trace dirfd={} path={} resolved_path={} flags={:#x} mode={:#o} should_forward={}",
+                dirfd,
+                c_path.to_string_lossy(),
+                resolved_cstring.to_string_lossy(),
+                flags,
+                mode,
+                should_forward
+            ));
+        }
+
+        if !should_forward {
+            return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
+        }
+
+        match send_fd_open_request(resolved_cstring.as_c_str(), flags, mode) {
+            Ok(fd) => {
+                if (flags & libc::O_DIRECTORY) != 0 {
+                    let canonical_path =
+                        resolved_path.canonicalize().unwrap_or(resolved_path.clone());
+                    with_dirfd_mapping(|mapping| {
+                        mapping.set_path(fd, canonical_path);
+                    });
+                }
+                log_message(&format!(
+                    "fd_open succeeded for openat, returning fd {}",
+                    fd
+                ));
+                fd as c_int
+            }
+            Err(err) => {
+                let fail_fast = std::env::var_os(ENV_FAIL_FAST).map(|s| s == "1").unwrap_or(false);
+                let message = format!(
+                    "fd_open failed for openat(dirfd={}, path={}, {:#x}, {:#o}): {}; no syscall fallback",
+                    dirfd,
+                    resolved_cstring.to_string_lossy(),
+                    flags,
+                    mode,
+                    err
+                );
+                if trace_copyfile_enabled() || fail_fast {
+                    log_message_force(&message);
+                } else {
+                    log_message(&message);
+                }
+                unsafe { *libc::__error() = err.errno_or(libc::EIO) };
+                -1
+            }
+        }
+    }
+
     /// Interposed open function (fd_open + fd tracking)
     stackable_hooks::hook! {
         unsafe fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_open {
-            if path.is_null() {
-                return -1;
+            agentfs_open_impl(path, flags, mode)
+        }
+    }
+
+    /// Interposed __open_nocancel (libsystem_kernel entrypoint).
+    /// Some libc/std callers use the nocancel variant directly; treat it identically to `open`.
+    stackable_hooks::hook! {
+        unsafe fn __open_nocancel(path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my___open_nocancel {
+            if !path.is_null()
+                && trace_copyfile_enabled()
+                && should_trace_build_artifact(CStr::from_ptr(path).to_bytes())
+            {
+                spawn_log(&format!(
+                    "__open_nocancel trace path={} flags={:#x}",
+                    CStr::from_ptr(path).to_string_lossy(),
+                    flags
+                ));
             }
 
-            let c_path = unsafe { CStr::from_ptr(path) };
-            // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
-            // still receive a zeroed or malformed mode. Sanitize to keep fallback creates readable.
-            let mode = sanitize_open_mode(flags, mode);
-
-            log_message(&format!("interposing open({}, {:#x}, {:#o})", c_path.to_string_lossy(), flags, mode));
-
-            let resolved_path = (!c_path.to_bytes().starts_with(b"/")).then(|| {
-                let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
-                CString::new(resolved.as_os_str().as_bytes()).ok()
-            }).flatten();
-            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
-
-            if !should_forward_path_to_agentfs(daemon_path) {
-                // Bypass AgentFS for system paths (e.g. toolchains, /tmp, cargo registry).
-                let mut fallback_path = daemon_path;
-                let mut _fallback_storage: Option<CString> = None;
-                let mut result =
-                    libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint)
-                        as c_int;
-                if result < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ENOENT) {
-                        if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
-                            _fallback_storage = Some(mapped);
-                            fallback_path = _fallback_storage
-                                .as_ref()
-                                .expect("fallback path storage set")
-                                .as_c_str();
-                            result = libc::syscall(
-                                SYS_OPEN,
-                                fallback_path.as_ptr(),
-                                flags,
-                                mode as libc::c_uint,
-                            ) as c_int;
-                        }
-                    }
-                }
-                return result;
-            }
-
-            if let Some(mapped) = resolve_cargo_target_dir_alias(daemon_path) {
-                let result =
-                    libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint)
-                        as c_int;
-                if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                    if let Ok(path_str) = mapped.to_str() {
-                        let path_buf = PathBuf::from(path_str);
-                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                        with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
-                    }
-                }
-                return result;
-            }
-
-            // First try fd_open request
-            match send_fd_open_request(daemon_path, flags, mode) {
-                Ok(fd) => {
-                    // Track directory fd if needed
-                    if (flags & libc::O_DIRECTORY) != 0 {
-                        if let Ok(path_str) = daemon_path.to_str() {
-                            let path_buf = PathBuf::from(path_str);
-                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                            with_dirfd_mapping(|mapping| mapping.set_path(fd, canonical_path));
-                        }
-                    }
-                    log_message(&format!("fd_open succeeded, returning fd {}", fd));
-                    fd as c_int
-                }
-                Err(err) => {
-                    log_message(&format!("fd_open failed: {}, falling back to original", err));
-                    // Fall back to original function and track if it's a directory
-                    // Intentionally bypass hook chain: the daemon just refused the request and
-                    // re-entering via call_next! would re-trigger our hook (or other shims) and
-                    // risk wrong modes or recursion. Raw syscall matches libc’s behavior and
-                    // preserves the requested mode.
-                    let mut fallback_path = daemon_path;
-                    let mut _fallback_storage: Option<CString> = None;
-                    let mut result =
-                        libc::syscall(SYS_OPEN, fallback_path.as_ptr(), flags, mode as libc::c_uint) as c_int;
-                    if result < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::ENOENT) {
-                            if let Some(mapped) = resolve_repo_fallback_path(fallback_path) {
-                                _fallback_storage = Some(mapped);
-                                fallback_path = _fallback_storage
-                                    .as_ref()
-                                    .expect("fallback path storage set")
-                                    .as_c_str();
-                                result = libc::syscall(
-                                    SYS_OPEN,
-                                    fallback_path.as_ptr(),
-                                    flags,
-                                    mode as libc::c_uint,
-                                ) as c_int;
-                                if result >= 0 {
-                                    log_message(&format!(
-                                        "fallback open mapped {} -> {}",
-                                        c_path.to_string_lossy(),
-                                        fallback_path.to_string_lossy()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if result >= 0 && (flags & libc::O_CREAT) != 0 {
-                        // Capture the created file's mode to diagnose permission issues
-                        let mut created_stat: libc::stat = unsafe { std::mem::zeroed() };
-                        let stat_rc = unsafe { libc::fstat(result, &mut created_stat) };
-                        if stat_rc == 0 {
-                            log_message(&format!(
-                                "fallback open created fd {} with mode {:o}",
-                                result,
-                                created_stat.st_mode & 0o777
-                            ));
-                        } else {
-                            log_message("fallback open: fstat failed after creation");
-                        }
-                    }
-                    log_message(&format!(
-                        "fallback open({}) returned {}",
-                        fallback_path.to_string_lossy(),
-                        result
-                    ));
-                    if result < 0 {
-                        log_message(&format!(
-                            "fallback errno after open({}): {}",
-                            fallback_path.to_string_lossy(),
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                        if let Ok(path_str) = fallback_path.to_str() {
-                            let path_buf = PathBuf::from(path_str);
-                            let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                            with_dirfd_mapping(|mapping| {
-                                mapping.set_path(result, canonical_path);
-                            });
-                        }
-                    }
-                    result
-                }
-            }
+            agentfs_open_impl(path, flags, mode)
         }
     }
 
     /// Interposed openat function
     stackable_hooks::hook! {
         unsafe fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my_openat {
-            if path.is_null() {
-                return -1;
-            }
-
-            let c_path = unsafe { CStr::from_ptr(path) };
-            let mode = sanitize_open_mode(flags, mode);
-            log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
-
-            let resolved_path = resolve_at_path(dirfd, c_path);
-            let resolved_cstring = match CString::new(resolved_path.as_os_str().as_bytes()) {
-                Ok(path) => path,
-                Err(_) => {
-                    return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
-                }
-            };
-
-            if let Some(mapped) = resolve_cargo_target_dir_alias(resolved_cstring.as_c_str()) {
-                let result =
-                    libc::syscall(SYS_OPEN, mapped.as_ptr(), flags, mode as libc::c_uint) as c_int;
-                if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                    if let Ok(path_str) = mapped.to_str() {
-                        let path_buf = PathBuf::from(path_str);
-                        let canonical_path = path_buf.canonicalize().unwrap_or(path_buf);
-                        with_dirfd_mapping(|mapping| mapping.set_path(result, canonical_path));
-                    }
-                }
-                return result;
-            }
-            if !should_forward_path_to_agentfs(resolved_cstring.as_c_str()) {
-                return libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
-            }
-
-            match send_fd_open_request(resolved_cstring.as_c_str(), flags, mode) {
-                Ok(fd) => {
-                    if (flags & libc::O_DIRECTORY) != 0 {
-                        let canonical_path =
-                            resolved_path.canonicalize().unwrap_or(resolved_path.clone());
-                        with_dirfd_mapping(|mapping| {
-                            mapping.set_path(fd, canonical_path);
-                        });
-                    }
-                    log_message(&format!(
-                        "fd_open succeeded for openat, returning fd {}",
-                        fd
-                    ));
-                    fd as c_int
-                }
-                Err(err) => {
-                    log_message(&format!("fd_open failed for openat: {}, falling back to original", err));
-                    let result =
-                        libc::syscall(SYS_OPENAT, dirfd, path, flags, mode as libc::c_uint) as c_int;
-                    if result >= 0 && (flags & libc::O_DIRECTORY) != 0 {
-                        let canonical_path =
-                            resolved_path.canonicalize().unwrap_or(resolved_path);
-                        with_dirfd_mapping(|mapping| {
-                            mapping.set_path(result, canonical_path);
-                        });
-                    }
-                    result
-                }
-            }
+            agentfs_openat_impl(dirfd, path, flags, mode)
         }
+    }
+
+    /// Interposed __openat_nocancel (libsystem_kernel entrypoint).
+    /// Some libc/std callers use the nocancel variant directly; treat it identically to `openat`.
+    stackable_hooks::hook! {
+        unsafe fn __openat_nocancel(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int => my___openat_nocancel {
+            if !path.is_null()
+                && trace_copyfile_enabled()
+                && should_trace_build_artifact(CStr::from_ptr(path).to_bytes())
+            {
+                spawn_log(&format!(
+                    "__openat_nocancel trace dirfd={} path={} flags={:#x}",
+                    dirfd,
+                    CStr::from_ptr(path).to_string_lossy(),
+                    flags
+                ));
+            }
+
+            agentfs_openat_impl(dirfd, path, flags, mode)
+        }
+    }
+
+    unsafe fn agentfs_execve_impl<F>(
+        call_next: &F,
+        path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int
+    where
+        F: Fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int,
+    {
+        if path.is_null() {
+            return call_next(path, argv, envp);
+        }
+
+        let c_path = unsafe { CStr::from_ptr(path) };
+        let path_bytes = c_path.to_bytes();
+        let file_name = path_bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(path_bytes);
+        let spawn_logging = spawn_log_enabled();
+        let build_script_arg =
+            spawn_logging.then(|| unsafe { find_build_script_arg(argv) }).flatten();
+        let argv0 = spawn_logging.then(|| unsafe { find_argv0(argv) }).flatten();
+        let output_arg = spawn_logging.then(|| unsafe { find_output_arg(argv) }).flatten();
+        let trace_spawn_arg = trace_copyfile_enabled()
+            .then(|| unsafe { find_trace_spawn_arg(argv) })
+            .flatten();
+        let emit_arg = spawn_logging.then(|| unsafe { find_flag_value(argv, b"--emit") }).flatten();
+        let out_dir_arg =
+            spawn_logging.then(|| unsafe { find_flag_value(argv, b"--out-dir") }).flatten();
+        let crate_name_arg = spawn_logging
+            .then(|| unsafe { find_flag_value(argv, b"--crate-name") })
+            .flatten();
+        let linker_arg = spawn_logging
+            .then(|| unsafe { find_rustc_codegen_arg(argv, b"linker") })
+            .flatten();
+        let link_arg = spawn_logging
+            .then(|| unsafe { find_rustc_codegen_arg(argv, b"link-arg") })
+            .flatten();
+        let is_spawn_target = is_spawn_log_target(c_path);
+        let build_script_match = is_build_script_basename(file_name);
+        if build_script_match {
+            log_message(&format!("interposing execve({})", c_path.to_string_lossy()));
+        }
+        log_linker_spawn("execve", c_path, envp);
+        let mut rewritten_argv = None;
+        let argv_ptr = if is_ranlib_exec_path(c_path) {
+            if let Some(rewrite) = unsafe { rewrite_ranlib_argv(argv) } {
+                let argv_ptr = rewrite.argv.as_ptr();
+                rewritten_argv = Some(rewrite);
+                argv_ptr
+            } else {
+                argv
+            }
+        } else {
+            argv
+        };
+        let mut rewritten_envp = None;
+        let envp_ptr = if should_inject_dyld_insert_libraries(c_path) {
+            if let Some(rewrite) = unsafe { rewrite_envp_with_dyld_insert_libraries(envp) } {
+                let envp_ptr = rewrite.envp.as_ptr();
+                rewritten_envp = Some(rewrite);
+                envp_ptr
+            } else {
+                envp
+            }
+        } else {
+            envp
+        };
+        if spawn_logging && (build_script_match || build_script_arg.is_some()) {
+            let arg_display = build_script_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let output_display = output_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let emit_display = emit_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let out_dir_display = out_dir_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let crate_name_display = crate_name_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let linker_display = linker_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let link_arg_display = link_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "execve build-script path={} path_match={} argv0={} argv_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                build_script_match,
+                argv0_display,
+                arg_display,
+                output_display,
+                emit_display,
+                out_dir_display,
+                crate_name_display,
+                linker_display,
+                link_arg_display,
+                rewritten_envp.is_some()
+            ));
+        }
+        if let Some(trace_arg) = trace_spawn_arg.as_ref() {
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let arg_display = String::from_utf8_lossy(trace_arg).into_owned();
+            let output_display = output_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let emit_display = emit_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let out_dir_display = out_dir_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let crate_name_display = crate_name_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let linker_display = linker_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let link_arg_display = link_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "execve trace-spawn path={} argv0={} arg_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                argv0_display,
+                arg_display,
+                output_display,
+                emit_display,
+                out_dir_display,
+                crate_name_display,
+                linker_display,
+                link_arg_display,
+                rewritten_envp.is_some()
+            ));
+        }
+        if trace_copyfile_enabled() && !is_spawn_target {
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "execve trace-unknown path={} argv0={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                argv0_display,
+                rewritten_envp.is_some()
+            ));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let sip_state = if should_inject_dyld_insert_libraries(c_path) {
+            SipRewriteState::from_c_path(path)
+        } else {
+            SipRewriteState {
+                rewritten_path: None,
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let sip_state = ();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if spawn_log_enabled() && sip_state.rewritten_path.is_some() {
+            let rewritten = sip_state
+                .rewritten_path
+                .as_ref()
+                .map(|val| val.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "execve sip_rewrite {} -> {}",
+                c_path.to_string_lossy(),
+                rewritten
+            ));
+        }
+
+        if is_spawn_log_target(c_path) {
+            let dyld_self = SELF_DYLD_INSERT_LIBRARIES
+                .get()
+                .and_then(|val| val.as_ref())
+                .map(|val| val.to_string_lossy().into_owned());
+            spawn_log(&format!(
+                "execve {} envp_rewritten={} dyld_self={:?} socket={:?} branch={:?}",
+                c_path.to_string_lossy(),
+                rewritten_envp.is_some(),
+                dyld_self,
+                std::env::var_os(ENV_SOCKET),
+                std::env::var_os(ENV_BRANCH_ID)
+            ));
+        }
+        if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+            return call_next(mapped.as_ptr(), argv_ptr, envp_ptr);
+        }
+        if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+            return call_next(mapped.as_ptr(), argv_ptr, envp_ptr);
+        }
+
+        let _ = rewritten_argv;
+        let _ = rewritten_envp;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let exec_path = sip_state.path_ptr().unwrap_or(path);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let exec_path = path;
+        call_next(exec_path, argv_ptr, envp_ptr)
     }
 
     /// Interposed execve function
     stackable_hooks::hook! {
         unsafe fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int => my_execve {
-            if path.is_null() {
-                return stackable_hooks::call_next!(path, argv, envp);
+            let call_next = |path, argv, envp| stackable_hooks::call_next!(path, argv, envp);
+            agentfs_execve_impl(&call_next, path, argv, envp)
+        }
+    }
+
+    /// Interposed __execve (libsystem_kernel entrypoint).
+    stackable_hooks::hook! {
+        unsafe fn __execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int => my___execve {
+            let call_next = |path, argv, envp| stackable_hooks::call_next!(path, argv, envp);
+            agentfs_execve_impl(&call_next, path, argv, envp)
+        }
+    }
+
+    /// Interposed __mac_execve (libsystem_kernel entrypoint).
+    stackable_hooks::hook! {
+        unsafe fn __mac_execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int => my___mac_execve {
+            let call_next = |path, argv, envp| stackable_hooks::call_next!(path, argv, envp);
+            agentfs_execve_impl(&call_next, path, argv, envp)
+        }
+    }
+
+    fn is_ranlib_exec_path(path: &CStr) -> bool {
+        let bytes = path.to_bytes();
+        let file_name = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(bytes);
+        file_name == b"ranlib" || file_name == b"llvm-ranlib"
+    }
+
+    fn is_spawn_log_target(path: &CStr) -> bool {
+        if !spawn_log_enabled() {
+            return false;
+        }
+
+        let bytes = path.to_bytes();
+        let file_name = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(bytes);
+        if is_build_script_basename(file_name) {
+            return true;
+        }
+        matches!(
+            file_name,
+            b"rustc"
+                | b"rustdoc"
+                | b"rustup"
+                | b"cc"
+                | b"clang"
+                | b"clang++"
+                | b"ld"
+                | b"ld64"
+                | b"ld_classic"
+                | b"ld.lld"
+                | b"rust-lld"
+                | b"collect2"
+                | b"xcrun"
+        )
+    }
+
+    fn is_linker_log_target(path: &CStr) -> bool {
+        let bytes = path.to_bytes();
+        let file_name = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(bytes);
+        matches!(
+            file_name,
+            b"cc"
+                | b"clang"
+                | b"clang++"
+                | b"ld"
+                | b"ld64"
+                | b"ld_classic"
+                | b"ld.lld"
+                | b"rust-lld"
+                | b"collect2"
+        )
+    }
+
+    unsafe fn envp_lookup_value(envp: *const *const c_char, key: &[u8]) -> Option<Vec<u8>> {
+        const MAX_ENV: usize = 8192;
+
+        if envp.is_null() {
+            return None;
+        }
+
+        for index in 0..MAX_ENV {
+            let entry_ptr = unsafe { *envp.add(index) };
+            if entry_ptr.is_null() {
+                break;
             }
 
-            let c_path = unsafe { CStr::from_ptr(path) };
-            if let Ok(path_str) = c_path.to_str() {
-                if path_str.contains("build-script-build") {
-                    log_message(&format!("interposing execve({})", path_str));
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if bytes.starts_with(key) {
+                return Some(bytes[key.len()..].to_vec());
+            }
+        }
+
+        None
+    }
+
+    unsafe fn find_build_script_arg(argv: *const *const c_char) -> Option<Vec<u8>> {
+        const MAX_ARGV: usize = 256;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        for index in 0..MAX_ARGV {
+            let entry_ptr = unsafe { *argv.add(index) };
+            if entry_ptr.is_null() {
+                break;
+            }
+
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if contains_build_script(bytes) {
+                return Some(bytes.to_vec());
+            }
+        }
+
+        None
+    }
+
+    unsafe fn find_output_arg(argv: *const *const c_char) -> Option<Vec<u8>> {
+        const MAX_ARGV: usize = 256;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        let mut saw_output_flag = false;
+        for index in 0..MAX_ARGV {
+            let entry_ptr = unsafe { *argv.add(index) };
+            if entry_ptr.is_null() {
+                break;
+            }
+
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if saw_output_flag {
+                return Some(bytes.to_vec());
+            }
+            if bytes == b"-o" {
+                saw_output_flag = true;
+                continue;
+            }
+            if bytes.starts_with(b"-o") && bytes.len() > 2 {
+                return Some(bytes[2..].to_vec());
+            }
+        }
+
+        None
+    }
+
+    unsafe fn find_flag_value(argv: *const *const c_char, flag: &[u8]) -> Option<Vec<u8>> {
+        const MAX_ARGV: usize = 256;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        let mut saw_flag = false;
+        for index in 0..MAX_ARGV {
+            let entry_ptr = unsafe { *argv.add(index) };
+            if entry_ptr.is_null() {
+                break;
+            }
+
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if saw_flag {
+                return Some(bytes.to_vec());
+            }
+            if bytes == flag {
+                saw_flag = true;
+                continue;
+            }
+            if bytes.starts_with(flag) && bytes.get(flag.len()) == Some(&b'=') {
+                return Some(bytes[flag.len() + 1..].to_vec());
+            }
+        }
+
+        None
+    }
+
+    unsafe fn find_rustc_codegen_arg(argv: *const *const c_char, key: &[u8]) -> Option<Vec<u8>> {
+        const MAX_ARGV: usize = 256;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        let mut saw_codegen = false;
+        for index in 0..MAX_ARGV {
+            let entry_ptr = unsafe { *argv.add(index) };
+            if entry_ptr.is_null() {
+                break;
+            }
+
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if saw_codegen {
+                saw_codegen = false;
+                if bytes.starts_with(key) && bytes.get(key.len()) == Some(&b'=') {
+                    return Some(bytes[key.len() + 1..].to_vec());
+                }
+                continue;
+            }
+            if bytes == b"-C" {
+                saw_codegen = true;
+                continue;
+            }
+            if bytes.starts_with(b"-C") {
+                let rest = &bytes[2..];
+                if rest.starts_with(key) && rest.get(key.len()) == Some(&b'=') {
+                    return Some(rest[key.len() + 1..].to_vec());
                 }
             }
-            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
-                return stackable_hooks::call_next!(mapped.as_ptr(), argv, envp);
-            }
-            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
-                return stackable_hooks::call_next!(mapped.as_ptr(), argv, envp);
+        }
+
+        None
+    }
+
+    unsafe fn find_trace_spawn_arg(argv: *const *const c_char) -> Option<Vec<u8>> {
+        const MAX_ARGV: usize = 256;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        for index in 0..MAX_ARGV {
+            let entry_ptr = unsafe { *argv.add(index) };
+            if entry_ptr.is_null() {
+                break;
             }
 
-            stackable_hooks::call_next!(path, argv, envp)
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if should_trace_build_artifact(bytes) || should_trace_target_dir(bytes) {
+                return Some(bytes.to_vec());
+            }
         }
+
+        None
+    }
+
+    unsafe fn find_argv0(argv: *const *const c_char) -> Option<Vec<u8>> {
+        if argv.is_null() {
+            return None;
+        }
+
+        let entry_ptr = unsafe { *argv };
+        if entry_ptr.is_null() {
+            return None;
+        }
+
+        let entry = unsafe { CStr::from_ptr(entry_ptr) };
+        Some(entry.to_bytes().to_vec())
+    }
+
+    fn log_linker_spawn(event: &str, path: &CStr, envp: *const *const c_char) {
+        if !spawn_log_enabled() || !is_linker_log_target(path) {
+            return;
+        }
+
+        let resolved = resolve_backstore_exec_path(path)
+            .or_else(|| resolve_cargo_target_dir_alias(path))
+            .map(|mapped| mapped.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let repo_root = std::env::var_os("AGENTFS_REPO_ROOT");
+        let dyld_value = unsafe {
+            envp_lookup_value(envp, b"DYLD_INSERT_LIBRARIES=")
+                .map(|val| String::from_utf8_lossy(&val).into_owned())
+        };
+        let socket_value = unsafe {
+            envp_lookup_value(envp, b"AGENTFS_INTERPOSE_SOCKET=")
+                .map(|val| String::from_utf8_lossy(&val).into_owned())
+        };
+        let repo_value = unsafe {
+            envp_lookup_value(envp, b"AGENTFS_REPO_ROOT=")
+                .map(|val| String::from_utf8_lossy(&val).into_owned())
+        };
+        let dyld_has_self = dyld_value.as_ref().map(|val| {
+            SELF_DYLD_INSERT_LIBRARIES
+                .get()
+                .and_then(|inner| inner.as_ref())
+                .map(|needle| {
+                    let needle_str = needle.to_string_lossy();
+                    val.contains(needle_str.as_ref())
+                })
+                .unwrap_or(false)
+        });
+        spawn_log(&format!(
+            "{event} linker path={} resolved={} repo_root_set={} repo_root={:?} envp_null={} dyld_has_self={:?} dyld={:?} socket={:?} repo={:?}",
+            path.to_string_lossy(),
+            resolved,
+            repo_root.is_some(),
+            repo_root,
+            envp.is_null(),
+            dyld_has_self,
+            dyld_value,
+            socket_value,
+            repo_value
+        ));
+    }
+
+    fn should_inject_dyld_insert_libraries(path: &CStr) -> bool {
+        if std::env::var_os(ENV_SOCKET).filter(|val| !val.is_empty()).is_none() {
+            return false;
+        }
+
+        // Cargo (and some build scripts) sanitize DYLD_* vars for certain subprocesses (notably rustc).
+        // Once we are running under AgentFS interpose, ensure the shim is re-injected for all spawned
+        // processes so they observe overlay-only build artifacts (e.g. OUT_DIR/bindgen.rs).
+        let _ = path;
+        true
+    }
+
+    fn resolve_sandbox_tools_spawnp_path(path: &CStr) -> Option<CString> {
+        let bytes = path.to_bytes();
+        if bytes.is_empty() || bytes.contains(&b'/') {
+            return None;
+        }
+
+        let tools_dir = std::env::var_os("AH_SANDBOX_TOOLS_DIR")?;
+        let candidate = Path::new(&tools_dir).join("bin").join(OsStr::from_bytes(bytes));
+        if candidate.exists() {
+            CString::new(candidate.as_os_str().as_bytes()).ok()
+        } else {
+            None
+        }
+    }
+
+    struct RewrittenArgv {
+        _strings: Vec<CString>,
+        argv: Vec<*const c_char>,
+    }
+
+    struct RewrittenEnvp {
+        _strings: Vec<CString>,
+        envp: Vec<*const c_char>,
+    }
+
+    extern "C" {
+        static mut environ: *mut *mut c_char;
+    }
+
+    unsafe fn rewrite_envp_with_dyld_insert_libraries(
+        envp: *const *const c_char,
+    ) -> Option<RewrittenEnvp> {
+        const MAX_ENV: usize = 8192;
+
+        let injected = SELF_DYLD_INSERT_LIBRARIES
+            .get()
+            .and_then(|val| val.as_ref())
+            .filter(|val| !val.is_empty())?;
+
+        let socket_value = std::env::var_os(ENV_SOCKET).filter(|val| !val.is_empty());
+        let branch_id_value = std::env::var_os(ENV_BRANCH_ID).filter(|val| !val.is_empty());
+        let repo_root_value = std::env::var_os("AGENTFS_REPO_ROOT").filter(|val| !val.is_empty());
+        let spawn_log_value = std::env::var_os(ENV_SPAWN_LOG).filter(|val| !val.is_empty());
+        let spawn_bind_value = std::env::var_os(ENV_SPAWN_BIND).filter(|val| !val.is_empty());
+        let trace_copyfile_value =
+            std::env::var_os(ENV_TRACE_COPYFILE).filter(|val| !val.is_empty());
+        let fail_fast_value = std::env::var_os(ENV_FAIL_FAST).filter(|val| !val.is_empty());
+        let interpose_exe_value =
+            std::env::var_os("AGENTFS_INTERPOSE_EXE").filter(|val| !val.is_empty());
+        let runtime_dir_value =
+            std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR").filter(|val| !val.is_empty());
+        let backstore_root_value =
+            std::env::var_os("AGENTFS_BACKSTORE_ROOT").filter(|val| !val.is_empty());
+        let backstore_mode_value =
+            std::env::var_os("AGENTFS_BACKSTORE_MODE").filter(|val| !val.is_empty());
+        let backstore_native_value = std::env::var_os("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS")
+            .filter(|val| !val.is_empty());
+        let cargo_target_dir_value =
+            std::env::var_os("AGENTFS_CARGO_TARGET_DIR").filter(|val| !val.is_empty());
+
+        let mut envp = envp;
+        if envp.is_null() {
+            envp = unsafe { environ as *const *const c_char };
+        }
+        if envp.is_null() {
+            return None;
+        }
+
+        let injected_str = injected.to_string_lossy();
+        let mut changed = false;
+        let mut saw_dyld = false;
+        let mut saw_socket = false;
+        let mut saw_branch = false;
+        let mut saw_repo_root = false;
+        let mut saw_spawn_log = false;
+        let mut saw_spawn_bind = false;
+        let mut saw_trace_copyfile = false;
+        let mut saw_fail_fast = false;
+        let mut saw_interpose_exe = false;
+        let mut saw_runtime_dir = false;
+        let mut saw_backstore_root = false;
+        let mut saw_backstore_mode = false;
+        let mut saw_backstore_prefer = false;
+        let mut saw_cargo_target_dir = false;
+        let mut strings = Vec::new();
+        let mut env_out: Vec<*const c_char> = Vec::new();
+
+        for index in 0..MAX_ENV {
+            let entry_ptr = unsafe { *envp.add(index) };
+            if entry_ptr.is_null() {
+                break;
+            }
+
+            let entry = unsafe { CStr::from_ptr(entry_ptr) };
+            let bytes = entry.to_bytes();
+            if bytes.starts_with(b"DYLD_INSERT_LIBRARIES=") {
+                saw_dyld = true;
+                let existing = &bytes[b"DYLD_INSERT_LIBRARIES=".len()..];
+                let existing_str = String::from_utf8_lossy(existing);
+                let already_present = existing_str.split(':').any(|part| part == injected_str);
+                if already_present {
+                    env_out.push(entry_ptr);
+                    continue;
+                }
+
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"DYLD_INSERT_LIBRARIES=");
+                new_val.extend_from_slice(injected.as_os_str().as_bytes());
+                if !existing.is_empty() {
+                    new_val.extend_from_slice(b":");
+                    new_val.extend_from_slice(existing);
+                }
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                } else {
+                    env_out.push(entry_ptr);
+                }
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_SOCKET=") {
+                saw_socket = true;
+                if let Some(socket_value) = socket_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_SOCKET=".len()..];
+                    let want = socket_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SOCKET=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_BRANCH_ID=") {
+                saw_branch = true;
+                if let Some(branch_id_value) = branch_id_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_BRANCH_ID=".len()..];
+                    let want = branch_id_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_BRANCH_ID=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_REPO_ROOT=") {
+                saw_repo_root = true;
+                if let Some(repo_root_value) = repo_root_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_REPO_ROOT=".len()..];
+                    let want = repo_root_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_REPO_ROOT=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_EXE=") {
+                saw_interpose_exe = true;
+                if let Some(interpose_exe_value) = interpose_exe_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_EXE=".len()..];
+                    let want = interpose_exe_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_EXE=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_RUNTIME_DIR=") {
+                saw_runtime_dir = true;
+                if let Some(runtime_dir_value) = runtime_dir_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_RUNTIME_DIR=".len()..];
+                    let want = runtime_dir_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_RUNTIME_DIR=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_SPAWN_LOG=") {
+                saw_spawn_log = true;
+                if let Some(spawn_log_value) = spawn_log_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_SPAWN_LOG=".len()..];
+                    let want = spawn_log_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SPAWN_LOG=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_SPAWN_BIND=") {
+                saw_spawn_bind = true;
+                if let Some(spawn_bind_value) = spawn_bind_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_SPAWN_BIND=".len()..];
+                    let want = spawn_bind_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SPAWN_BIND=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_TRACE_COPYFILE=") {
+                saw_trace_copyfile = true;
+                if let Some(trace_copyfile_value) = trace_copyfile_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_TRACE_COPYFILE=".len()..];
+                    let want = trace_copyfile_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_TRACE_COPYFILE=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_BACKSTORE_ROOT=") {
+                saw_backstore_root = true;
+                if let Some(backstore_root_value) = backstore_root_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_BACKSTORE_ROOT=".len()..];
+                    let want = backstore_root_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_BACKSTORE_ROOT=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_BACKSTORE_MODE=") {
+                saw_backstore_mode = true;
+                if let Some(backstore_mode_value) = backstore_mode_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_BACKSTORE_MODE=".len()..];
+                    let want = backstore_mode_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_BACKSTORE_MODE=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=") {
+                saw_backstore_prefer = true;
+                if let Some(backstore_native_value) = backstore_native_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=".len()..];
+                    let want = backstore_native_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_CARGO_TARGET_DIR=") {
+                saw_cargo_target_dir = true;
+                if let Some(cargo_target_dir_value) = cargo_target_dir_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_CARGO_TARGET_DIR=".len()..];
+                    let want = cargo_target_dir_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_CARGO_TARGET_DIR=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            if bytes.starts_with(b"AGENTFS_INTERPOSE_FAIL_FAST=") {
+                saw_fail_fast = true;
+                if let Some(fail_fast_value) = fail_fast_value.as_ref() {
+                    let existing = &bytes[b"AGENTFS_INTERPOSE_FAIL_FAST=".len()..];
+                    let want = fail_fast_value.as_os_str().as_bytes();
+                    if existing != want {
+                        let mut new_val = Vec::new();
+                        new_val.extend_from_slice(b"AGENTFS_INTERPOSE_FAIL_FAST=");
+                        new_val.extend_from_slice(want);
+                        if let Ok(cstring) = CString::new(new_val) {
+                            strings.push(cstring);
+                            env_out.push(strings.last().expect("just pushed").as_ptr());
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                env_out.push(entry_ptr);
+                continue;
+            }
+
+            env_out.push(entry_ptr);
+        }
+
+        if !saw_dyld {
+            let mut new_val = Vec::new();
+            new_val.extend_from_slice(b"DYLD_INSERT_LIBRARIES=");
+            new_val.extend_from_slice(injected.as_os_str().as_bytes());
+            if let Ok(cstring) = CString::new(new_val) {
+                strings.push(cstring);
+                env_out.push(strings.last().expect("just pushed").as_ptr());
+                changed = true;
+            }
+        }
+
+        if !saw_socket {
+            if let Some(socket_value) = socket_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SOCKET=");
+                new_val.extend_from_slice(socket_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_branch {
+            if let Some(branch_id_value) = branch_id_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_BRANCH_ID=");
+                new_val.extend_from_slice(branch_id_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_repo_root {
+            if let Some(repo_root_value) = repo_root_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_REPO_ROOT=");
+                new_val.extend_from_slice(repo_root_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_interpose_exe {
+            if let Some(interpose_exe_value) = interpose_exe_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_EXE=");
+                new_val.extend_from_slice(interpose_exe_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_runtime_dir {
+            if let Some(runtime_dir_value) = runtime_dir_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_RUNTIME_DIR=");
+                new_val.extend_from_slice(runtime_dir_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_spawn_log {
+            if let Some(spawn_log_value) = spawn_log_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SPAWN_LOG=");
+                new_val.extend_from_slice(spawn_log_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_spawn_bind {
+            if let Some(spawn_bind_value) = spawn_bind_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_SPAWN_BIND=");
+                new_val.extend_from_slice(spawn_bind_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_trace_copyfile {
+            if let Some(trace_copyfile_value) = trace_copyfile_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_TRACE_COPYFILE=");
+                new_val.extend_from_slice(trace_copyfile_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_backstore_root {
+            if let Some(backstore_root_value) = backstore_root_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_BACKSTORE_ROOT=");
+                new_val.extend_from_slice(backstore_root_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_backstore_mode {
+            if let Some(backstore_mode_value) = backstore_mode_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_BACKSTORE_MODE=");
+                new_val.extend_from_slice(backstore_mode_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_backstore_prefer {
+            if let Some(backstore_native_value) = backstore_native_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS=");
+                new_val.extend_from_slice(backstore_native_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_cargo_target_dir {
+            if let Some(cargo_target_dir_value) = cargo_target_dir_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_CARGO_TARGET_DIR=");
+                new_val.extend_from_slice(cargo_target_dir_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !saw_fail_fast {
+            if let Some(fail_fast_value) = fail_fast_value.as_ref() {
+                let mut new_val = Vec::new();
+                new_val.extend_from_slice(b"AGENTFS_INTERPOSE_FAIL_FAST=");
+                new_val.extend_from_slice(fail_fast_value.as_os_str().as_bytes());
+                if let Ok(cstring) = CString::new(new_val) {
+                    strings.push(cstring);
+                    env_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            return None;
+        }
+
+        env_out.push(ptr::null());
+        Some(RewrittenEnvp {
+            _strings: strings,
+            envp: env_out,
+        })
+    }
+
+    unsafe fn rewrite_ranlib_argv(argv: *const *const c_char) -> Option<RewrittenArgv> {
+        const MAX_ARGS: usize = 4096;
+
+        if argv.is_null() {
+            return None;
+        }
+
+        let mut changed = false;
+        let mut strings = Vec::new();
+        let mut argv_out: Vec<*const c_char> = Vec::new();
+
+        for index in 0..MAX_ARGS {
+            let arg_ptr = unsafe { *argv.add(index) };
+            if arg_ptr.is_null() {
+                break;
+            }
+
+            let arg = unsafe { CStr::from_ptr(arg_ptr) };
+            if index > 0 {
+                if let Some(mapped) = map_arg_to_backstore_path(arg) {
+                    strings.push(mapped);
+                    argv_out.push(strings.last().expect("just pushed").as_ptr());
+                    changed = true;
+                    continue;
+                }
+            }
+
+            argv_out.push(arg_ptr);
+        }
+
+        argv_out.push(ptr::null());
+
+        if changed {
+            Some(RewrittenArgv {
+                _strings: strings,
+                argv: argv_out,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn map_arg_to_backstore_path(arg: &CStr) -> Option<CString> {
+        let bytes = arg.to_bytes();
+        if bytes.starts_with(b"-") || !bytes.starts_with(b"/") {
+            return None;
+        }
+
+        let path_buf = PathBuf::from(OsStr::from_bytes(bytes));
+        let normalized = normalize_tmp_prefix_path(&path_buf).unwrap_or_else(|| path_buf.clone());
+
+        let candidate = resolve_backstore_path(&normalized)?;
+        if !candidate.exists() {
+            return None;
+        }
+
+        log_message(&format!(
+            "spawn arg mapped {} -> {}",
+            normalized.display(),
+            candidate.display()
+        ));
+        CString::new(candidate.as_os_str().as_bytes()).ok()
+    }
+
+    unsafe fn agentfs_posix_spawn_impl<F>(
+        call_next: &F,
+        event: &str,
+        pid: *mut libc::pid_t,
+        path: *const c_char,
+        file_actions: *const libc::posix_spawn_file_actions_t,
+        attrp: *const libc::posix_spawnattr_t,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int
+    where
+        F: Fn(
+            *mut libc::pid_t,
+            *const c_char,
+            *const libc::posix_spawn_file_actions_t,
+            *const libc::posix_spawnattr_t,
+            *const *const c_char,
+            *const *const c_char,
+        ) -> c_int,
+    {
+        if path.is_null() {
+            return call_next(pid, path, file_actions, attrp, argv, envp);
+        }
+
+        let c_path = unsafe { CStr::from_ptr(path) };
+        let path_bytes = c_path.to_bytes();
+        let file_name = path_bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(path_bytes);
+        let spawn_logging = spawn_log_enabled();
+        let build_script_arg =
+            spawn_logging.then(|| unsafe { find_build_script_arg(argv) }).flatten();
+        let argv0 = spawn_logging.then(|| unsafe { find_argv0(argv) }).flatten();
+        let output_arg = spawn_logging.then(|| unsafe { find_output_arg(argv) }).flatten();
+        let trace_spawn_arg = trace_copyfile_enabled()
+            .then(|| unsafe { find_trace_spawn_arg(argv) })
+            .flatten();
+        let emit_arg = spawn_logging.then(|| unsafe { find_flag_value(argv, b"--emit") }).flatten();
+        let out_dir_arg =
+            spawn_logging.then(|| unsafe { find_flag_value(argv, b"--out-dir") }).flatten();
+        let crate_name_arg = spawn_logging
+            .then(|| unsafe { find_flag_value(argv, b"--crate-name") })
+            .flatten();
+        let linker_arg = spawn_logging
+            .then(|| unsafe { find_rustc_codegen_arg(argv, b"linker") })
+            .flatten();
+        let link_arg = spawn_logging
+            .then(|| unsafe { find_rustc_codegen_arg(argv, b"link-arg") })
+            .flatten();
+        let is_spawn_target = is_spawn_log_target(c_path);
+        let build_script_match = is_build_script_basename(file_name);
+        if build_script_match {
+            log_message(&format!(
+                "interposing {event}({})",
+                c_path.to_string_lossy()
+            ));
+        }
+        log_linker_spawn(event, c_path, envp);
+        let mut rewritten_argv = None;
+        let argv_ptr = if is_ranlib_exec_path(c_path) {
+            if let Some(rewrite) = unsafe { rewrite_ranlib_argv(argv) } {
+                let argv_ptr = rewrite.argv.as_ptr();
+                rewritten_argv = Some(rewrite);
+                argv_ptr
+            } else {
+                argv
+            }
+        } else {
+            argv
+        };
+        let mut rewritten_envp = None;
+        let envp_ptr = if should_inject_dyld_insert_libraries(c_path) {
+            if let Some(rewrite) = unsafe { rewrite_envp_with_dyld_insert_libraries(envp) } {
+                let envp_ptr = rewrite.envp.as_ptr();
+                rewritten_envp = Some(rewrite);
+                envp_ptr
+            } else {
+                envp
+            }
+        } else {
+            envp
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let sip_state = if should_inject_dyld_insert_libraries(c_path) {
+            SipRewriteState::from_c_path(path)
+        } else {
+            SipRewriteState {
+                rewritten_path: None,
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let sip_state = ();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if spawn_log_enabled() && sip_state.rewritten_path.is_some() {
+            let rewritten = sip_state
+                .rewritten_path
+                .as_ref()
+                .map(|val| val.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "{event} sip_rewrite {} -> {}",
+                c_path.to_string_lossy(),
+                rewritten
+            ));
+        }
+        if spawn_logging && (build_script_match || build_script_arg.is_some()) {
+            let arg_display = build_script_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let output_display = output_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let emit_display = emit_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let out_dir_display = out_dir_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let crate_name_display = crate_name_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let linker_display = linker_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let link_arg_display = link_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "{event} build-script path={} path_match={} argv0={} argv_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                build_script_match,
+                argv0_display,
+                arg_display,
+                output_display,
+                emit_display,
+                out_dir_display,
+                crate_name_display,
+                linker_display,
+                link_arg_display,
+                rewritten_envp.is_some()
+            ));
+        }
+        if let Some(trace_arg) = trace_spawn_arg.as_ref() {
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let arg_display = String::from_utf8_lossy(trace_arg).into_owned();
+            let output_display = output_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let emit_display = emit_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let out_dir_display = out_dir_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let crate_name_display = crate_name_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let linker_display = linker_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            let link_arg_display = link_arg
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "{event} trace-spawn path={} argv0={} arg_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                argv0_display,
+                arg_display,
+                output_display,
+                emit_display,
+                out_dir_display,
+                crate_name_display,
+                linker_display,
+                link_arg_display,
+                rewritten_envp.is_some()
+            ));
+        }
+        if trace_copyfile_enabled() && !is_spawn_target {
+            let argv0_display = argv0
+                .as_ref()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .unwrap_or_else(|| "<none>".to_string());
+            spawn_log(&format!(
+                "{event} trace-unknown path={} argv0={} envp_rewritten={}",
+                c_path.to_string_lossy(),
+                argv0_display,
+                rewritten_envp.is_some()
+            ));
+        }
+
+        let spawn_bind_branch = if spawn_bind_enabled() && !pid.is_null() {
+            std::env::var_os(ENV_BRANCH_ID)
+                .filter(|val| !val.is_empty())
+                .and_then(|val| val.to_str().map(|s| s.to_owned()))
+        } else {
+            None
+        };
+        let spawn_bind_allowed = spawn_bind_branch.is_some()
+            && std::env::var_os(ENV_SOCKET).filter(|val| !val.is_empty()).is_some()
+            && c_path
+                .to_bytes()
+                .rsplit(|byte| *byte == b'/')
+                .next()
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .is_some_and(|name| !name.eq_ignore_ascii_case("agentfs-daemon"));
+
+        let mut existing_flags: libc::c_short = 0;
+        let mut caller_start_suspended = false;
+        if spawn_bind_allowed
+            && !attrp.is_null()
+            && unsafe { libc::posix_spawnattr_getflags(attrp, &mut existing_flags) } == 0
+        {
+            caller_start_suspended =
+                (existing_flags & (libc::POSIX_SPAWN_START_SUSPENDED as libc::c_short)) != 0;
+        }
+
+        let mut spawn_attr = unsafe { std::mem::zeroed::<libc::posix_spawnattr_t>() };
+        let mut spawn_attr_inited = false;
+        let mut should_sigcont = false;
+        let attr_ptr = if spawn_bind_allowed && !caller_start_suspended {
+            let init_rc = unsafe { libc::posix_spawnattr_init(&mut spawn_attr) };
+            if init_rc == 0 {
+                spawn_attr_inited = true;
+
+                if !attrp.is_null() {
+                    let mut pgroup: libc::pid_t = 0;
+                    if unsafe { libc::posix_spawnattr_getpgroup(attrp, &mut pgroup) } == 0 {
+                        let _ = unsafe { libc::posix_spawnattr_setpgroup(&mut spawn_attr, pgroup) };
+                    }
+
+                    let mut sigdefault: libc::sigset_t = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::posix_spawnattr_getsigdefault(attrp, &mut sigdefault) } == 0 {
+                        let _ = unsafe {
+                            libc::posix_spawnattr_setsigdefault(&mut spawn_attr, &sigdefault)
+                        };
+                    }
+
+                    let mut sigmask: libc::sigset_t = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::posix_spawnattr_getsigmask(attrp, &mut sigmask) } == 0 {
+                        let _ =
+                            unsafe { libc::posix_spawnattr_setsigmask(&mut spawn_attr, &sigmask) };
+                    }
+                }
+
+                let flags = existing_flags | (libc::POSIX_SPAWN_START_SUSPENDED as libc::c_short);
+                let set_rc = unsafe { libc::posix_spawnattr_setflags(&mut spawn_attr, flags) };
+                if set_rc == 0 {
+                    should_sigcont = true;
+                    &spawn_attr as *const _
+                } else {
+                    attrp
+                }
+            } else {
+                attrp
+            }
+        } else {
+            attrp
+        };
+        if is_spawn_log_target(c_path) {
+            let dyld_self = SELF_DYLD_INSERT_LIBRARIES
+                .get()
+                .and_then(|val| val.as_ref())
+                .map(|val| val.to_string_lossy().into_owned());
+            spawn_log(&format!(
+                "{event} {} envp_rewritten={} dyld_self={:?} socket={:?} branch={:?}",
+                c_path.to_string_lossy(),
+                rewritten_envp.is_some(),
+                dyld_self,
+                std::env::var_os(ENV_SOCKET),
+                std::env::var_os(ENV_BRANCH_ID)
+            ));
+        }
+        if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+            let rc = call_next(
+                pid,
+                mapped.as_ptr(),
+                file_actions,
+                attr_ptr,
+                argv_ptr,
+                envp_ptr,
+            );
+            if spawn_attr_inited {
+                unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+            }
+            if rc == 0 && spawn_bind_allowed {
+                let child_pid = unsafe { *pid } as u32;
+                if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                    if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                        log_message(&format!(
+                            "branch_bind failed for {event} pid={} child_pid={} exe={} branch={}: {}",
+                            std::process::id(),
+                            child_pid,
+                            c_path.to_string_lossy(),
+                            branch_id,
+                            err
+                        ));
+                        if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                            spawn_log(&format!(
+                                "spawn branch_bind failed child_pid={} branch={} err={}",
+                                child_pid, branch_id, err
+                            ));
+                        }
+                    } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                        spawn_log(&format!(
+                            "spawn branch_bind ok child_pid={} branch={}",
+                            child_pid, branch_id
+                        ));
+                    }
+                }
+
+                if should_sigcont {
+                    let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+                }
+            }
+            return rc;
+        }
+        if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+            let rc = call_next(
+                pid,
+                mapped.as_ptr(),
+                file_actions,
+                attr_ptr,
+                argv_ptr,
+                envp_ptr,
+            );
+            if spawn_attr_inited {
+                unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+            }
+            if rc == 0 && spawn_bind_allowed {
+                let child_pid = unsafe { *pid } as u32;
+                if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                    if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                        log_message(&format!(
+                            "branch_bind failed for {event} pid={} child_pid={} exe={} branch={}: {}",
+                            std::process::id(),
+                            child_pid,
+                            c_path.to_string_lossy(),
+                            branch_id,
+                            err
+                        ));
+                        if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                            spawn_log(&format!(
+                                "spawn branch_bind failed child_pid={} branch={} err={}",
+                                child_pid, branch_id, err
+                            ));
+                        }
+                    } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                        spawn_log(&format!(
+                            "spawn branch_bind ok child_pid={} branch={}",
+                            child_pid, branch_id
+                        ));
+                    }
+                }
+
+                if should_sigcont {
+                    let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+                }
+            }
+            return rc;
+        }
+
+        let _ = rewritten_argv;
+        let _ = rewritten_envp;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let spawn_path = sip_state.path_ptr().unwrap_or(path);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let spawn_path = path;
+        let rc = call_next(pid, spawn_path, file_actions, attr_ptr, argv_ptr, envp_ptr);
+        if spawn_attr_inited {
+            unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+        }
+        if rc == 0 && spawn_bind_allowed {
+            let child_pid = unsafe { *pid } as u32;
+            if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                    log_message(&format!(
+                        "branch_bind failed for {event} pid={} child_pid={} exe={} branch={}: {}",
+                        std::process::id(),
+                        child_pid,
+                        c_path.to_string_lossy(),
+                        branch_id,
+                        err
+                    ));
+                    if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                        spawn_log(&format!(
+                            "spawn branch_bind failed child_pid={} branch={} err={}",
+                            child_pid, branch_id, err
+                        ));
+                    }
+                } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                    spawn_log(&format!(
+                        "spawn branch_bind ok child_pid={} branch={}",
+                        child_pid, branch_id
+                    ));
+                }
+            }
+
+            if should_sigcont {
+                let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+            }
+        }
+        rc
     }
 
     /// Interposed posix_spawn function
@@ -3066,24 +4957,45 @@ mod interpose {
             argv: *const *const c_char,
             envp: *const *const c_char
         ) -> c_int => my_posix_spawn {
-            if path.is_null() {
-                return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
-            }
+            let call_next = |pid, path, file_actions, attrp, argv, envp| {
+                stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+            };
+            agentfs_posix_spawn_impl(
+                &call_next,
+                "posix_spawn",
+                pid,
+                path,
+                file_actions,
+                attrp,
+                argv,
+                envp,
+            )
+        }
+    }
 
-            let c_path = unsafe { CStr::from_ptr(path) };
-            if let Ok(path_str) = c_path.to_str() {
-                if path_str.contains("build-script-build") {
-                    log_message(&format!("interposing posix_spawn({})", path_str));
-                }
-            }
-            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
-                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
-            }
-            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
-                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
-            }
-
-            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+    /// Interposed __posix_spawn function
+    stackable_hooks::hook! {
+        unsafe fn __posix_spawn(
+            pid: *mut libc::pid_t,
+            path: *const c_char,
+            file_actions: *const libc::posix_spawn_file_actions_t,
+            attrp: *const libc::posix_spawnattr_t,
+            argv: *const *const c_char,
+            envp: *const *const c_char
+        ) -> c_int => my___posix_spawn {
+            let call_next = |pid, path, file_actions, attrp, argv, envp| {
+                stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+            };
+            agentfs_posix_spawn_impl(
+                &call_next,
+                "__posix_spawn",
+                pid,
+                path,
+                file_actions,
+                attrp,
+                argv,
+                envp,
+            )
         }
     }
 
@@ -3102,19 +5014,404 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
-            if let Ok(path_str) = c_path.to_str() {
-                if path_str.contains("build-script-build") {
-                    log_message(&format!("interposing posix_spawnp({})", path_str));
+            let path_bytes = c_path.to_bytes();
+            let file_name = path_bytes
+                .rsplit(|byte| *byte == b'/')
+                .next()
+                .unwrap_or(path_bytes);
+            let spawn_logging = spawn_log_enabled();
+            let build_script_arg =
+                spawn_logging.then(|| unsafe { find_build_script_arg(argv) }).flatten();
+            let argv0 = spawn_logging.then(|| unsafe { find_argv0(argv) }).flatten();
+            let output_arg = spawn_logging.then(|| unsafe { find_output_arg(argv) }).flatten();
+            let emit_arg =
+                spawn_logging.then(|| unsafe { find_flag_value(argv, b"--emit") }).flatten();
+            let out_dir_arg =
+                spawn_logging.then(|| unsafe { find_flag_value(argv, b"--out-dir") }).flatten();
+            let crate_name_arg =
+                spawn_logging.then(|| unsafe { find_flag_value(argv, b"--crate-name") }).flatten();
+            let linker_arg = spawn_logging
+                .then(|| unsafe { find_rustc_codegen_arg(argv, b"linker") })
+                .flatten();
+            let link_arg = spawn_logging
+                .then(|| unsafe { find_rustc_codegen_arg(argv, b"link-arg") })
+                .flatten();
+            let trace_spawn_arg =
+                trace_copyfile_enabled().then(|| unsafe { find_trace_spawn_arg(argv) }).flatten();
+            let is_spawn_target = is_spawn_log_target(c_path);
+            let build_script_match = is_build_script_basename(file_name);
+            if build_script_match {
+                log_message(&format!("interposing posix_spawnp({})", c_path.to_string_lossy()));
+            }
+            let sandbox_spawnp_path = if should_inject_dyld_insert_libraries(c_path) {
+                resolve_sandbox_tools_spawnp_path(c_path)
+            } else {
+                None
+            };
+            if spawn_log_enabled() && sandbox_spawnp_path.is_some() {
+                let rewritten = sandbox_spawnp_path
+                    .as_ref()
+                    .map(|val| val.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                spawn_log(&format!(
+                    "posix_spawnp sandbox_tools_rewrite {} -> {}",
+                    c_path.to_string_lossy(),
+                    rewritten
+                ));
+            }
+            let log_path = sandbox_spawnp_path.as_deref().unwrap_or(c_path);
+            log_linker_spawn("posix_spawnp", log_path, envp);
+            let mut rewritten_argv = None;
+            let argv_ptr = if is_ranlib_exec_path(c_path) {
+                if let Some(rewrite) = unsafe { rewrite_ranlib_argv(argv) } {
+                    let argv_ptr = rewrite.argv.as_ptr();
+                    rewritten_argv = Some(rewrite);
+                    argv_ptr
+                } else {
+                    argv
                 }
+            } else {
+                argv
+            };
+            let mut rewritten_envp = None;
+            let envp_ptr = if should_inject_dyld_insert_libraries(c_path) {
+                if let Some(rewrite) = unsafe { rewrite_envp_with_dyld_insert_libraries(envp) } {
+                    let envp_ptr = rewrite.envp.as_ptr();
+                    rewritten_envp = Some(rewrite);
+                    envp_ptr
+                } else {
+                    envp
+                }
+            } else {
+                envp
+            };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let sip_state = if should_inject_dyld_insert_libraries(c_path) {
+                SipRewriteState::from_c_path(path)
+            } else {
+                SipRewriteState { rewritten_path: None }
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let sip_state = ();
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if spawn_log_enabled() && sip_state.rewritten_path.is_some() {
+                let rewritten = sip_state
+                    .rewritten_path
+                    .as_ref()
+                    .map(|val| val.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                spawn_log(&format!(
+                    "posix_spawnp sip_rewrite {} -> {}",
+                    c_path.to_string_lossy(),
+                    rewritten
+                ));
             }
-            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
-                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            if spawn_logging && (build_script_match || build_script_arg.is_some()) {
+                let arg_display = build_script_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let argv0_display = argv0
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let output_display = output_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let emit_display = emit_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let out_dir_display = out_dir_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let crate_name_display = crate_name_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let linker_display = linker_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let link_arg_display = link_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                spawn_log(&format!(
+                    "posix_spawnp build-script path={} path_match={} argv0={} argv_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                    c_path.to_string_lossy(),
+                    build_script_match,
+                    argv0_display,
+                    arg_display,
+                    output_display,
+                    emit_display,
+                    out_dir_display,
+                    crate_name_display,
+                    linker_display,
+                    link_arg_display,
+                    rewritten_envp.is_some()
+                ));
             }
-            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
-                return stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attrp, argv, envp);
+            if let Some(trace_arg) = trace_spawn_arg.as_ref() {
+                let argv0_display = argv0
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let arg_display = String::from_utf8_lossy(trace_arg).into_owned();
+                let output_display = output_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let emit_display = emit_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let out_dir_display = out_dir_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let crate_name_display = crate_name_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let linker_display = linker_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                let link_arg_display = link_arg
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                spawn_log(&format!(
+                    "posix_spawnp trace-spawn path={} argv0={} arg_match={} output={} emit={} out_dir={} crate_name={} linker={} link_arg={} envp_rewritten={}",
+                    c_path.to_string_lossy(),
+                    argv0_display,
+                    arg_display,
+                    output_display,
+                    emit_display,
+                    out_dir_display,
+                    crate_name_display,
+                    linker_display,
+                    link_arg_display,
+                    rewritten_envp.is_some()
+                ));
+            }
+            if trace_copyfile_enabled() && !is_spawn_target {
+                let argv0_display = argv0
+                    .as_ref()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_else(|| "<none>".to_string());
+                spawn_log(&format!(
+                    "posix_spawnp trace-unknown path={} argv0={} envp_rewritten={}",
+                    c_path.to_string_lossy(),
+                    argv0_display,
+                    rewritten_envp.is_some()
+                ));
             }
 
-            stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)
+            let spawn_bind_branch = if spawn_bind_enabled() && !pid.is_null() {
+                std::env::var_os(ENV_BRANCH_ID)
+                    .filter(|val| !val.is_empty())
+                    .and_then(|val| val.to_str().map(|s| s.to_owned()))
+            } else {
+                None
+            };
+            let spawn_bind_allowed = spawn_bind_branch.is_some()
+                && std::env::var_os(ENV_SOCKET)
+                    .filter(|val| !val.is_empty())
+                    .is_some()
+                && c_path
+                    .to_bytes()
+                    .rsplit(|byte| *byte == b'/')
+                    .next()
+                    .and_then(|name| std::str::from_utf8(name).ok())
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("agentfs-daemon"));
+
+            let mut existing_flags: libc::c_short = 0;
+            let mut caller_start_suspended = false;
+            if spawn_bind_allowed
+                && !attrp.is_null()
+                && unsafe { libc::posix_spawnattr_getflags(attrp, &mut existing_flags) } == 0
+            {
+                caller_start_suspended = (existing_flags
+                    & (libc::POSIX_SPAWN_START_SUSPENDED as libc::c_short))
+                    != 0;
+            }
+
+            let mut spawn_attr = unsafe { std::mem::zeroed::<libc::posix_spawnattr_t>() };
+            let mut spawn_attr_inited = false;
+            let mut should_sigcont = false;
+            let attr_ptr = if spawn_bind_allowed && !caller_start_suspended {
+                let init_rc = unsafe { libc::posix_spawnattr_init(&mut spawn_attr) };
+                if init_rc == 0 {
+                    spawn_attr_inited = true;
+
+                    if !attrp.is_null() {
+                        let mut pgroup: libc::pid_t = 0;
+                        if unsafe { libc::posix_spawnattr_getpgroup(attrp, &mut pgroup) } == 0 {
+                            let _ = unsafe { libc::posix_spawnattr_setpgroup(&mut spawn_attr, pgroup) };
+                        }
+
+                        let mut sigdefault: libc::sigset_t = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::posix_spawnattr_getsigdefault(attrp, &mut sigdefault) } == 0 {
+                            let _ = unsafe { libc::posix_spawnattr_setsigdefault(&mut spawn_attr, &sigdefault) };
+                        }
+
+                        let mut sigmask: libc::sigset_t = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::posix_spawnattr_getsigmask(attrp, &mut sigmask) } == 0 {
+                            let _ = unsafe { libc::posix_spawnattr_setsigmask(&mut spawn_attr, &sigmask) };
+                        }
+                    }
+
+                    let flags = existing_flags | (libc::POSIX_SPAWN_START_SUSPENDED as libc::c_short);
+                    let set_rc = unsafe { libc::posix_spawnattr_setflags(&mut spawn_attr, flags) };
+                    if set_rc == 0 {
+                        should_sigcont = true;
+                        &spawn_attr as *const _
+                    } else {
+                        attrp
+                    }
+                } else {
+                    attrp
+                }
+            } else {
+                attrp
+            };
+            if is_spawn_log_target(c_path) {
+                let dyld_self = SELF_DYLD_INSERT_LIBRARIES
+                    .get()
+                    .and_then(|val| val.as_ref())
+                    .map(|val| val.to_string_lossy().into_owned());
+                spawn_log(&format!(
+                    "posix_spawnp {} envp_rewritten={} dyld_self={:?} socket={:?} branch={:?}",
+                    c_path.to_string_lossy(),
+                    rewritten_envp.is_some(),
+                    dyld_self,
+                    std::env::var_os(ENV_SOCKET),
+                    std::env::var_os(ENV_BRANCH_ID)
+                ));
+            }
+            if let Some(mapped) = resolve_backstore_exec_path(c_path) {
+                let rc = stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attr_ptr, argv_ptr, envp_ptr);
+                if spawn_attr_inited {
+                    unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+                }
+                if rc == 0 && spawn_bind_allowed {
+                    let child_pid = unsafe { *pid } as u32;
+                    if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                        if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                            log_message(&format!(
+                                "branch_bind failed for posix_spawnp pid={} child_pid={} exe={} branch={}: {}",
+                                std::process::id(),
+                                child_pid,
+                                c_path.to_string_lossy(),
+                                branch_id,
+                                err
+                            ));
+                            if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                                spawn_log(&format!(
+                                    "spawnp branch_bind failed child_pid={} branch={} err={}",
+                                    child_pid, branch_id, err
+                                ));
+                            }
+                        } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                            spawn_log(&format!(
+                                "spawnp branch_bind ok child_pid={} branch={}",
+                                child_pid, branch_id
+                            ));
+                        }
+                    }
+
+                    if should_sigcont {
+                        let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+                    }
+                }
+                return rc;
+            }
+            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+                let rc = stackable_hooks::call_next!(pid, mapped.as_ptr(), file_actions, attr_ptr, argv_ptr, envp_ptr);
+                if spawn_attr_inited {
+                    unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+                }
+                if rc == 0 && spawn_bind_allowed {
+                    let child_pid = unsafe { *pid } as u32;
+                    if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                        if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                            log_message(&format!(
+                                "branch_bind failed for posix_spawnp pid={} child_pid={} exe={} branch={}: {}",
+                                std::process::id(),
+                                child_pid,
+                                c_path.to_string_lossy(),
+                                branch_id,
+                                err
+                            ));
+                            if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                                spawn_log(&format!(
+                                    "spawnp branch_bind failed child_pid={} branch={} err={}",
+                                    child_pid, branch_id, err
+                                ));
+                            }
+                        } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                            spawn_log(&format!(
+                                "spawnp branch_bind ok child_pid={} branch={}",
+                                child_pid, branch_id
+                            ));
+                        }
+                    }
+
+                    if should_sigcont {
+                        let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+                    }
+                }
+                return rc;
+            }
+
+            let _ = rewritten_argv;
+            let _ = rewritten_envp;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let mut spawn_path = sip_state.path_ptr().unwrap_or(path);
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let mut spawn_path = path;
+            if let Some(rewrite) = sandbox_spawnp_path.as_ref() {
+                spawn_path = rewrite.as_ptr();
+            }
+            let rc = stackable_hooks::call_next!(pid, spawn_path, file_actions, attr_ptr, argv_ptr, envp_ptr);
+            if spawn_attr_inited {
+                unsafe { libc::posix_spawnattr_destroy(&mut spawn_attr) };
+            }
+            if rc == 0 && spawn_bind_allowed {
+                let child_pid = unsafe { *pid } as u32;
+                if let Some(branch_id) = spawn_bind_branch.as_deref() {
+                    if let Err(err) = send_branch_bind_request(branch_id, child_pid) {
+                        log_message(&format!(
+                            "branch_bind failed for posix_spawnp pid={} child_pid={} exe={} branch={}: {}",
+                            std::process::id(),
+                            child_pid,
+                            c_path.to_string_lossy(),
+                            branch_id,
+                            err
+                        ));
+                        if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                            spawn_log(&format!(
+                                "spawnp branch_bind failed child_pid={} branch={} err={}",
+                                child_pid, branch_id, err
+                            ));
+                        }
+                    } else if spawn_log_enabled() && is_spawn_log_target(c_path) {
+                        spawn_log(&format!(
+                            "spawnp branch_bind ok child_pid={} branch={}",
+                            child_pid, branch_id
+                        ));
+                    }
+                }
+
+                if should_sigcont {
+                    let _ = unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGCONT) };
+                }
+            }
+            rc
         }
     }
 
@@ -3142,6 +5439,58 @@ mod interpose {
         }
     }
 
+    stackable_hooks::hook! {
+        unsafe fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void => my_dlopen {
+            if path.is_null() {
+                return stackable_hooks::call_next!(path, mode);
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            if c_path.to_bytes().starts_with(b"@") {
+                return stackable_hooks::call_next!(path, mode);
+            }
+
+            let path_buf = PathBuf::from(OsStr::from_bytes(c_path.to_bytes()));
+            let normalized = normalize_tmp_prefix_path(&path_buf).unwrap_or_else(|| path_buf.clone());
+
+            // If the path exists on the host filesystem, dyld can resolve it directly.
+            if normalized.exists() {
+                return stackable_hooks::call_next!(path, mode);
+            }
+
+            // When Cargo writes to a host-owned `CARGO_TARGET_DIR`, map /target and repo_root/target
+            // paths to the backing directory so dyld can load proc-macro dylibs.
+            if let Some(mapped) = resolve_cargo_target_dir_alias(c_path) {
+                let mapped_path = PathBuf::from(OsStr::from_bytes(mapped.as_bytes()));
+                if mapped_path.exists() {
+                    log_message(&format!(
+                        "dlopen mapped {} -> {}",
+                        c_path.to_string_lossy(),
+                        mapped_path.display()
+                    ));
+                    return stackable_hooks::call_next!(mapped.as_ptr(), mode);
+                }
+            }
+
+            // When AgentFS interpose stores build outputs inside the branch backstore (e.g. repo_root/target),
+            // dyld bypasses file operation hooks. Redirect dlopen to the real backstore path.
+            if let Some(candidate) = resolve_backstore_path(&normalized) {
+                if candidate.exists() {
+                    log_message(&format!(
+                        "dlopen redirecting {} -> {}",
+                        c_path.to_string_lossy(),
+                        candidate.display()
+                    ));
+                    if let Ok(mapped) = CString::new(candidate.as_os_str().as_bytes()) {
+                        return stackable_hooks::call_next!(mapped.as_ptr(), mode);
+                    }
+                }
+            }
+
+            stackable_hooks::call_next!(path, mode)
+        }
+    }
+
     /// Interposed creat function
     stackable_hooks::hook! {
         unsafe fn creat(path: *const c_char, mode: mode_t) -> c_int => my_creat {
@@ -3154,14 +5503,31 @@ mod interpose {
 
             log_message(&format!("interposing creat({}, {:#o})", c_path.to_string_lossy(), mode));
 
+            if !should_forward_path_to_agentfs(c_path) {
+                return stackable_hooks::call_next!(path, mode);
+            }
+
             match send_fd_open_request(c_path, flags, mode) {
                 Ok(fd) => {
                     log_message(&format!("fd_open succeeded, returning fd {}", fd));
                     fd as c_int
                 }
                 Err(err) => {
-                    log_message(&format!("fd_open failed: {}, falling back to original", err));
-                    stackable_hooks::call_next!(path, mode)
+                    let fail_fast =
+                        std::env::var_os(ENV_FAIL_FAST).map(|s| s == "1").unwrap_or(false);
+                    let message = format!(
+                        "fd_open failed for creat({}, {:#o}): {}; no syscall fallback",
+                        c_path.to_string_lossy(),
+                        mode,
+                        err
+                    );
+                    if trace_copyfile_enabled() || fail_fast {
+                        log_message_force(&message);
+                    } else {
+                        log_message(&message);
+                    }
+                    unsafe { *libc::__error() = err.errno_or(libc::EIO) };
+                    -1
                 }
             }
         }
@@ -3197,8 +5563,20 @@ mod interpose {
             let c_path = unsafe { CStr::from_ptr(dirname) };
             log_message(&format!("interposing opendir({})", c_path.to_string_lossy()));
 
+            let resolved_path = (!c_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
+
+            if !should_forward_path_to_agentfs(daemon_path) {
+                return stackable_hooks::call_next!(dirname);
+            }
+
             // Try to create directory handle with AgentFS entries
-            match send_dir_open_request(c_path) {
+            match send_dir_open_request(daemon_path) {
                 Ok(fscore_handle) => {
                     log_message(&format!("FsCore returned directory handle {}", fscore_handle));
                     {
@@ -3212,7 +5590,18 @@ mod interpose {
                     dir_ptr
                 }
                 Err(err) => {
-                    log_message(&format!("failed to create AgentFS directory handle: {}, falling back to original", err));
+                    if agentfs_error_is_not_found(&err) {
+                        log_message(&format!(
+                            "failed to create AgentFS directory handle: {}, returning ENOENT",
+                            err
+                        ));
+                        unsafe { *libc::__error() = libc::ENOENT };
+                        return std::ptr::null_mut();
+                    }
+                    log_message(&format!(
+                        "failed to create AgentFS directory handle: {}, falling back to original",
+                        err
+                    ));
                     // Fall back to original function
                     stackable_hooks::call_next!(dirname)
                 }
@@ -3941,6 +6330,12 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
+                    let is_not_found = agentfs_error_is_not_found(&err);
+                    if is_not_found {
+                        log_message(&format!("stat failed: {}, returning ENOENT", err));
+                        unsafe { *libc::__error() = libc::ENOENT };
+                        return -1;
+                    }
                     log_message(&format!("stat failed: {}, falling back to original", err));
                     // Fall back to original function
                     stackable_hooks::call_next!(path, buf)
@@ -4012,11 +6407,82 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
+                    let is_not_found = agentfs_error_is_not_found(&err);
+                    if is_not_found {
+                        log_message(&format!("lstat failed: {}, returning ENOENT", err));
+                        unsafe { *libc::__error() = libc::ENOENT };
+                        return -1;
+                    }
                     log_message(&format!("lstat failed: {}, falling back to original", err));
                     // Fall back to original function
                     stackable_hooks::call_next!(path, buf)
                 }
             }
+        }
+    }
+
+    unsafe fn agentfs_realpath_impl(
+        path: *const libc::c_char,
+        resolved: *mut libc::c_char,
+    ) -> Option<*mut libc::c_char> {
+        if path.is_null() {
+            unsafe { *libc::__error() = libc::EINVAL };
+            return Some(std::ptr::null_mut());
+        }
+
+        let raw_path = unsafe { CStr::from_ptr(path) };
+        let candidate = resolve_realpath_candidate(raw_path)?;
+        let Ok(candidate_cstring) = CString::new(candidate.as_os_str().as_bytes()) else {
+            return None;
+        };
+
+        if !should_forward_path_to_agentfs(candidate_cstring.as_c_str()) {
+            return None;
+        }
+
+        match send_stat_request(candidate_cstring.as_c_str()) {
+            Ok(_) => {
+                let bytes = candidate_cstring.as_bytes_with_nul();
+                if bytes.len() > libc::PATH_MAX as usize {
+                    unsafe { *libc::__error() = libc::ENAMETOOLONG };
+                    return Some(std::ptr::null_mut());
+                }
+                let out_ptr = if resolved.is_null() {
+                    unsafe { libc::malloc(bytes.len()) as *mut libc::c_char }
+                } else {
+                    resolved
+                };
+                if out_ptr.is_null() {
+                    unsafe { *libc::__error() = libc::ENOMEM };
+                    return Some(std::ptr::null_mut());
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr() as *const libc::c_char,
+                        out_ptr,
+                        bytes.len(),
+                    );
+                }
+                Some(out_ptr)
+            }
+            Err(err) => {
+                if agentfs_error_is_not_found(&err) {
+                    unsafe { *libc::__error() = libc::ENOENT };
+                    return Some(std::ptr::null_mut());
+                }
+                unsafe { *libc::__error() = libc::EIO };
+                Some(std::ptr::null_mut())
+            }
+        }
+    }
+
+    /// Interposed realpath function
+    stackable_hooks::hook! {
+        unsafe fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char => my_realpath {
+            if let Some(result) = agentfs_realpath_impl(path, resolved) {
+                return result;
+            }
+            stackable_hooks::call_next!(path, resolved)
         }
     }
 
@@ -4125,6 +6591,12 @@ mod interpose {
                     0 // Success
                 }
                 Err(err) => {
+                    let is_not_found = agentfs_error_is_not_found(&err);
+                    if is_not_found {
+                        log_message(&format!("fstatat failed: {}, returning ENOENT", err));
+                        unsafe { *libc::__error() = libc::ENOENT };
+                        return -1;
+                    }
                     log_message(&format!("fstatat failed: {}, falling back to original", err));
                     // Fall back to original function
                     stackable_hooks::call_next!(dirfd, path, buf, flags)
@@ -4936,6 +7408,17 @@ mod interpose {
             let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
             let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
 
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(daemon_old.to_bytes())
+                    || should_trace_build_artifact(daemon_new.to_bytes()))
+            {
+                log_message_force(&format!(
+                    "rename trace old={} new={}",
+                    daemon_old.to_string_lossy(),
+                    daemon_new.to_string_lossy()
+                ));
+            }
+
             if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
                 return stackable_hooks::call_next!(old_path, new_path);
             }
@@ -4948,6 +7431,67 @@ mod interpose {
                 Err(err) => {
                     log_message(&format!("rename failed: {}, falling back to original", err));
                     // Fall back to original function
+                    stackable_hooks::call_next!(old_path, new_path)
+                }
+            }
+        }
+    }
+
+    /// Interposed __rename function (libsystem_kernel entrypoint).
+    /// Some libc/std callers use the nocancel variant directly; treat it identically to `rename`.
+    stackable_hooks::hook! {
+        unsafe fn __rename(old_path: *const c_char, new_path: *const c_char) -> c_int => my___rename {
+            if old_path.is_null() || new_path.is_null() {
+                return -1;
+            }
+
+            let c_old_path = unsafe { CStr::from_ptr(old_path) };
+            let c_new_path = unsafe { CStr::from_ptr(new_path) };
+            log_message(&format!(
+                "interposing __rename({}, {})",
+                c_old_path.to_string_lossy(),
+                c_new_path.to_string_lossy()
+            ));
+
+            let resolved_old = (!c_old_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_old_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let resolved_new = (!c_new_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_new_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
+
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(daemon_old.to_bytes())
+                    || should_trace_build_artifact(daemon_new.to_bytes()))
+            {
+                log_message_force(&format!(
+                    "__rename trace old={} new={}",
+                    daemon_old.to_string_lossy(),
+                    daemon_new.to_string_lossy()
+                ));
+            }
+
+            if !should_forward_path_to_agentfs(daemon_old)
+                || !should_forward_path_to_agentfs(daemon_new)
+            {
+                return stackable_hooks::call_next!(old_path, new_path);
+            }
+
+            match send_rename_request(daemon_old, daemon_new) {
+                Ok(()) => {
+                    log_message("__rename succeeded");
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("__rename failed: {}, falling back to original", err));
                     stackable_hooks::call_next!(old_path, new_path)
                 }
             }
@@ -4967,6 +7511,20 @@ mod interpose {
 
             let old_resolved = resolve_at_path(old_dirfd, c_old_path);
             let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(old_resolved.as_os_str().as_bytes())
+                    || should_trace_build_artifact(new_resolved.as_os_str().as_bytes()))
+            {
+                log_message_force(&format!(
+                    "renameat trace old_dirfd={} old_path={} old_resolved={} new_dirfd={} new_path={} new_resolved={}",
+                    old_dirfd,
+                    c_old_path.to_string_lossy(),
+                    old_resolved.display(),
+                    new_dirfd,
+                    c_new_path.to_string_lossy(),
+                    new_resolved.display()
+                ));
+            }
             let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
                 .ok()
                 .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
@@ -4993,6 +7551,65 @@ mod interpose {
         }
     }
 
+    /// Interposed __renameat function (libsystem_kernel entrypoint).
+    /// Some libc/std callers use the nocancel variant directly; treat it identically to `renameat`.
+    stackable_hooks::hook! {
+        unsafe fn __renameat(old_dirfd: c_int, old_path: *const c_char, new_dirfd: c_int, new_path: *const c_char) -> c_int => my___renameat {
+            if old_path.is_null() || new_path.is_null() {
+                return -1;
+            }
+
+            let c_old_path = unsafe { CStr::from_ptr(old_path) };
+            let c_new_path = unsafe { CStr::from_ptr(new_path) };
+            log_message(&format!(
+                "interposing __renameat({}, {}, {}, {})",
+                old_dirfd,
+                c_old_path.to_string_lossy(),
+                new_dirfd,
+                c_new_path.to_string_lossy()
+            ));
+
+            let old_resolved = resolve_at_path(old_dirfd, c_old_path);
+            let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(old_resolved.as_os_str().as_bytes())
+                    || should_trace_build_artifact(new_resolved.as_os_str().as_bytes()))
+            {
+                log_message_force(&format!(
+                    "__renameat trace old_dirfd={} old_path={} old_resolved={} new_dirfd={} new_path={} new_resolved={}",
+                    old_dirfd,
+                    c_old_path.to_string_lossy(),
+                    old_resolved.display(),
+                    new_dirfd,
+                    c_new_path.to_string_lossy(),
+                    new_resolved.display()
+                ));
+            }
+            let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true)
+                && CString::new(new_resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+            }
+
+            match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
+                Ok(()) => {
+                    log_message("__renameat succeeded");
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("__renameat failed: {}, falling back to original", err));
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path)
+                }
+            }
+        }
+    }
+
     /// Interposed renameatx_np function (macOS-specific)
     stackable_hooks::hook! {
         unsafe fn renameatx_np(old_dirfd: c_int, old_path: *const c_char, new_dirfd: c_int, new_path: *const c_char, flags: libc::c_uint) -> c_int => my_renameatx_np {
@@ -5006,6 +7623,21 @@ mod interpose {
 
             let old_resolved = resolve_at_path(old_dirfd, c_old_path);
             let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(old_resolved.as_os_str().as_bytes())
+                    || should_trace_build_artifact(new_resolved.as_os_str().as_bytes()))
+            {
+                log_message_force(&format!(
+                    "renameatx_np trace old_dirfd={} old_path={} old_resolved={} new_dirfd={} new_path={} new_resolved={} flags={:#x}",
+                    old_dirfd,
+                    c_old_path.to_string_lossy(),
+                    old_resolved.display(),
+                    new_dirfd,
+                    c_new_path.to_string_lossy(),
+                    new_resolved.display(),
+                    flags
+                ));
+            }
             let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
                 .ok()
                 .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
@@ -5027,6 +7659,128 @@ mod interpose {
                     log_message(&format!("renameatx_np failed: {}, falling back to original", err));
                     // Fall back to original function
                     stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
+                }
+            }
+        }
+    }
+
+    /// Interposed __renameatx_np function (libsystem_kernel entrypoint).
+    /// Some libc/std callers use the nocancel variant directly; treat it identically to `renameatx_np`.
+    stackable_hooks::hook! {
+        unsafe fn __renameatx_np(old_dirfd: c_int, old_path: *const c_char, new_dirfd: c_int, new_path: *const c_char, flags: libc::c_uint) -> c_int => my___renameatx_np {
+            if old_path.is_null() || new_path.is_null() {
+                return -1;
+            }
+
+            let c_old_path = unsafe { CStr::from_ptr(old_path) };
+            let c_new_path = unsafe { CStr::from_ptr(new_path) };
+            log_message(&format!(
+                "interposing __renameatx_np({}, {}, {}, {}, {:#x})",
+                old_dirfd,
+                c_old_path.to_string_lossy(),
+                new_dirfd,
+                c_new_path.to_string_lossy(),
+                flags
+            ));
+
+            let old_resolved = resolve_at_path(old_dirfd, c_old_path);
+            let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(old_resolved.as_os_str().as_bytes())
+                    || should_trace_build_artifact(new_resolved.as_os_str().as_bytes()))
+            {
+                log_message_force(&format!(
+                    "__renameatx_np trace old_dirfd={} old_path={} old_resolved={} new_dirfd={} new_path={} new_resolved={} flags={:#x}",
+                    old_dirfd,
+                    c_old_path.to_string_lossy(),
+                    old_resolved.display(),
+                    new_dirfd,
+                    c_new_path.to_string_lossy(),
+                    new_resolved.display(),
+                    flags
+                ));
+            }
+            let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
+                .ok()
+                .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                .unwrap_or(true)
+                && CString::new(new_resolved.as_os_str().as_bytes())
+                    .ok()
+                    .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
+                    .unwrap_or(true);
+            if !should_forward {
+                return stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+            }
+
+            match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
+                Ok(()) => {
+                    log_message("__renameatx_np succeeded");
+                    0
+                }
+                Err(err) => {
+                    log_message(&format!("__renameatx_np failed: {}, falling back to original", err));
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags)
+                }
+            }
+        }
+    }
+
+    /// Interposed renamex_np function (macOS-specific)
+    stackable_hooks::hook! {
+        unsafe fn renamex_np(old_path: *const c_char, new_path: *const c_char, flags: libc::c_uint) -> c_int => my_renamex_np {
+            if old_path.is_null() || new_path.is_null() {
+                return -1;
+            }
+
+            let c_old_path = unsafe { CStr::from_ptr(old_path) };
+            let c_new_path = unsafe { CStr::from_ptr(new_path) };
+            log_message(&format!(
+                "interposing renamex_np({}, {}, {:#x})",
+                c_old_path.to_string_lossy(),
+                c_new_path.to_string_lossy(),
+                flags
+            ));
+
+            let resolved_old = (!c_old_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_old_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let resolved_new = (!c_new_path.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, c_new_path);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
+            let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
+
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(daemon_old.to_bytes())
+                    || should_trace_build_artifact(daemon_new.to_bytes()))
+            {
+                log_message_force(&format!(
+                    "renamex_np trace old={} new={} flags={:#x}",
+                    daemon_old.to_string_lossy(),
+                    daemon_new.to_string_lossy(),
+                    flags
+                ));
+            }
+
+            if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
+                return stackable_hooks::call_next!(old_path, new_path, flags);
+            }
+
+            match send_renameatx_np_request(libc::AT_FDCWD, daemon_old, libc::AT_FDCWD, daemon_new, flags as c_int) {
+                Ok(()) => {
+                    log_message("renamex_np succeeded");
+                    0 // Success
+                }
+                Err(err) => {
+                    log_message(&format!("renamex_np failed: {}, falling back to original", err));
+                    // Fall back to original function
+                    stackable_hooks::call_next!(old_path, new_path, flags)
                 }
             }
         }
@@ -5057,6 +7811,17 @@ mod interpose {
                 .flatten();
             let daemon_old = resolved_old.as_deref().unwrap_or(c_old_path);
             let daemon_new = resolved_new.as_deref().unwrap_or(c_new_path);
+
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(daemon_old.to_bytes())
+                    || should_trace_build_artifact(daemon_new.to_bytes()))
+            {
+                log_message_force(&format!(
+                    "link trace old={} new={}",
+                    daemon_old.to_string_lossy(),
+                    daemon_new.to_string_lossy()
+                ));
+            }
 
             if !should_forward_path_to_agentfs(daemon_old) || !should_forward_path_to_agentfs(daemon_new) {
                 return stackable_hooks::call_next!(old_path, new_path);
@@ -5089,6 +7854,21 @@ mod interpose {
 
             let old_resolved = resolve_at_path(old_dirfd, c_old_path);
             let new_resolved = resolve_at_path(new_dirfd, c_new_path);
+            if trace_copyfile_enabled()
+                && (should_trace_build_artifact(old_resolved.as_os_str().as_bytes())
+                    || should_trace_build_artifact(new_resolved.as_os_str().as_bytes()))
+            {
+                log_message_force(&format!(
+                    "linkat trace old_dirfd={} old_path={} old_resolved={} new_dirfd={} new_path={} new_resolved={} flags={:#x}",
+                    old_dirfd,
+                    c_old_path.to_string_lossy(),
+                    old_resolved.display(),
+                    new_dirfd,
+                    c_new_path.to_string_lossy(),
+                    new_resolved.display(),
+                    flags
+                ));
+            }
             let should_forward = CString::new(old_resolved.as_os_str().as_bytes())
                 .ok()
                 .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
@@ -5204,6 +7984,13 @@ mod interpose {
                 .flatten();
             let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
 
+            if trace_copyfile_enabled() && should_trace_build_artifact(daemon_path.to_bytes()) {
+                log_message_force(&format!(
+                    "unlink trace path={}",
+                    daemon_path.to_string_lossy()
+                ));
+            }
+
             if !should_forward_path_to_agentfs(daemon_path) {
                 return stackable_hooks::call_next!(path);
             }
@@ -5233,6 +8020,17 @@ mod interpose {
             log_message(&format!("interposing unlinkat({}, {}, {:#x})", dirfd, c_path.to_string_lossy(), flags));
 
             let resolved = resolve_at_path(dirfd, c_path);
+            if trace_copyfile_enabled()
+                && should_trace_build_artifact(resolved.as_os_str().as_bytes())
+            {
+                log_message_force(&format!(
+                    "unlinkat trace dirfd={} path={} resolved_path={} flags={:#x}",
+                    dirfd,
+                    c_path.to_string_lossy(),
+                    resolved.display(),
+                    flags
+                ));
+            }
             let should_forward = CString::new(resolved.as_os_str().as_bytes())
                 .ok()
                 .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
@@ -5340,6 +8138,15 @@ mod interpose {
             let daemon_path = resolved_path.as_deref().unwrap_or(c_path);
             log_message(&format!("interposing mkdir({}, {:#o})", c_path.to_string_lossy(), mode));
 
+            if trace_copyfile_enabled() && should_trace_target_dir(daemon_path.to_bytes()) {
+                log_message_force(&format!(
+                    "mkdir trace path={} daemon_path={} mode={:#o}",
+                    c_path.to_string_lossy(),
+                    daemon_path.to_string_lossy(),
+                    mode
+                ));
+            }
+
             if !should_forward_path_to_agentfs(daemon_path) {
                 return stackable_hooks::call_next!(path, mode);
             }
@@ -5377,6 +8184,25 @@ mod interpose {
                     .map(|s| should_forward_path_to_agentfs(s.as_c_str()))
                     .unwrap_or(true)
             };
+            if trace_copyfile_enabled() && !c_path.to_bytes().starts_with(b"/") {
+                let resolved = resolve_at_path(dirfd, c_path);
+                if should_trace_target_dir(resolved.as_os_str().as_bytes()) {
+                    log_message_force(&format!(
+                        "mkdirat trace dirfd={} path={} resolved_path={} mode={:#o}",
+                        dirfd,
+                        c_path.to_string_lossy(),
+                        resolved.display(),
+                        mode
+                    ));
+                }
+            } else if trace_copyfile_enabled() && should_trace_target_dir(c_path.to_bytes()) {
+                log_message_force(&format!(
+                    "mkdirat trace dirfd={} path={} mode={:#o}",
+                    dirfd,
+                    c_path.to_string_lossy(),
+                    mode
+                ));
+            }
             if !should_forward {
                 return stackable_hooks::call_next!(dirfd, path, mode);
             }
@@ -6347,7 +9173,15 @@ mod interpose {
                         -1 // Buffer too small or invalid
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    if agentfs_error_is_not_found(&err) {
+                        log_message(&format!(
+                            "getattrlist failed: {}, returning ENOENT",
+                            err
+                        ));
+                        unsafe { *libc::__error() = libc::ENOENT };
+                        return -1;
+                    }
                     let result =
                         stackable_hooks::call_next!(path, attr_list, attr_buf, attr_buf_size, options);
                     if result >= 0 {
@@ -6477,42 +9311,333 @@ mod interpose {
         }
     }
 
-    /// Interposed copyfile function
-    stackable_hooks::hook! {
-        unsafe fn copyfile(from: *const c_char, to: *const c_char, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my_copyfile {
-            if from.is_null() || to.is_null() {
+    thread_local! {
+        static COPYFILE_REENTRANCY_GUARD: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    struct CopyfileReentrancyGuard;
+
+    impl CopyfileReentrancyGuard {
+        fn enter() -> Option<Self> {
+            COPYFILE_REENTRANCY_GUARD.with(|flag| {
+                if flag.get() {
+                    None
+                } else {
+                    flag.set(true);
+                    Some(Self)
+                }
+            })
+        }
+    }
+
+    impl Drop for CopyfileReentrancyGuard {
+        fn drop(&mut self) {
+            COPYFILE_REENTRANCY_GUARD.with(|flag| flag.set(false));
+        }
+    }
+
+    fn copyfile_manual_copy(c_from: &CStr, c_to: &CStr) -> c_int {
+        let src_fd = unsafe { libc::open(c_from.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if src_fd < 0 {
+            return -1;
+        }
+
+        let mut src_stat: libc::stat = unsafe { std::mem::zeroed() };
+        let src_mode = if unsafe { libc::fstat(src_fd, &mut src_stat) } == 0 {
+            (src_stat.st_mode as libc::mode_t) & 0o777
+        } else {
+            0o644
+        };
+
+        let dst_fd = unsafe {
+            libc::open(
+                c_to.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                src_mode as libc::c_uint,
+            )
+        };
+        if dst_fd < 0 {
+            unsafe {
+                libc::close(src_fd);
+            }
+            return -1;
+        }
+
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let bytes_read = unsafe {
+                libc::read(
+                    src_fd,
+                    buffer.as_mut_ptr() as *mut libc::c_void,
+                    buffer.len(),
+                )
+            };
+            if bytes_read == 0 {
+                break;
+            }
+            if bytes_read < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                unsafe {
+                    libc::close(src_fd);
+                    libc::close(dst_fd);
+                    *libc::__error() = errno;
+                }
                 return -1;
             }
 
-            let c_from = unsafe { CStr::from_ptr(from) };
-            let c_to = unsafe { CStr::from_ptr(to) };
-
-            log_message(&format!("interposing copyfile({}, {}, state={:p}, flags={:#x})",
-                c_from.to_string_lossy(), c_to.to_string_lossy(), state, flags));
-
-            // Serialize copyfile state (simplified - real implementation would need to handle copyfile_state_t)
-            let state_data = if !state.is_null() {
-                vec![1] // Placeholder for state data
-            } else {
-                Vec::new()
-            };
-
-            let request = CopyfileRequest {
-                src_path: c_from.to_bytes().to_vec(),
-                dst_path: c_to.to_bytes().to_vec(),
-                state: state_data,
-                flags,
-            };
-
-            match send_request(Request::Copyfile((b"1".to_vec(), request)), |response| match response {
-                Response::Copyfile(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from, to, state, flags);
+            let mut offset: usize = 0;
+            let to_write = bytes_read as usize;
+            while offset < to_write {
+                let bytes_written = unsafe {
+                    libc::write(
+                        dst_fd,
+                        buffer.as_ptr().add(offset) as *const libc::c_void,
+                        to_write - offset,
+                    )
+                };
+                if bytes_written < 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                    if errno == libc::EINTR {
+                        continue;
+                    }
+                    unsafe {
+                        libc::close(src_fd);
+                        libc::close(dst_fd);
+                        *libc::__error() = errno;
+                    }
+                    return -1;
                 }
+                offset += bytes_written as usize;
             }
+        }
+
+        unsafe {
+            libc::close(src_fd);
+            libc::close(dst_fd);
+        }
+
+        0
+    }
+
+    fn copyfile_manual_copy_from_fd(
+        src_fd: c_int,
+        dst_path: &CStr,
+        dst_mode: libc::mode_t,
+    ) -> c_int {
+        let dst_fd = match send_fd_open_request(
+            dst_path,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+            dst_mode,
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                unsafe {
+                    *libc::__error() = err.errno_or(libc::EIO);
+                }
+                return -1;
+            }
+        };
+
+        let mut offset: libc::off_t = 0;
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let bytes_read = unsafe {
+                libc::pread(
+                    src_fd,
+                    buffer.as_mut_ptr() as *mut libc::c_void,
+                    buffer.len(),
+                    offset,
+                )
+            };
+            if bytes_read == 0 {
+                break;
+            }
+            if bytes_read < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                unsafe {
+                    libc::close(dst_fd);
+                    *libc::__error() = errno;
+                }
+                return -1;
+            }
+
+            let mut written: usize = 0;
+            let to_write = bytes_read as usize;
+            while written < to_write {
+                let bytes_written = unsafe {
+                    libc::write(
+                        dst_fd,
+                        buffer.as_ptr().add(written) as *const libc::c_void,
+                        to_write - written,
+                    )
+                };
+                if bytes_written < 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                    if errno == libc::EINTR {
+                        continue;
+                    }
+                    unsafe {
+                        libc::close(dst_fd);
+                        *libc::__error() = errno;
+                    }
+                    return -1;
+                }
+                written += bytes_written as usize;
+            }
+            offset += bytes_read as libc::off_t;
+        }
+
+        unsafe {
+            libc::close(dst_fd);
+        }
+        0
+    }
+
+    macro_rules! agentfs_copyfile_hook_body {
+	        ($from:ident, $to:ident, $state:ident, $flags:ident) => {{
+	            if $from.is_null() || $to.is_null() {
+	                return -1;
+	            }
+
+	            let Some(_copyfile_guard) = CopyfileReentrancyGuard::enter() else {
+	                return stackable_hooks::call_next!($from, $to, $state, $flags);
+	            };
+
+	            let raw_from = unsafe { CStr::from_ptr($from) };
+	            let raw_to = unsafe { CStr::from_ptr($to) };
+
+	            // Resolve relative paths via the caller's current working directory (matching open()).
+	            // Build scripts frequently call `std::fs::copy("relative/path", out_dir.join(...))`.
+	            // Forwarding those relative paths directly to the daemon resolves them against the VFS
+	            // root instead of the process cwd, which can lead to silent no-op copies and later
+	            // ENOENTs (e.g. missing bindgen.rs).
+	            let resolved_from = (!raw_from.to_bytes().starts_with(b"/"))
+	                .then(|| {
+	                    let resolved = resolve_at_path(libc::AT_FDCWD, raw_from);
+	                    CString::new(resolved.as_os_str().as_bytes()).ok()
+	                })
+	                .flatten();
+	            let resolved_to = (!raw_to.to_bytes().starts_with(b"/"))
+	                .then(|| {
+	                    let resolved = resolve_at_path(libc::AT_FDCWD, raw_to);
+	                    CString::new(resolved.as_os_str().as_bytes()).ok()
+	                })
+	                .flatten();
+
+	            let daemon_from = resolved_from.as_deref().unwrap_or(raw_from);
+	            let daemon_to = resolved_to.as_deref().unwrap_or(raw_to);
+
+	            let normalized_from = normalize_tmp_prefix_cstr(daemon_from);
+	            let normalized_to = normalize_tmp_prefix_cstr(daemon_to);
+	            let c_from = normalized_from.as_deref().unwrap_or(daemon_from);
+	            let c_to = normalized_to.as_deref().unwrap_or(daemon_to);
+
+	            log_message(&format!(
+	                "interposing copyfile({}, {}, state={:p}, flags={:#x})",
+	                c_from.to_string_lossy(),
+	                c_to.to_string_lossy(),
+	                $state,
+	                $flags
+	            ));
+
+            let forward_src = should_forward_path_to_agentfs(c_from);
+            let forward_dst = should_forward_path_to_agentfs(c_to);
+            let trace_copy = trace_copyfile_enabled()
+                && (should_trace_build_artifact(raw_from.to_bytes())
+                    || should_trace_build_artifact(raw_to.to_bytes())
+                    || should_trace_build_artifact(c_from.to_bytes())
+                    || should_trace_build_artifact(c_to.to_bytes()));
+            if trace_copy {
+                spawn_log(&format!(
+                    "copyfile trace raw_from={} raw_to={} daemon_from={} daemon_to={} forward_src={} forward_dst={}",
+                    raw_from.to_string_lossy(),
+                    raw_to.to_string_lossy(),
+                    c_from.to_string_lossy(),
+                    c_to.to_string_lossy(),
+	                    forward_src,
+	                    forward_dst
+	                ));
+	            }
+
+	            if !forward_dst {
+	                return stackable_hooks::call_next!($from, $to, $state, $flags);
+	            }
+
+	            // Handle cross-boundary copies (e.g. Cargo build scripts copying from the Cargo
+	            // registry into `$OUT_DIR`). The AgentFS daemon's `copyfile` implementation
+	            // only supports paths inside the VFS root; falling back to the real `copyfile`
+	            // here would write into the lower dir without updating the daemon's VFS state,
+	            // leading to later ENOENTs when another process tries to open the destination.
+	            if !forward_src {
+                if trace_copy {
+                    spawn_log(&format!(
+                        "copyfile trace cross_boundary using fd_copy from={} to={}",
+                        c_from.to_string_lossy(),
+                        c_to.to_string_lossy()
+                    ));
+                }
+
+	                return copyfile_manual_copy(c_from, c_to);
+	            }
+
+	            // Serialize copyfile state (simplified - real implementation would need to handle copyfile_state_t)
+	            let state_data = if !$state.is_null() {
+	                vec![1] // Placeholder for state data
+	            } else {
+	                Vec::new()
+	            };
+
+	            let request = CopyfileRequest {
+	                src_path: c_from.to_bytes().to_vec(),
+	                dst_path: c_to.to_bytes().to_vec(),
+	                state: state_data,
+	                flags: $flags,
+	            };
+
+	            match send_request(Request::Copyfile((b"1".to_vec(), request)), |response| match response {
+	                Response::Copyfile(_) => Some(()),
+	                _ => None,
+	            }) {
+	                Ok(_) => 0,
+	                Err(err) => {
+                    if trace_copy {
+                        spawn_log(&format!(
+                            "copyfile trace daemon_err raw_from={} raw_to={} err={}",
+                            raw_from.to_string_lossy(),
+                            raw_to.to_string_lossy(),
+	                            err
+	                        ));
+	                        spawn_log(&format!(
+	                            "copyfile trace daemon_err falling back to fd_copy from={} to={}",
+	                            c_from.to_string_lossy(),
+	                            c_to.to_string_lossy()
+	                        ));
+	                    }
+
+	                    copyfile_manual_copy(c_from, c_to)
+	                }
+	            }
+	        }};
+	    }
+
+    /// Interposed copyfile function
+    stackable_hooks::hook! {
+        unsafe fn copyfile(from: *const c_char, to: *const c_char, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my_copyfile {
+            agentfs_copyfile_hook_body!(from, to, state, flags)
+        }
+    }
+
+    /// Interposed __copyfile function (libSystem / libsystem_kernel entrypoint).
+    stackable_hooks::hook! {
+        unsafe fn __copyfile(from: *const c_char, to: *const c_char, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my___copyfile {
+            agentfs_copyfile_hook_body!(from, to, state, flags)
         }
     }
 
@@ -6521,6 +9646,13 @@ mod interpose {
         unsafe fn fcopyfile(from_fd: c_int, to_fd: c_int, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my_fcopyfile {
             log_message(&format!("interposing fcopyfile({}, {}, state={:p}, flags={:#x})",
                 from_fd, to_fd, state, flags));
+
+            if trace_copyfile_enabled() {
+                spawn_log(&format!(
+                    "fcopyfile trace from_fd={} to_fd={} flags={:#x}",
+                    from_fd, to_fd, flags
+                ));
+            }
 
             // Serialize copyfile state (simplified)
             let state_data = if !state.is_null() {
@@ -6540,8 +9672,22 @@ mod interpose {
                 Response::Fcopyfile(_) => Some(()),
                 _ => None,
             }) {
-                Ok(_) => 0,
-                Err(_) => {
+                Ok(_) => {
+                    if trace_copyfile_enabled() {
+                        spawn_log(&format!(
+                            "fcopyfile trace daemon_ok from_fd={} to_fd={} flags={:#x}",
+                            from_fd, to_fd, flags
+                        ));
+                    }
+                    0
+                }
+                Err(err) => {
+                    if trace_copyfile_enabled() {
+                        spawn_log(&format!(
+                            "fcopyfile trace daemon_err from_fd={} to_fd={} flags={:#x} err={}",
+                            from_fd, to_fd, flags, err
+                        ));
+                    }
                     return stackable_hooks::call_next!(from_fd, to_fd, state, flags);
                 }
             }
@@ -6555,14 +9701,68 @@ mod interpose {
                 return -1;
             }
 
-            let c_from = unsafe { CStr::from_ptr(from) };
-            let c_to = unsafe { CStr::from_ptr(to) };
+            let raw_from = unsafe { CStr::from_ptr(from) };
+            let raw_to = unsafe { CStr::from_ptr(to) };
+
+            // Match the copyfile hook: resolve relative paths against cwd before forwarding.
+            let resolved_from = (!raw_from.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, raw_from);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+            let resolved_to = (!raw_to.to_bytes().starts_with(b"/"))
+                .then(|| {
+                    let resolved = resolve_at_path(libc::AT_FDCWD, raw_to);
+                    CString::new(resolved.as_os_str().as_bytes()).ok()
+                })
+                .flatten();
+
+            let daemon_from = resolved_from.as_deref().unwrap_or(raw_from);
+            let daemon_to = resolved_to.as_deref().unwrap_or(raw_to);
+
+            let normalized_from = normalize_tmp_prefix_cstr(daemon_from);
+            let normalized_to = normalize_tmp_prefix_cstr(daemon_to);
+            let c_from = normalized_from.as_deref().unwrap_or(daemon_from);
+            let c_to = normalized_to.as_deref().unwrap_or(daemon_to);
 
             log_message(&format!("interposing clonefile({}, {}, flags={})",
                 c_from.to_string_lossy(), c_to.to_string_lossy(), flags));
 
-            if !should_forward_path_to_agentfs(c_from) || !should_forward_path_to_agentfs(c_to) {
+            let forward_src = should_forward_path_to_agentfs(c_from);
+            let forward_dst = should_forward_path_to_agentfs(c_to);
+
+            if trace_copyfile_enabled()
+                && (raw_from.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen")
+                    || raw_to.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen"))
+            {
+                spawn_log(&format!(
+                    "clonefile trace raw_from={} raw_to={} daemon_from={} daemon_to={} forward_src={} forward_dst={}",
+                    raw_from.to_string_lossy(),
+                    raw_to.to_string_lossy(),
+                    c_from.to_string_lossy(),
+                    c_to.to_string_lossy(),
+                    forward_src,
+                    forward_dst
+                ));
+            }
+
+            if !forward_dst {
                 return stackable_hooks::call_next!(from, to, flags);
+            }
+
+            if !forward_src {
+                if trace_copyfile_enabled()
+                    && (raw_from.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen")
+                        || raw_to.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen"))
+                {
+                    spawn_log(&format!(
+                        "clonefile trace cross_boundary using fd_copy from={} to={}",
+                        c_from.to_string_lossy(),
+                        c_to.to_string_lossy()
+                    ));
+                }
+                return copyfile_manual_copy(c_from, c_to);
             }
 
             let request = ClonefileRequest {
@@ -6576,8 +9776,24 @@ mod interpose {
                 _ => None,
             }) {
                 Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from, to, flags);
+                Err(err) => {
+                    if trace_copyfile_enabled()
+                        && (raw_from.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen")
+                            || raw_to.to_bytes().windows(b"bindgen".len()).any(|w| w == b"bindgen"))
+                    {
+                        spawn_log(&format!(
+                            "clonefile trace daemon_err raw_from={} raw_to={} err={}",
+                            raw_from.to_string_lossy(),
+                            raw_to.to_string_lossy(),
+                            err
+                        ));
+                        spawn_log(&format!(
+                            "clonefile trace daemon_err falling back to fd_copy from={} to={}",
+                            c_from.to_string_lossy(),
+                            c_to.to_string_lossy()
+                        ));
+                    }
+                    copyfile_manual_copy(c_from, c_to)
                 }
             }
         }
@@ -6595,6 +9811,21 @@ mod interpose {
             log_message(&format!("interposing fclonefileat({}, {}, {}, flags={})",
                 from_fd, to_fd, c_to.to_string_lossy(), flags));
 
+            if trace_copyfile_enabled()
+                && c_to
+                    .to_bytes()
+                    .windows(b"bindgen".len())
+                    .any(|w| w == b"bindgen")
+            {
+                spawn_log(&format!(
+                    "fclonefileat trace from_fd={} to_fd={} to={} flags={}",
+                    from_fd,
+                    to_fd,
+                    c_to.to_string_lossy(),
+                    flags
+                ));
+            }
+
             let resolved_dest = resolve_at_path(to_fd, c_to);
             if let Ok(dest_cstring) = CString::new(resolved_dest.as_os_str().as_bytes()) {
                 if !should_forward_path_to_agentfs(dest_cstring.as_c_str()) {
@@ -6602,43 +9833,38 @@ mod interpose {
                 }
             }
 
-            if let Some(mapped_dest) = resolve_backstore_path(&resolved_dest) {
-                if let Some(parent) = mapped_dest.parent() {
-                    if let Err(err) = std::fs::create_dir_all(parent) {
-                        log_message(&format!(
-                            "fclonefileat: failed to create parent dirs for {}: {}",
-                            mapped_dest.display(),
-                            err
-                        ));
-                    }
-                }
-                if let Ok(mapped_cstring) = CString::new(mapped_dest.as_os_str().as_bytes()) {
-                    return stackable_hooks::call_next!(
-                        from_fd,
-                        libc::AT_FDCWD,
-                        mapped_cstring.as_ptr(),
-                        flags
-                    );
-                }
-            }
-
-            let request = FclonefileatRequest {
-                src_dirfd: from_fd as u32,
-                src_path: Vec::new(), // Empty path for fd-based operation
-                dst_dirfd: to_fd as u32,
-                dst_path: c_to.to_bytes().to_vec(),
-                flags: flags as u32,
+            let mut src_stat: libc::stat = unsafe { std::mem::zeroed() };
+            let src_mode = if unsafe { libc::fstat(from_fd, &mut src_stat) } == 0 {
+                (src_stat.st_mode as libc::mode_t) & 0o777
+            } else {
+                0o644
             };
 
-            match send_request(Request::Fclonefileat((b"1".to_vec(), request)), |response| match response {
-                Response::Fclonefileat(_) => Some(()),
-                _ => None,
-            }) {
-                Ok(_) => 0,
-                Err(_) => {
-                    return stackable_hooks::call_next!(from_fd, to_fd, to, flags);
-                }
+            let src_path = resolve_fd_path(from_fd);
+            if trace_copyfile_enabled() && should_trace_build_artifact(c_to.to_bytes()) {
+                let src_display = src_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                spawn_log(&format!(
+                    "fclonefileat trace src_fd={} src_path={} dst_path={} flags={}",
+                    from_fd,
+                    src_display,
+                    c_to.to_string_lossy(),
+                    flags
+                ));
             }
+
+            let daemon_dest = match CString::new(resolved_dest.as_os_str().as_bytes()) {
+                Ok(path) => path,
+                Err(_) => return stackable_hooks::call_next!(from_fd, to_fd, to, flags),
+            };
+
+            if copyfile_manual_copy_from_fd(from_fd, daemon_dest.as_c_str(), src_mode) == 0 {
+                return 0;
+            }
+
+            stackable_hooks::call_next!(from_fd, to_fd, to, flags)
         }
     }
 

@@ -259,7 +259,18 @@ mod platform {
         ) -> bool {
             let left = path_from_bytes(&self.spec.repo_root).map(|p| normalize_repo_root(&p));
             let right = path_from_bytes(&other.repo_root).map(|p| normalize_repo_root(&p));
-            matches!((left, right), (Ok(a), Ok(b)) if a == b) && self.hint_signature == *other_hints
+            let self_mode = String::from_utf8_lossy(&self.spec.backstore_mode);
+            let other_mode = String::from_utf8_lossy(&other.backstore_mode);
+            let mode_matches = self_mode.trim() == other_mode.trim();
+            let root_matches = self.spec.backstore_root == other.backstore_root;
+            let prefer_matches = self.spec.backstore_prefer_native_snapshots
+                == other.backstore_prefer_native_snapshots;
+
+            matches!((left, right), (Ok(a), Ok(b)) if a == b)
+                && self.hint_signature == *other_hints
+                && mode_matches
+                && root_matches
+                && prefer_matches
         }
 
         fn repo_root_string(&self) -> String {
@@ -582,15 +593,7 @@ mod platform {
                 break;
             }
 
-            match spawn_agentfs_daemon(
-                &daemon_bin,
-                &runtime,
-                &repo_root,
-                spec.uid,
-                spec.gid,
-                &log_config,
-            )
-            .await
+            match spawn_agentfs_daemon(&daemon_bin, &runtime, &repo_root, &spec, &log_config).await
             {
                 Ok(mut child) => {
                     let pid = child.id().unwrap_or_default();
@@ -705,10 +708,25 @@ mod platform {
         binary: &Path,
         runtime: &InterposeRuntimePaths,
         repo_root: &Path,
-        uid: u32,
-        gid: u32,
+        spec: &AgentfsInterposeMountRequest,
         log_config: &LogConfig,
     ) -> Result<Child, InterposeError> {
+        let backstore_mode = String::from_utf8_lossy(&spec.backstore_mode).trim().to_string();
+        let backstore_mode = if backstore_mode.is_empty() {
+            std::env::var("AGENTFS_BACKSTORE_MODE").unwrap_or_else(|_| "HostFs".to_string())
+        } else {
+            backstore_mode
+        };
+        let backstore_root = if !spec.backstore_root.is_empty() {
+            Some(PathBuf::from(
+                String::from_utf8_lossy(&spec.backstore_root).into_owned(),
+            ))
+        } else {
+            std::env::var_os("AGENTFS_BACKSTORE_ROOT")
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from)
+        };
+
         let mut cmd = Command::new(binary);
         // Ensure any relative paths used by the daemon (including internal backstore paths)
         // resolve within the runtime directory, not the repo root or wherever the supervisor
@@ -719,19 +737,25 @@ mod platform {
             .arg(repo_root)
             .arg("--backstore-mode")
             // Interpose mode requires a filesystem-backed backstore for FD-based I/O.
-            .arg(std::env::var("AGENTFS_BACKSTORE_MODE").unwrap_or_else(|_| "HostFs".to_string()))
+            .arg(&backstore_mode)
             .arg("--owner-uid")
-            .arg(uid.to_string())
+            .arg(spec.uid.to_string())
             .arg("--owner-gid")
-            .arg(gid.to_string())
+            .arg(spec.gid.to_string())
             .arg("--log-level")
             .arg(log_config.level());
 
-        if std::env::var("AGENTFS_BACKSTORE_MODE").as_deref() != Ok("InMemory") {
-            let root = std::env::var_os("AGENTFS_BACKSTORE_ROOT")
-                .filter(|val| !val.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| runtime.root.join("backstore"));
+        cmd.env(
+            "AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS",
+            if spec.backstore_prefer_native_snapshots {
+                "1"
+            } else {
+                "0"
+            },
+        );
+
+        if backstore_mode != "InMemory" {
+            let root = backstore_root.unwrap_or_else(|| runtime.root.join("backstore"));
             std::fs::create_dir_all(&root)?;
             cmd.arg("--backstore-root").arg(root);
         }
@@ -922,6 +946,9 @@ while true; do sleep 1; done
                 uid: 0,
                 gid: 0,
                 mount_timeout_ms: 2_000,
+                backstore_mode: b"HostFs".to_vec(),
+                backstore_root: Vec::new(),
+                backstore_prefer_native_snapshots: false,
             }
         }
 

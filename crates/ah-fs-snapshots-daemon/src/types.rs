@@ -208,6 +208,9 @@ pub struct AgentfsInterposeMountRequest {
     pub uid: u32,
     pub gid: u32,
     pub mount_timeout_ms: u32,
+    pub backstore_mode: Vec<u8>,
+    pub backstore_root: Vec<u8>,
+    pub backstore_prefer_native_snapshots: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]

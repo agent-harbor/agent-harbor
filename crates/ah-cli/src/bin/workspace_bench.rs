@@ -328,6 +328,31 @@ async fn main() -> Result<()> {
         None
     };
 
+    if let Some(backstore_root) = backstore_path.as_ref() {
+        match std::env::var_os("AGENTFS_BACKSTORE_ROOT") {
+            Some(existing) => {
+                if existing.as_os_str() != backstore_root.as_os_str() {
+                    tracing::warn!(
+                        backstore_root = %backstore_root.display(),
+                        env_backstore_root = %Path::new(&existing).display(),
+                        "--du-backstore path differs from AGENTFS_BACKSTORE_ROOT; disk accounting may be wrong"
+                    );
+                }
+            }
+            None => {
+                std::env::set_var("AGENTFS_BACKSTORE_ROOT", backstore_root);
+            }
+        }
+
+        if std::env::var_os("AGENTFS_BACKSTORE_MODE").is_none() {
+            std::env::set_var("AGENTFS_BACKSTORE_MODE", "HostFs");
+        } else if std::env::var("AGENTFS_BACKSTORE_MODE").as_deref() == Ok("InMemory") {
+            tracing::warn!(
+                "--du-backstore requested but AGENTFS_BACKSTORE_MODE=InMemory; backstore usage will remain zero"
+            );
+        }
+    }
+
     if args.instances == 0 && !args.prime_only {
         return Err(anyhow!("--instances must be >= 1"));
     }
@@ -587,6 +612,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                         } else {
                             tracing::warn!(
                                 log_path = %prime_result.log_path.display(),
+                                exit_code = ?prime_result.exit_code,
                                 "AgentFS priming via snapshot failed; falling back to hostfs priming only"
                             );
 
@@ -1327,8 +1353,11 @@ async fn prime_agentfs_base_snapshot_inner(
     } = args;
 
     let started = Instant::now();
-    let log_path = out_dir.join("prime.log");
-    let extra_log_path = out_dir.join("prime-extra.log");
+    // Keep AgentFS snapshot priming logs separate from hostfs priming logs. If snapshot priming
+    // fails, we fall back to hostfs priming and would otherwise overwrite the logs needed to
+    // diagnose the failure.
+    let log_path = out_dir.join("prime-agentfs.log");
+    let extra_log_path = out_dir.join("prime-agentfs-extra.log");
 
     tokio::fs::create_dir_all(temp_dir)
         .await
@@ -1369,6 +1398,10 @@ async fn prime_agentfs_base_snapshot_inner(
     extra_env.push((
         OsString::from("AGENTFS_REPO_ROOT"),
         OsString::from(repo.as_os_str()),
+    ));
+    extra_env.push((
+        OsString::from("AGENTFS_INTERPOSE_SPAWN_BIND"),
+        OsString::from("1"),
     ));
 
     if let Some(cargo_target_dir) = cargo_target_dir.as_ref() {
@@ -2380,6 +2413,10 @@ async fn run_instance_ah(
                                 OsString::from(branch_id),
                             ));
                         }
+                        extra_env.push((
+                            OsString::from("AGENTFS_INTERPOSE_SPAWN_BIND"),
+                            OsString::from("1"),
+                        ));
                         if let Some(shim) = ctx.agentfs_interpose_shim.as_ref() {
                             let shim_str = shim.to_string_lossy();
                             let mut value = OsString::from(shim.as_os_str());

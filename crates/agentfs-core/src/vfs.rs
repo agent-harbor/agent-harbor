@@ -1773,7 +1773,12 @@ impl FsCore {
     ) -> FsResult<(Attributes, Option<NodeId>)> {
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
-                let attrs = self.get_node_attributes(node_id)?;
+                let mut attrs = self.get_node_attributes(node_id)?;
+                if self.config.interpose.enabled && !attrs.is_dir && !attrs.is_symlink {
+                    if let Some(len) = self.backstore_file_len(path) {
+                        attrs.len = len;
+                    }
+                }
                 if let Some(kind) = &attrs.special_kind {
                     debug!(
                         target: "agentfs::core.attr",
@@ -1859,6 +1864,32 @@ impl FsCore {
             },
             mode_bits: node.mode,
         })
+    }
+
+    fn backstore_file_len(&self, path: &Path) -> Option<u64> {
+        if !self.config.interpose.enabled {
+            return None;
+        }
+
+        let backstore = self.backstore.as_ref()?;
+        let lower_root = self.config.overlay.lower_root.as_ref()?;
+
+        let vfs_rel = if path == lower_root {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from("/").join(path.strip_prefix(lower_root).ok()?)
+        };
+
+        let backstore_path = backstore
+            .root_path()
+            .join(vfs_rel.strip_prefix("/").expect("vfs_rel starts with /"));
+
+        let metadata = std::fs::metadata(&backstore_path).ok()?;
+        if metadata.is_file() {
+            Some(metadata.len())
+        } else {
+            None
+        }
     }
 
     // Snapshot operations
@@ -5236,7 +5267,7 @@ impl FsCore {
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
         // Compute attributes directly to avoid deadlock
-        let (len, is_dir, is_symlink) = match &node.kind {
+        let (mut len, is_dir, is_symlink) = match &node.kind {
             NodeKind::File { streams } => {
                 let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
                 (size, false, false)
@@ -5244,6 +5275,11 @@ impl FsCore {
             NodeKind::Directory { .. } => (0, true, false),
             NodeKind::Symlink { target } => (target.len() as u64, false, true),
         };
+        if self.config.interpose.enabled && !is_dir && !is_symlink {
+            if let Some(actual_len) = self.backstore_file_len(path) {
+                len = actual_len;
+            }
+        }
 
         let perm_bits = node.mode & 0o777;
 
@@ -5955,7 +5991,12 @@ impl FsCore {
                 }
 
                 // Not a symlink, get regular attributes
-                let attrs = self.get_node_attributes(node_id)?;
+                let mut attrs = self.get_node_attributes(node_id)?;
+                if self.config.interpose.enabled && !attrs.is_dir && !attrs.is_symlink {
+                    if let Some(len) = self.backstore_file_len(path) {
+                        attrs.len = len;
+                    }
+                }
                 self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
             }
             Err(e) => Err(e),

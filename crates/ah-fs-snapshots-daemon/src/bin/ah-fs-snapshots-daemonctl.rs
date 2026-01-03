@@ -345,11 +345,25 @@ fn to_mount_request(args: &MountArgs) -> Result<AgentfsFuseMountRequest> {
 }
 
 fn to_interpose_request(args: &InterposeMountArgs) -> Result<AgentfsInterposeMountRequest> {
+    let backstore_mode = env::var("AGENTFS_BACKSTORE_MODE")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .unwrap_or_else(|| "HostFs".to_string());
+    let backstore_root = env::var_os("AGENTFS_BACKSTORE_ROOT")
+        .filter(|val| !val.is_empty())
+        .map(|val| val.to_string_lossy().into_owned().into_bytes())
+        .unwrap_or_default();
+    let backstore_prefer_native_snapshots =
+        env_var_truthy("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS");
+
     Ok(AgentfsInterposeMountRequest {
         repo_root: args.repo_root.to_string_lossy().into_owned().into_bytes(),
         uid: current_uid(),
         gid: current_gid(),
         mount_timeout_ms: args.mount_timeout_ms,
+        backstore_mode: backstore_mode.into_bytes(),
+        backstore_root,
+        backstore_prefer_native_snapshots,
     })
 }
 
@@ -525,4 +539,15 @@ fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
         ),
         AgentfsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
     }
+}
+
+fn env_var_truthy(name: &str) -> bool {
+    let value = match env::var(name) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }

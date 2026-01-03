@@ -39,7 +39,32 @@
       - 1-instance: `/tmp/wsbench-macos-fixpath-i1-20251229-082417/agentfs-i1/summary.txt`, `/tmp/wsbench-macos-fixpath-i1-20251229-082417/git-i1/summary.txt`
       - 5-instance: `/tmp/wsbench-macos-fixpath-i5-20251229-090140/agentfs-i5/summary.txt`, `/tmp/wsbench-macos-fixpath-i5-20251229-090140/git-i5/summary.txt`
       - 5-instance result: AgentFS ~2.7× lower disk growth and ~1.5× faster (exit) than Git worktrees for this workload.
-  - Pending: rerun disk-usage passes (`--du-backstore`) for Git + AgentFS now that HostFs no-du is ok=yes; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo
+  - Completed: fair 5-instance macOS rerun (prime-base, no-du, in-workspace target) with latest fixes:
+    - AgentFS: `/tmp/wsbench-macos-fair-20260102-042123/agentfs-i5/summary.txt`
+    - Git: `/tmp/wsbench-macos-fair-20260102-042123/git-i5/summary.txt`
+    - Results: AgentFS ~1.50x faster (exit) and ~2.90x lower `fs_used_bytes_delta_before_cleanup` than Git worktrees.
+  - Completed: disk-focused run with `--du-backstore` (2 instances) finished; backstore still reports 0 bytes:
+    - AgentFS: `/tmp/wsbench-macos-disk-20260102-045951/agentfs-i2/summary.txt`
+    - Git: `/tmp/wsbench-macos-disk-20260102-045951/git-i2/summary.txt`
+  - Completed: snapshot priming rerun still fails after env propagation:
+    - `/tmp/wsbench-macos-cow-vs-worktree-20260102-071352/agentfs-i1/prime-agentfs.log` (`libsqlite3-sys` missing `out/bindgen.rs`).
+  - Completed: snapshot priming with spawn+interpose logs still fails:
+    - `/tmp/wsbench-macos-cow-vs-worktree-20260102-100037/agentfs-i1/prime-agentfs.log` (no `handshake ok exe=build-script-build`; `fd_open` failures on build-script outputs).
+  - Completed: disk-focused rerun with `--du-backstore` still reports 0 bytes:
+    - AgentFS: `/tmp/wsbench-macos-disk-20260102-085548/agentfs-i2/summary.txt`
+    - Git: `/tmp/wsbench-macos-disk-20260102-085548/git-i2/summary.txt`
+  - Completed: backstore smoke run still shows empty backstore root:
+    - `/tmp/wsbench-macos-backstore-smoke-20260102-111014/agentfs-smoke/summary.txt` (backstore `du -sk = 0`)
+  - Completed: daemon log capture run shows agentfs-daemon launched with runtime backstore root:
+    - Logs: `/tmp/wsbench-agentfs-daemon-logs-20260102-111323/ah-fs-snapshots-daemon.log`, `/tmp/wsbench-agentfs-daemon-logs-20260102-111323/agentfs-daemon.log`
+    - `agentfs-daemon` argv shows `--backstore-root /var/folders/.../agentfs-driver-PgDAUW/backstore` (run: `/tmp/wsbench-macos-backstore-daemon-20260102-111323/agentfs-smoke/run.json`)
+  - Completed: published macOS results summary (note: AgentFS snapshot priming not enabled):
+    - `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.results.md`
+  - Completed: backstore propagation is now wired end-to-end (daemon mount request includes backstore mode/root/prefer-native-snapshots; interpose env rewrite forwards backstore + target env; `workspace_bench` aligns `AGENTFS_BACKSTORE_ROOT` with `--du-backstore`).
+  - Completed: snapshot priming debug run with env propagation + spawn log succeeded but likely cached:
+    - `/tmp/wsbench-debug-run-20260103-040202/prime.log`
+    - `/tmp/wsbench-debug-run-20260103-040202/run.json`
+  - Pending: fix HostFs backstore accounting (latest rerun still reported 0 bytes with `--du-backstore`); rerun disk-focused `--du-backstore` now that backstore propagation is wired; run provider matrix on a host with AgentFS/ZFS/Btrfs; add provider-native disk accounting (ZFS/Btrfs); produce final results table for README/demo; fix macOS AgentFS snapshot-seeded priming (`AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1`) which still fails (ring/ranlib ENOENT; interrupted artifacts: `/tmp/wsbench-macos-cow-vs-worktree-20251229-134901/agentfs-i1/prime-agentfs.log`; follow-up focused repro: `/private/tmp/wsbench-macos-snapshotprime-tracefcopy-i1-20251229-171336/agentfs-i1/prime-agentfs.log`; follow-up repro with daemon `Response::Error` surfaced: `/private/tmp/wsbench-snapshotprime-i1-20251230-052851/prime-agentfs.log`; follow-up spawn+trace: `/tmp/wsbench-macos-snapshotprime-20251230-081338/agentfs-i1/prime-agentfs.log`; follow-up fail-fast+trace+spawn-log: `/tmp/wsbench-macos-snapshotprime-error-20251230-173107/agentfs-i1/prime-agentfs.log`; follow-up env propagation: `/tmp/wsbench-macos-snapshotprime-propenv-20251230-205656/agentfs-i1/prime-agentfs.log`; follow-up non-SIP linker: `/tmp/wsbench-macos-snapshotprime-linker-20251230-212759/agentfs-i1/prime-agentfs.log`; follow-up linker spawn log: `/tmp/wsbench-macos-snapshotprime-linkerlog-20251230-213916/agentfs-i1/prime-agentfs.log`; follow-up clang + linker env log: `/tmp/wsbench-macos-snapshotprime-linkerclang-20251230-224639/agentfs-i1/prime-agentfs.log`; follow-up build-script exec logging: `/tmp/wsbench-macos-cow-vs-worktree-20251231-013949/agentfs-i1/prime-agentfs.log`; follow-up `__posix_spawn` hook + trace: `/tmp/wsbench-macos-cow-vs-worktree-20251231-015909/agentfs-i1/prime-agentfs.log`; follow-up `AH_SANDBOX_TOOLS_DIR` + expanded spawn targets: `/tmp/wsbench-macos-cow-vs-worktree-20251231-024238/agentfs-i1/prime-agentfs.log`; follow-up `-Wl,-v` linker trace: `/tmp/wsbench-macos-cow-vs-worktree-20251231-025808/agentfs-i1/prime-agentfs.log`; follow-up fail-fast+trace+spawn-log: `/tmp/wsbench-macos-cow-vs-worktree-20251231-053202/agentfs-i1/prime-agentfs.log`; follow-up Homebrew LLVM clang + lld link failed: `agentfs-interpose-shim` duplicate symbols, no prime log; follow-up build-script fingerprint failures (2025-12-31, 1 instance): `/tmp/wsbench-macos-cow-vs-worktree-20251231-095523/agentfs-i1/prime-agentfs.log` shows early `fd_open failed ... File not found in lower filesystem` for `target/debug/.fingerprint/*/run-build-script-build-script-build` and `.../build-script-build-script-build`, no create/rename/copyfile traces, only `posix_spawn` linker log for `clang` during `libsqlite3-sys`; follow-up 2026-01-02 repro: `/tmp/wsbench-macos-snapshotprime-20260102-040756/agentfs-i1/prime-agentfs.log` still fails with missing `build-script-build`/`bindgen.rs`; rerun 2026-01-02 `/tmp/wsbench-macos-cow-vs-worktree-20260102-071352/agentfs-i1/prime-agentfs.log` still fails with missing `out/bindgen.rs`).
 
 ### M2. AgentFS (cow-overlay) — Linux Smoke Run — IN PROGRESS
 

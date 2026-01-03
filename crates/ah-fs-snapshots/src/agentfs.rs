@@ -1693,7 +1693,9 @@ mod runtime {
         previous_exe: Option<OsString>,
         previous_branch_id: Option<OsString>,
         previous_runtime_dir: Option<OsString>,
+        previous_backstore_root: Option<OsString>,
         runtime_dir_set: Option<OsString>,
+        backstore_root_set: Option<OsString>,
         exe_path: PathBuf,
     }
 
@@ -1764,6 +1766,20 @@ mod runtime {
                     match &self.previous_branch_id {
                         Some(prev) => std::env::set_var("AGENTFS_BRANCH_ID", prev),
                         None => std::env::remove_var("AGENTFS_BRANCH_ID"),
+                    }
+                }
+
+                if let Some(set_root) = &self.backstore_root_set {
+                    let current_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT");
+                    let should_restore_root = current_root
+                        .as_ref()
+                        .map(|val| val.as_os_str() == set_root.as_os_str())
+                        .unwrap_or(false);
+                    if should_restore_root {
+                        match &self.previous_backstore_root {
+                            Some(prev) => std::env::set_var("AGENTFS_BACKSTORE_ROOT", prev),
+                            None => std::env::remove_var("AGENTFS_BACKSTORE_ROOT"),
+                        }
                     }
                 }
             }
@@ -1869,11 +1885,25 @@ mod runtime {
                 })
             };
 
+            let backstore_mode = std::env::var("AGENTFS_BACKSTORE_MODE")
+                .ok()
+                .filter(|val| !val.trim().is_empty())
+                .unwrap_or_else(|| "HostFs".to_string());
+            let backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT")
+                .filter(|val| !val.is_empty())
+                .map(|val| val.to_string_lossy().into_owned().into_bytes())
+                .unwrap_or_default();
+            let backstore_prefer_native_snapshots =
+                env_var_truthy("AGENTFS_BACKSTORE_PREFER_NATIVE_SNAPSHOTS");
+
             let request = AgentfsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: unsafe { geteuid() },
                 gid: unsafe { getegid() },
                 mount_timeout_ms: 15_000,
+                backstore_mode: backstore_mode.into_bytes(),
+                backstore_root,
+                backstore_prefer_native_snapshots,
             };
 
             let status = match hints {
@@ -1971,6 +2001,7 @@ mod runtime {
             let previous_exe = std::env::var_os("AGENTFS_INTERPOSE_EXE");
             let previous_branch_id = std::env::var_os("AGENTFS_BRANCH_ID");
             let previous_runtime_dir = std::env::var_os("AGENTFS_INTERPOSE_RUNTIME_DIR");
+            let previous_backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT");
 
             let client_config =
                 ClientConfig::builder("ah-fs-snapshots-provider", env!("CARGO_PKG_VERSION"))
@@ -1996,6 +2027,8 @@ mod runtime {
             let runtime_dir_set = runtime_dir
                 .map(PathBuf::from)
                 .or_else(|| socket_path.parent().map(PathBuf::from));
+            let backstore_root_set =
+                runtime_dir_set.as_ref().map(|dir| dir.join("backstore").into_os_string());
 
             // Only set environment variables and trigger reconnect when requested.
             // During the retry loop in start(), we skip this to avoid activating
@@ -2006,6 +2039,11 @@ mod runtime {
                 }
                 std::env::set_var("AGENTFS_INTERPOSE_SOCKET", socket_path);
                 std::env::set_var("AGENTFS_INTERPOSE_EXE", &current_exe);
+                if std::env::var_os("AGENTFS_BACKSTORE_ROOT").is_none() {
+                    if let Some(root) = backstore_root_set.as_ref() {
+                        std::env::set_var("AGENTFS_BACKSTORE_ROOT", root);
+                    }
+                }
                 trigger_interpose_reconnect();
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -2027,7 +2065,9 @@ mod runtime {
                     previous_exe,
                     previous_branch_id,
                     previous_runtime_dir,
+                    previous_backstore_root,
                     runtime_dir_set: runtime_dir_set.map(|p| p.into_os_string()),
+                    backstore_root_set,
                     exe_path: current_exe,
                     _lock: Mutex::new(None),
                 }),
@@ -2049,6 +2089,11 @@ mod runtime {
             }
             std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &self.inner.socket_path);
             std::env::set_var("AGENTFS_INTERPOSE_EXE", &self.inner.exe_path);
+            if std::env::var_os("AGENTFS_BACKSTORE_ROOT").is_none() {
+                if let Some(root) = self.inner.backstore_root_set.as_ref() {
+                    std::env::set_var("AGENTFS_BACKSTORE_ROOT", root);
+                }
+            }
             trigger_interpose_reconnect();
             tracing::info!(
                 target: "ah::sandbox::agentfs",

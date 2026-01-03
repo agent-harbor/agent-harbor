@@ -178,6 +178,57 @@ Also ensure you’re on `workspace-bench` branch (commit `0945eb6a` or newer) so
   - These reruns do not enable AgentFS snapshot-seeded priming (`AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1`), so `--prime-base` only warms the host base repo and instances still rebuild most of `target/`.
   - Next step to chase larger wins: enable `AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1` and rerun i=5 so the base snapshot is primed with build artifacts.
 
+## Update (2025-12-31, snapshot priming debug)
+
+- Killed stale `agentfs-daemon` from `/tmp/wsbench-macos-cow-vs-worktree-20251231-095523/` before analysis; `ah-fs-snapshots-daemon` is still running.
+- Latest repro log: `/tmp/wsbench-macos-cow-vs-worktree-20251231-095523/agentfs-i1/prime-agentfs.log`.
+  - Earliest errors are `fd_open` failures for `target/debug/.fingerprint/*/run-build-script-build-script-build` and `.../build-script-build-script-build` (flags `0x1000000`, no create).
+  - No `open create`, `rename`, `copyfile`, or `fcopyfile` traces for these paths.
+  - Only linker spawn log is `posix_spawn ... clang` during `libsqlite3-sys`, with handshake OK; still no `handshake ok exe=build-script-build`.
+- Interrupted right after this log analysis. Next step is to rerun 1-instance snapshot priming with fail-fast+spawn log and add targeted tracing for the syscall that creates the build-script binary or fingerprint file (likely a missing hook variant or non-interposed linker).
+  - Command used: `AGENTFS_INTERPOSE_FAIL_FAST=1 AGENTFS_INTERPOSE_TRACE_COPYFILE=1 AGENTFS_INTERPOSE_SPAWN_LOG=1 AH_SANDBOX_TOOLS_DIR=/Library/Developer/CommandLineTools/usr AH_WS_BENCH_AGENTFS_PRIME_SNAPSHOT=1 WSBENCH_INSTANCES=1 just wsbench-macos-cow-vs-worktree`
+
+## Update (2026-01-02)
+
+- Snapshot priming repro (1 instance, fail-fast + spawn/copyfile trace) still fails:
+  - `/tmp/wsbench-macos-snapshotprime-20260102-040756/agentfs-i1/prime-agentfs.log` (exit 101); missing `build-script-build` and `.../out/bindgen.rs`.
+- Fair 5-instance run (prime-base, no-du, in-workspace target) ok=yes:
+  - AgentFS: `/tmp/wsbench-macos-fair-20260102-042123/agentfs-i5/summary.txt`
+  - Git: `/tmp/wsbench-macos-fair-20260102-042123/git-i5/summary.txt`
+  - Results: AgentFS `first_test_ms` ~363s vs Git ~555s (1.53x faster), `exit_ms` ~379s vs ~570s (1.50x faster), `fs_used_bytes_delta_before_cleanup` ~12.3 GiB vs ~35.8 GiB (~2.9x lower).
+- Disk-focused run with `--du-backstore` (2 instances) completed:
+  - AgentFS: `/tmp/wsbench-macos-disk-20260102-045951/agentfs-i2/summary.txt` (`backstore_apparent_bytes_delta_* = 0`, `fs_used_bytes_delta_before_cleanup` ~12.1 GiB)
+  - Git: `/tmp/wsbench-macos-disk-20260102-045951/git-i2/summary.txt` (`fs_used_bytes_delta_before_cleanup` ~21.1 GiB; after cleanup ~8.7 GiB)
+  - Backstore dir `/tmp/wsbench-macos-disk-20260102-045951/agentfs-backstore` remains empty (`du -sk = 0`).
+- Published macOS results summary (snapshot priming not enabled): `bench/workspacebench/WorkspaceBench-CoW-vs-GitWorktrees.results.md`
+- Interpose env propagation updated so child processes inherit AgentFS interpose/backstore/target settings (spawn bind, runtime dir, backstore root/mode, cargo target dir); rerun snapshot priming to confirm build-script outputs appear.
+- `workspace_bench` now sets `AGENTFS_BACKSTORE_ROOT` from `--du-backstore` and defaults `AGENTFS_BACKSTORE_MODE=HostFs` if unset; rerun disk pass to confirm non-zero backstore deltas.
+- Snapshot priming rerun (2026-01-02, 1 instance) still fails after env propagation:
+  - `/tmp/wsbench-macos-cow-vs-worktree-20260102-071352/agentfs-i1/prime-agentfs.log` (`libsqlite3-sys` missing `out/bindgen.rs`).
+- Disk-focused rerun with `--du-backstore` (2026-01-02, 2 instances) still reports 0 bytes:
+  - AgentFS: `/tmp/wsbench-macos-disk-20260102-085548/agentfs-i2/summary.txt` (`backstore_apparent_bytes_delta_* = 0`, backstore dir `du -sk = 0`)
+  - Git: `/tmp/wsbench-macos-disk-20260102-085548/git-i2/summary.txt`
+- Snapshot priming with spawn+interpose logs (2026-01-02, 1 instance) still fails; no `handshake ok exe=build-script-build` observed and `fd_open` fails for `run-build-script-build`:
+  - `/tmp/wsbench-macos-cow-vs-worktree-20260102-100037/agentfs-i1/prime-agentfs.log`
+- Backstore smoke run (`agentfs-interpose-test-helper basic-open`, `AGENTFS_INTERPOSE_LOG=1`) still shows empty backstore root:
+  - `/tmp/wsbench-macos-backstore-smoke-20260102-111014/agentfs-smoke/summary.txt` (backstore `du -sk` still 0)
+- Daemon log capture run confirms agentfs-daemon uses runtime backstore root (not `--du-backstore` path):
+  - `/tmp/wsbench-agentfs-daemon-logs-20260102-111323/ah-fs-snapshots-daemon.log`
+  - `/tmp/wsbench-agentfs-daemon-logs-20260102-111323/agentfs-daemon.log`
+  - `agentfs-daemon` argv shows `--backstore-root /var/folders/.../agentfs-driver-PgDAUW/backstore` (see `/tmp/wsbench-macos-backstore-daemon-20260102-111323/agentfs-smoke/run.json`)
+
+## Update (2026-01-03)
+
+- Interpose fixes: `fclonefileat` now opens the destination via the daemon and copies from the source FD; `realpath` hooks now consult AgentFS for AgentFS paths (INODE64 variants intentionally not hooked on macOS due to missing symbols).
+- Backstore propagation wired end-to-end (daemon mount request carries backstore mode/root/prefer-native-snapshots; daemonctl populates; interpose env rewrite forwards backstore + target env; `workspace_bench` aligns `AGENTFS_BACKSTORE_ROOT` with `--du-backstore`).
+- Snapshot priming debug run succeeded but likely hit cached build artifacts:
+  - `/tmp/wsbench-debug-run-20260103-040202/prime.log`
+  - `/tmp/wsbench-debug-run-20260103-040202/run.json`
+  - Spawn log shows `handshake ok exe=build-script-main` but still no `handshake ok exe=build-script-build`.
+- Next actions:
+  - Rerun snapshot priming on a cold target to validate `build-script-build` handshake and ensure outputs land under AgentFS.
+  - Rerun disk-focused `--du-backstore` pass to confirm non-zero backstore deltas; if still zero, capture daemon logs to confirm the selected backstore root/mode.
+
 ## Recommended runner invocation (avoid “hangs”)
 
 Prefer running the built binary directly and logging to a file:
