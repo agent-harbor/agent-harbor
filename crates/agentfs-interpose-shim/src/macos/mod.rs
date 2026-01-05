@@ -1223,7 +1223,16 @@ fn resolve_backstore_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT").map(PathBuf::from)?;
+    let mut backstore_root = std::env::var_os("AGENTFS_BACKSTORE_ROOT").map(PathBuf::from)?;
+    if let Some(branch_id) = std::env::var_os(ENV_BRANCH_ID).filter(|val| !val.is_empty()) {
+        if let Some(branch_id) = branch_id.to_str() {
+            let is_default_branch =
+                branch_id.len() == 32 && branch_id.as_bytes().iter().all(|b| *b == b'0');
+            if !is_default_branch {
+                backstore_root = backstore_root.join("branches").join(branch_id);
+            }
+        }
+    }
     let repo_root = std::env::var_os("AGENTFS_REPO_ROOT")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
@@ -6485,6 +6494,55 @@ mod interpose {
             stackable_hooks::call_next!(path, resolved)
         }
     }
+
+    // On modern macOS, Rust's standard library resolves paths via `realpath$DARWIN_EXTSN`, which
+    // bypasses the plain `realpath` symbol we already interpose above.
+    extern "C" {
+        #[link_name = "realpath$DARWIN_EXTSN"]
+        fn realpath_DARWIN_EXTSN(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
+    }
+
+    type RealpathDarwinExtsnFn = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char;
+
+    static REALPATH_DARWIN_EXTSN_ORIGINAL: OnceCell<RealpathDarwinExtsnFn> = OnceCell::new();
+
+    fn realpath_darwin_extsn_original() -> RealpathDarwinExtsnFn {
+        *REALPATH_DARWIN_EXTSN_ORIGINAL.get_or_init(|| unsafe {
+            let ptr = stackable_hooks::dyld_insert_libraries::resolve_original(
+                "realpath$DARWIN_EXTSN\0",
+                "_realpath$DARWIN_EXTSN\0",
+                agentfs_realpath_darwin_extsn as *const () as *const c_void,
+            );
+            std::mem::transmute::<*const c_void, RealpathDarwinExtsnFn>(ptr)
+        })
+    }
+
+    unsafe extern "C" fn agentfs_realpath_darwin_extsn(
+        path: *const c_char,
+        resolved: *mut c_char,
+    ) -> *mut c_char {
+        let real_fn = realpath_darwin_extsn_original();
+        if !stackable_hooks::dyld_insert_libraries::hooks_enabled()
+            || !stackable_hooks::dyld_insert_libraries::hooks_allowed()
+        {
+            return real_fn(path, resolved);
+        }
+        let _guard = stackable_hooks::HookGuard::new();
+        if let Some(result) = agentfs_realpath_impl(path, resolved) {
+            return result;
+        }
+        real_fn(path, resolved)
+    }
+
+    #[allow(non_upper_case_globals)]
+    #[link_section = "__DATA,__interpose"]
+    #[used]
+    static AGENTFS_INTERPOSE_realpath_DARWIN_EXTSN:
+        stackable_hooks::dyld_insert_libraries::Interpose =
+        stackable_hooks::dyld_insert_libraries::Interpose {
+            replacement: agentfs_realpath_darwin_extsn as *const (),
+            replacee: realpath_DARWIN_EXTSN as *const (),
+        };
 
     /// Interposed fstat function
     stackable_hooks::hook! {

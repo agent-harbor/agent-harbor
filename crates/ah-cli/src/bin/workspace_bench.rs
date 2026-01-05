@@ -126,6 +126,27 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     prime_fraction: f64,
 
+    /// Additional workspace package(s) to force-include in the prime step selection.
+    ///
+    /// Useful when the workload command is not a `cargo test ...` invocation (e.g. `bash -lc ...`)
+    /// so WorkspaceBench cannot infer packages from `-p/--package` flags.
+    #[arg(long = "prime-include-package")]
+    prime_include_packages: Vec<String>,
+
+    /// Extra args to append to priming `cargo test --no-run` invocations.
+    ///
+    /// Parsed with shell-words. Example:
+    ///   --prime-cargo-args "--locked --features agentfs --lib"
+    #[arg(long = "prime-cargo-args", allow_hyphen_values = true)]
+    prime_cargo_args: Option<String>,
+
+    /// Extra commands to run during priming (after `cargo test --no-run`), before instances start.
+    ///
+    /// Each value is parsed with shell-words. Example:
+    ///   --prime-extra-cmd "cargo build --locked -p ah-cli --bin ah --features agentfs -j 1"
+    #[arg(long = "prime-extra-cmd")]
+    prime_extra_cmd: Vec<String>,
+
     /// Command to run in each workspace (pass after `--`).
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -177,10 +198,19 @@ struct RunResult {
     hostfs_used_bytes_delta_after_cleanup_since_prime: Option<i64>,
     backstore_path: Option<PathBuf>,
     backstore_apparent_bytes_before: Option<u64>,
+    backstore_apparent_bytes_after_prime: Option<u64>,
     backstore_apparent_bytes_before_cleanup: Option<u64>,
     backstore_apparent_bytes_after_cleanup: Option<u64>,
     backstore_apparent_bytes_delta_before_cleanup: Option<i64>,
     backstore_apparent_bytes_delta_after_cleanup: Option<i64>,
+    backstore_apparent_bytes_delta_before_cleanup_since_prime: Option<i64>,
+    backstore_apparent_bytes_delta_after_cleanup_since_prime: Option<i64>,
+    git_worktrees_path: Option<PathBuf>,
+    git_worktrees_apparent_bytes_after_prime: Option<u64>,
+    git_worktrees_apparent_bytes_before_cleanup: Option<u64>,
+    git_worktrees_apparent_bytes_after_cleanup: Option<u64>,
+    git_worktrees_apparent_bytes_delta_before_cleanup_since_prime: Option<i64>,
+    git_worktrees_apparent_bytes_delta_after_cleanup_since_prime: Option<i64>,
     instance_results: Vec<InstanceResult>,
     cleanup_errors: Vec<String>,
 }
@@ -549,8 +579,43 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
 
     let prime_tmp_dir = ctx.tmp_root.join("prime");
 
-    let prime_packages = prime_packages_from_command(&command);
-    let prime_args = prime_args_from_command(&command);
+    let git_worktrees_path = match args.strategy {
+        Strategy::GitWorktree => Some(out_dir.join("worktrees")),
+        Strategy::Ah => None,
+    };
+    let mut git_worktrees_bytes_after_prime: Option<u64> = None;
+
+    let mut prime_packages = prime_packages_from_command(&command);
+    prime_packages.extend(args.prime_include_packages.iter().cloned());
+
+    let mut prime_args = prime_args_from_command(&command);
+    if let Some(explicit) = args.prime_cargo_args.as_deref().filter(|val| !val.trim().is_empty()) {
+        let parsed = shell_words::split(explicit).with_context(|| {
+            format!(
+                "Failed to parse --prime-cargo-args (shell-words): {:?}",
+                explicit
+            )
+        })?;
+        prime_args.extend(parsed);
+    }
+
+    let mut prime_extra_commands: Vec<Vec<String>> = Vec::new();
+    for raw in &args.prime_extra_cmd {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(anyhow!("--prime-extra-cmd cannot be empty"));
+        }
+        let parsed = shell_words::split(raw).with_context(|| {
+            format!("Failed to parse --prime-extra-cmd (shell-words): {:?}", raw)
+        })?;
+        if parsed.is_empty() {
+            return Err(anyhow!(
+                "--prime-extra-cmd parsed to an empty command: {:?}",
+                raw
+            ));
+        }
+        prime_extra_commands.push(parsed);
+    }
 
     let prime_enabled = args.prime_base || args.prime_only;
 
@@ -588,6 +653,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                         fraction: args.prime_fraction,
                         include_packages: &prime_packages,
                         prime_args: &prime_args,
+                        extra_commands: &prime_extra_commands,
                         command: &command,
                         temp_dir: &prime_tmp_dir,
                     },
@@ -625,11 +691,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                                 prime_base_once(
                                     repo,
                                     out_dir,
-                                    args.prime_fraction,
-                                    &prime_packages,
-                                    &prime_args,
+                                    PrimeBaseOnceArgs {
+                                        fraction: args.prime_fraction,
+                                        include_packages: &prime_packages,
+                                        prime_args: &prime_args,
+                                        extra_commands: &prime_extra_commands,
+                                        temp_dir: &prime_tmp_dir,
+                                    },
                                     &ctx,
-                                    &prime_tmp_dir,
                                 )
                                 .await
                                 .context("Prime step failed")?,
@@ -645,11 +714,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                             prime_base_once(
                                 repo,
                                 out_dir,
-                                args.prime_fraction,
-                                &prime_packages,
-                                &prime_args,
+                                PrimeBaseOnceArgs {
+                                    fraction: args.prime_fraction,
+                                    include_packages: &prime_packages,
+                                    prime_args: &prime_args,
+                                    extra_commands: &prime_extra_commands,
+                                    temp_dir: &prime_tmp_dir,
+                                },
                                 &ctx,
-                                &prime_tmp_dir,
                             )
                             .await
                             .context("Prime step failed")?,
@@ -661,11 +733,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                     prime_base_once(
                         repo,
                         out_dir,
-                        args.prime_fraction,
-                        &prime_packages,
-                        &prime_args,
+                        PrimeBaseOnceArgs {
+                            fraction: args.prime_fraction,
+                            include_packages: &prime_packages,
+                            prime_args: &prime_args,
+                            extra_commands: &prime_extra_commands,
+                            temp_dir: &prime_tmp_dir,
+                        },
                         &ctx,
-                        &prime_tmp_dir,
                     )
                     .await
                     .context("Prime step failed")?,
@@ -679,11 +754,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                 prime_base_once(
                     repo,
                     out_dir,
-                    args.prime_fraction,
-                    &prime_packages,
-                    &prime_args,
+                    PrimeBaseOnceArgs {
+                        fraction: args.prime_fraction,
+                        include_packages: &prime_packages,
+                        prime_args: &prime_args,
+                        extra_commands: &prime_extra_commands,
+                        temp_dir: &prime_tmp_dir,
+                    },
                     &ctx,
-                    &prime_tmp_dir,
                 )
                 .await
                 .context("Prime step failed")?,
@@ -743,6 +821,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         .map(|(used, logicalused)| (Some(used), Some(logicalused)))
         .unwrap_or((None, None));
     let hostfs_used_after_prime = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
+    let backstore_bytes_after_prime = backstore_path.as_ref().and_then(|path| du_bytes(path));
 
     let mut cleanup_errors: Vec<String> = Vec::new();
     let mut instance_results: Vec<InstanceResult> = Vec::new();
@@ -824,9 +903,13 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
                 }
             }
             Strategy::GitWorktree => {
-                tokio::fs::create_dir_all(out_dir.join("worktrees")).await.with_context(|| {
+                let worktrees_dir = git_worktrees_path.as_ref().ok_or_else(|| {
+                    anyhow!("Missing worktrees dir path for --strategy git-worktree")
+                })?;
+                tokio::fs::create_dir_all(worktrees_dir).await.with_context(|| {
                     format!("Failed to create worktrees dir under {}", out_dir.display())
                 })?;
+                git_worktrees_bytes_after_prime = du_bytes(worktrees_dir);
 
                 let tasks = (0..instances)
                     .map(|index| {
@@ -869,6 +952,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         .unwrap_or((None, None));
     let hostfs_used_before_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
     let backstore_bytes_before_cleanup = backstore_path.as_ref().and_then(|path| du_bytes(path));
+    let git_worktrees_bytes_before_cleanup =
+        git_worktrees_path.as_ref().and_then(|path| du_bytes(path));
 
     if !args.keep_workspaces {
         cleanup_errors.extend(execute_cleanup_plan(&cleanup_plan)?);
@@ -882,6 +967,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         .unwrap_or((None, None));
     let hostfs_used_after_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
     let backstore_bytes_after_cleanup = backstore_path.as_ref().and_then(|path| du_bytes(path));
+    let git_worktrees_bytes_after_cleanup =
+        git_worktrees_path.as_ref().and_then(|path| du_bytes(path));
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
         (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
@@ -971,6 +1058,40 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
             _ => None,
         };
 
+    let backstore_bytes_delta_before_cleanup_since_prime =
+        match (backstore_bytes_after_prime, backstore_bytes_before_cleanup) {
+            (Some(after_prime), Some(before_cleanup)) => {
+                Some(before_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
+
+    let backstore_bytes_delta_after_cleanup_since_prime =
+        match (backstore_bytes_after_prime, backstore_bytes_after_cleanup) {
+            (Some(after_prime), Some(after_cleanup)) => {
+                Some(after_cleanup as i64 - after_prime as i64)
+            }
+            _ => None,
+        };
+
+    let git_worktrees_bytes_delta_before_cleanup_since_prime = match (
+        git_worktrees_bytes_after_prime,
+        git_worktrees_bytes_before_cleanup,
+    ) {
+        (Some(after_prime), Some(before_cleanup)) => {
+            Some(before_cleanup as i64 - after_prime as i64)
+        }
+        _ => None,
+    };
+
+    let git_worktrees_bytes_delta_after_cleanup_since_prime = match (
+        git_worktrees_bytes_after_prime,
+        git_worktrees_bytes_after_cleanup,
+    ) {
+        (Some(after_prime), Some(after_cleanup)) => Some(after_cleanup as i64 - after_prime as i64),
+        _ => None,
+    };
+
     let run = RunResult {
         started_at_rfc3339: started_at.to_rfc3339(),
         repo: repo.to_path_buf(),
@@ -1024,10 +1145,23 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
             hostfs_used_delta_after_cleanup_since_prime,
         backstore_path,
         backstore_apparent_bytes_before: backstore_bytes_before,
+        backstore_apparent_bytes_after_prime: backstore_bytes_after_prime,
         backstore_apparent_bytes_before_cleanup: backstore_bytes_before_cleanup,
         backstore_apparent_bytes_after_cleanup: backstore_bytes_after_cleanup,
         backstore_apparent_bytes_delta_before_cleanup: backstore_bytes_delta_before_cleanup,
         backstore_apparent_bytes_delta_after_cleanup: backstore_bytes_delta_after_cleanup,
+        backstore_apparent_bytes_delta_before_cleanup_since_prime:
+            backstore_bytes_delta_before_cleanup_since_prime,
+        backstore_apparent_bytes_delta_after_cleanup_since_prime:
+            backstore_bytes_delta_after_cleanup_since_prime,
+        git_worktrees_path,
+        git_worktrees_apparent_bytes_after_prime: git_worktrees_bytes_after_prime,
+        git_worktrees_apparent_bytes_before_cleanup: git_worktrees_bytes_before_cleanup,
+        git_worktrees_apparent_bytes_after_cleanup: git_worktrees_bytes_after_cleanup,
+        git_worktrees_apparent_bytes_delta_before_cleanup_since_prime:
+            git_worktrees_bytes_delta_before_cleanup_since_prime,
+        git_worktrees_apparent_bytes_delta_after_cleanup_since_prime:
+            git_worktrees_bytes_delta_after_cleanup_since_prime,
         instance_results,
         cleanup_errors,
     };
@@ -1128,15 +1262,28 @@ async fn terminate_running_process_groups(running: &Arc<Mutex<HashSet<u32>>>) {
     }
 }
 
+struct PrimeBaseOnceArgs<'a> {
+    fraction: f64,
+    include_packages: &'a [String],
+    prime_args: &'a [String],
+    extra_commands: &'a [Vec<String>],
+    temp_dir: &'a Path,
+}
+
 async fn prime_base_once(
     repo: &Path,
     out_dir: &Path,
-    fraction: f64,
-    include_packages: &[String],
-    prime_args: &[String],
+    prime: PrimeBaseOnceArgs<'_>,
     ctx: &RunnerCtx,
-    temp_dir: &Path,
 ) -> Result<PrimeResult> {
+    let PrimeBaseOnceArgs {
+        fraction,
+        include_packages,
+        prime_args,
+        extra_commands,
+        temp_dir,
+    } = prime;
+
     let started = Instant::now();
     let log_path = out_dir.join("prime.log");
     let extra_log_path = out_dir.join("prime-extra.log");
@@ -1237,6 +1384,56 @@ async fn prime_base_once(
         }
     }
 
+    if success && !extra_commands.is_empty() {
+        for (idx, extra_cmd) in extra_commands.iter().enumerate() {
+            let extra_cmd_log_path = out_dir.join(format!("prime-extra-cmd-{}.log", idx));
+            let extra_run = run_command_in_workspace(
+                CommandRunArgs {
+                    command: extra_cmd,
+                    cwd: repo,
+                    log_path: &extra_cmd_log_path,
+                    instance_start: Instant::now(),
+                    temp_dir: Some(temp_dir),
+                    extra_env: &[],
+                    instance_index: None,
+                },
+                ctx,
+            )
+            .await;
+
+            match extra_run {
+                Ok(r) => {
+                    if !r.success {
+                        exit_code = r.exit_code;
+                        success = false;
+                        error = Some(format!(
+                            "Prime step failed while running --prime-extra-cmd (see {} for details)",
+                            extra_cmd_log_path.display()
+                        ));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    exit_code = None;
+                    success = false;
+                    error = Some(format!(
+                        "Prime step failed while running --prime-extra-cmd: {}",
+                        e
+                    ));
+                    break;
+                }
+            }
+
+            if let Err(err) = append_prime_log(&log_path, &extra_cmd_log_path, extra_cmd).await {
+                tracing::warn!(
+                    extra_log = %extra_cmd_log_path.display(),
+                    ?err,
+                    "Failed to append extra prime log"
+                );
+            }
+        }
+    }
+
     Ok(PrimeResult {
         fraction,
         candidates,
@@ -1259,6 +1456,7 @@ struct PrimeAgentFsBaseSnapshotArgs<'a> {
     fraction: f64,
     include_packages: &'a [String],
     prime_args: &'a [String],
+    extra_commands: &'a [Vec<String>],
     command: &'a [String],
     temp_dir: &'a Path,
 }
@@ -1271,6 +1469,7 @@ struct PrimeAgentFsBaseSnapshotInnerArgs<'a> {
     fraction: f64,
     include_packages: &'a [String],
     prime_args: &'a [String],
+    extra_commands: &'a [Vec<String>],
     command: &'a [String],
     temp_dir: &'a Path,
 }
@@ -1288,6 +1487,7 @@ async fn prime_agentfs_base_snapshot_once(
         fraction,
         include_packages,
         prime_args,
+        extra_commands,
         command,
         temp_dir,
     } = args;
@@ -1320,6 +1520,7 @@ async fn prime_agentfs_base_snapshot_once(
             fraction,
             include_packages,
             prime_args,
+            extra_commands,
             command,
             temp_dir,
         },
@@ -1348,6 +1549,7 @@ async fn prime_agentfs_base_snapshot_inner(
         fraction,
         include_packages,
         prime_args,
+        extra_commands,
         command,
         temp_dir,
     } = args;
@@ -1546,6 +1748,59 @@ async fn prime_agentfs_base_snapshot_inner(
                 ?err,
                 "Failed to append extra prime log"
             );
+        }
+    }
+
+    if success && !extra_commands.is_empty() {
+        for (idx, extra_cmd) in extra_commands.iter().enumerate() {
+            let extra_cmd_log_path = out_dir.join(format!("prime-agentfs-extra-cmd-{}.log", idx));
+            let extra_run = run_command_in_agentfs_interpose_workspace(
+                AgentfsInterposeRunArgs {
+                    cleanup_token: &workspace.cleanup_token,
+                    run: CommandRunArgs {
+                        command: extra_cmd,
+                        cwd: &workspace.exec_path,
+                        log_path: &extra_cmd_log_path,
+                        instance_start: Instant::now(),
+                        temp_dir: Some(temp_dir),
+                        extra_env: &extra_env,
+                        instance_index: None,
+                    },
+                },
+                ctx,
+            )
+            .await;
+
+            match extra_run {
+                Ok(r) => {
+                    if !r.success {
+                        exit_code = r.exit_code;
+                        success = false;
+                        error = Some(format!(
+                            "Prime step failed while running --prime-extra-cmd (see {} for details)",
+                            extra_cmd_log_path.display()
+                        ));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    exit_code = None;
+                    success = false;
+                    error = Some(format!(
+                        "Prime step failed while running --prime-extra-cmd: {}",
+                        e
+                    ));
+                    break;
+                }
+            }
+
+            if let Err(err) = append_prime_log(&log_path, &extra_cmd_log_path, extra_cmd).await {
+                tracing::warn!(
+                    extra_log = %extra_cmd_log_path.display(),
+                    ?err,
+                    "Failed to append extra prime log"
+                );
+            }
         }
     }
 
@@ -1807,13 +2062,22 @@ fn prime_args_from_command(command: &[String]) -> Vec<String> {
 }
 
 fn build_prime_command(packages: &[String], extra_args: &[String]) -> Vec<String> {
+    let jobs_explicit = extra_args.iter().any(|arg| {
+        arg == "-j"
+            || arg == "--jobs"
+            || arg.starts_with("--jobs=")
+            || (arg.starts_with("-j") && arg.len() > 2)
+    });
+
     let mut cmd: Vec<String> = vec![
         "cargo".to_string(),
         "test".to_string(),
         "--no-run".to_string(),
-        "-j".to_string(),
-        "1".to_string(),
     ];
+    if !jobs_explicit {
+        cmd.push("-j".to_string());
+        cmd.push("1".to_string());
+    }
     cmd.extend(extra_args.iter().cloned());
     for pkg in packages {
         cmd.push("-p".to_string());
@@ -4693,6 +4957,33 @@ fn build_summary(run: &RunResult) -> String {
     if let Some(delta) = run.backstore_apparent_bytes_delta_after_cleanup {
         lines.push(format!(
             "backstore_apparent_bytes_delta_after_cleanup={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.backstore_apparent_bytes_delta_before_cleanup_since_prime {
+        lines.push(format!(
+            "backstore_apparent_bytes_delta_before_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.backstore_apparent_bytes_delta_after_cleanup_since_prime {
+        lines.push(format!(
+            "backstore_apparent_bytes_delta_after_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+    if let Some(path) = &run.git_worktrees_path {
+        lines.push(format!("git_worktrees_path={}\n", path.display()));
+    }
+    if let Some(delta) = run.git_worktrees_apparent_bytes_delta_before_cleanup_since_prime {
+        lines.push(format!(
+            "git_worktrees_apparent_bytes_delta_before_cleanup_since_prime={}\n",
+            delta
+        ));
+    }
+    if let Some(delta) = run.git_worktrees_apparent_bytes_delta_after_cleanup_since_prime {
+        lines.push(format!(
+            "git_worktrees_apparent_bytes_delta_after_cleanup_since_prime={}\n",
             delta
         ));
     }

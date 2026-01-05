@@ -13,8 +13,11 @@ This script mirrors the Linux/ZFS repro structure:
   2) git worktree baseline run (N instances, with `--prime-base`)
 
 Metrics:
-  - Uses WorkspaceBench `fs_used_bytes_delta_before_cleanup` (statvfs) as the disk delta metric.
-    (ZFS accounting is Linux-specific; this script does not require ZFS.)
+  - Uses AgentFS backstore growth (du) as the disk delta metric:
+      - Set a fixed backstore root (AGENTFS_BACKSTORE_ROOT)
+      - Pass `--du-backstore <path>` to workspace_bench
+      - Read `backstore_apparent_bytes_delta_before_cleanup_since_prime` from run.json
+  - For git worktrees, reports `du` over the run's `worktrees/` directory (bytes).
 
 Prereqs:
   - AgentFS provider experiment enabled via env:
@@ -32,11 +35,22 @@ Environment overrides:
   WSBENCH_PRIME_FRACTION=0.5      (default: 0.5)
   WSBENCH_OUT_ROOT=/tmp/<dir>     (default: /tmp/wsbench-macos-cow-vs-worktree-<timestamp>)
   WSBENCH_NO_DU=0|1               (default: 1; passes --no-du to workspace_bench)
+  WSBENCH_BACKSTORE_ROOT=/tmp/<dir> (default: $WSBENCH_OUT_ROOT/backstore)
+  WSBENCH_PRIME_INCLUDE_PACKAGES=<csv>   (optional; passed as --prime-include-package per entry)
+  WSBENCH_PRIME_CARGO_ARGS="<args>"      (optional; passed to workspace_bench --prime-cargo-args)
+  WSBENCH_PRIME_EXTRA_CMDS=$'<cmd>\\n<cmd>' (optional; passed as --prime-extra-cmd per line)
 
 Workload override:
   Pass a custom command after `--` (default runs an ah-cli-focused workload):
     bench/workspacebench/repro_macos_cow_vs_git_worktree.sh -- \
-      bash -lc 'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo build --locked -p llm-api-proxy -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
+      target/debug/wsbench_cmd \
+        --cmd "cargo build --locked -p ah-cli --bin ah --features agentfs -j 1" \
+        --cmd "cargo build --locked -p llm-api-proxy -j 1" \
+        --cmd "cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1"
+
+  Note: avoid `/bin/bash -lc ...` on macOS in AgentFS interpose mode. SIP disables
+  `DYLD_INSERT_LIBRARIES` for system-protected binaries, which prevents the interpose shim from
+  loading and breaks per-instance branch isolation (you'll see shared `target/.cargo-lock`).
 
 Outputs:
   Creates $WSBENCH_OUT_ROOT with:
@@ -68,6 +82,7 @@ need python3
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 RUNNER="$REPO_ROOT/target/debug/workspace_bench"
+CMD_RUNNER="${AH_WS_BENCH_CMD_RUNNER:-$REPO_ROOT/target/debug/wsbench_cmd}"
 
 COMMIT_RAW="${WSBENCH_COMMIT:-HEAD}"
 COMMIT="$(git -C "$REPO_ROOT" rev-parse "$COMMIT_RAW")"
@@ -76,26 +91,44 @@ INSTANCES="${WSBENCH_INSTANCES:-5}"
 PRIME_FRACTION="${WSBENCH_PRIME_FRACTION:-0.5}"
 NO_DU="${WSBENCH_NO_DU:-1}"
 OUT_ROOT="${WSBENCH_OUT_ROOT:-/tmp/wsbench-macos-cow-vs-worktree-$(date -u +%Y%m%d-%H%M%S)}"
+BACKSTORE_ROOT="${WSBENCH_BACKSTORE_ROOT:-$OUT_ROOT/backstore}"
 
 WORKLOAD=()
 if [ "${1:-}" = "--" ]; then
   shift
   WORKLOAD=("$@")
 fi
+USING_DEFAULT_WORKLOAD=0
 if [ ${#WORKLOAD[@]} -eq 0 ]; then
-  WORKLOAD=(
-    bash
-    -lc
-    'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1 && cargo build --locked -p llm-api-proxy -j 1 && cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1'
-  )
+  USING_DEFAULT_WORKLOAD=1
+  WORKLOAD=("$CMD_RUNNER"
+    --cmd "cargo build --locked -p ah-cli --bin ah --features agentfs -j 1"
+    --cmd "cargo build --locked -p llm-api-proxy -j 1"
+    --cmd "cargo test --locked -p ah-cli --lib -j 1 -- --test-threads=1")
 fi
 
 mkdir -p "$OUT_ROOT"
+mkdir -p "$BACKSTORE_ROOT"
 
 if [ ! -x "$RUNNER" ]; then
   echo "workspace_bench binary not found at $RUNNER" >&2
   echo "build it with: cargo build -p ah-cli --features agentfs --bin workspace_bench" >&2
   exit 1
+fi
+
+if [ "$USING_DEFAULT_WORKLOAD" = "1" ] && [ ! -x "$CMD_RUNNER" ]; then
+  echo "wsbench_cmd binary not found at $CMD_RUNNER" >&2
+  echo "build it with: cargo build -p ah-cli --bin wsbench_cmd" >&2
+  exit 1
+fi
+
+if [ "$USING_DEFAULT_WORKLOAD" = "1" ]; then
+  if [ -z "${WSBENCH_PRIME_INCLUDE_PACKAGES:-}" ]; then
+    WSBENCH_PRIME_INCLUDE_PACKAGES="ah-cli,llm-api-proxy"
+  fi
+  if [ -z "${WSBENCH_PRIME_EXTRA_CMDS:-}" ]; then
+    WSBENCH_PRIME_EXTRA_CMDS=$'cargo build --locked -p ah-cli --bin ah --features agentfs -j 1\ncargo build --locked -p llm-api-proxy -j 1'
+  fi
 fi
 
 INTERPOSE_SHIM="${AH_WS_BENCH_INTERPOSE_SHIM:-$REPO_ROOT/target/debug/libagentfs_interpose_shim.dylib}"
@@ -115,6 +148,26 @@ fi
 NO_DU_ARGS=()
 if [ "$NO_DU" = "1" ]; then
   NO_DU_ARGS+=(--no-du)
+fi
+
+PRIME_ARGS=()
+if [ -n "${WSBENCH_PRIME_INCLUDE_PACKAGES:-}" ]; then
+  IFS=',' read -r -a _prime_pkgs <<<"$WSBENCH_PRIME_INCLUDE_PACKAGES"
+  for pkg in "${_prime_pkgs[@]}"; do
+    if [ -n "$pkg" ]; then
+      PRIME_ARGS+=(--prime-include-package "$pkg")
+    fi
+  done
+fi
+if [ -n "${WSBENCH_PRIME_CARGO_ARGS:-}" ]; then
+  PRIME_ARGS+=(--prime-cargo-args "$WSBENCH_PRIME_CARGO_ARGS")
+fi
+if [ -n "${WSBENCH_PRIME_EXTRA_CMDS:-}" ]; then
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then
+      PRIME_ARGS+=(--prime-extra-cmd "$line")
+    fi
+  done <<<"$WSBENCH_PRIME_EXTRA_CMDS"
 fi
 
 HOST_BASE_REPO="$OUT_ROOT/host-base-repo-$COMMIT_SHORT"
@@ -149,15 +202,20 @@ CI=1 CARGO_TERM_COLOR=never \
   AH_ENABLE_AGENTFS_PROVIDER=1 \
   AH_WS_BENCH_INTERPOSE_SHIM="$INTERPOSE_SHIM" \
   AH_WS_BENCH_AGENTFS_TARGET_DIR_IN_WORKSPACE=1 \
+  AGENTFS_BACKSTORE_MODE=HostFs \
+  AGENTFS_BACKSTORE_ROOT="$BACKSTORE_ROOT" \
   "$RUNNER" "${NO_DU_ARGS[@]}" --repo "$HOST_BASE_REPO" --out-dir "$RUN_AGENTFS" \
   --strategy ah --fs-snapshots agentfs --working-copy cow-overlay \
+  --du-backstore "$BACKSTORE_ROOT" \
   --prime-base --prime-fraction "$PRIME_FRACTION" \
+  "${PRIME_ARGS[@]}" \
   --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
 echo "Running git worktree i=$INSTANCES (prime_base fraction=$PRIME_FRACTION): $RUN_GIT"
 CI=1 CARGO_TERM_COLOR=never \
   "$RUNNER" "${NO_DU_ARGS[@]}" --repo "$GIT_BASE_REPO" --out-dir "$RUN_GIT" \
   --prime-base --prime-fraction "$PRIME_FRACTION" \
+  "${PRIME_ARGS[@]}" \
   --strategy git-worktree --instances "$INSTANCES" -- "${WORKLOAD[@]}"
 
 for run_dir in "$RUN_AGENTFS" "$RUN_GIT"; do
@@ -168,31 +226,37 @@ for run_dir in "$RUN_AGENTFS" "$RUN_GIT"; do
   fi
 done
 
-agentfs_used="$(jq -r '.fs_used_bytes_delta_before_cleanup // empty' "$RUN_AGENTFS/run.json")"
-git_used="$(jq -r '.fs_used_bytes_delta_before_cleanup // empty' "$RUN_GIT/run.json")"
-agentfs_used_since_prime="$(jq -r '.fs_used_bytes_delta_before_cleanup_since_prime // empty' "$RUN_AGENTFS/run.json")"
-git_used_since_prime="$(jq -r '.fs_used_bytes_delta_before_cleanup_since_prime // empty' "$RUN_GIT/run.json")"
+agentfs_backstore_total="$(jq -r '.backstore_apparent_bytes_delta_before_cleanup // empty' "$RUN_AGENTFS/run.json")"
+agentfs_backstore_since_prime="$(jq -r '.backstore_apparent_bytes_delta_before_cleanup_since_prime // empty' "$RUN_AGENTFS/run.json")"
+git_worktrees_since_prime="$(jq -r '.git_worktrees_apparent_bytes_delta_before_cleanup_since_prime // empty' "$RUN_GIT/run.json")"
 
 echo
-echo "=== Results (statvfs used bytes delta, before cleanup) ==="
-echo "agentfs_fs_used_delta=$agentfs_used"
-echo "git_worktree_fs_used_delta=$git_used"
+echo "=== Results (disk bytes delta, before cleanup) ==="
+echo "agentfs_backstore_delta_total=$agentfs_backstore_total"
+echo "agentfs_backstore_delta_since_prime=$agentfs_backstore_since_prime"
 
 python3 - <<PY
-agentfs = int("$agentfs_used")
-git = int("$git_used")
-ratio = (git / agentfs) if agentfs else float("inf")
-print(f"git/agentfs_ratio={ratio:.2f}")
-print(f"agentfs_gib={agentfs/1024**3:.3f}")
-print(f"git_gib={git/1024**3:.3f}")
-PY
+import subprocess
+from pathlib import Path
 
-if [ -n "$agentfs_used_since_prime" ] && [ -n "$git_used_since_prime" ]; then
-  echo
-  echo "=== Results (statvfs used bytes delta, since prime, before cleanup) ==="
-  echo "agentfs_fs_used_delta_since_prime=$agentfs_used_since_prime"
-  echo "git_worktree_fs_used_delta_since_prime=$git_used_since_prime"
-fi
+git_bytes = 0
+raw = "$git_worktrees_since_prime"
+if raw:
+    git_bytes = int(raw)
+else:
+    git_worktrees_dir = Path("$RUN_GIT") / "worktrees"
+    out = subprocess.check_output(["du", "-sk", str(git_worktrees_dir)], text=True)
+    git_kib = int(out.strip().split()[0])
+    git_bytes = git_kib * 1024
+
+agentfs_bytes = int("$agentfs_backstore_since_prime") if "$agentfs_backstore_since_prime" else 0
+ratio = (git_bytes / agentfs_bytes) if agentfs_bytes else float("inf")
+
+print(f"git_worktrees_delta_since_prime={git_bytes}")
+print(f"git/agentfs_ratio={ratio:.2f}")
+print(f"agentfs_backstore_gib={agentfs_bytes/1024**3:.3f}")
+print(f"git_worktrees_gib={git_bytes/1024**3:.3f}")
+PY
 
 echo
 echo "=== Timings (ms, min/median/max) ==="

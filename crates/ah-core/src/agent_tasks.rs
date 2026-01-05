@@ -129,6 +129,11 @@ impl AgentTasks {
         }
 
         fs::write(&task_file, task_content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&task_file, fs::Permissions::from_mode(0o644))?;
+        }
         self.repo.commit_file(task_file.to_str().unwrap(), &commit_msg)?;
 
         Ok(())
@@ -164,6 +169,11 @@ impl AgentTasks {
         let mut file = fs::OpenOptions::new().append(true).open(&task_file)?;
 
         write!(file, "\n--- FOLLOW UP TASK ---\n{}", task_content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&task_file, fs::Permissions::from_mode(0o644))?;
+        }
 
         self.repo.commit_file(task_file.to_str().unwrap(), "Follow-up task")?;
 

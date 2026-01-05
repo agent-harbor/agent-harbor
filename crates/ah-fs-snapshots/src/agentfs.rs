@@ -1684,6 +1684,7 @@ mod runtime {
         _temp_dir: Mutex<Option<TempDir>>,
         // Holds the process-wide AgentFS lock so no other test can reuse the daemon socket.
         _lock: Mutex<Option<LockFile>>,
+        branch_id_set: Mutex<Option<OsString>>,
         socket_path: PathBuf,
         daemon: Mutex<Option<Child>>,
         workspace_path: PathBuf,
@@ -1760,12 +1761,19 @@ mod runtime {
                     }
                 }
 
-                let current_branch_env = std::env::var_os("AGENTFS_BRANCH_ID");
-                let should_restore_branch = current_branch_env.as_ref().is_some(); // Restore if we set any branch ID
-                if should_restore_branch {
-                    match &self.previous_branch_id {
-                        Some(prev) => std::env::set_var("AGENTFS_BRANCH_ID", prev),
-                        None => std::env::remove_var("AGENTFS_BRANCH_ID"),
+                if let Ok(guard) = self.branch_id_set.lock() {
+                    if let Some(set_branch_id) = guard.as_ref() {
+                        let current_branch_env = std::env::var_os("AGENTFS_BRANCH_ID");
+                        let should_restore_branch = current_branch_env
+                            .as_ref()
+                            .map(|val| val.as_os_str() == set_branch_id.as_os_str())
+                            .unwrap_or(false);
+                        if should_restore_branch {
+                            match &self.previous_branch_id {
+                                Some(prev) => std::env::set_var("AGENTFS_BRANCH_ID", prev),
+                                None => std::env::remove_var("AGENTFS_BRANCH_ID"),
+                            }
+                        }
                     }
                 }
 
@@ -2056,6 +2064,7 @@ mod runtime {
             Ok(Self {
                 inner: Arc::new(AgentFsHarnessInner {
                     _temp_dir: Mutex::new(None), // No temp dir for existing daemon
+                    branch_id_set: Mutex::new(None),
                     socket_path: socket_path.to_path_buf(),
                     daemon: Mutex::new(None), // No daemon process to manage
                     workspace_path: repo.to_path_buf(),
@@ -2109,6 +2118,9 @@ mod runtime {
 
         /// Set the branch ID environment variable for interposition
         pub fn set_branch_id_env(&self, branch_id: &str) {
+            if let Ok(mut guard) = self.inner.branch_id_set.lock() {
+                *guard = Some(OsString::from(branch_id));
+            }
             std::env::set_var("AGENTFS_BRANCH_ID", branch_id);
         }
 

@@ -284,6 +284,7 @@ pub struct FsCore {
     overlay_visible_subdir: Option<PathBuf>,
     nodes: Mutex<HashMap<NodeId, Node>>,
     pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
+    snapshot_sources: Mutex<HashMap<SnapshotId, BranchId>>,
     pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
     next_node_id: Mutex<u64>,
@@ -348,6 +349,7 @@ impl FsCore {
             lower_fs,
             nodes: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
+            snapshot_sources: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             next_node_id: Mutex::new(1),
@@ -431,6 +433,7 @@ impl FsCore {
             lower_fs,
             nodes: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
+            snapshot_sources: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             next_node_id: Mutex::new(1),
@@ -1775,7 +1778,7 @@ impl FsCore {
             Ok((node_id, _)) => {
                 let mut attrs = self.get_node_attributes(node_id)?;
                 if self.config.interpose.enabled && !attrs.is_dir && !attrs.is_symlink {
-                    if let Some(len) = self.backstore_file_len(path) {
+                    if let Some(len) = self.backstore_file_len(pid, path) {
                         attrs.len = len;
                     }
                 }
@@ -1866,12 +1869,31 @@ impl FsCore {
         })
     }
 
-    fn backstore_file_len(&self, path: &Path) -> Option<u64> {
+    fn interpose_backstore_root_for_pid(&self, pid: &PID) -> Option<PathBuf> {
+        let branch_id = self.branch_for_process(pid);
+        self.interpose_backstore_root_for_branch(&branch_id)
+    }
+
+    fn interpose_backstore_root_for_branch(&self, branch_id: &BranchId) -> Option<PathBuf> {
         if !self.config.interpose.enabled {
             return None;
         }
 
         let backstore = self.backstore.as_ref()?;
+        let root = backstore.root_path();
+
+        if *branch_id == BranchId::DEFAULT {
+            Some(root)
+        } else {
+            Some(root.join("branches").join(branch_id.to_string()))
+        }
+    }
+
+    fn backstore_file_len(&self, pid: &PID, path: &Path) -> Option<u64> {
+        if !self.config.interpose.enabled {
+            return None;
+        }
+
         let lower_root = self.config.overlay.lower_root.as_ref()?;
 
         let vfs_rel = if path == lower_root {
@@ -1880,9 +1902,9 @@ impl FsCore {
             PathBuf::from("/").join(path.strip_prefix(lower_root).ok()?)
         };
 
-        let backstore_path = backstore
-            .root_path()
-            .join(vfs_rel.strip_prefix("/").expect("vfs_rel starts with /"));
+        let backstore_root = self.interpose_backstore_root_for_pid(pid)?;
+        let backstore_path =
+            backstore_root.join(vfs_rel.strip_prefix("/").expect("vfs_rel starts with /"));
 
         let metadata = std::fs::metadata(&backstore_path).ok()?;
         if metadata.is_file() {
@@ -1959,6 +1981,7 @@ impl FsCore {
         };
 
         self.snapshots.lock().unwrap().insert(snapshot_id, snapshot);
+        self.snapshot_sources.lock().unwrap().insert(snapshot_id, current_branch);
         self.mark_subtree_streams_clean(branch_root_id);
 
         // Emit event
@@ -2201,6 +2224,7 @@ impl FsCore {
         }
 
         snapshots.remove(&snapshot_id);
+        self.snapshot_sources.lock().unwrap().remove(&snapshot_id);
         Ok(())
     }
 
@@ -3462,6 +3486,7 @@ impl FsCore {
         let read = !has_write || has_rdwr; // Read access if not write-only, or read-write
         let write = has_write || has_rdwr; // Write access if write-only or read-write
         let create = (flags & (libc::O_CREAT as u32)) != 0;
+        let create_new = create && (flags & (libc::O_EXCL as u32)) != 0;
 
         // Support file creation and writing for interpose mode
         let truncate = (flags & (libc::O_TRUNC as u32)) != 0;
@@ -3475,38 +3500,155 @@ impl FsCore {
         };
 
         let pid_struct = PID(pid);
+        let backstore_root_opt = self.interpose_backstore_root_for_pid(&pid_struct);
 
         // Check if path exists in upper layer (use original path for resolve_path
         // since it does its own path normalization)
         match self.resolve_path(&pid_struct, path) {
-            Ok(_) => {
+            Ok((_node_id, _)) => {
                 // File exists in upper layer - open directly from backstore
-                if let Some(backstore) = &self.backstore {
-                    use std::os::unix::io::IntoRawFd;
+                use std::os::unix::io::IntoRawFd;
 
-                    // Use vfs_path for constructing the upper path
-                    let upper_path =
-                        backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                let backstore_root = backstore_root_opt
+                    .as_ref()
+                    .ok_or_else(|| "No backstore configured for interpose mode".to_string())?;
+                let upper_path =
+                    backstore_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
-                    let mut open_options = std::fs::OpenOptions::new();
-                    open_options.read(read);
-                    if write {
-                        open_options.write(true);
-                    }
-                    if truncate {
-                        open_options.truncate(true);
-                    }
-                    if append {
-                        open_options.append(true);
-                    }
-                    // Don't set create here - file already exists
+                let mut open_options = std::fs::OpenOptions::new();
+                open_options.read(read);
+                if write {
+                    open_options.write(true);
+                }
+                if truncate {
+                    open_options.truncate(true);
+                }
+                if append {
+                    open_options.append(true);
+                }
+                // Don't set create here - file already exists
 
-                    match open_options.open(&upper_path) {
-                        Ok(file) => Ok(file.into_raw_fd()),
-                        Err(e) => Err(format!("Failed to open upper file: {}", e)),
+                match open_options.open(&upper_path) {
+                    Ok(file) => Ok(file.into_raw_fd()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(backstore) = &self.backstore else {
+                            return Err(format!("Failed to open upper file: {}", err));
+                        };
+
+                        let current_branch = self.branch_for_process(&pid_struct);
+                        let parent_snapshot = self
+                            .branches
+                            .lock()
+                            .unwrap()
+                            .get(&current_branch)
+                            .and_then(|branch| branch.parent_snapshot);
+                        let source_branch = parent_snapshot.and_then(|snapshot_id| {
+                            self.snapshot_sources.lock().unwrap().get(&snapshot_id).copied()
+                        });
+
+                        let rel_path = vfs_path.strip_prefix("/").unwrap_or(&vfs_path);
+                        let materialize_from_source = |source_path: &Path| -> Result<(), String> {
+                            if let Some(parent) = upper_path.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("Failed to create parent directories: {}", e)
+                                })?;
+                            }
+
+                            match backstore.reflink(source_path, &upper_path) {
+                                Ok(()) => {
+                                    if let Ok(src_meta) = std::fs::metadata(source_path) {
+                                        let _ = std::fs::set_permissions(
+                                            &upper_path,
+                                            src_meta.permissions(),
+                                        );
+                                    }
+                                    Ok(())
+                                }
+                                Err(FsError::AlreadyExists) => Ok(()),
+                                Err(FsError::NotFound) => Err(format!(
+                                    "Failed to materialize {} from {}: source not found",
+                                    upper_path.display(),
+                                    source_path.display()
+                                )),
+                                Err(e) => {
+                                    // Best-effort metadata preservation when reflink falls back to copy.
+                                    if let Ok(src_meta) = std::fs::metadata(source_path) {
+                                        let _ = std::fs::set_permissions(
+                                            &upper_path,
+                                            src_meta.permissions(),
+                                        );
+                                    }
+                                    Err(format!(
+                                        "Failed to materialize {} from {}: {:?}",
+                                        upper_path.display(),
+                                        source_path.display(),
+                                        e
+                                    ))
+                                }
+                            }
+                        };
+
+                        // Snapshot-based branches may have logical entries without an on-disk backstore file yet.
+                        // Materialize from the snapshot source branch (preferred), then fall back to the lower root
+                        // (for checked-out files), and finally create a new file if the caller requested it.
+                        if let Some(source_branch) = source_branch {
+                            if let Some(source_root) =
+                                self.interpose_backstore_root_for_branch(&source_branch)
+                            {
+                                let source_path = source_root.join(rel_path);
+                                if source_path.exists() {
+                                    materialize_from_source(&source_path)?;
+                                    if let Ok(file) = open_options.open(&upper_path) {
+                                        return Ok(file.into_raw_fd());
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(lower_root) = self.config.overlay.lower_root.as_ref() {
+                            let lower_path = lower_root.join(rel_path);
+                            if lower_path.exists() {
+                                materialize_from_source(&lower_path)?;
+                                if let Ok(file) = open_options.open(&upper_path) {
+                                    return Ok(file.into_raw_fd());
+                                }
+                            }
+                        }
+
+                        if create {
+                            if let Some(parent) = upper_path.parent() {
+                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                    return Err(format!(
+                                        "Failed to create parent directories: {}",
+                                        e
+                                    ));
+                                }
+                            }
+                            let mut create_opts = std::fs::OpenOptions::new();
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                create_opts.mode(create_mode);
+                            }
+                            create_opts.read(read).create(true);
+                            if write {
+                                create_opts.write(true);
+                            }
+                            if truncate {
+                                create_opts.truncate(true);
+                            }
+                            if append {
+                                create_opts.append(true);
+                            }
+                            return create_opts
+                                .open(&upper_path)
+                                .map(|file| file.into_raw_fd())
+                                .map_err(|e| format!("Failed to create upper file: {}", e));
+                        }
+
+                        Err(format!("Failed to open upper file: {}", err))
                     }
-                } else {
-                    Err("No backstore configured for interpose mode".to_string())
+                    Err(e) => Err(format!("Failed to open upper file: {}", e)),
                 }
             }
             Err(FsError::NotFound) => {
@@ -3536,9 +3678,11 @@ impl FsCore {
 
                             // Create upper entry with copy-up
                             if let Some(backstore) = &self.backstore {
-                                // Create the upper file path using vfs_path
-                                let upper_path = backstore
-                                    .root_path()
+                                let backstore_root =
+                                    backstore_root_opt.as_ref().ok_or_else(|| {
+                                        "No backstore configured for interpose mode".to_string()
+                                    })?;
+                                let upper_path = backstore_root
                                     .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
                                 // Ensure parent directories exist
@@ -3563,7 +3707,11 @@ impl FsCore {
 
                                 // Try reflink first, then copy
                                 let copy_result = if backstore_supports_reflink {
-                                    backstore.reflink(&lower_path, &upper_path)
+                                    match backstore.reflink(&lower_path, &upper_path) {
+                                        Ok(()) => Ok(()),
+                                        Err(FsError::AlreadyExists) => Ok(()),
+                                        Err(e) => Err(e),
+                                    }
                                 } else {
                                     // Fallback to copy
                                     match std::fs::copy(&lower_path, &upper_path) {
@@ -3606,19 +3754,155 @@ impl FsCore {
                             // File not found in lower filesystem
                             if create {
                                 // Create a new file in the overlay
-                                // Use vfs_path for file_name extraction, but use original path's parent
-                                // for resolve_path since it expects host paths in interpose mode
+                                // Use vfs_path for file_name extraction, but use original path's
+                                // parent for resolve_path since it expects host paths in
+                                // interpose mode.
                                 let parent_host_path = path.parent().unwrap_or(Path::new("/"));
                                 let file_name = vfs_path.file_name().ok_or("Invalid file name")?;
 
-                                // Resolve parent directory using original host path
-                                let (parent_node_id, _) = match self
+                                // Resolve parent directory using original host path. If it's
+                                // only present in the lower layer, create directory nodes in
+                                // the upper layer (overlayfs-style copy-up semantics) so the
+                                // file can be created.
+                                let parent_node_id = match self
                                     .resolve_path(&pid_struct, parent_host_path)
                                 {
-                                    Ok(info) => info,
+                                    Ok((parent_id, _)) => parent_id,
                                     Err(FsError::NotFound) => {
-                                        // Parent doesn't exist, create it
-                                        return Err("Parent directory does not exist".to_string());
+                                        if !self.should_fallback_to_lower(&pid_struct) {
+                                            return Err(
+                                                "Parent directory does not exist".to_string()
+                                            );
+                                        }
+
+                                        let parent_vfs_path =
+                                            vfs_path.parent().unwrap_or(Path::new("/"));
+                                        let parent_attrs =
+                                            lower_fs.stat(parent_vfs_path).map_err(|_| {
+                                                "Parent directory does not exist".to_string()
+                                            })?;
+                                        if !parent_attrs.is_dir {
+                                            return Err("Parent is not a directory".to_string());
+                                        }
+
+                                        let current_branch = self.branch_for_process(&pid_struct);
+                                        let branch_root_id = self
+                                            .branches
+                                            .lock()
+                                            .unwrap()
+                                            .get(&current_branch)
+                                            .ok_or_else(|| {
+                                                "Parent directory does not exist".to_string()
+                                            })?
+                                            .root_id;
+
+                                        let mut current_node_id = branch_root_id;
+                                        let mut current_vfs_path = PathBuf::from("/");
+
+                                        for component in parent_vfs_path.components() {
+                                            let std::path::Component::Normal(name) = component
+                                            else {
+                                                continue;
+                                            };
+
+                                            current_vfs_path.push(name);
+                                            let name_str = name.to_string_lossy().to_string();
+
+                                            let existing_child_id = {
+                                                let nodes = self.nodes.lock().unwrap();
+                                                let Some(node) = nodes.get(&current_node_id) else {
+                                                    return Err("Parent node not found".to_string());
+                                                };
+                                                match &node.kind {
+                                                    NodeKind::Directory { children } => {
+                                                        children.get(&name_str).copied()
+                                                    }
+                                                    _ => {
+                                                        return Err(
+                                                            "Parent is not a directory".to_string()
+                                                        );
+                                                    }
+                                                }
+                                            };
+
+                                            if let Some(child_id) = existing_child_id {
+                                                current_node_id = child_id;
+                                                continue;
+                                            }
+
+                                            let attrs =
+                                                lower_fs.stat(&current_vfs_path).map_err(|_| {
+                                                    "Parent directory does not exist".to_string()
+                                                })?;
+                                            if !attrs.is_dir {
+                                                return Err("Parent is not a directory".to_string());
+                                            }
+
+                                            let new_dir_id =
+                                                self.create_directory_node().map_err(|e| {
+                                                    format!(
+                                                        "Failed to create parent directory: {:?}",
+                                                        e
+                                                    )
+                                                })?;
+                                            {
+                                                let mut nodes = self.nodes.lock().unwrap();
+                                                if let Some(dir_node) = nodes.get_mut(&new_dir_id) {
+                                                    dir_node.uid = attrs.uid;
+                                                    dir_node.gid = attrs.gid;
+                                                    dir_node.mode = attrs.mode_bits & 0o7777;
+                                                    dir_node.times = attrs.times;
+                                                }
+                                            }
+
+                                            match self.link_child_into_parent(
+                                                current_node_id,
+                                                &name_str,
+                                                new_dir_id,
+                                            ) {
+                                                Ok(()) => {
+                                                    current_node_id = new_dir_id;
+                                                }
+                                                Err(FsError::AlreadyExists) => {
+                                                    // Another thread created the directory first; drop the
+                                                    // orphaned node and use the existing one.
+                                                    let mut nodes = self.nodes.lock().unwrap();
+                                                    nodes.remove(&new_dir_id);
+                                                    let Some(node) = nodes.get(&current_node_id)
+                                                    else {
+                                                        return Err(
+                                                            "Parent node not found".to_string()
+                                                        );
+                                                    };
+                                                    let NodeKind::Directory { children } =
+                                                        &node.kind
+                                                    else {
+                                                        return Err(
+                                                            "Parent is not a directory".to_string()
+                                                        );
+                                                    };
+                                                    let Some(child_id) =
+                                                        children.get(&name_str).copied()
+                                                    else {
+                                                        return Err(
+                                                            "Parent directory does not exist"
+                                                                .to_string(),
+                                                        );
+                                                    };
+                                                    current_node_id = child_id;
+                                                }
+                                                Err(e) => {
+                                                    let mut nodes = self.nodes.lock().unwrap();
+                                                    nodes.remove(&new_dir_id);
+                                                    return Err(format!(
+                                                        "Failed to link parent directory: {:?}",
+                                                        e
+                                                    ));
+                                                }
+                                            }
+                                        }
+
+                                        current_node_id
                                     }
                                     Err(e) => {
                                         return Err(format!("Failed to resolve parent: {:?}", e));
@@ -3628,6 +3912,14 @@ impl FsCore {
                                 // Create the file node
                                 let file_node_id = self.allocate_node_id();
                                 let (now_sec, now_nsec) = Self::current_time_components();
+
+                                let (uid, gid) = self
+                                    .user_for_process(&pid_struct)
+                                    .map(|user| (user.uid, user.gid))
+                                    .unwrap_or((
+                                        self.config.security.default_uid,
+                                        self.config.security.default_gid,
+                                    ));
 
                                 let file_node = Node {
                                     id: file_node_id,
@@ -3645,8 +3937,8 @@ impl FsCore {
                                         birthtime_nsec: now_nsec,
                                     },
                                     mode: create_mode,
-                                    uid: self.config.security.default_uid,
-                                    gid: self.config.security.default_gid,
+                                    uid,
+                                    gid,
                                     special_kind: None,
                                     xattrs: HashMap::new(),
                                     acls: HashMap::new(),
@@ -3677,49 +3969,47 @@ impl FsCore {
                                 }
 
                                 // Create the file in backstore and return a real fd
-                                if let Some(backstore) = &self.backstore {
-                                    use std::os::unix::io::IntoRawFd;
+                                use std::os::unix::io::IntoRawFd;
 
-                                    // Use vfs_path for the backstore path
-                                    let upper_path = backstore
-                                        .root_path()
-                                        .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                                let backstore_root =
+                                    backstore_root_opt.as_ref().ok_or_else(|| {
+                                        "No backstore configured for interpose mode".to_string()
+                                    })?;
+                                let upper_path = backstore_root
+                                    .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
-                                    // Ensure parent directories exist in backstore
-                                    if let Some(parent) = upper_path.parent() {
-                                        if let Err(e) = std::fs::create_dir_all(parent) {
-                                            return Err(format!(
-                                                "Failed to create parent directories: {}",
-                                                e
-                                            ));
-                                        }
+                                // Ensure parent directories exist in backstore
+                                if let Some(parent) = upper_path.parent() {
+                                    if let Err(e) = std::fs::create_dir_all(parent) {
+                                        return Err(format!(
+                                            "Failed to create parent directories: {}",
+                                            e
+                                        ));
                                     }
+                                }
 
-                                    // Create and open the file with appropriate flags
-                                    let mut open_options = std::fs::OpenOptions::new();
-                                    #[cfg(unix)]
-                                    {
-                                        use std::os::unix::fs::OpenOptionsExt;
-                                        open_options.mode(create_mode);
-                                    }
-                                    open_options.read(read);
-                                    open_options.create(true);
-                                    if write {
-                                        open_options.write(true);
-                                    }
-                                    if truncate {
-                                        open_options.truncate(true);
-                                    }
-                                    if append {
-                                        open_options.append(true);
-                                    }
+                                // Create and open the file with appropriate flags
+                                let mut open_options = std::fs::OpenOptions::new();
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::OpenOptionsExt;
+                                    open_options.mode(create_mode);
+                                }
+                                open_options.read(read);
+                                open_options.create(true);
+                                if write {
+                                    open_options.write(true);
+                                }
+                                if truncate {
+                                    open_options.truncate(true);
+                                }
+                                if append {
+                                    open_options.append(true);
+                                }
 
-                                    match open_options.open(&upper_path) {
-                                        Ok(file) => Ok(file.into_raw_fd()),
-                                        Err(e) => Err(format!("Failed to create new file: {}", e)),
-                                    }
-                                } else {
-                                    Err("No backstore configured for interpose mode".to_string())
+                                match open_options.open(&upper_path) {
+                                    Ok(file) => Ok(file.into_raw_fd()),
+                                    Err(e) => Err(format!("Failed to create new file: {}", e)),
                                 }
                             } else {
                                 Err("File not found in lower filesystem".to_string())
@@ -3759,11 +4049,24 @@ impl FsCore {
                     PathCategory::WritableCarveout => {
                         // Writable carve-out: open directly from host filesystem (allow writes)
                         let mut open_options = std::fs::OpenOptions::new();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            open_options.mode(create_mode);
+                        }
                         open_options.read(read);
                         if write {
                             open_options.write(true);
                         }
-                        if create {
+                        if truncate {
+                            open_options.truncate(true);
+                        }
+                        if append {
+                            open_options.append(true);
+                        }
+                        if create_new {
+                            open_options.create_new(true);
+                        } else if create {
                             open_options.create(true);
                         }
 
@@ -5276,7 +5579,7 @@ impl FsCore {
             NodeKind::Symlink { target } => (target.len() as u64, false, true),
         };
         if self.config.interpose.enabled && !is_dir && !is_symlink {
-            if let Some(actual_len) = self.backstore_file_len(path) {
+            if let Some(actual_len) = self.backstore_file_len(pid, path) {
                 len = actual_len;
             }
         }
@@ -5993,7 +6296,7 @@ impl FsCore {
                 // Not a symlink, get regular attributes
                 let mut attrs = self.get_node_attributes(node_id)?;
                 if self.config.interpose.enabled && !attrs.is_dir && !attrs.is_symlink {
-                    if let Some(len) = self.backstore_file_len(path) {
+                    if let Some(len) = self.backstore_file_len(pid, path) {
                         attrs.len = len;
                     }
                 }
@@ -6725,38 +7028,38 @@ impl FsCore {
         // If using a host filesystem backstore, also rename the physical file.
         // This ensures that fd_open can find the file at its new path.
         if self.config.interpose.enabled {
-            if let (Some(backstore), Some(lower_root)) =
-                (&self.backstore, &self.config.overlay.lower_root)
-            {
-                // Convert full host paths to VFS-relative paths for backstore operations
-                let old_vfs = if let Ok(relative) = old.strip_prefix(lower_root) {
-                    relative
-                } else {
-                    old.strip_prefix("/").unwrap_or(old)
-                };
-                let new_vfs = if let Ok(relative) = new.strip_prefix(lower_root) {
-                    relative
-                } else {
-                    new.strip_prefix("/").unwrap_or(new)
-                };
+            if let Some(lower_root) = &self.config.overlay.lower_root {
+                if let Some(backstore_root) = self.interpose_backstore_root_for_pid(pid) {
+                    // Convert full host paths to VFS-relative paths for backstore operations
+                    let old_vfs = if let Ok(relative) = old.strip_prefix(lower_root) {
+                        relative
+                    } else {
+                        old.strip_prefix("/").unwrap_or(old)
+                    };
+                    let new_vfs = if let Ok(relative) = new.strip_prefix(lower_root) {
+                        relative
+                    } else {
+                        new.strip_prefix("/").unwrap_or(new)
+                    };
 
-                let old_upper = backstore.root_path().join(old_vfs);
-                let new_upper = backstore.root_path().join(new_vfs);
+                    let old_upper = backstore_root.join(old_vfs);
+                    let new_upper = backstore_root.join(new_vfs);
 
-                // Only rename if the old path exists in the backstore
-                if old_upper.exists() {
-                    // Ensure parent directory exists
-                    if let Some(parent) = new_upper.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    // Rename the physical file
-                    if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
-                        tracing::warn!(
-                            "Failed to rename backstore file from {:?} to {:?}: {}",
-                            old_upper,
-                            new_upper,
-                            e
-                        );
+                    // Only rename if the old path exists in the backstore
+                    if old_upper.exists() {
+                        // Ensure parent directory exists
+                        if let Some(parent) = new_upper.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        // Rename the physical file
+                        if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
+                            tracing::warn!(
+                                "Failed to rename backstore file from {:?} to {:?}: {}",
+                                old_upper,
+                                new_upper,
+                                e
+                            );
+                        }
                     }
                 }
             }
