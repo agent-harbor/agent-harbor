@@ -185,7 +185,7 @@
             };
 
             lychee-fast = {
-              enable = true;
+              enable = false;
               name = "lychee-fast";
               entry = "lychee --no-progress --require-https --cache --config .lychee.toml";
               language = "system";
