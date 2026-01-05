@@ -35,7 +35,15 @@ Fair-mode settings used in “fair” runs:
 - Prompts:
   - Fair v2 prompt: `bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2`
 - Job configs:
-  - Fair v2 mixed 10-task config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500.json`
+  - Fair v2 mixed 10-task config (cwd-agnostic harness): `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500.json`
+  - Fair v2 full coverage (89 tasks, disjoint 10+20+30+29; gpt-5.2-codex xhigh):
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh.json`
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh.json`
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh.json`
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh.json`
+  - Fair v2 full coverage (89 tasks, split 45+44; gpt-5.2 default):
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-half45-localregistry-20260103-gpt52-default-20260103-143354.json`
+    - `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446.json`
 - Run/status tracker: `specs/Public/TerminalBench-Subset-Run.status.org`
 
 ## Current harness behavior (as implemented)
@@ -45,27 +53,30 @@ Fair-mode settings used in “fair” runs:
   - `/logs/agent/supervisor/attempt-XX/instruction.txt`
   - `/logs/agent/supervisor/attempt-XX/codex.txt`
   - `/logs/agent/supervisor/attempt-XX/verify-last.txt`
+  - Domain memory (persisted + reused across attempts):
+    - `/logs/agent/supervisor/task_contract.json`
+    - `/logs/agent/supervisor/attempt-XX/attempt_summary.json`
 - Local probes:
   - Derived from task name + instruction; designed to be non-leaky.
   - In fair mode, “weak” probes (e.g. file existence, format-only checks) are marked `required=False` so they don’t trigger early stop or false PASS.
 - Timeouts:
   - For tasks with no required probes and `black_box_verifier=false`, the supervisor no longer kills the implementor at `attempt_timeout_sec` / `stall_timeout_sec`; it defers to task-level timeouts.
 
-Recent key fix (important):
+## Latest completed fair runs
 
-- Commit `fe44ac468`: removed hard `cwd="/app"` assumptions and reduced premature time-slicing when no verifier-equivalent signal is available.
+1. Full coverage (89 tasks; disjoint 10+20+30+29) — **gpt-5.2-codex, xhigh**
+   - Aggregate: **63/89 passed**, mean **0.7078651685**
+   - Job dirs:
+     - `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh`
+     - `jobs/tbench-codex-supervised-fair-v2-20tasks-different-localregistry-20260102-113840-gpt52-codex-xhigh`
+     - `jobs/tbench-codex-supervised-fair-v2-30tasks-different-localregistry-20260102-150040-gpt52-codex-xhigh`
+     - `jobs/tbench-codex-supervised-fair-v2-remaining29-localregistry-20260103-034724-gpt52-codex-xhigh`
 
-## Latest completed fair run (v2 mixed 10-task subset)
-
-- Supervisor session id: `sup-041d56e77bcf48cf8808ee662c3a52e4`
-- Config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500.json`
-- Job dir: `jobs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20251231-061500`
-- Result: **mean=0.6 (6/10 pass)**; `n_errors=2` (`jobs/.../result.json`)
-  - Pass: `build-pov-ray`, `code-from-image`, `compile-compcert`, `db-wal-recovery`, `kv-store-grpc`, `prove-plus-comm`
-  - Fail: `extract-moves-from-video`, `make-mips-interpreter`, `mteb-leaderboard`, `overfull-hbox`
-  - Notable: `db-wal-recovery` recorded `AgentTimeoutError` but still achieved reward `1.0` (passed).
-
-This run clears the “beat 57%” target on this specific 10-task subset, while keeping fair-mode constraints.
+2. Full coverage (89 tasks; split 45+44) — **gpt-5.2 default**
+   - Aggregate: **56/89 passed**, mean **0.6292134831**
+   - Job dirs:
+     - `jobs/tbench-codex-supervised-fair-v2-half45-localregistry-20260103-gpt52-default-20260103-143354` (31/45 passed; mean 0.6889; `n_errors=2`)
+     - `jobs/tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446` (25/44 passed; mean 0.5682; `n_errors=6`)
 
 ## Known issues / next improvements (fair, non-leaky)
 
@@ -81,11 +92,12 @@ This run clears the “beat 57%” target on this specific 10-task subset, while
 
 ## How to run / monitor jobs
 
-- Start a run (detached):
-  - `ah supervisor start --detach --harbor-config <config.json> specs/Public/TerminalBench-Subset-Run.status.org`
+- Start a run (simple, detached):
+  - `nohup bin/harbor-patched run --config <config.json> > jobs/<job>.nohup.log 2>&1 & echo $! > jobs/<job>.harbor.pid`
 - Monitor:
-  - `ah supervisor status --json <sup-id>`
+  - `ps -p $(cat jobs/<job>.harbor.pid) -o pid=,etime=,cmd=`
+  - `tail -n 50 jobs/<job>.nohup.log`
 - Read results:
-  - `cat jobs/<job-name>/result.json`
+  - `cat jobs/<job>/result.json`
 
 When making changes, keep them minimal and document new runs in `specs/Public/TerminalBench-Subset-Run.status.org`.

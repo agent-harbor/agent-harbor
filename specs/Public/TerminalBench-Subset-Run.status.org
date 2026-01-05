@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Triage the fair-mode v2 full 89-task results (focus: timeout-heavy failures); then decide whether to (a) add a small allowlist of non-leaky local probes, or (b) adjust time budgets/model settings for the worst offenders, and rerun a targeted subset.
-  :last_updated: 2026-01-03
+  :next_steps: Compare gpt-5.2 default vs gpt-5.2-codex xhigh full-coverage results; prioritize reducing `AgentTimeoutError` on the slow tasks (e.g. `extract-moves-from-video`, `make-doom-for-mips`, `train-fasttext`, `mcmc-sampling-stan`, `raman-fitting`) without changing timeout policy.
+  :last_updated: 2026-01-05
   :current_milestone: M7
   :END:
 
@@ -197,6 +197,7 @@
     - [x] Run a fair-mode v2 mixed 10-task subset with the cwd-agnostic harness and record results.
     - [x] Run larger fair-mode v2 subsets (10/20/30) with disjoint task coverage and record results.
     - [x] Run the remaining 29 tasks to complete full coverage (89/89) and record an aggregate tally.
+    - [x] Run a split full-coverage suite with gpt-5.2 default (45+44 tasks) and record results.
     - [ ] Improve `mteb-leaderboard` / `db-wal-recovery` probe-guidance so repeated revisions converge instead of spinning.
 
 *** Verification
@@ -361,3 +362,22 @@
 
     - Aggregate tally (disjoint coverage across 10+20+30+29 = 89 tasks; model=gpt-5.2-codex, reasoning_effort=xhigh):
       - 63/89 passed (mean=0.7078651685).
+
+    - Supervised fair-mode run (v2, half coverage 45 tasks; local registry; model=gpt-5.2 default):
+      - Subset: `bench/terminalbench/subsets/v2-half-45tasks-seed20260103.txt`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-half45-localregistry-20260103-gpt52-default-20260103-143354.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-half45-localregistry-20260103-gpt52-default-20260103-143354`
+      - Finished: `2026-01-03T19:51:11.047827` (`jobs/.../result.json`)
+      - Result summary: mean=0.6888888889, passed=31, failed=14, n_errors=2 (`jobs/tbench-codex-supervised-fair-v2-half45-localregistry-20260103-gpt52-default-20260103-143354/result.json`)
+      - Timeout errors: `caffe-cifar-10`, `make-mips-interpreter` (all `AgentTimeoutError`).
+
+    - Supervised fair-mode run (v2, half coverage 44 tasks; local registry; model=gpt-5.2 default):
+      - Subset: `bench/terminalbench/subsets/v2-half2-44tasks-seed20260103.txt`
+      - Harbor config: `bench/terminalbench/configs/tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446.json`
+      - Harbor job dir: `jobs/tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446`
+      - Finished: `2026-01-04T10:52:34.843570` (`jobs/.../result.json`)
+      - Result summary: mean=0.5681818182, passed=25, failed=19, n_errors=6 (`jobs/tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446/result.json`)
+      - Timeout errors: `extract-moves-from-video`, `gpt2-codegolf`, `make-doom-for-mips`, `mcmc-sampling-stan`, `raman-fitting`, `train-fasttext` (all `AgentTimeoutError`).
+
+    - Aggregate tally (full coverage split across 45+44 = 89 tasks; model=gpt-5.2 default):
+      - 56/89 passed (mean=0.6292134831).
