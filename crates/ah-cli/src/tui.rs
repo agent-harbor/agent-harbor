@@ -623,6 +623,9 @@ impl TuiArgs {
             if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
                 tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
             }
+            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(session_name) {
+                tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
+            }
             let tmux_target = if window_id.contains(':') {
                 window_id.clone()
             } else {
@@ -931,6 +934,135 @@ controlling TTY is available for tmux."
             .context("Failed to bind tmux dashboard key")?;
         if !status.success() {
             anyhow::bail!("tmux bind-key failed for dashboard shortcut");
+        }
+
+        Ok(())
+    }
+
+    fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
+        // We want tmux's mouse mode for pane navigation (click to focus / drag to copy), but we
+        // explicitly do NOT want mouse events to be forwarded to the programs running inside panes.
+        //
+        // tmux's default bindings for events like `MouseDown1Pane` are:
+        //   select-pane -t = ; send-keys -M
+        // When a program enables mouse reporting, tmux will forward the click via `send-keys -M`,
+        // so a click meant to switch panes can also trigger in-app actions (e.g. spawning a new
+        // task UI in Codex/other TUIs). We override the bindings to make mouse input control tmux
+        // navigation only.
+        //
+        // Note: key bindings are server-global in tmux (not scoped per-session). We still enable
+        // `mouse on` only for the agent-harbor session, but the bindings will affect all sessions
+        // on the same tmux server.
+        //
+        // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
+
+        let status = std::process::Command::new("tmux")
+            .args(["set-option", "-t", session_name, "mouse", "on"])
+            .status()
+            .context("Failed to enable tmux mouse mode")?;
+        if !status.success() {
+            anyhow::bail!("tmux set-option failed for mouse mode");
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "MouseDown1Pane",
+                "select-pane",
+                "-t",
+                "=",
+            ])
+            .status()
+            .context("Failed to bind tmux MouseDown1Pane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for MouseDown1Pane");
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "MouseDrag1Pane",
+                "copy-mode",
+                "-M",
+            ])
+            .status()
+            .context("Failed to bind tmux MouseDrag1Pane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for MouseDrag1Pane");
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "DoubleClick1Pane",
+                "select-pane",
+                "-t",
+                "=",
+                ";",
+                "copy-mode",
+                "-H",
+                ";",
+                "send-keys",
+                "-X",
+                "select-word",
+                ";",
+                "run-shell",
+                "-d",
+                "0.3",
+                ";",
+                "send-keys",
+                "-X",
+                "copy-pipe-and-cancel",
+            ])
+            .status()
+            .context("Failed to bind tmux DoubleClick1Pane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for DoubleClick1Pane");
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "TripleClick1Pane",
+                "select-pane",
+                "-t",
+                "=",
+                ";",
+                "copy-mode",
+                "-H",
+                ";",
+                "send-keys",
+                "-X",
+                "select-line",
+                ";",
+                "run-shell",
+                "-d",
+                "0.3",
+                ";",
+                "send-keys",
+                "-X",
+                "copy-pipe-and-cancel",
+            ])
+            .status()
+            .context("Failed to bind tmux TripleClick1Pane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args(["bind-key", "-T", "root", "WheelUpPane", "copy-mode", "-e"])
+            .status()
+            .context("Failed to bind tmux WheelUpPane")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for WheelUpPane");
         }
 
         Ok(())
