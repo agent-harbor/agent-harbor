@@ -11,7 +11,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, '..');
 
 const iconsDir = path.resolve(projectRoot, 'src/assets/icons');
-const outputPath = path.resolve(projectRoot, 'src/components/common/iconManifest.ts');
+const outputPath = path.resolve(projectRoot, 'src/components/common/Icon/iconManifest.ts');
 
 async function readIconNames(directory: string): Promise<string[]> {
   const entries = await fs.readdir(directory, { withFileTypes: true });
