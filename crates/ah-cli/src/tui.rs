@@ -583,9 +583,42 @@ impl TuiArgs {
         // Capture current PATH to inject into the multiplexer session so agent binaries can be found.
         // This is critical when running inside a nix-shell or direnv that adds agent binaries
         // (codex, claude, etc.) to PATH - multiplexer sessions don't inherit these by default.
+        //
+        // Also propagate COLORTERM (or provide a best-effort fallback) to preserve truecolor
+        // detection in agent CLIs.
         let path_var = std::env::var("PATH").ok();
-        let env_vars: Vec<(&str, &str)> =
-            path_var.as_ref().map(|p| vec![("PATH", p.as_str())]).unwrap_or_default();
+        let colorterm_var = std::env::var("COLORTERM").ok().and_then(|val| {
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let colorterm_var = colorterm_var.or_else(|| {
+            let termname = Self::tmux_client_termname().or_else(|| std::env::var("TERM").ok())?;
+            let termname = termname.trim();
+            if termname.is_empty() {
+                return None;
+            }
+            let term_lower = termname.to_ascii_lowercase();
+            let likely_truecolor = term_lower.contains("xterm")
+                || term_lower.contains("tmux")
+                || term_lower.contains("screen")
+                || term_lower.contains("kitty")
+                || term_lower.contains("wezterm")
+                || term_lower.contains("ghostty")
+                || term_lower.contains("alacritty")
+                || term_lower.contains("foot");
+            likely_truecolor.then_some("truecolor".to_string())
+        });
+        let mut env_vars: Vec<(&str, &str)> = Vec::new();
+        if let Some(path) = path_var.as_ref() {
+            env_vars.push(("PATH", path.as_str()));
+        }
+        if let Some(colorterm) = colorterm_var.as_ref() {
+            env_vars.push(("COLORTERM", colorterm.as_str()));
+        }
 
         // Create a new window with the dashboard command
         let window_opts = WindowOptions {
@@ -622,6 +655,9 @@ impl TuiArgs {
         // they depend on `current_pane()` and `current_window()`.
         if is_tmux {
             let session_name = window_id.split(':').next().unwrap_or("ah");
+            if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
+                tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
+            }
             if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
                 tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
             }
@@ -929,6 +965,87 @@ controlling TTY is available for tmux."
         }
 
         Ok(())
+    }
+
+    fn install_tmux_truecolor_support(_session_name: &str) -> Result<()> {
+        // Many modern TUIs (including agent CLIs) render with 24-bit (RGB) colours. When tmux
+        // doesn't know that the *client terminal* supports RGB, it will downgrade colours to the
+        // nearest 256-colour palette, which often shows up as harsh "black patches" in pane UIs.
+        //
+        // Best-effort enable the `RGB` terminal feature for the current client terminal type.
+        // This is server-global, but scoped by terminal type pattern, so it should not affect
+        // clients with a different TERM.
+        //
+        // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html#terminal-features
+
+        let client_termname = Self::tmux_client_termname()
+            .or_else(|| std::env::var("TERM").ok())
+            .unwrap_or_default();
+        let client_termname = client_termname.trim();
+        if client_termname.is_empty() {
+            return Ok(());
+        }
+
+        let client_term_lower = client_termname.to_ascii_lowercase();
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+        let colorterm_lower = colorterm.to_ascii_lowercase();
+        let hinted_truecolor = colorterm_lower == "truecolor"
+            || colorterm_lower == "24bit"
+            || colorterm_lower == "24-bit";
+        let term_likely_truecolor = hinted_truecolor
+            || client_term_lower.contains("xterm")
+            || client_term_lower.contains("tmux")
+            || client_term_lower.contains("screen")
+            || client_term_lower.contains("kitty")
+            || client_term_lower.contains("wezterm")
+            || client_term_lower.contains("ghostty")
+            || client_term_lower.contains("alacritty")
+            || client_term_lower.contains("foot");
+        if !term_likely_truecolor {
+            return Ok(());
+        }
+
+        let desired_entry = format!("{client_termname}:RGB");
+
+        let output = std::process::Command::new("tmux")
+            .args(["show-options", "-s", "terminal-features"])
+            .output()
+            .context("Failed to read tmux terminal-features")?;
+        if output.status.success() {
+            let current = String::from_utf8_lossy(&output.stdout);
+            if current.contains(&desired_entry) {
+                return Ok(());
+            }
+        }
+
+        let status = std::process::Command::new("tmux")
+            .args(["set-option", "-as", "terminal-features", &desired_entry])
+            .status()
+            .context("Failed to set tmux terminal-features RGB")?;
+        if !status.success() {
+            anyhow::bail!("tmux set-option failed for terminal-features RGB");
+        }
+
+        Ok(())
+    }
+
+    fn tmux_client_termname() -> Option<String> {
+        std::env::var_os("TMUX")?;
+
+        let output = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "#{client_termname}"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        let termname = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if termname.is_empty() {
+            None
+        } else {
+            Some(termname)
+        }
     }
 
     fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
