@@ -382,6 +382,9 @@ impl SettingsDialogState {
 
         // Load agent settings from TOML config
         self.load_agent_settings_from_toml();
+        // Initialize keyboard shortcuts tab operation count based on the
+        // operations currently exposed in the Settings dialog.
+        self.keyboard.operation_count = Self::keyboard_operations_for_tab().len();
 
         self.has_unsaved_changes = false;
     }
@@ -559,6 +562,74 @@ impl SettingsDialogState {
         // DISABLED:                 }
         // DISABLED:             }
         // DISABLED:         }
+    /// Operations currently exposed in the Keyboard Shortcuts tab.
+    ///
+    /// NOTE: This is intentionally limited to the subset rendered in the
+    /// keyboard shortcuts UI. Additional operations can be added here as the
+    /// dialog grows more capable.
+    fn keyboard_operations_for_tab() -> &'static [KeyboardOperation] {
+        use crate::settings::KeyboardOperation::*;
+
+        const OPS: &[KeyboardOperation] = &[
+            MoveToBeginningOfLine,
+            MoveToEndOfLine,
+            DeleteCharacterForward,
+            ActivateCurrentItem,
+            DraftNewTask,
+        ];
+
+        OPS
+    }
+
+    /// Convert a KeyboardOperation into a stable configuration key name.
+    ///
+    /// We intentionally use kebab-case derived from the Rust variant name so
+    /// that multi-word operations like `MoveToBeginningOfLine` become
+    /// `move-to-beginning-of-line` in the `[keyboard]` TOML section.
+    fn keyboard_operation_config_key(operation: &KeyboardOperation) -> String {
+        let name = format!("{:?}", operation);
+        Self::camel_case_to_kebab_case(&name)
+    }
+
+    /// Convert a CamelCase or SCREAMING_SNAKE_CASE identifier into kebab-case.
+    fn camel_case_to_kebab_case(name: &str) -> String {
+        let mut result = String::with_capacity(name.len());
+        let mut prev_was_separator = false;
+
+        for (i, ch) in name.chars().enumerate() {
+            if ch == '_' {
+                if !prev_was_separator && !result.is_empty() {
+                    result.push('-');
+                }
+                prev_was_separator = true;
+                continue;
+            }
+
+            let is_upper = ch.is_uppercase();
+
+            if is_upper {
+                if i != 0 && !prev_was_separator {
+                    result.push('-');
+                }
+                for lc in ch.to_lowercase() {
+                    result.push(lc);
+                }
+            } else {
+                result.push(ch);
+            }
+
+            prev_was_separator = false;
+        }
+
+        result
+    }
+
+    /// Resolve the KeyboardOperation corresponding to the currently selected
+    /// row in the Keyboard Shortcuts tab, if any.
+    fn operation_for_selected_index(&self) -> Option<KeyboardOperation> {
+        Self::keyboard_operations_for_tab()
+            .get(self.keyboard.selected_operation)
+            .copied()
     }
 
     /// Check if current scope is writable
@@ -749,13 +820,12 @@ impl SettingsDialogState {
     /// Start capturing keyboard shortcut for the selected operation
     pub fn start_shortcut_capture(&mut self, is_adding: bool) {
         if self.active_tab == SettingsTab::KeyboardShortcuts {
-            // TODO: Get the actual operation from the selected index
-            // For now, use a placeholder operation
-            let operation = KeyboardOperation::MoveToNextLine; // Placeholder
-            self.keyboard.editing_state = ShortcutEditingState::CapturingKeys {
-                operation,
-                is_adding,
-            };
+            if let Some(operation) = self.operation_for_selected_index() {
+                self.keyboard.editing_state = ShortcutEditingState::CapturingKeys {
+                    operation,
+                    is_adding,
+                };
+            }
         }
     }
 
@@ -763,7 +833,7 @@ impl SettingsDialogState {
     pub fn capture_key_event(&mut self, event: KeyEvent) -> bool {
         if let ShortcutEditingState::CapturingKeys {
             operation,
-            is_adding: _is_adding,
+            is_adding,
         } = self.keyboard.editing_state
         {
             // Create KeyBinding from the captured event
@@ -775,11 +845,26 @@ impl SettingsDialogState {
                 super_key: event.modifiers.contains(KeyModifiers::SUPER),
             };
 
-            // Add or replace binding
+            // Enforce uniqueness of a given keybinding across all operations by
+            // removing any existing occurrences before assigning it to the
+            // currently edited operation.
+            for bindings in self.keyboard.modified_bindings.values_mut() {
+                bindings.retain(|b| b != &binding);
+            }
+
+            // Add or replace binding for the selected operation depending on
+            // whether we are adding an additional binding or replacing the
+            // existing ones.
             let bindings = self.keyboard.modified_bindings.entry(operation).or_default();
 
-            // Note: is_adding is currently unused but kept for future functionality
-            bindings.push(binding);
+            if is_adding {
+                if !bindings.contains(&binding) {
+                    bindings.push(binding);
+                }
+            } else {
+                bindings.clear();
+                bindings.push(binding);
+            }
 
             self.keyboard.editing_state = ShortcutEditingState::NotEditing;
             self.has_unsaved_changes = true;
@@ -803,6 +888,57 @@ impl SettingsDialogState {
 
         // Apply MCP config path
         new_settings.mcp_config_path = self.agent.mcp_config_path.clone();
+        // Apply keyboard shortcut overrides into the in-memory keymap so that
+        // changes made in the Settings dialog take effect immediately for the
+        // current TUI session. The on-disk representation is handled by
+        // build_toml_content()/save_to_scope; here we only update the
+        // runtime Settings object.
+        if !self.keyboard.modified_bindings.is_empty() {
+            let mut keymap = base_settings.keymap();
+
+            for (operation, bindings) in &self.keyboard.modified_bindings {
+                // Convert dialog KeyBinding representations into KeyMatcher
+                // instances understood by the runtime keymap. If a binding
+                // cannot be parsed, we skip it rather than failing the entire
+                // update.
+                let mut matchers = Vec::new();
+                for binding in bindings {
+                    if let Ok(matcher) = binding.to_matcher() {
+                        matchers.push(matcher);
+                    }
+                }
+
+                if matchers.is_empty() {
+                    continue;
+                }
+
+                use crate::settings::KeyboardOperation;
+
+                match operation {
+                    KeyboardOperation::MoveToBeginningOfLine => {
+                        keymap.move_to_beginning_of_line = Some(matchers);
+                    }
+                    KeyboardOperation::MoveToEndOfLine => {
+                        keymap.move_to_end_of_line = Some(matchers);
+                    }
+                    KeyboardOperation::DeleteCharacterForward => {
+                        keymap.delete_character_forward = Some(matchers);
+                    }
+                    KeyboardOperation::ActivateCurrentItem => {
+                        keymap.activate_current_item = Some(matchers);
+                    }
+                    KeyboardOperation::DraftNewTask => {
+                        keymap.draft_new_task = Some(matchers);
+                    }
+                    // For now, other operations are not surfaced in the
+                    // Keyboard Shortcuts tab and therefore are not updated
+                    // via this dialog.
+                    _ => {}
+                }
+            }
+
+            new_settings.keymap = Some(keymap);
+        }
 
         // TODO: Apply other settings as Settings struct is expanded
 
@@ -968,7 +1104,7 @@ impl SettingsDialogState {
             writeln!(&mut toml, "[keyboard]")
                 .map_err(|e| format!("Failed to write TOML: {}", e))?;
             for (operation, bindings) in &self.keyboard.modified_bindings {
-                let operation_name = format!("{:?}", operation).to_lowercase().replace('_', "-");
+                let operation_name = Self::keyboard_operation_config_key(operation);
                 let bindings_str: Vec<String> =
                     bindings.iter().map(|b| format!("\"{}\"", b)).collect();
                 writeln!(
@@ -1130,9 +1266,8 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                // TODO: Get actual operation count from settings
-                let max_operations = 20; // Placeholder
-                if self.keyboard.selected_operation < max_operations - 1 {
+                let max_operations = self.keyboard.operation_count;
+                if max_operations > 0 && self.keyboard.selected_operation + 1 < max_operations {
                     self.keyboard.selected_operation += 1;
                 }
                 true
@@ -1359,9 +1494,11 @@ impl SettingsDialogState {
 
     /// Delete the selected keyboard shortcut
     fn delete_selected_shortcut(&mut self) {
-        // TODO: Implement shortcut deletion
-        // This would remove the binding from modified_bindings
-        self.has_unsaved_changes = true;
+        if let Some(operation) = self.operation_for_selected_index() {
+            if self.keyboard.modified_bindings.remove(&operation).is_some() {
+                self.has_unsaved_changes = true;
+            }
+        }
     }
 }
 
