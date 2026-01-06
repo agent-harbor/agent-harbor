@@ -200,6 +200,7 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
 }
 
 const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
+const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
 
 #[derive(Debug, Clone)]
 struct SharedTasksWindowState {
@@ -225,6 +226,31 @@ fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
         .status();
     let _ = std::process::Command::new("tmux")
         .args(["set-window-option", "-t", window_id, "allow-rename", "off"])
+        .status();
+}
+
+fn best_effort_set_tmux_window_background(window_id: &str) {
+    // Some agent CLIs (notably Codex) render background colours only behind drawn characters.
+    // When the window background is left as the terminal default, "empty" lines can show up as
+    // black, producing distracting stripes between rendered content. We set a dark-grey
+    // background to match Codex's default UI background (ANSI 256 colour 238).
+    let _ = std::process::Command::new("tmux")
+        .args([
+            "set-window-option",
+            "-t",
+            window_id,
+            "window-style",
+            TMUX_TASKS_WINDOW_BG_STYLE,
+        ])
+        .status();
+    let _ = std::process::Command::new("tmux")
+        .args([
+            "set-window-option",
+            "-t",
+            window_id,
+            "window-active-style",
+            TMUX_TASKS_WINDOW_BG_STYLE,
+        ])
         .status();
 }
 
@@ -902,8 +928,63 @@ where
         // This is critical when the TUI runs inside a nix-shell or direnv that adds
         // agent binaries (codex, claude, etc.) to PATH - tmux panes don't inherit
         // these by default.
-        let env_vars: Option<Vec<(String, String)>> =
-            std::env::var("PATH").ok().map(|path| vec![("PATH".to_string(), path)]);
+        //
+        // Also propagate COLORTERM (or provide a best-effort fallback) to preserve truecolor
+        // detection in agent CLIs.
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+        if let Ok(path) = std::env::var("PATH") {
+            env_vars.push(("PATH".to_string(), path));
+        }
+        let tmux_client_termname = || -> Option<String> {
+            std::env::var_os("TMUX")?;
+            let output = std::process::Command::new("tmux")
+                .args(["display-message", "-p", "#{client_termname}"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let termname = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if termname.is_empty() {
+                None
+            } else {
+                Some(termname)
+            }
+        };
+
+        let colorterm_to_inject = std::env::var("COLORTERM").ok().and_then(|val| {
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let colorterm_to_inject = colorterm_to_inject.or_else(|| {
+            let termname = tmux_client_termname().or_else(|| std::env::var("TERM").ok())?;
+            let termname = termname.trim();
+            if termname.is_empty() {
+                return None;
+            }
+            let term_lower = termname.to_ascii_lowercase();
+            let likely_truecolor = term_lower.contains("xterm")
+                || term_lower.contains("tmux")
+                || term_lower.contains("screen")
+                || term_lower.contains("kitty")
+                || term_lower.contains("wezterm")
+                || term_lower.contains("ghostty")
+                || term_lower.contains("alacritty")
+                || term_lower.contains("foot");
+            likely_truecolor.then_some("truecolor".to_string())
+        });
+        if let Some(colorterm) = colorterm_to_inject {
+            env_vars.push(("COLORTERM".to_string(), colorterm));
+        }
+        let env_vars = if env_vars.is_empty() {
+            None
+        } else {
+            Some(env_vars)
+        };
 
         // Convert env vars to borrowed slices for multiplexer calls that need &str pairs.
         let env_owned: Vec<(String, String)> = env_vars.clone().unwrap_or_default();
@@ -940,6 +1021,7 @@ where
 
                             if let Some(window_id) = existing_window {
                                 best_effort_disable_tmux_window_auto_rename(&window_id);
+                                best_effort_set_tmux_window_background(&window_id);
                                 let split_source = self
                                     .multiplexer
                                     .inner()
@@ -991,6 +1073,7 @@ where
                                 match self.multiplexer.inner().open_window(&window_opts) {
                                     Ok(window_id) => {
                                         best_effort_disable_tmux_window_auto_rename(&window_id);
+                                        best_effort_set_tmux_window_background(&window_id);
                                         let first_pane = self
                                             .multiplexer
                                             .inner()
@@ -1034,6 +1117,7 @@ where
                             ) {
                                 Ok(pane_id) => {
                                     best_effort_disable_tmux_window_auto_rename(&shared.window_id);
+                                    best_effort_set_tmux_window_background(&shared.window_id);
                                     let mut shared_state = self.shared_tasks_window.lock().unwrap();
                                     if let Some(ref mut state) = *shared_state {
                                         state.split_source = pane_id.clone();
@@ -1112,6 +1196,9 @@ where
                             .get(&PaneRole::Agent)
                             .cloned()
                             .unwrap_or_else(|| layout_handle.window_id.clone());
+                        if use_shared_tasks_window {
+                            best_effort_set_tmux_window_background(&layout_handle.window_id);
+                        }
                         window_id = Some(layout_handle.window_id);
                         split_source = Some(agent_pane);
                         tracing::info!("Task launched successfully with ID: {}", session_id);
