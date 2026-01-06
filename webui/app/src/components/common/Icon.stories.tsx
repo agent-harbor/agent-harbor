@@ -4,58 +4,119 @@
  */
 
 import type { Meta } from 'storybook-solidjs-vite';
-import { Icon } from './Icon';
+import { Icon, type IconProps } from './Icon';
 import { icon_variants } from './iconManifest';
 
 export default {
   title: 'Components/Icon',
   component: Icon,
+  args: {
+    variant: 'plus',
+    size: 'md',
+  },
+  argTypes: {
+    variant: {
+      control: 'select',
+      options: icon_variants,
+      description: 'The icon variant to display',
+    },
+    size: {
+      control: 'select',
+      options: ['xs', 'sm', 'md', 'lg'],
+      description: 'The size of the icon',
+    },
+    as: {
+      control: 'select',
+      options: [undefined, 'button', 'div', 'a'],
+      description: 'Render the icon as a wrapper element',
+    },
+    wrapperSize: {
+      control: 'select',
+      options: ['xs', 'sm', 'md', 'lg'],
+      description: 'The size of the wrapper element (only applies when `as` is set)',
+    },
+    wrapperClass: {
+      control: 'text',
+      description: 'Additional CSS classes for the wrapper element',
+    },
+    class: {
+      control: 'text',
+      description: 'Additional CSS classes for the icon SVG element',
+    },
+    href: {
+      control: 'text',
+      description: 'Link URL (only applies when `as` is "a")',
+    },
+  },
 } satisfies Meta<typeof Icon>;
 
 // TODO: Fix colors and sizes after icons are ready
 
-export const Default = () => <Icon variant="plus" size="md" />;
+export const Default = {};
 
-export const AllVariants = () => (
-  <div class="flex flex-wrap gap-4">
-    {icon_variants.map(variant => (
+export const AllVariants = {
+  argTypes: {
+    variant: {
+      control: false,
+    },
+  },
+  render: (args: IconProps) => (
+    <div class="flex flex-wrap gap-4">
+      {icon_variants.map(variant => (
+        <div class="flex flex-col items-center gap-2">
+          <Icon variant={variant} size={args.size!} />
+          <span class="text-xs text-gray-600">{variant}</span>
+        </div>
+      ))}
+    </div>
+  ),
+};
+
+export const AllSizes = {
+  render: (args: IconProps) => (
+    <div class="flex items-end gap-4">
       <div class="flex flex-col items-center gap-2">
-        <Icon variant={variant} size="md" />
-        <span class="text-xs text-gray-600">{variant}</span>
+        <Icon variant={args.variant} size="xs" />
+        <span class="text-xs text-gray-600">xs</span>
       </div>
-    ))}
-  </div>
-);
-
-export const AllSizes = () => (
-  <div class="flex items-end gap-4">
-    <div class="flex flex-col items-center gap-2">
-      <Icon variant="plus" size="xs" />
-      <span class="text-xs text-gray-600">xs</span>
+      <div class="flex flex-col items-center gap-2">
+        <Icon variant={args.variant} size="sm" />
+        <span class="text-xs text-gray-600">sm</span>
+      </div>
+      <div class="flex flex-col items-center gap-2">
+        <Icon variant={args.variant} size="md" />
+        <span class="text-xs text-gray-600">md</span>
+      </div>
+      <div class="flex flex-col items-center gap-2">
+        <Icon variant={args.variant} size="lg" />
+        <span class="text-xs text-gray-600">lg</span>
+      </div>
     </div>
-    <div class="flex flex-col items-center gap-2">
-      <Icon variant="plus" size="sm" />
-      <span class="text-xs text-gray-600">sm</span>
-    </div>
-    <div class="flex flex-col items-center gap-2">
-      <Icon variant="plus" size="md" />
-      <span class="text-xs text-gray-600">md</span>
-    </div>
-    <div class="flex flex-col items-center gap-2">
-      <Icon variant="plus" size="lg" />
-      <span class="text-xs text-gray-600">lg</span>
-    </div>
-  </div>
-);
+  ),
+};
 
-export const AsButton = () => (
-  <Icon variant="plus" as="button" wrapperSize="md" wrapperClass="bg-gray-200" />
-);
+export const AsButton = {
+  args: {
+    as: 'button',
+    wrapperSize: 'md',
+    wrapperClass: 'bg-gray-200',
+  },
+};
 
-export const AsDiv = () => (
-  <Icon variant="models" as="div" wrapperSize="md" wrapperClass="bg-gray-100" />
-);
+export const AsDiv = {
+  args: {
+    variant: 'models',
+    as: 'div',
+    wrapperSize: 'md',
+    wrapperClass: 'bg-gray-100',
+  },
+};
 
-export const AsLink = () => (
-  <Icon variant="arrow-down" size="md" as="a" href="/" wrapperSize="md" />
-);
+export const AsLink = {
+  args: {
+    variant: 'arrow-down',
+    as: 'a',
+    href: '/',
+    wrapperSize: 'md',
+  },
+};

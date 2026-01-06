@@ -55,7 +55,7 @@ type IconDivWrapperProps = IconWrapperBase<'div', JSX.IntrinsicElements['div']>;
 type IconButtonWrapperProps = IconWrapperBase<'button', JSX.IntrinsicElements['button']>;
 type IconLinkWrapperProps = IconWrapperBase<'a', JSX.IntrinsicElements['a']>;
 
-type IconProps =
+export type IconProps =
   | IconStandaloneProps
   | IconDivWrapperProps
   | IconButtonWrapperProps
