@@ -193,10 +193,18 @@ pub fn render_advanced_launch_options_modal(
         height: 1,
     };
 
-    let settings_span = Span::styled(
-        settings_text,
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-    );
+    // Check if Settings column is focused for highlighting
+    let is_settings_focused = model.active_column == LaunchOptionsColumn::Settings;
+    let settings_style = if is_settings_focused {
+        Style::default()
+            .bg(theme.primary)
+            .fg(theme.surface)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    };
+
+    let settings_span = Span::styled(settings_text, settings_style);
     frame.render_widget(Paragraph::new(Line::from(settings_span)), settings_area);
 
     // Register mouse action for Settings button (using action index 10 for consistency)

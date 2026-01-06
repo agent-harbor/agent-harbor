@@ -730,6 +730,9 @@ impl ViewModel {
                                 }
                             }
                         }
+                        LaunchOptionsColumn::Settings => {
+                            // Settings button has no internal navigation - do nothing
+                        }
                     }
                 }
                 self.needs_redraw = true;
@@ -2087,6 +2090,7 @@ enum NavigationDirection {
 pub enum LaunchOptionsColumn {
     Options,
     Actions,
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2989,10 +2993,11 @@ impl ViewModel {
                 if let Some(modal) = self.active_modal.as_mut() {
                     if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
                         if matches!(operation, KeyboardOperation::MoveToNextField) {
-                            // Tab cycle: Options -> Actions -> Options
+                            // Tab cycle: Options -> Actions -> Settings -> Options
                             view_model.active_column = match view_model.active_column {
                                 LaunchOptionsColumn::Options => LaunchOptionsColumn::Actions,
-                                LaunchOptionsColumn::Actions => LaunchOptionsColumn::Options,
+                                LaunchOptionsColumn::Actions => LaunchOptionsColumn::Settings,
+                                LaunchOptionsColumn::Settings => LaunchOptionsColumn::Options,
                             };
                             self.needs_redraw = true;
                             return true;
@@ -3009,10 +3014,11 @@ impl ViewModel {
                 if let Some(modal) = self.active_modal.as_mut() {
                     if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
                         if matches!(operation, KeyboardOperation::MoveToPreviousField) {
-                            // Shift+Tab cycle: Actions -> Options -> Actions
+                            // Shift+Tab cycle: Settings -> Actions -> Options -> Settings
                             view_model.active_column = match view_model.active_column {
-                                LaunchOptionsColumn::Options => LaunchOptionsColumn::Actions,
+                                LaunchOptionsColumn::Options => LaunchOptionsColumn::Settings,
                                 LaunchOptionsColumn::Actions => LaunchOptionsColumn::Options,
+                                LaunchOptionsColumn::Settings => LaunchOptionsColumn::Actions,
                             };
                             self.needs_redraw = true;
                             return true;
@@ -3204,7 +3210,7 @@ impl ViewModel {
                                 }
                                 self.needs_redraw = true;
                                 true
-                            } else {
+                            } else if view_model.active_column == LaunchOptionsColumn::Actions {
                                 // Handle actions column activation
                                 let action_str = match view_model.selected_action_index {
                                     0 => "Launch in new tab (t)",
@@ -3221,6 +3227,34 @@ impl ViewModel {
                                 let modal_type = modal.modal_type.clone();
                                 self.apply_modal_selection(modal_type, action_str.to_string());
                                 true
+                            } else if view_model.active_column == LaunchOptionsColumn::Settings {
+                                // Handle settings button activation
+                                tracing::debug!(
+                                    "⚙️  Opening Settings from Launch Options (keyboard activation)"
+                                );
+
+                                // Restore original launch options config without closing the modal state
+                                if let Some(card) = self
+                                    .draft_cards
+                                    .iter_mut()
+                                    .find(|card| card.id == view_model.draft_id)
+                                {
+                                    card.advanced_options =
+                                        Some(view_model.original_config.clone());
+                                    tracing::debug!(
+                                        "🔄 Restored original advanced options for draft card: {} (transitioning to settings)",
+                                        view_model.draft_id
+                                    );
+                                }
+
+                                // Store the current launch options for restoration
+                                self.temp_launch_options = Some(view_model.clone());
+
+                                // Open the settings modal properly
+                                self.open_modal(ModalState::Settings);
+                                true
+                            } else {
+                                false
                             }
                         }
                         ModalType::EnumSelection {
@@ -3548,28 +3582,61 @@ impl ViewModel {
                             }
                             return handled;
                         } else {
-                            // Outside popup: Enter saves and closes the modal
-                            trace!("handle_key_event: Enter in LaunchOptions → Save and close");
+                            // Outside popup: Enter behavior depends on active column
+                            if view_model.active_column == LaunchOptionsColumn::Settings {
+                                // Settings column: activate settings button directly
+                                trace!(
+                                    "handle_key_event: Enter in LaunchOptions Settings column → Open Settings"
+                                );
 
-                            // Save the config changes to the draft card
-                            let draft_id = view_model.draft_id.clone();
-                            let config = view_model.config.clone();
+                                // Restore original launch options config without closing the modal state
+                                if let Some(card) = self
+                                    .draft_cards
+                                    .iter_mut()
+                                    .find(|card| card.id == view_model.draft_id)
+                                {
+                                    card.advanced_options =
+                                        Some(view_model.original_config.clone());
+                                    tracing::debug!(
+                                        "🔄 Restored original advanced options for draft card: {} (transitioning to settings)",
+                                        view_model.draft_id
+                                    );
+                                }
 
-                            if let Some(card) =
-                                self.draft_cards.iter_mut().find(|c| c.id == draft_id)
-                            {
-                                card.advanced_options = Some(config);
+                                // Store the current launch options for restoration
+                                self.temp_launch_options = Some(view_model.clone());
+
+                                // Open the settings modal properly
+                                self.open_modal(ModalState::Settings);
+
+                                self.clear_exit_confirmation();
+                                return true;
+                            } else {
+                                // Options/Actions columns: save and close the modal
+                                trace!(
+                                    "handle_key_event: Enter in LaunchOptions Options/Actions → Save and close"
+                                );
+
+                                // Save the config changes to the draft card
+                                let draft_id = view_model.draft_id.clone();
+                                let config = view_model.config.clone();
+
+                                if let Some(card) =
+                                    self.draft_cards.iter_mut().find(|c| c.id == draft_id)
+                                {
+                                    card.advanced_options = Some(config);
+                                }
+
+                                // Close modal and restore focus
+                                self.close_modal(true);
+                                self.change_focus(DashboardFocusState::DraftTask(0));
+                                if let Some(card) = self.draft_cards.get_mut(0) {
+                                    card.focus_element = CardFocusElement::TaskDescription;
+                                }
+
+                                self.clear_exit_confirmation();
+                                return true;
                             }
-
-                            // Close modal and restore focus
-                            self.close_modal(true);
-                            self.change_focus(DashboardFocusState::DraftTask(0));
-                            if let Some(card) = self.draft_cards.get_mut(0) {
-                                card.focus_element = CardFocusElement::TaskDescription;
-                            }
-
-                            self.clear_exit_confirmation();
-                            return true;
                         }
                     }
                 }
@@ -3641,6 +3708,11 @@ impl ViewModel {
                             // For now, just close without saving
                         }
                         self.close_modal(false);
+                        // Restore focus to task description input after closing settings
+                        self.change_focus(DashboardFocusState::DraftTask(0));
+                        if let Some(card) = self.draft_cards.get_mut(0) {
+                            card.focus_element = CardFocusElement::TaskDescription;
+                        }
                         return true;
                     }
 

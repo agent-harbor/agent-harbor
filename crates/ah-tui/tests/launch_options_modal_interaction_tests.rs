@@ -994,6 +994,339 @@ fn test_enter_key_saves_and_closes_like_a_key() {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn test_tab_navigation_includes_settings_button() {
+    let (mut log, log_path) = common::create_test_log("launch_options_tab_navigation");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Set initial config values
+    let original_config = AdvancedLaunchOptions {
+        allow_egress: true,
+        allow_containers: false,
+        ..Default::default()
+    };
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = Some(original_config.clone());
+    }
+
+    // Open launch options modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Get the modal view model
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+
+    // Initially should be on Options column
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Options,
+        "Should start on Options column (log: {log_hint})"
+    );
+
+    // Press Tab - should move to Actions column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Actions,
+        "Tab should move to Actions column (log: {log_hint})"
+    );
+
+    // Press Tab again - should move to Settings column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Settings,
+        "Tab should move to Settings column (log: {log_hint})"
+    );
+
+    // Press Tab again - should cycle back to Options column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Options,
+        "Tab should cycle back to Options column (log: {log_hint})"
+    );
+
+    // Test Shift+Tab (BackTab) - should move from Options to Settings
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Settings,
+        "BackTab should move to Settings column from Options (log: {log_hint})"
+    );
+
+    // Test Enter key activates settings button when on Settings column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    // Should now have settings modal open
+    assert_eq!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Enter on Settings column should open Settings modal (log: {log_hint})"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_enter_on_settings_column_opens_settings_modal() {
+    let (_log, log_path) = common::create_test_log("enter_on_settings_opens_modal");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Set initial config values
+    let original_config = AdvancedLaunchOptions {
+        allow_egress: true,
+        allow_containers: false,
+        ..Default::default()
+    };
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = Some(original_config.clone());
+    }
+
+    // Open launch options modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    // Navigate to Settings column using Tab
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())); // Options -> Actions
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())); // Actions -> Settings
+
+    // Verify we're on Settings column
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Settings,
+        "Should be on Settings column (log: {log_hint})"
+    );
+
+    // Press Enter - should open Settings modal
+    vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    // Verify Settings modal is now open
+    assert_eq!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Settings modal should be open after Enter on Settings column (log: {log_hint})"
+    );
+
+    // Verify Settings dialog is initialized
+    assert!(
+        vm.settings_dialog.is_some(),
+        "Settings dialog should be initialized (log: {log_hint})"
+    );
+
+    // Press Escape to close Settings modal
+    vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+    // Verify Settings modal is closed
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Settings modal should be closed after Escape (log: {log_hint})"
+    );
+
+    // Verify focus is restored to task description
+    assert_eq!(
+        vm.focus_element,
+        DashboardFocusState::DraftTask(0),
+        "Global focus should be on draft task after closing settings (log: {log_hint})"
+    );
+    if let Some(card) = vm.draft_cards.first() {
+        assert_eq!(
+            card.focus_element,
+            CardFocusElement::TaskDescription,
+            "Card focus should be on TaskDescription after closing settings (log: {log_hint})"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_enter_on_options_column_saves_and_closes_modal() {
+    let (_log, log_path) = common::create_test_log("enter_on_options_saves_closes");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Set initial config values
+    let original_config = AdvancedLaunchOptions {
+        allow_egress: true,
+        allow_containers: false,
+        ..Default::default()
+    };
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = Some(original_config.clone());
+    }
+
+    // Open launch options modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    // Modify a setting
+    if let Some(modal) = vm.active_modal.as_mut() {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.config.allow_egress = false; // Change from true to false
+        }
+    }
+
+    // Press Enter while on Options column (default position)
+    vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    // Verify modal is closed
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Launch options modal should be closed after Enter on Options column (log: {log_hint})"
+    );
+
+    // Verify changes were saved to draft card
+    if let Some(card) = vm.draft_cards.first() {
+        if let Some(saved_config) = &card.advanced_options {
+            assert!(
+                !saved_config.allow_egress,
+                "Modified config should be saved to draft card (log: {log_hint})"
+            );
+        } else {
+            panic!("Advanced options should be saved to draft card");
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_enter_on_actions_column_saves_and_closes_modal() {
+    let (_log, log_path) = common::create_test_log("enter_on_actions_saves_closes");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Set initial config values
+    let original_config = AdvancedLaunchOptions {
+        allow_egress: true,
+        allow_containers: false,
+        ..Default::default()
+    };
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = Some(original_config.clone());
+    }
+
+    // Open launch options modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    // Navigate to Actions column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())); // Options -> Actions
+
+    // Verify we're on Actions column
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Actions,
+        "Should be on Actions column (log: {log_hint})"
+    );
+
+    // Press Enter - should save and close modal (not open Settings)
+    vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    // Verify modal is closed
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Launch options modal should be closed after Enter on Actions column (log: {log_hint})"
+    );
+
+    // Verify Settings modal is NOT open
+    assert_ne!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Settings modal should NOT be open after Enter on Actions column (log: {log_hint})"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_settings_button_visual_highlighting() {
+    let (_log, log_path) = common::create_test_log("settings_button_highlighting");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Set initial config values
+    let original_config = AdvancedLaunchOptions::default();
+
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+        card.advanced_options = Some(original_config);
+    }
+
+    // Open launch options modal
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    // Navigate to Settings column
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())); // Options -> Actions
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())); // Actions -> Settings
+
+    // Verify we're on Settings column (this implicitly tests that the button can be navigated to)
+    let modal = vm.active_modal.as_ref().unwrap();
+    let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type else {
+        panic!("Expected LaunchOptions modal");
+    };
+    assert_eq!(
+        view_model.active_column,
+        LaunchOptionsColumn::Settings,
+        "Should be able to navigate to Settings column for highlighting (log: {log_hint})"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn test_enter_in_enum_popup_selects_value() {
     let (mut log, log_path) = common::create_test_log("launch_options_enter_in_popup");
     let log_hint = log_path.display().to_string();
