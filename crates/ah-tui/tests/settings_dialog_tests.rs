@@ -12,10 +12,11 @@
 
 mod common;
 
-use ah_tui::settings::Settings;
+use ah_tui::settings::{FontStyle, SelectionDialogStyle, Settings};
 use ah_tui::view_model::settings_dialog::{ConfigurationScope, SettingsDialogState, SettingsTab};
 use std::io::Write;
 use std::path::PathBuf;
+use tempfile::tempdir;
 
 /// Helper to create a default settings object for testing
 fn create_test_settings() -> Settings {
@@ -305,11 +306,124 @@ fn test_load_from_settings() {
     writeln!(log, "Loaded settings into dialog state").expect("write log");
     writeln!(log, "Active tab: {:?}", state.active_tab).expect("write log");
 
-    // Just verify it doesn't panic and creates valid state
+    // Verify dialog initializes on General tab
     assert_eq!(
         state.active_tab,
         SettingsTab::General,
         "Should initialize correctly (log: {log_hint})"
+    );
+
+    // Verify general tab state is hydrated from Settings
+    assert_eq!(
+        state.general.activity_lines as usize,
+        settings.activity_rows(),
+        "Activity lines should match Settings (log: {log_hint})"
+    );
+    assert_eq!(
+        state.general.font_style,
+        settings.font_style(),
+        "Font style should match Settings (log: {log_hint})"
+    );
+    assert_eq!(
+        state.general.dialog_style,
+        settings.selection_dialog_style(),
+        "Dialog style should match Settings (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_apply_changes_updates_settings() {
+    let (mut log, log_path) = common::create_test_log("apply_changes");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Mutate general tab state to non-default values
+    state.general.activity_lines = 7;
+    state.general.font_style = FontStyle::Ascii;
+    state.general.dialog_style = SelectionDialogStyle::Inline;
+
+    writeln!(log, "Applying settings changes").expect("write log");
+
+    let updated = state.apply_changes(&settings);
+
+    assert_eq!(
+        updated.activity_rows(),
+        7,
+        "Activity rows should reflect dialog changes (log: {log_hint})"
+    );
+    assert_eq!(
+        updated.font_style(),
+        FontStyle::Ascii,
+        "Font style should reflect dialog changes (log: {log_hint})"
+    );
+    assert_eq!(
+        updated.selection_dialog_style(),
+        SelectionDialogStyle::Inline,
+        "Dialog style should reflect dialog changes (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_save_to_scope_persists_general_options() {
+    let (mut log, log_path) = common::create_test_log("save_scope_general");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    // Target the Project scope so config_path is under the temp project root
+    state.config_scope = ConfigurationScope::Project;
+
+    // Customize general options
+    state.general.theme = "test-theme".to_string();
+    state.general.high_contrast = true;
+    state.general.activity_lines = 5;
+    state.general.card_height = 17;
+    state.general.word_wrap = false;
+
+    writeln!(log, "Saving settings to project scope").expect("write log");
+
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[general]"),
+        "Config should contain [general] section (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("theme = \"test-theme\""),
+        "Config should persist theme (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("high-contrast = true"),
+        "Config should persist high-contrast flag (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("activity-lines = 5"),
+        "Config should persist activity-lines (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("card-height = 17"),
+        "Config should persist card-height (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("word-wrap = false"),
+        "Config should persist word-wrap (log: {log_hint})"
     );
 }
 
