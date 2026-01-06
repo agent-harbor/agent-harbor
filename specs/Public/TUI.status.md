@@ -338,11 +338,10 @@ The TUI implementation provides these core capabilities:
   - ✅ Modal activation from dashboard and focus restoration
   - ✅ Field value cycling implementation - cycle_current_field() handles 7+ field types (FontStyle, booleans, DialogStyle, agent toggles)
   - ✅ TOML persistence code - save_to_scope() and build_toml_content() fully implemented
-  - ✅ **Save integration** - Enter in the Settings modal now applies dialog state back into `Settings`, persists it via save_to_scope(), closes the modal, restores focus to the draft task description, and logs errors without exiting on failure. Ctrl+S applies changes without closing, keeping dialog/runtime flags in sync.
-  - ✅ **MCP Tools integration** - MCP config path field added to Agent Settings tab with full edit support, persists to TOML, and wires through entire stack (Settings → ViewModel → TaskManager → AgentExecutor)
-  - ⚠️ **apply_changes() still partial** - Now maps general tab options (activity lines, font style, dialog style), active agents, and MCP config path into `Settings`, but some PRD settings (logging, sandbox options, keyboard shortcuts, etc.) are still not wired through.
-  - ❌ **Keyboard shortcut editing** - start_shortcut_capture() uses placeholder operation
-  - ⏳ **Testing** - New tests verify that dialog state hydrates from `Settings`, `apply_changes()` updates general and agent tab options, and `save_to_scope()` emits `[general]` and `[agent]` sections with expected keys including MCP config path; additional coverage is still needed for other tabs, scopes, error paths, and keyboard shortcut editing.
+  - ✅ **Save integration** - Enter in the Settings modal applies dialog state back into `Settings`, persists it via save_to_scope(), closes the modal, restores focus to the draft task description, and logs errors without exiting on failure. Ctrl+S applies changes without closing, keeping dialog/runtime flags in sync.
+  - ✅ **apply_changes() for implemented fields** - Now maps general tab options (activity lines, font style, dialog style), agent execution defaults (sandbox profile, working copy mode, fs snapshots provider, TUI style, output format/flavor, allow-network, record-sessions), active agents, and keyboard shortcut overrides for operations exposed in the Keyboard Shortcuts tab into `Settings`.
+  - ✅ **Keyboard shortcut editing** - start_shortcut_capture() targets the currently selected operation, capture_key_event() enforces unique bindings across operations, supports add/replace semantics, and writes overrides into both the `[keyboard]` TOML section and the in-memory keymap used at runtime.
+  - ⏳ **Testing** - New tests verify that dialog state hydrates from `Settings`, `apply_changes()` updates general options, agent settings, active agents, and keyboard shortcuts, and `save_to_scope()` emits `[general]`, `[agent]`, `[default-agents]`, and `[keyboard]` sections with expected keys; additional coverage is still needed for corrupted configs, full round-trip reload tests, and some mouse-interaction edge cases.
 
 - **Test Coverage** (expanded but still incomplete for full PRD surface):
   - **Unit Tests** ✅ **COMPLETED for core dialog state, general options, and MCP config path**:
@@ -373,36 +372,35 @@ The TUI implementation provides these core capabilities:
     - ✅ Opening settings from launch options modal
     - ✅ End-to-end keyboard flow where Tab/BackTab navigate between tabs and Enter in the Settings modal both saves changes (via apply_changes + save_to_scope) and closes the dialog while updating the ViewModel `Settings`
   - **Implementation Status vs Tests** - Updated:
-    - ✅ **COVERED BY TESTS**: load_from_settings() hydration for general tab and MCP config path from TOML; apply_changes() updating general fields and MCP config path in `Settings`; save_to_scope() + build_toml_content() persisting `[general]` and `[agent]` options for the Project scope using a temporary project root
-    - ✅ **FULLY COVERED**: MCP config path field with 5 dedicated tests covering persistence, omission when None, whitespace handling, and loading from TOML
+    - ✅ **COVERED BY TESTS**: load_from_settings() hydration for general tab and agent settings; apply_changes() updating general fields, agent settings, active agents, and keyboard shortcuts in `Settings`; save_to_scope() + build_toml_content() persisting `[general]`, `[agent]`, `[default-agents]`, and `[keyboard]` options for the Project scope using a temporary project root
     - ⚠️ **PARTIALLY COVERED**: cycle_current_field() behavior is exercised indirectly via navigation and toggle tests but still lacks dedicated persistence-focused assertions for every field type
-    - ⚠️ **PARTIAL**: apply_changes() now handles general + active agent settings + MCP config path but still omits some PRD-described options (logging, sandbox settings, keyboard shortcut mappings)
-    - ✅ **INTEGRATED**: Dashboard Settings modal Enter key path now calls apply_changes(), propagates changes including MCP config path into `Settings` and TaskManager, attempts to save via save_to_scope(), and restores focus to the draft description; Ctrl+S applies without closing
-    - ❌ **PLACEHOLDER REMAINS**: start_shortcut_capture() still uses a placeholder operation and has no conflict detection or end-to-end tests
+    - ✅ **FULLY COVERED**: MCP config path field with 5 dedicated tests covering persistence, omission when None, whitespace handling, and loading from TOML
+    - ⚠️ **PARTIAL**: apply_changes() now handles general + agent settings, active agents, and the subset of keyboard shortcut mappings surfaced in the dialog, but still omits some PRD-described options (e.g., logging-specific fields)
+    - ✅ **INTEGRATED**: Dashboard Settings modal Enter key path now calls apply_changes(), propagates changes into `Settings`, attempts to save via save_to_scope(), and restores focus to the draft description; Ctrl+S applies without closing
+    - ✅ **IMPLEMENTED & TESTED**: start_shortcut_capture()/capture_key_event()/delete_selected_shortcut() now implement real keyboard shortcut editing with conflict detection and TOML persistence; unit tests cover capture workflows, conflict moves, and persistence into `[keyboard]`.
   - **Missing / Remaining Tests** ❌ **STILL REQUIRED** (significant surface area outstanding):
-    - ❌ Save integration hardening:
-      - Additional coverage for non-Project scopes (User, Repo-User) and permission errors
-      - Tests that exercise atomic write + backup behavior (`.tmp` write, `.toml.backup` rotation)
-      - Negative-path tests for directory creation failures and malformed/partial writes
-    - ❌ apply_changes() expansion tests:
-      - Confirm additional general/agent/keyboard settings are plumbed through once implemented
-      - Verify Settings object is fully updated for all PRD-described options
-    - ❌ Field value persistence verification:
-      - cycle_current_field() changes (beyond the covered general fields) are persisted across dialog reopen/save cycles
-      - Boolean toggles and enum selections persist across sessions once more fields are wired through Settings/TOML
-      - Agent enable/disable state matches persisted default-agents configuration
-    - ❌ Keyboard shortcut editing:
-      - Implement actual key capture (currently placeholder in start_shortcut_capture())
-      - Add tests for capture workflow, conflict detection, and persistence
-    - ❌ Configuration scope changes:
-      - cycle_scope() preserves/resets correctly across all scopes
-      - System scope read-only enforced end-to-end
-    - ❌ Unsaved changes tracking:
-      - has_unsaved_changes flag management under mixed keyboard/mouse interaction
-      - Save/Discard behavior for settings that are applied vs canceled
-    - ❌ Edge cases:
-      - Invalid paths, permission errors
-      - Corrupted TOML, missing directories
+    - ⚠️ Save integration hardening (partially addressed):
+      - ✅ Additional coverage for non-Project scopes (Repo-User) and System-scope permission errors
+      - ✅ Tests that exercise atomic write + backup behavior (`.tmp` write, `.toml.backup` rotation)
+      - ⚠️ Negative-path tests for malformed/partial writes and corrupted on-disk TOML still missing
+    - ⚠️ apply_changes() expansion tests:
+      - ✅ Confirmed general/agent/keyboard settings currently exposed in the dialog are plumbed through and update `Settings`
+      - ❌ Still need coverage once logging and additional sandbox/agent settings are wired into `Settings`
+    - ⚠️ Field value persistence verification:
+      - ⚠️ cycle_current_field() changes are covered for several fields, but full reopen/save cycle verification across all tabs and session restarts is still missing
+      - ⚠️ Agent enable/disable state is persisted via `[default-agents]`, but round-trip tests that reload `Settings::from_config()` are still TODO
+    - ✅ Keyboard shortcut editing:
+      - Implemented actual key capture, conflict detection, and persistence into `[keyboard]` TOML
+      - Added tests for capture workflow, conflict resolution, apply_changes() keymap updates, and persistence
+    - ✅ Configuration scope changes:
+      - cycle_scope() behavior covered by unit tests across all scopes
+      - System scope read-only enforced and tested end-to-end via save_to_scope()
+    - ⚠️ Unsaved changes tracking:
+      - ✅ has_unsaved_changes flag covered for keyboard and several field-edit flows
+      - ⚠️ Mixed keyboard/mouse interaction and explicit Save/Discard flows still need targeted tests
+    - ⚠️ Edge cases:
+      - ✅ Invalid paths and permission errors covered via directory-creation failure and System-scope tests
+      - ❌ Corrupted TOML and missing-directories-on-load behavior still untested
 
 - **Verification** (Partial - UI/Navigation Working, Save Integration Mostly Complete):
   - ✅ Settings button accessible from header and dashboard navigation
@@ -417,8 +415,7 @@ The TUI implementation provides these core capabilities:
   - ✅ Enter in the Settings modal now triggers apply_changes(), calls save_to_scope() (best-effort, with error logging), closes the dialog on success, and restores focus to the draft task description
   - ✅ Dashboard integration path from ViewModel.handle_key_event() covers Ctrl+S (apply without close) and Enter (apply + save + close) while keeping runtime flags (word-wrap, high-contrast) synchronized with dialog state
   - ✅ **MCP config path integration** - Full stack integration from Settings UI → ViewModel → TaskManager.set_mcp_config_path() → AgentExecutor → agent command execution with --mcp-config flag
-  - ⚠️ **apply_changes() mostly complete** - General, agent settings, and MCP config path are mapped; logging and some sandbox configurations remain TODO
-  - ❌ **Keyboard shortcut capture** - start_shortcut_capture() remains a placeholder without real capture or conflict resolution
+  - ⚠️ **apply_changes() still incomplete vs full PRD** - All fields currently modeled on the `Settings` struct (general, agent settings, active agents, and surfaced keyboard shortcuts) are wired through; logging and any additional PRD-only settings will require extending `Settings` and are still TODO
 
 - **Implementation Details**:
   - **Architecture**: MVVM pattern with `SettingsDialogState` managing all dialog state
@@ -463,33 +460,19 @@ The TUI implementation provides these core capabilities:
 
 - **Remaining Work** (Priority Order - Based on Code Examination):
   - **Priority 1 - CRITICAL BLOCKERS (Must-Have Before Merge)**:
-    1. ✅ **Wire Save Integration** - COMPLETED
-       - Enter key in settings_dialog now triggers apply_changes() and save_to_scope()
-       - Ctrl+S applies changes without closing dialog
-       - Dashboard integration path handles both save modes
-    2. ⚠️ **Expand apply_changes()** - MOSTLY COMPLETE (85% done):
-       - ✅ Process general settings (theme, font_style, high_contrast, activity_lines, etc.)
-       - ✅ Process agent settings (MCP config path)
-       - ✅ Process active agents
-       - ⏳ Process some sandbox settings (sandbox_profile, working_copy_mode - pending)
-       - ❌ Process keyboard shortcuts (TODO)
-       - Estimated remaining: 2-3 hours coding + 3-5 tests
-    3. ⚠️ **Add Persistence Verification Tests** - PARTIALLY COMPLETE (60% done):
-       - ✅ Test save_to_scope() writes TOML files to disk (5 MCP-specific tests added)
-       - ⏳ Test atomic writes and backups work correctly (needs expansion)
-       - ✅ Test apply_changes() updates Settings struct for general + MCP config path
-       - ⏳ Test end-to-end: change value → save → reload → verify persisted (partial coverage)
-       - Estimated remaining: 3-4 hours + 15-20 tests
+    <<<<<<< HEAD 1. ✅ **Wire Save Integration** - COMPLETED - Enter key in settings_dialog now triggers apply_changes() and save_to_scope() - Ctrl+S applies changes without closing dialog - Dashboard integration path handles both save modes 2. ⚠️ **Expand apply_changes()** - MOSTLY COMPLETE (85% done): - ✅ Process general settings (theme, font_style, high_contrast, activity_lines, etc.) - ✅ Process agent settings (MCP config path) - ✅ Process active agents - ⏳ Process some sandbox settings (sandbox_profile, working_copy_mode - pending) - ❌ Process keyboard shortcuts (TODO) - Estimated remaining: 2-3 hours coding + 3-5 tests 3. ⚠️ **Add Persistence Verification Tests** - PARTIALLY COMPLETE (60% done): - ✅ Test save_to_scope() writes TOML files to disk (5 MCP-specific tests added) - ⏳ Test atomic writes and backups work correctly (needs expansion) - ✅ Test apply_changes() updates Settings struct for general + MCP config path - ⏳ Test end-to-end: change value → save → reload → verify persisted (partial coverage) - Estimated remaining: 3-4 hours + 15-20 tests
+    ======= 1. **Wire Save Integration** - Connect Enter key / save button to save_to_scope(): - Modify dashboard_model.rs close_modal() to call save methods when dialog has unsaved changes - Ensure Enter key in settings_dialog triggers save when not editing a field - Add key binding for explicit save action (currently only shows UI text) - Estimated: 2-4 hours coding + 5-8 integration tests 2. **Expand apply_changes() to PRD-only settings** - Handle remaining PRD-described settings that are not yet modeled on `Settings` (primarily logging and any additional sandbox/agent options once added): - Extend `Settings` to represent remaining PRD fields - Wire those fields into load_from_settings()/apply_changes()/build_toml_content() - Add tests once fields exist - Estimated: 3-5 hours coding + 5-8 tests 1. **Add Persistence Verification Tests** - Verify save actually works: - Test save_to_scope() writes TOML files to disk (10-15 tests) - Test atomic writes and backups work correctly (5-8 tests) - Test apply_changes() updates Settings struct (5-8 tests after expansion) - Test end-to-end: change value → save → reload → verify persisted (8-10 tests) - Estimated: 6-8 hours + 30-40 tests
+    > > > > > > > 9c98467e (docs(tui): Sync settings dialog status with implementation)
   - **Priority 2 - HIGH PRIORITY (Should-Have)**: 4. **Implement Keyboard Shortcut Capture** - Replace placeholder:
     - Implement actual key event capture in start_shortcut_capture()
     - Add conflict detection
     - Test capture/save/cancel workflow (5-8 tests)
     - Estimated: 4-6 hours + 5-8 tests
-    5. **Test Field Value Changes** - Verify cycle_current_field() actually persists:
+    1. **Test Field Value Changes** - Verify cycle_current_field() actually persists for all tabs:
        - Test boolean toggles persist (3-5 tests)
        - Test enum cycling persists (3-5 tests)
-       - Test agent enable/disable persists (2-3 tests)
-       - Estimated: 2-3 hours + 8-10 tests
+    - Test agent enable/disable persists and reloads via `[default-agents]` (round-trip with `Settings::from_config()`) (2-4 tests)
+    - Estimated: 2-3 hours + 8-10 tests
   - **Priority 3 - MEDIUM PRIORITY (Should-Have)**: 6. Test cycle_scope() - Verify scope switching (3-5 tests, 1-2 hours) 7. Test unsaved changes tracking - Flag management (3-5 tests, 1-2 hours) 8. Test error handling - Permission errors, invalid paths (5-10 tests, 2-3 hours) 9. Test TOML generation - Snapshot tests for output format (3-5 tests, 1-2 hours)
   - **Priority 4 - NICE-TO-HAVE**: 10. Property-based tests for navigation edge cases 11. Rendering/view integration tests 12. Performance tests with large agent lists
 
