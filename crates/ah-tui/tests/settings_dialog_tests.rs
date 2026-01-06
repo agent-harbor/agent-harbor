@@ -12,7 +12,7 @@
 
 mod common;
 
-use ah_tui::settings::{FontStyle, SelectionDialogStyle, Settings};
+use ah_tui::settings::{FontStyle, KeyboardOperation, SelectionDialogStyle, Settings};
 use ah_tui::view_model::settings_dialog::{ConfigurationScope, SettingsDialogState, SettingsTab};
 use ah_tui::view_model::{
     ActiveAgentsTabState, AgentSettingsTabState, GeneralTabState, KeyboardShortcutsTabState,
@@ -369,6 +369,247 @@ fn test_apply_changes_updates_settings() {
 }
 
 #[test]
+fn test_apply_changes_updates_keymap_for_modified_shortcuts() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("apply_changes_keymap");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Work in Keyboard Shortcuts tab on the second operation
+    // (MoveToEndOfLine in keyboard_operations_for_tab).
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+    state.keyboard.selected_operation = 1;
+
+    // Start capture in replace mode and capture a Home key binding.
+    state.start_shortcut_capture(false);
+    let event = KeyEvent::new(KeyCode::Home, KeyModifiers::empty());
+    let handled = state.capture_key_event(event);
+
+    writeln!(
+        log,
+        "Captured shortcut for MoveToEndOfLine, handled={handled}, modified_bindings={:?}",
+        state.keyboard.modified_bindings
+    )
+    .expect("write log");
+
+    assert!(
+        handled,
+        "Key capture should be handled when editing shortcut (log: {log_hint})"
+    );
+
+    let updated = state.apply_changes(&settings);
+    let updated_keymap = updated.keymap();
+
+    let bindings = updated_keymap.get_bindings_display(KeyboardOperation::MoveToEndOfLine);
+
+    writeln!(log, "Updated bindings for MoveToEndOfLine: {bindings:?}").expect("write log");
+
+    assert!(
+        bindings.contains(&"Home".to_string()),
+        "Keymap should include newly captured 'Home' binding (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_keyboard_shortcut_capture_add_and_replace() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("kbd_capture_add_replace");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Work in Keyboard Shortcuts tab on the first operation (MoveToBeginningOfLine)
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+    state.keyboard.selected_operation = 0;
+
+    // Start capture in "add" mode
+    state.start_shortcut_capture(true);
+
+    // Capture a Ctrl+Enter binding
+    let event = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    let handled = state.capture_key_event(event);
+
+    writeln!(
+        log,
+        "After add capture: handled={}, editing_state={:?}, bindings={:?}",
+        handled, state.keyboard.editing_state, state.keyboard.modified_bindings
+    )
+    .expect("write log");
+
+    assert!(handled, "Capture event should be handled (log: {log_hint})");
+    assert!(
+        matches!(
+            state.keyboard.editing_state,
+            ah_tui::view_model::settings_dialog::ShortcutEditingState::NotEditing
+        ),
+        "Editing state should reset to NotEditing after capture (log: {log_hint})"
+    );
+
+    let ops = state
+        .keyboard
+        .modified_bindings
+        .get(&KeyboardOperation::MoveToBeginningOfLine)
+        .cloned()
+        .unwrap_or_default();
+
+    assert_eq!(
+        ops.len(),
+        1,
+        "Should have exactly one binding after first capture (log: {log_hint})"
+    );
+    assert!(
+        ops[0].ctrl && ops[0].key == "Enter",
+        "First binding should be Ctrl+Enter (log: {log_hint})"
+    );
+
+    // Now start capture in "replace" mode and capture a plain Enter binding
+    state.start_shortcut_capture(false);
+    let event_replace = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled_replace = state.capture_key_event(event_replace);
+
+    writeln!(
+        log,
+        "After replace capture: handled={}, bindings={:?}",
+        handled_replace, state.keyboard.modified_bindings
+    )
+    .expect("write log");
+
+    assert!(
+        handled_replace,
+        "Replace capture event should be handled (log: {log_hint})"
+    );
+
+    let ops_after = state
+        .keyboard
+        .modified_bindings
+        .get(&KeyboardOperation::MoveToBeginningOfLine)
+        .cloned()
+        .unwrap_or_default();
+
+    assert_eq!(
+        ops_after.len(),
+        1,
+        "Replace should leave exactly one binding (log: {log_hint})"
+    );
+    assert!(
+        !ops_after[0].ctrl && ops_after[0].key == "Enter",
+        "Binding should now be plain Enter (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_keyboard_shortcut_conflict_moves_binding_to_new_operation() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("kbd_capture_conflict");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+
+    // First operation (index 0): capture a binding
+    state.keyboard.selected_operation = 0;
+    state.start_shortcut_capture(true);
+    let event = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    state.capture_key_event(event);
+
+    // Second operation (index 1): capture the same binding; it should move
+    // from the first operation to the second.
+    state.keyboard.selected_operation = 1;
+    state.start_shortcut_capture(true);
+    let event_same = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    state.capture_key_event(event_same);
+
+    writeln!(
+        log,
+        "Modified bindings after conflict test: {:?}",
+        state.keyboard.modified_bindings
+    )
+    .expect("write log");
+
+    let op0_bindings = state
+        .keyboard
+        .modified_bindings
+        .get(&KeyboardOperation::MoveToBeginningOfLine)
+        .cloned()
+        .unwrap_or_default();
+    let op1_bindings = state
+        .keyboard
+        .modified_bindings
+        .get(&KeyboardOperation::MoveToEndOfLine)
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(
+        op0_bindings.is_empty(),
+        "Original operation should no longer have the binding (log: {log_hint})"
+    );
+    assert_eq!(
+        op1_bindings.len(),
+        1,
+        "New operation should have exactly one binding (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_keyboard_shortcut_persistence_in_toml() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("kbd_capture_persistence");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+    state.keyboard.selected_operation = 0; // MoveToBeginningOfLine
+
+    // Capture a single shortcut for MoveToBeginningOfLine
+    state.start_shortcut_capture(false);
+    let event = KeyEvent::new(KeyCode::Home, KeyModifiers::empty());
+    state.capture_key_event(event);
+
+    // Save to project scope to generate TOML
+    state.config_scope = ConfigurationScope::Project;
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed for keyboard persistence");
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Keyboard config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[keyboard]"),
+        "Config should contain [keyboard] section when shortcuts modified (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("move-to-beginning-of-line"),
+        "Keyboard section should include move-to-beginning-of-line entry (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("\"Home\""),
+        "Keyboard section should persist Home binding as string (log: {log_hint})"
+    );
+}
+
+#[test]
 fn test_save_to_scope_persists_general_options() {
     let (mut log, log_path) = common::create_test_log("save_scope_general");
     let log_hint = log_path.display().to_string();
@@ -474,7 +715,9 @@ fn test_mcp_config_path_persistence() {
 
     writeln!(log, "Saving settings with MCP config path").expect("write log");
 
-    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed");
 
     let config_path = ConfigurationScope::Project
         .config_path(Some(&project_root))
@@ -492,6 +735,52 @@ fn test_mcp_config_path_persistence() {
     assert!(
         contents.contains("mcp-config-path = \"/home/user/.config/agent-harbor/mcp-config.json\""),
         "Config should persist mcp-config-path (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_save_to_scope_repo_user_scope_persists_under_project_root() {
+    let (mut log, log_path) = common::create_test_log("save_scope_repo_user");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    // Target the RepoUser scope so config_path is under the temp project root
+    state.config_scope = ConfigurationScope::RepoUser;
+
+    // Customize general options
+    state.general.theme = "repo-user-theme".to_string();
+    state.general.high_contrast = false;
+    state.general.activity_lines = 4;
+
+    writeln!(log, "Saving settings to repo-user scope").expect("write log");
+
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed for repo-user scope");
+
+    let config_path = ConfigurationScope::RepoUser
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Repo-user config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[general]"),
+        "Repo-user config should contain [general] section (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("theme = \"repo-user-theme\""),
+        "Repo-user config should persist theme (log: {log_hint})"
     );
 }
 
@@ -516,7 +805,9 @@ fn test_mcp_config_path_omitted_when_none() {
 
     writeln!(log, "Saving settings without MCP config path").expect("write log");
 
-    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed");
 
     let config_path = ConfigurationScope::Project
         .config_path(Some(&project_root))
@@ -538,6 +829,73 @@ fn test_mcp_config_path_omitted_when_none() {
 }
 
 #[test]
+fn test_save_to_scope_creates_backup_and_uses_temp_file() {
+    let (mut log, log_path) = common::create_test_log("save_scope_backup");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+    let backup_path = config_path.with_extension("toml.backup");
+    let tmp_path = config_path.with_extension("tmp");
+
+    // First save writes initial contents
+    state.general.theme = "initial-theme".to_string();
+    writeln!(log, "Saving initial settings").expect("write log");
+    state
+        .save_to_scope(&settings)
+        .expect("initial save_to_scope should succeed");
+
+    let initial_contents =
+        std::fs::read_to_string(&config_path).expect("should read initial config");
+    assert!(
+        initial_contents.contains("theme = \"initial-theme\""),
+        "Initial config should contain initial theme (log: {log_hint})"
+    );
+    assert!(
+        !backup_path.exists(),
+        "Backup should not exist after first save (log: {log_hint})"
+    );
+
+    // Second save should create a backup of the first file and replace it atomically
+    state.general.theme = "updated-theme".to_string();
+    writeln!(log, "Saving updated settings").expect("write log");
+    state
+        .save_to_scope(&settings)
+        .expect("second save_to_scope should succeed");
+
+    let updated_contents =
+        std::fs::read_to_string(&config_path).expect("should read updated config");
+    let backup_contents =
+        std::fs::read_to_string(&backup_path).expect("should read backup config");
+
+    writeln!(log, "Updated config contents:\n{}", updated_contents).expect("write log");
+    writeln!(log, "Backup config contents:\n{}", backup_contents).expect("write log");
+
+    assert!(
+        updated_contents.contains("theme = \"updated-theme\""),
+        "Updated config should contain updated theme (log: {log_hint})"
+    );
+    assert!(
+        backup_contents.contains("theme = \"initial-theme\""),
+        "Backup config should contain initial theme (log: {log_hint})"
+    );
+    assert!(
+        !tmp_path.exists(),
+        "Temporary .tmp file should not remain after atomic write (log: {log_hint})"
+    );
+}
+
+#[test]
 fn test_agent_settings_field_count() {
     let (mut log, log_path) = common::create_test_log("agent_field_count");
     let log_hint = log_path.display().to_string();
@@ -555,6 +913,33 @@ fn test_agent_settings_field_count() {
     assert_eq!(
         state.agent.field_count, 10,
         "Agent settings should have 10 fields (including MCP config path) (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_save_to_scope_directory_creation_failure() {
+    let (mut log, log_path) = common::create_test_log("save_scope_dir_failure");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root and create a file where the .agents directory should be
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+    let agents_path = project_root.join(".agents");
+
+    std::fs::write(&agents_path, b"not a directory").expect("create placeholder file");
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root));
+    state.config_scope = ConfigurationScope::Project;
+
+    writeln!(log, "Saving settings with invalid .agents path").expect("write log");
+
+    let result = state.save_to_scope(&settings);
+
+    assert!(
+        result.is_err(),
+        "save_to_scope should fail when parent directory creation fails (log: {log_hint})"
     );
 }
 
@@ -617,6 +1002,170 @@ fn test_mcp_config_path_whitespace_handling() {
     assert!(
         state.has_unsaved_changes,
         "Should mark as having unsaved changes"
+    );
+}
+
+#[test]
+fn test_save_to_scope_system_scope_permission_denied() {
+    let (mut log, log_path) = common::create_test_log("save_scope_system_denied");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    state.config_scope = ConfigurationScope::System;
+
+    writeln!(log, "Attempting to save to System scope").expect("write log");
+
+    let result = state.save_to_scope(&settings);
+
+    assert!(
+        result.is_err(),
+        "save_to_scope should fail for System scope (log: {log_hint})"
+    );
+
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "System scope should be treated as read-only (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_cycle_scope_forward_and_backward() {
+    let (mut log, log_path) = common::create_test_log("cycle_scope");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    writeln!(log, "Initial scope: {:?}", state.config_scope).expect("write log");
+
+    // Forward cycle: User -> Project -> RepoUser -> System -> User
+    assert_eq!(state.config_scope, ConfigurationScope::User);
+
+    state.cycle_scope(true);
+    writeln!(log, "After forward 1: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::Project,
+        "First forward cycle should move to Project (log: {log_hint})"
+    );
+
+    state.cycle_scope(true);
+    writeln!(log, "After forward 2: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::RepoUser,
+        "Second forward cycle should move to RepoUser (log: {log_hint})"
+    );
+
+    state.cycle_scope(true);
+    writeln!(log, "After forward 3: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::System,
+        "Third forward cycle should move to System (log: {log_hint})"
+    );
+
+    state.cycle_scope(true);
+    writeln!(log, "After forward 4: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::User,
+        "Fourth forward cycle should wrap back to User (log: {log_hint})"
+    );
+
+    // Backward cycle: User -> System -> RepoUser -> Project -> User
+    state.cycle_scope(false);
+    writeln!(log, "After backward 1: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::System,
+        "First backward cycle should move to System (log: {log_hint})"
+    );
+
+    state.cycle_scope(false);
+    writeln!(log, "After backward 2: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::RepoUser,
+        "Second backward cycle should move to RepoUser (log: {log_hint})"
+    );
+
+    state.cycle_scope(false);
+    writeln!(log, "After backward 3: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::Project,
+        "Third backward cycle should move to Project (log: {log_hint})"
+    );
+
+    state.cycle_scope(false);
+    writeln!(log, "After backward 4: {:?}", state.config_scope).expect("write log");
+    assert_eq!(
+        state.config_scope,
+        ConfigurationScope::User,
+        "Fourth backward cycle should wrap back to User (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_has_unsaved_changes_flag_on_field_and_shortcut_edits() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("unsaved_changes_flag");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    assert!(
+        !state.has_unsaved_changes,
+        "New dialog state should start with no unsaved changes (log: {log_hint})"
+    );
+
+    // Toggling a general field should mark state as having unsaved changes
+    state.active_tab = SettingsTab::General;
+    state.general.selected_field = 2; // High contrast toggle
+    state.cycle_current_field(true);
+
+    writeln!(
+        log,
+        "After toggling high_contrast: has_unsaved_changes={}, high_contrast={}",
+        state.has_unsaved_changes, state.general.high_contrast
+    )
+    .expect("write log");
+
+    assert!(
+        state.has_unsaved_changes,
+        "Toggling a general field should set has_unsaved_changes (log: {log_hint})"
+    );
+
+    // Capturing a keyboard shortcut should also mark unsaved changes
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+    state.keyboard.selected_operation = 0;
+    state.has_unsaved_changes = false; // reset flag explicitly
+
+    state.start_shortcut_capture(false);
+    let event = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let handled = state.capture_key_event(event);
+
+    writeln!(
+        log,
+        "After capturing shortcut: handled={}, has_unsaved_changes={}, bindings={:?}",
+        handled, state.has_unsaved_changes, state.keyboard.modified_bindings
+    )
+    .expect("write log");
+
+    assert!(
+        handled,
+        "Shortcut capture should be handled (log: {log_hint})"
+    );
+    assert!(
+        state.has_unsaved_changes,
+        "Shortcut capture should set has_unsaved_changes (log: {log_hint})"
     );
 }
 
@@ -725,5 +1274,82 @@ record-sessions = true
     assert_eq!(
         state.agent.mcp_config_path, None,
         "MCP config path should be None when not present in TOML (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_save_to_scope_persists_agent_settings_section() {
+    let (mut log, log_path) = common::create_test_log("save_scope_agent");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+
+    // Customize agent options
+    state.agent.sandbox_profile = "remote".to_string();
+    state.agent.working_copy_mode = "scratch".to_string();
+    state.agent.fs_snapshots_provider = "zfs".to_string();
+    state.agent.tui_style = "basic".to_string();
+    state.agent.output_format = "json".to_string();
+    state.agent.output_flavor = "ah".to_string();
+    state.agent.allow_network = false;
+    state.agent.record_sessions = false;
+
+    writeln!(log, "Saving agent settings to project scope").expect("write log");
+
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed for agent settings");
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Agent config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[agent]"),
+        "Config should contain [agent] section (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("sandbox-profile = \"remote\""),
+        "Config should persist sandbox-profile (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("working-copy-mode = \"scratch\""),
+        "Config should persist working-copy-mode (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("fs-snapshots-provider = \"zfs\""),
+        "Config should persist fs-snapshots-provider (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("tui-style = \"basic\""),
+        "Config should persist tui-style (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("output-format = \"json\""),
+        "Config should persist output-format (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("output-flavor = \"ah\""),
+        "Config should persist output-flavor (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("allow-network = false"),
+        "Config should persist allow-network flag (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("record-sessions = false"),
+        "Config should persist record-sessions flag (log: {log_hint})"
     );
 }
