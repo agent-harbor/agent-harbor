@@ -2616,7 +2616,7 @@ impl ViewModel {
             // Initialize UI state with defaults (moved from Model)
             modal_state: ModalState::None,
             search_mode: SearchMode::None,
-            word_wrap_enabled: true,
+            word_wrap_enabled: tui_config.word_wrap.unwrap_or(true),
             show_autocomplete_border: false,
             status_message: None,
             error_message: None,
@@ -3584,14 +3584,52 @@ impl ViewModel {
             // Settings dialog has its own input handling
             if self.modal_state == ModalState::Settings {
                 if let Some(settings_state) = self.settings_dialog.as_mut() {
-                    // Handle Ctrl+S to save settings
+                    // Handle Ctrl+S to apply changes without closing
                     if key.code == KeyCode::Char('s')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
                     {
-                        // TODO: Apply and save settings
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
+
+                        // Keep ViewModel flags in sync with dialog state
+                        self.word_wrap_enabled = settings_state.general.word_wrap;
+                        self.tui_config.high_contrast = Some(settings_state.general.high_contrast);
+
                         settings_state.has_unsaved_changes = false;
+                        self.needs_redraw = true;
+                        return true;
+                    }
+
+                    // Handle Enter to apply, persist, and close
+                    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                        // Let the settings dialog process Enter first (e.g. toggle fields)
+                        let _ = settings_state.handle_key_event(&key, &self.settings);
+
+                        let updated_settings = settings_state.apply_changes(&self.settings);
+                        self.settings = updated_settings;
+
+                        // Update runtime flags from dialog state
+                        self.word_wrap_enabled = settings_state.general.word_wrap;
+                        self.tui_config.high_contrast = Some(settings_state.general.high_contrast);
+
+                        // Best-effort save; on error, keep dialog open so caller can react later
+                        if let Err(err) = settings_state.save_to_scope(&self.settings) {
+                            tracing::error!("Failed to save settings to config scope: {}", err);
+                            // Do not close the dialog if persistence failed
+                            self.needs_redraw = true;
+                            return true;
+                        }
+
+                        settings_state.has_unsaved_changes = false;
+
+                        // Close modal and restore focus to draft description
+                        self.close_modal(false);
+                        self.change_focus(DashboardFocusState::DraftTask(0));
+                        if let Some(card) = self.draft_cards.get_mut(0) {
+                            card.focus_element = CardFocusElement::TaskDescription;
+                        }
+
+                        self.clear_exit_confirmation();
                         self.needs_redraw = true;
                         return true;
                     }
@@ -3600,13 +3638,13 @@ impl ViewModel {
                     if key.code == KeyCode::Esc {
                         if settings_state.has_unsaved_changes {
                             // TODO: Show confirmation dialog
-                            // For now, just close
+                            // For now, just close without saving
                         }
                         self.close_modal(false);
                         return true;
                     }
 
-                    // Delegate to settings dialog input handler
+                    // Delegate to settings dialog input handler for all other keys
                     let handled = settings_state.handle_key_event(&key, &self.settings);
                     if handled {
                         self.needs_redraw = true;
@@ -6261,6 +6299,12 @@ impl ViewModel {
                     None, // TODO: Pass actual project root path
                 ),
             );
+
+            // Keep dialog's high-contrast and word-wrap in sync with current runtime config
+            if let Some(dialog) = self.settings_dialog.as_mut() {
+                dialog.general.word_wrap = self.word_wrap_enabled;
+                dialog.general.high_contrast = self.tui_config.high_contrast.unwrap_or(false);
+            }
         }
 
         self.active_modal = create_modal_view_model(

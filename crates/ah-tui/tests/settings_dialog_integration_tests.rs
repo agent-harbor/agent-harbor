@@ -143,6 +143,82 @@ fn test_settings_dialog_keyboard_field_navigation() {
 }
 
 #[test]
+fn test_keyboard_tab_and_enter_save_in_settings_modal() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("kbd_tab_enter_save");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = build_test_view_model();
+
+    // Open settings via keyboard (simulate shortcut by directly opening modal)
+    vm.open_modal(ModalState::Settings);
+
+    writeln!(log, "Opened settings modal").expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::Settings,
+        "Settings modal should be open (log: {log_hint})"
+    );
+
+    // Ensure we start on General tab
+    assert!(
+        matches!(
+            vm.settings_dialog.as_ref().map(|s| s.active_tab),
+            Some(SettingsTab::General)
+        ),
+        "Should start on General tab (log: {log_hint})"
+    );
+
+    // Press plain Tab to move to next tab
+    vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+
+    let active_tab = vm.settings_dialog.as_ref().map(|s| s.active_tab);
+    writeln!(log, "Active tab after Tab: {:?}", active_tab).expect("write log");
+
+    assert_eq!(
+        active_tab,
+        Some(SettingsTab::KeyboardShortcuts),
+        "Tab should move to next tab (log: {log_hint})"
+    );
+
+    // Move back to General with BackTab (Shift+Tab generates BackTab)
+    vm.handle_key_event(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()));
+
+    let active_tab_back = vm.settings_dialog.as_ref().map(|s| s.active_tab);
+    writeln!(log, "Active tab after BackTab: {:?}", active_tab_back).expect("write log");
+
+    assert_eq!(
+        active_tab_back,
+        Some(SettingsTab::General),
+        "BackTab should move to previous tab (log: {log_hint})"
+    );
+
+    // Modify a general setting (activity_lines) then press Enter to save and close
+    if let Some(state) = vm.settings_dialog.as_mut() {
+        state.general.activity_lines = 9;
+        state.has_unsaved_changes = true;
+    }
+
+    let initial_rows = vm.settings.activity_rows();
+
+    vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+    writeln!(log, "After Enter modal state: {:?}", vm.modal_state).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Enter should close settings modal on save (log: {log_hint})"
+    );
+
+    assert!(
+        vm.settings.activity_rows() != initial_rows,
+        "Settings.activity_rows should be updated after Enter (log: {log_hint})"
+    );
+}
+#[test]
 fn test_settings_dialog_escape_not_handled_by_dialog() {
     let (mut log, log_path) = common::create_test_log("settings_escape");
     let log_hint = log_path.display().to_string();
