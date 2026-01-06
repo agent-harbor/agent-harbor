@@ -12,14 +12,14 @@ export type { IconVariant } from './iconManifest';
 
 type ComponentType = Component<JSX.IntrinsicElements['svg']>;
 
-const modules = import.meta.glob<{ default: ComponentType }>('../../assets/icons/*.svg', {
+const modules = import.meta.glob<{ default: ComponentType }>('../../../assets/icons/*.svg', {
   eager: true,
   query: '?component-solid',
 });
 
 export const iconsSources = icon_variants.reduce(
   (acc, variant) => {
-    const module = modules[`../../assets/icons/${variant}.svg`];
+    const module = modules[`../../../assets/icons/${variant}.svg`];
 
     if (!module) {
       console.warn(`Missing module for icon variant: ${variant}`);

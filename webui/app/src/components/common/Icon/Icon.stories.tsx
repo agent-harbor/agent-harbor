@@ -4,6 +4,7 @@
  */
 
 import type { Meta } from 'storybook-solidjs-vite';
+
 import { Icon, type IconProps } from './Icon';
 import { icon_variants } from './iconManifest';
 
