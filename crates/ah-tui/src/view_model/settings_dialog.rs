@@ -350,9 +350,20 @@ impl SettingsDialogState {
 
     /// Load settings into dialog state
     pub fn load_from_settings(&mut self, settings: &Settings) {
-        // Load general settings
-        // Note: theme_name not yet in Settings struct, will be added later
-        // TODO: Load other settings as they become available in Settings struct
+        // Load general settings from Settings struct where available
+        // Theme, high_contrast, card_height and word_wrap are driven by TuiConfig
+        // and persisted via the TOML that this dialog writes, but they do not yet
+        // have direct representations in Settings. For now we synchronize only the
+        // fields that are plumbed through Settings and used by the TUI at runtime.
+
+        // Activity lines (number of activity rows shown for tasks)
+        self.general.activity_lines = settings.activity_rows() as u16;
+
+        // Font style used for symbols and icons
+        self.general.font_style = settings.font_style();
+
+        // Selection dialog style preference
+        self.general.dialog_style = settings.selection_dialog_style();
 
         // Load active agents
         if let Some(agents) = &settings.default_agents {
@@ -594,8 +605,10 @@ impl SettingsDialogState {
     pub fn apply_changes(&self, base_settings: &Settings) -> Settings {
         let mut new_settings = base_settings.clone();
 
-        // Apply general settings
-        // Note: theme_name not yet in Settings struct, will be added later
+        // Apply general settings that are represented in Settings
+        new_settings.active_sessions_activity_rows = Some(self.general.activity_lines as usize);
+        new_settings.font_style = Some(self.general.font_style.clone());
+        new_settings.selection_dialog_style = Some(self.general.dialog_style.clone());
 
         // Apply active agents
         new_settings.default_agents = Some(self.active_agents.enabled_agents.clone());
@@ -823,13 +836,29 @@ impl SettingsDialogState {
             return self.handle_shortcut_capture_key(key);
         }
 
-        // Tab navigation (Ctrl+Tab / Ctrl+Shift+Tab)
-        if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.previous_tab();
-            } else {
-                self.next_tab();
+        // Tab navigation
+        // - Ctrl+Tab / Ctrl+Shift+Tab: global-style navigation
+        // - Tab / BackTab (or Shift+Tab) without Ctrl: simple tab cycling as advertised
+        if key.code == KeyCode::Tab {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.previous_tab();
+                } else {
+                    self.next_tab();
+                }
+                return true;
             }
+
+            // Plain Tab without modifiers cycles forward through tabs
+            if key.modifiers.is_empty() {
+                self.next_tab();
+                return true;
+            }
+        }
+
+        // BackTab is typically generated for Shift+Tab; accept regardless of modifiers
+        if key.code == KeyCode::BackTab {
+            self.previous_tab();
             return true;
         }
 
@@ -1026,8 +1055,26 @@ impl SettingsDialogState {
     /// Toggle or edit the selected field in General tab
     fn toggle_or_edit_general_field(&mut self) {
         match self.general.selected_field {
-            2 => self.general.high_contrast = !self.general.high_contrast, // High Contrast
-            6 => self.general.word_wrap = !self.general.word_wrap,         // Word Wrap
+            2 => {
+                // High Contrast
+                self.general.high_contrast = !self.general.high_contrast;
+            }
+            3 => {
+                // Activity Lines: increment by 1 (bounded)
+                let current = self.general.activity_lines as i16;
+                let next = (current + 1).clamp(1, 99);
+                self.general.activity_lines = next as u16;
+            }
+            4 => {
+                // Card Height: increment by 1 (bounded)
+                let current = self.general.card_height as i16;
+                let next = (current + 1).clamp(4, 120);
+                self.general.card_height = next as u16;
+            }
+            6 => {
+                // Word Wrap
+                self.general.word_wrap = !self.general.word_wrap;
+            }
             _ => {
                 // For other fields, would enter edit mode (not implemented yet)
                 self.has_unsaved_changes = true;
