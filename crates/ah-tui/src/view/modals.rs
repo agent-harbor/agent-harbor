@@ -57,6 +57,7 @@ pub fn render_modals(
                         area,
                         theme,
                         hit_registry,
+                        view_model.loading_models,
                     );
                 } else {
                     // For other modal types, use fuzzy search rendering
