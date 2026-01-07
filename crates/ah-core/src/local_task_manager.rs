@@ -191,6 +191,7 @@ fn resolve_user_shell(template: Option<&str>, working_dir: &Path) -> String {
 
 const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
+const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
 
 #[derive(Debug, Clone)]
 struct SharedTasksWindowState {
@@ -242,6 +243,60 @@ fn best_effort_set_tmux_window_background(window_id: &str) {
             TMUX_TASKS_WINDOW_BG_STYLE,
         ])
         .status();
+}
+
+fn terminfo_entry_exists(term: &str) -> bool {
+    let Some(first_byte) = term.as_bytes().first().copied() else {
+        return false;
+    };
+
+    // ncurses stores terminfo entries under a directory derived from the first byte of the name:
+    // - alphabetic: `<dir>/<first-char>/<term>`
+    // - otherwise:  `<dir>/<hex>/<term>`
+    // Ref: https://invisible-island.net/ncurses/man/terminfo.5.html
+    let subdir = if first_byte.is_ascii_alphabetic() {
+        String::from_utf8_lossy(&[first_byte]).to_string()
+    } else {
+        format!("{first_byte:02x}")
+    };
+
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("TERMINFO") {
+        if !dir.is_empty() {
+            dirs.push(std::path::PathBuf::from(dir));
+        }
+    }
+    if let Some(dirs_var) = std::env::var_os("TERMINFO_DIRS") {
+        for dir in dirs_var.to_string_lossy().split(':') {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                dirs.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    // Common fallbacks (TERMINFO_DIRS isn't always set, and TERMINFO may be unset).
+    dirs.push(std::path::PathBuf::from("/etc/terminfo"));
+    dirs.push(std::path::PathBuf::from("/usr/share/terminfo"));
+    dirs.push(std::path::PathBuf::from("/lib/terminfo"));
+    dirs.push(std::path::PathBuf::from("/usr/lib/terminfo"));
+
+    dirs.into_iter().any(|dir| dir.join(&subdir).join(term).exists())
+}
+
+fn wrap_command_with_tmux_term_bce(command: &str) -> String {
+    // Some terminal UIs rely on background-colour erase (BCE) semantics to keep the "canvas"
+    // background consistent when clearing regions of the screen. In practice, tmux defaults
+    // panes to TERM=tmux-256color, but that entry does not advertise BCE. This can show up as
+    // black "stripes" on fully blank lines between rendered content.
+    //
+    // tmux will always reset TERM for panes, even if we pass `-e TERM=...` at window creation.
+    // Instead, wrap the launched command so the agent process itself sees a BCE-friendly TERM.
+    if terminfo_entry_exists(TMUX_TERM_BCE_FRIENDLY) {
+        format!("env TERM={} {}", TMUX_TERM_BCE_FRIENDLY, command)
+    } else {
+        command.to_string()
+    }
 }
 
 /// Generic Local task manager implementation that executes tasks through a multiplexer
@@ -762,6 +817,8 @@ where
             params.models().len()
         );
 
+        let is_tmux = self.multiplexer.inner().id() == "tmux";
+
         // For local mode, we run agents directly from the current filesystem state
         // without snapshot caching. Tasks are executed through the configured multiplexer
         // to provide proper terminal window management and session isolation.
@@ -1064,6 +1121,11 @@ where
                     .map(|arg| crate::agent_executor::AgentExecutor::shell_escape(arg))
                     .collect::<Vec<_>>()
                     .join(" ");
+                let agent_cmd_inner = if is_tmux {
+                    wrap_command_with_tmux_term_bce(&agent_cmd_inner)
+                } else {
+                    agent_cmd_inner
+                };
 
                 tracing::info!(
                     "Generated agent command for {}: {}",
@@ -1166,7 +1228,7 @@ where
 
         // For tmux: all task launches should NOT split the dashboard window. Instead, put all
         // tasks into a single shared "ah-tasks" window (with panes per task/agent).
-        let use_shared_tasks_window = self.multiplexer.inner().id() == "tmux";
+        let use_shared_tasks_window = is_tmux;
 
         for (session_id, agent_cmd_inner) in session_plans {
             if window_id.is_none() {
