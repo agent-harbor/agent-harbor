@@ -767,12 +767,13 @@ pub fn render_model_selection_modal_with_hit_regions(
     area: Rect,
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+    is_loading: bool,
 ) {
     use crate::view_model::MouseAction;
 
     // Calculate modal dimensions - wider for +/- controls
     let modal_width = 70.min(area.width - 4);
-    let modal_height = 18.min(area.height - 4);
+    let modal_height = 20.min(area.height - 4); // Increased height to accommodate footer
 
     let modal_area = Rect {
         x: (area.width - modal_width) / 2,
@@ -810,12 +811,13 @@ pub fn render_model_selection_modal_with_hit_regions(
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Split into sections: input, separator, options
+    // Split into sections: input, separator, options, footer
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Input area with separator
             Constraint::Min(0),    // Options area
+            Constraint::Length(2), // Footer for keyboard shortcuts
         ])
         .split(inner_area);
 
@@ -832,128 +834,186 @@ pub fn render_model_selection_modal_with_hit_regions(
         height: 1,
     };
 
-    let input_paragraph =
-        Paragraph::new(modal.input_value.as_str()).style(Style::default().fg(theme.text));
+    // Render input with placeholder text when empty
+    let input_text = if modal.input_value.is_empty() {
+        Span::styled("Type to search agents...", Style::default().fg(theme.muted))
+    } else {
+        Span::styled(modal.input_value.as_str(), Style::default().fg(theme.text))
+    };
+    let input_paragraph = Paragraph::new(input_text);
     frame.render_widget(input_paragraph, input_area);
 
     // Options section
     let options_area = layout[1];
 
-    // Calculate visible range
-    let start_index = modal.selected_index.saturating_sub(3);
-    let visible_options: Vec<(
-        usize,
-        &crate::view_model::agents_selector_model::FilteredOption,
-    )> = modal
-        .filtered_options
-        .iter()
-        .enumerate()
-        .skip(start_index)
-        .take(options_area.height as usize)
-        .collect();
+    // Show loading message if agents are being loaded
+    if is_loading {
+        let loading_text = "Loading agents...";
+        let loading_paragraph = Paragraph::new(loading_text)
+            .style(Style::default().fg(theme.muted))
+            .alignment(Alignment::Center);
+        let loading_rect = Rect {
+            x: options_area.x,
+            y: options_area.y + (options_area.height / 2),
+            width: options_area.width,
+            height: 1,
+        };
+        frame.render_widget(loading_paragraph, loading_rect);
+    } else {
+        // Calculate visible range
+        let start_index = modal.selected_index.saturating_sub(3);
+        let visible_options: Vec<(
+            usize,
+            &crate::view_model::agents_selector_model::FilteredOption,
+        )> = modal
+            .filtered_options
+            .iter()
+            .enumerate()
+            .skip(start_index)
+            .take(options_area.height as usize)
+            .collect();
 
-    for (i, (global_idx, option_item)) in visible_options.into_iter().enumerate() {
-        let y = options_area.y + i as u16;
+        for (i, (global_idx, option_item)) in visible_options.into_iter().enumerate() {
+            let y = options_area.y + i as u16;
 
-        match option_item {
-            crate::view_model::agents_selector_model::FilteredOption::Option {
-                original_index: Some(orig_idx),
-                ..
-            } => {
-                if let Some(option) = options.get(*orig_idx) {
-                    // Layout: [model name] [count] [-] [+]
-                    let model_name_width = options_area.width.saturating_sub(8); // Reserve space for count and buttons
-                    let count_x = options_area.x + model_name_width;
-                    let minus_x = count_x + 3;
-                    let plus_x = minus_x + 2;
+            match option_item {
+                crate::view_model::agents_selector_model::FilteredOption::Option {
+                    original_index: Some(orig_idx),
+                    ..
+                } => {
+                    if let Some(option) = options.get(*orig_idx) {
+                        // Layout: [model name] [count] [-] [+]
+                        let model_name_width = options_area.width.saturating_sub(8); // Reserve space for count and buttons
+                        let count_x = options_area.x + model_name_width;
+                        let minus_x = count_x + 3;
+                        let plus_x = minus_x + 2;
 
-                    // Model name
-                    let style = if global_idx == modal.selected_index {
-                        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.text)
-                    };
+                        // Model name
+                        let style = if global_idx == modal.selected_index {
+                            Style::default()
+                                .fg(theme.bg)
+                                .bg(theme.primary)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        };
 
-                    let name_span = Span::styled(
-                        format!("{:.width$}", option.name, width = model_name_width as usize),
-                        style,
-                    );
-                    let model_name_rect = Rect {
+                        let name_span = Span::styled(
+                            format!("{:.width$}", option.name, width = model_name_width as usize),
+                            style,
+                        );
+                        let model_name_rect = Rect {
+                            x: options_area.x,
+                            y,
+                            width: model_name_width,
+                            height: 1,
+                        };
+                        frame.render_widget(Paragraph::new(Line::from(name_span)), model_name_rect);
+
+                        // Register hit region for model name selection - use global_idx (from filtered list)
+                        hit_registry
+                            .register(model_name_rect, MouseAction::ModalSelectOption(global_idx));
+
+                        // Count display (right-aligned)
+                        let count_style = if option.count > 0 {
+                            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.muted)
+                        };
+                        let count_span = Span::styled(format!("{:2}", option.count), count_style);
+                        frame.render_widget(
+                            Paragraph::new(count_span),
+                            Rect {
+                                x: count_x,
+                                y,
+                                width: 2,
+                                height: 1,
+                            },
+                        );
+
+                        // [-] button
+                        let minus_style = if option.count > 0 {
+                            Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.muted)
+                        };
+                        let minus_rect = Rect {
+                            x: minus_x,
+                            y,
+                            width: 1,
+                            height: 1,
+                        };
+                        frame.render_widget(Paragraph::new("-").style(minus_style), minus_rect);
+                        hit_registry
+                            .register(minus_rect, MouseAction::ModelDecrementCount(global_idx));
+
+                        // [+] button
+                        let plus_style =
+                            Style::default().fg(theme.success).add_modifier(Modifier::BOLD);
+                        let plus_rect = Rect {
+                            x: plus_x,
+                            y,
+                            width: 1,
+                            height: 1,
+                        };
+                        frame.render_widget(Paragraph::new("+").style(plus_style), plus_rect);
+                        hit_registry
+                            .register(plus_rect, MouseAction::ModelIncrementCount(global_idx));
+                    }
+                }
+                crate::view_model::agents_selector_model::FilteredOption::Separator { label } => {
+                    // Render separator
+                    let label_text = label.as_deref().unwrap_or("");
+                    let separator_style = Style::default().fg(theme.muted);
+                    let line = Line::from(vec![Span::styled(
+                        format!("--- {} ---", label_text),
+                        separator_style,
+                    )]);
+                    let rect = Rect {
                         x: options_area.x,
                         y,
-                        width: model_name_width,
+                        width: options_area.width,
                         height: 1,
                     };
-                    frame.render_widget(Paragraph::new(Line::from(name_span)), model_name_rect);
-
-                    // Register hit region for model name selection - use global_idx (from filtered list)
-                    hit_registry
-                        .register(model_name_rect, MouseAction::ModalSelectOption(global_idx));
-
-                    // Count display (right-aligned)
-                    let count_style = if option.count > 0 {
-                        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.muted)
-                    };
-                    let count_span = Span::styled(format!("{:2}", option.count), count_style);
-                    frame.render_widget(
-                        Paragraph::new(count_span),
-                        Rect {
-                            x: count_x,
-                            y,
-                            width: 2,
-                            height: 1,
-                        },
-                    );
-
-                    // [-] button
-                    let minus_style = if option.count > 0 {
-                        Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.muted)
-                    };
-                    let minus_rect = Rect {
-                        x: minus_x,
-                        y,
-                        width: 1,
-                        height: 1,
-                    };
-                    frame.render_widget(Paragraph::new("-").style(minus_style), minus_rect);
-                    hit_registry.register(minus_rect, MouseAction::ModelDecrementCount(global_idx));
-
-                    // [+] button
-                    let plus_style =
-                        Style::default().fg(theme.success).add_modifier(Modifier::BOLD);
-                    let plus_rect = Rect {
-                        x: plus_x,
-                        y,
-                        width: 1,
-                        height: 1,
-                    };
-                    frame.render_widget(Paragraph::new("+").style(plus_style), plus_rect);
-                    hit_registry.register(plus_rect, MouseAction::ModelIncrementCount(global_idx));
+                    frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), rect);
                 }
+                _ => {}
             }
-            crate::view_model::agents_selector_model::FilteredOption::Separator { label } => {
-                // Render separator
-                let label_text = label.as_deref().unwrap_or("");
-                let separator_style = Style::default().fg(theme.muted);
-                let line = Line::from(vec![Span::styled(
-                    format!("--- {} ---", label_text),
-                    separator_style,
-                )]);
-                let rect = Rect {
-                    x: options_area.x,
-                    y,
-                    width: options_area.width,
-                    height: 1,
-                };
-                frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), rect);
-            }
-            _ => {}
         }
-    }
+    } // End of else block for is_loading
+
+    // Render keyboard shortcuts footer (non-scrollable)
+    let footer_area = layout[2];
+    let footer_text = Line::from(vec![
+        Span::styled(
+            "↑/↓",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Navigate  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "Enter",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Select  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "+/-",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Count  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "Esc",
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Cancel", Style::default().fg(theme.text)),
+    ]);
+    let footer_paragraph = Paragraph::new(footer_text).alignment(Alignment::Center);
+    let footer_rect = Rect {
+        x: footer_area.x,
+        y: footer_area.y + 1,
+        width: footer_area.width,
+        height: 1,
+    };
+    frame.render_widget(footer_paragraph, footer_rect);
 }
 
 /// Render model selection modal
