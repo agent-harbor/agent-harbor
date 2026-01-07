@@ -242,16 +242,18 @@ impl AgentExecutor {
     }
 
     /// Get the full agent command with advanced launch options
+    #[allow(clippy::too_many_arguments)]
     pub fn get_agent_command_with_options(
         &self,
         params: &crate::task_manager::TaskLaunchParams,
+        model: &ah_domain_types::AgentChoice,
         session_id: &str,
         cwd: Option<&Path>,
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<&str>,
         session_socket_path: Option<&Path>,
     ) -> Result<Vec<String>, String> {
-        let model = &params.models()[0]; // We validated there's at least one model
+        // Use the specific model passed as parameter instead of hardcoded first model
         let acp_stdio_command = model.acp_stdio_launch_command.as_ref();
         let agent_cli_arg = if acp_stdio_command.is_some() {
             ah_domain_types::AgentSoftware::Acp.cli_arg()

@@ -373,3 +373,130 @@ fn test_agent_selection_uses_original_index() {
         }
     }
 }
+
+/// Test that multiple selected agents are all launched (not just the first one)
+/// This tests the bug fix where only the first agent would start when multiple agents were selected
+#[test]
+fn test_multiple_agents_all_launched() {
+    use ah_tui::view_model::task_entry::CardFocusElement;
+    use ah_tui::view_model::{AgentSelectionViewModel, ModalState, ModalType};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let task_manager: Arc<dyn TaskManager> = Arc::new(MockRestClient::new());
+    let mock_client = MockRestClient::new();
+    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> = Arc::new(
+        ah_core::RemoteRepositoriesEnumerator::new(mock_client.clone(), "http://test".to_string()),
+    );
+    let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(
+        ah_core::RemoteBranchesEnumerator::new(mock_client, "http://test".to_string()),
+    );
+    let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = Arc::new(
+        ah_core::agent_catalog::MockAgentsEnumerator::new(create_test_catalog()),
+    );
+    let settings = ah_tui::settings::Settings::from_config()
+        .unwrap_or_else(|_| ah_tui::settings::Settings::default());
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        TuiConfig::default(),
+        None,
+        ui_tx,
+    );
+
+    // Manually set available models
+    let catalog = create_test_catalog();
+    vm.available_models = catalog.agents.into_iter().map(|m| m.to_agent_choice()).collect();
+
+    // Create a draft card to work with
+    vm.create_draft_task(
+        "Test multi-agent task".to_string(),
+        "test-repo".to_string(),
+        "main".to_string(),
+        vec![],
+        CardFocusElement::TaskDescription,
+    );
+
+    // Open modal and select BOTH agents
+    vm.open_modal(ModalState::ModelSearch);
+
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ModalType::AgentSelection { options } => {
+                assert_eq!(options.len(), 2, "Should have 2 available agents");
+
+                // Create modified options with counts for BOTH agents
+                let mut modified_options: Vec<AgentSelectionViewModel> = options.to_vec();
+                modified_options[0].count = 2; // Select Test Agent 1 with count 2
+                modified_options[1].count = 1; // Select Test Agent 2 with count 1
+
+                // Apply selection for both agents
+                vm.apply_modal_selection(
+                    ModalType::AgentSelection {
+                        options: modified_options,
+                    },
+                    String::new(), // Empty string since we're using multi-select
+                );
+
+                // Verify BOTH agents were selected
+                if let Some(card) = vm.draft_cards.first() {
+                    assert_eq!(
+                        card.selected_agents.len(),
+                        2,
+                        "Should have 2 selected agents (both Test Agent 1 and Test Agent 2)"
+                    );
+
+                    // Verify first agent (Claude)
+                    assert_eq!(
+                        card.selected_agents[0].agent.software,
+                        AgentSoftware::Claude,
+                        "First agent should be Claude"
+                    );
+                    assert_eq!(
+                        card.selected_agents[0].count, 2,
+                        "First agent should have count of 2"
+                    );
+                    assert_eq!(
+                        card.selected_agents[0].model, "model-1",
+                        "First agent should have model-1"
+                    );
+
+                    // Verify second agent (Opencode)
+                    assert_eq!(
+                        card.selected_agents[1].agent.software,
+                        AgentSoftware::Opencode,
+                        "Second agent should be Opencode"
+                    );
+                    assert_eq!(
+                        card.selected_agents[1].count, 1,
+                        "Second agent should have count of 1"
+                    );
+                    assert_eq!(
+                        card.selected_agents[1].model, "model-2",
+                        "Second agent should have model-2"
+                    );
+                }
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    }
+
+    // Note: Testing the actual launch behavior requires integration testing
+    // with a real or mock multiplexer. This test verifies that the selection
+    // is correctly stored in the draft card with both agents and their counts.
+    // The fix in local_task_manager.rs ensures the loop iterates over all
+    // selected agents and passes each one to get_agent_command_with_options.
+}

@@ -510,6 +510,7 @@ where
                 // Get the agent command line from the executor with advanced options
                 let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
                     &params,
+                    model,
                     &session_id,
                     Some(&current_dir),
                     snapshot_id.clone(),
