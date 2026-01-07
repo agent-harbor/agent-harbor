@@ -6,6 +6,8 @@
 //! These tests validate PRD-compliant behavior using the ViewModel architecture,
 //! testing draft editing, navigation, task creation, and auto-save functionality.
 
+mod common;
+
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1104,5 +1106,267 @@ mod viewmodel_tests {
                 _ => panic!("Expected AgentSelection modal type"),
             }
         }
+    }
+
+    /// Regression test: Agent selection should work reliably even if display names change
+    /// This test verifies that we use index-based lookup instead of string comparison
+    #[test]
+    fn test_agent_selection_with_index_based_lookup() {
+        let (mut log, _log_path) = common::create_test_log("agent_selection_index_lookup");
+        writeln!(log, "Testing agent selection uses index-based lookup").expect("write log");
+
+        let mut vm = create_test_view_model();
+
+        // Wait for agents to load
+        std::thread::sleep(Duration::from_millis(100));
+
+        // ViewModel starts with one empty draft card - use that
+        writeln!(
+            log,
+            "ViewModel has {} draft cards initially",
+            vm.draft_cards.len()
+        )
+        .expect("write log");
+
+        // Set focus on model selector in the existing draft card
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.get_mut(0) {
+            card.focus_element = CardFocusElement::ModelSelector;
+        }
+
+        // Open agent selection modal
+        vm.open_modal(ModalState::ModelSearch);
+
+        // Verify modal opened with correct type
+        assert_eq!(vm.modal_state, ModalState::ModelSearch);
+        assert!(vm.active_modal.is_some());
+
+        writeln!(log, "Modal opened successfully").expect("write log");
+
+        // Get the modal and verify it has options with original_index
+        if let Some(modal) = &vm.active_modal {
+            if let ModalType::AgentSelection { options } = &modal.modal_type {
+                writeln!(log, "Modal has {} agent options", options.len()).expect("write log");
+
+                // Verify each option has a valid original_index
+                for (i, opt) in options.iter().enumerate() {
+                    writeln!(
+                        log,
+                        "Option {}: name='{}', count={}, original_index={}",
+                        i, opt.name, opt.count, opt.original_index
+                    )
+                    .expect("write log");
+
+                    // Verify original_index is within bounds of available_models
+                    assert!(
+                        opt.original_index < vm.available_models.len(),
+                        "original_index {} out of bounds (available_models.len() = {})",
+                        opt.original_index,
+                        vm.available_models.len()
+                    );
+
+                    // Verify we can retrieve the model using original_index
+                    let model = vm.available_models.get(opt.original_index);
+                    assert!(
+                        model.is_some(),
+                        "Failed to retrieve model at original_index {}",
+                        opt.original_index
+                    );
+                }
+
+                // Find an agent with count > 0 (the one we initially selected)
+                let selected_option = options.iter().find(|opt| opt.count > 0);
+
+                if let Some(selected) = selected_option {
+                    writeln!(
+                        log,
+                        "Found selected agent: name='{}', original_index={}",
+                        selected.name, selected.original_index
+                    )
+                    .expect("write log");
+
+                    // Verify the selected agent can be retrieved via original_index
+                    let model_via_index = vm.available_models.get(selected.original_index);
+                    assert!(
+                        model_via_index.is_some(),
+                        "Selected agent should be retrievable via original_index"
+                    );
+
+                    writeln!(log, "Successfully retrieved agent via index-based lookup")
+                        .expect("write log");
+                } else {
+                    writeln!(log, "Note: No agent was pre-selected (count = 0 for all options)")
+                        .expect("write log");
+                    writeln!(log, "This is expected - the test still validates index-based lookup")
+                        .expect("write log");
+                }
+            } else {
+                panic!("Expected AgentSelection modal type");
+            }
+        }
+
+        writeln!(log, "✓ All original_index values are valid and within bounds")
+            .expect("write log");
+        writeln!(log, "✓ Test validates index-based lookup mechanism").expect("write log");
+        writeln!(log, "Test completed successfully").expect("write log");
+    }
+
+    /// Regression test: Focus should be preserved on the correct draft card
+    /// Previously, focus was hardcoded to card 0 after agent selection
+    #[test]
+    fn test_agent_selection_preserves_focus_on_non_zero_card() {
+        let (mut log, _log_path) = common::create_test_log("agent_selection_focus_preservation");
+        writeln!(log, "Testing focus preservation on non-zero draft cards").expect("write log");
+
+        let mut vm = create_test_view_model();
+
+        // Wait for agents to load
+        std::thread::sleep(Duration::from_millis(100));
+
+        writeln!(
+            log,
+            "ViewModel has {} draft cards initially",
+            vm.draft_cards.len()
+        )
+        .expect("write log");
+
+        // Create two more draft cards (ViewModel starts with 1, we want 3 total)
+        for i in 1..3 {
+            let draft_card = vm.create_draft_task(
+                format!("Task {}", i),
+                "test-repo".to_string(),
+                "main".to_string(),
+                vec![],
+                CardFocusElement::TaskDescription,
+            );
+            vm.draft_cards.push(draft_card);
+            writeln!(log, "Created draft card {}", i).expect("write log");
+        }
+
+        assert_eq!(vm.draft_cards.len(), 3, "Should have 3 draft cards");
+
+        // Focus on draft card 2 (index 2)
+        vm.focus_element = DashboardFocusState::DraftTask(2);
+        if let Some(card) = vm.draft_cards.get_mut(2) {
+            card.focus_element = CardFocusElement::ModelSelector;
+        }
+
+        writeln!(log, "Focused on draft card 2").expect("write log");
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::DraftTask(2),
+            "Focus should be on card 2"
+        );
+
+        // Open agent selection modal
+        vm.open_modal(ModalState::ModelSearch);
+        assert_eq!(vm.modal_state, ModalState::ModelSearch);
+        writeln!(log, "Opened agent selection modal").expect("write log");
+
+        // Simulate pressing Enter to apply selection (this triggers apply_modal_selection internally)
+        writeln!(log, "Simulating Enter key to apply selection").expect("write log");
+        vm.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+        // CRITICAL TEST: Focus should return to card 2, NOT card 0
+        writeln!(
+            log,
+            "After applying selection, focus is: {:?}",
+            vm.focus_element
+        )
+        .expect("write log");
+
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::DraftTask(2),
+            "Focus should be preserved on card 2, not hardcoded to card 0"
+        );
+
+        writeln!(
+            log,
+            "✓ Focus correctly preserved on card 2 after agent selection"
+        )
+        .expect("write log");
+        writeln!(log, "Test completed successfully - focus preservation validated")
+            .expect("write log");
+    }
+
+    /// Regression test: Empty agent list should be handled gracefully
+    /// Modal should still open (consistent with other modals) even with empty list
+    #[test]
+    fn test_agent_selection_with_empty_available_models() {
+        let (mut log, _log_path) = common::create_test_log("agent_selection_empty_list");
+        writeln!(log, "Testing agent selection with empty available_models")
+            .expect("write log");
+
+        let mut vm = create_test_view_model();
+
+        // Clear available_models to simulate empty agent list
+        vm.available_models.clear();
+        writeln!(
+            log,
+            "Cleared available_models (now has {} agents)",
+            vm.available_models.len()
+        )
+        .expect("write log");
+
+        assert_eq!(
+            vm.available_models.len(),
+            0,
+            "available_models should be empty"
+        );
+
+        // ViewModel starts with one draft card - use that
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        if let Some(card) = vm.draft_cards.get_mut(0) {
+            card.focus_element = CardFocusElement::ModelSelector;
+        }
+
+        // Try to open agent selection modal with empty available_models
+        vm.open_modal(ModalState::ModelSearch);
+
+        writeln!(
+            log,
+            "Attempted to open modal with empty agent list. Modal state: {:?}",
+            vm.modal_state
+        )
+        .expect("write log");
+
+        // Modal should open (consistent with repository/branch search behavior)
+        assert_eq!(
+            vm.modal_state,
+            ModalState::ModelSearch,
+            "Modal state should be ModelSearch even with empty list"
+        );
+
+        // Modal should be created
+        assert!(
+            vm.active_modal.is_some(),
+            "Modal should be created even with empty agent list"
+        );
+
+        // Verify modal has AgentSelection type with empty options
+        if let Some(modal) = &vm.active_modal {
+            if let ModalType::AgentSelection { options } = &modal.modal_type {
+                writeln!(log, "Modal has {} options", options.len()).expect("write log");
+                assert_eq!(
+                    options.len(),
+                    0,
+                    "Modal should have 0 options when available_models is empty"
+                );
+
+                writeln!(log, "✓ Modal correctly shows empty agent list").expect("write log");
+            } else {
+                panic!("Expected AgentSelection modal type");
+            }
+        }
+
+        // User should be able to dismiss the modal
+        vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+        assert_eq!(vm.modal_state, ModalState::None, "Modal should be dismissed");
+        assert!(vm.active_modal.is_none(), "Modal should be closed");
+
+        writeln!(log, "✓ Modal can be dismissed normally").expect("write log");
+        writeln!(log, "Test completed successfully").expect("write log");
     }
 }

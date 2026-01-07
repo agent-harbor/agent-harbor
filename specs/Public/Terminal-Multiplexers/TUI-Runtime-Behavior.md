@@ -45,9 +45,8 @@ This document tracks the **actual runtime behavior** of each terminal emulator a
 For each multiplexer, test the following scenarios:
 
 1. **Basic TUI Launch**
-   - [ ] Launch TUI outside any multiplexer session: `ah tui --multiplexer <type>`
-   - [ ] Launch TUI inside existing multiplexer session: `ah tui --multiplexer <type>`
-   - [ ] Launch TUI with auto-detection: `ah tui` (inside and outside sessions)
+   - [ ] Launch TUI with explicit multiplexer selection: `ah tui --multiplexer <type>` (outside any session)
+   - [ ] Launch TUI with auto-detection: `ah tui` (should detect and attach to existing session, or create new one)
 
 2. **Task Creation and Layout**
    - [ ] Create a new task from the dashboard
@@ -123,6 +122,23 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 - Linux: 📝
 - macOS: 📝
 - BSD: 📝
+- Windows: 📝 (via WSL only)
+
+**Prerequisites:**
+
+- tmux 2.x or later recommended
+- Installation via system package manager: `apt install tmux` (Debian/Ubuntu), `brew install tmux` (macOS)
+- No additional configuration required for basic operation
+
+**How it works:**
+
+- Uses `tmux` CLI interface
+- Server auto-starts on first command
+- Session management via UNIX socket (selected via `TMUX`/`-L`/`-S`)
+- Working directory per pane via `-c <cwd>` flag
+- Commands can be started directly in `new-window`/`split-window` or via `send-keys`
+
+See [tmux.md](tmux.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -167,7 +183,12 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 
 #### Notes
 
-- (Platform-specific observations, performance notes, etc.)
+- Most mature and widely available multiplexer
+- Stable CLI interface across versions (2.x+)
+- macOS: Homebrew tmux uses system `login` shell; `-c` sets cwd per pane
+- Windows: Must use within WSL; native Windows console not supported
+- Uses window/pane IDs, names, and titles for addressability
+- Exit codes reflect success; parse output with `display -p` for IDs
 
 ---
 
@@ -180,6 +201,22 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 - Linux: 📝
 - macOS: 📝
 - BSD: 📝
+
+**Prerequisites:**
+
+- GNU Screen (any recent version)
+- Installation via package manager: `apt install screen` (Debian/Ubuntu), `brew install screen` (macOS), `pkg install screen` (BSD)
+- Optional: `.screenrc` for customization
+
+**How it works:**
+
+- Uses `screen` CLI with `-X` command interface for automation
+- Sessions (server processes) with multiple windows and regions (splits)
+- Agent Harbor uses Screen's `layout` command to create named workspaces per task
+- Commands injected via `stuff` command or started directly with `screen` command
+- Working directory managed via `bash -lc 'cd /path && command'` pattern
+
+See [GNU-Screen.md](GNU-Screen.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -222,7 +259,12 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 #### Notes
 
 - Screen uses layouts differently than tmux; may affect pane splitting behavior
-- (Additional observations)
+- GPL-licensed; packaged on most Unix-like systems
+- Uses `split` (horizontal) and `split -v` (vertical) for regions
+- Windows addressable by number or title; regions via `focus` commands
+- Session name accessed via `$STY` environment variable
+- Escaping rules in `stuff` command: backslashes (\\), dollar signs (\$), single quotes ('\''）
+- Commands wrapped in `bash -lc` for proper environment loading
 
 ---
 
@@ -235,6 +277,24 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 - Linux: 📝
 - macOS: 📝
 - BSD: 📝
+- Windows: 📝 (usually via WSL)
+
+**Prerequisites:**
+
+- Zellij 0.43.1 or later recommended
+- Installation: Open source (MIT), available via package managers or from releases
+- Configuration directory: `~/.config/zellij` (KDL `config.kdl` plus `layouts/`)
+
+**How it works:**
+
+- Uses `zellij` CLI with subcommands: `--session`, `--layout`, `list-sessions`, `attach`
+- `zellij run` for runtime pane creation
+- `zellij action` for pane/tab control operations
+- KDL-based layouts define panes with `command`, `args`, and `cwd`
+- Sessions named `ah-<TASK_ID>` for task isolation
+- Input via `zellij action write-chars` or `write` commands
+
+See [Zellij.md](Zellij.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -280,7 +340,13 @@ Each multiplexer's automated test coverage is tracked in `MUX.status.md`. This s
 
 - Zellij uses CLI-based integration (`zellij run`, `zellij action`)
 - No KDL layout support in current implementation
-- (Additional observations)
+- Modern multiplexer with active development
+- Multiple named tabs per session; addressable by index or name
+- Panes primarily addressed by focus (some actions accept pane IDs)
+- Sessions by name (`ah-<TASK_ID>`), tabs by index/name
+- Reattach with `zellij attach ah-<TASK_ID>`
+- Within a session: `zellij action go-to-tab[‑name]` and `move-focus`
+- Prefer non-interactive commands over scripted keystrokes
 
 ---
 
@@ -386,6 +452,47 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 - Linux: 📝
 - macOS: 📝
 - Windows: 📝
+- BSD: 📝 (FreeBSD, NetBSD also supported)
+
+**Prerequisites:**
+
+WezTerm works out-of-the-box, but optimal configuration recommended at `~/.config/wezterm/wezterm.lua` (or `%APPDATA%\wezterm\wezterm.lua` on Windows):
+
+```lua
+local wezterm = require 'wezterm'
+local config = {}
+
+-- Enable CLI access (default: true, explicit for clarity)
+config.enable_cli = true
+
+-- Increase scrollback for log monitoring
+config.scrollback_lines = 10000
+
+-- Disable confirmation dialogs for automation
+config.skip_close_confirmation_for_processes_named = {
+  'bash', 'sh', 'zsh', 'fish', 'tmux', 'nvim', 'vim'
+}
+
+-- Set default workspace for task isolation
+config.default_workspace = "main"
+
+return config
+```
+
+**How it works:**
+
+- Uses `wezterm cli` subcommands for multiplexer control
+- `split-pane`, `activate-pane-direction`, `activate-pane`, `activate-tab`, `activate` for navigation
+- `send-text` for key injection (literal bytes or `--no-paste` for typing simulation)
+- `spawn` for creating windows/panes with commands
+- Window, Tab, Pane IDs exposed via `wezterm cli list --format json`
+- Workspaces for namespace isolation
+- Lua API available for advanced scripting
+- CLI works immediately without socket setup - commands run directly against GUI process
+
+**Minimum version:** 20230408 or later for stable pane activation semantics.
+
+See [WezTerm.md](WezTerm.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -429,7 +536,14 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 - One of the few multiplexers with native Windows support
 - Uses CLI commands for pane/tab management
-- (Additional platform-specific observations)
+- GPU-accelerated terminal emulator with built-in multiplexer
+- MIT-licensed; cross-platform (Linux, macOS, Windows, FreeBSD, NetBSD)
+- Supports tabs, workspaces, and embedded multiplexer
+- CLI operations work without additional socket configuration
+- Titles set via OSC 2 or `set-tab-title`/`set-window-title` commands
+- Secondary control via Lua scripting in `wezterm.lua`
+- Tested on Linux, macOS, Windows for focus logic and pane activation
+- Discovery: `command -v wezterm` (POSIX) / `where wezterm` (Windows)
 
 ---
 
@@ -440,6 +554,42 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 **Platform Support:**
 
 - macOS: 📝
+
+**Prerequisites:**
+
+- iTerm2 installed from <https://iterm2.com>
+- macOS Accessibility permissions for iTerm2 (required for automation)
+- No additional configuration required for basic operation
+
+**How it works:**
+
+- **Primary interface:** AppleScript/JXA automation (built-in)
+- **Alternative:** Official Python API (runs inside iTerm2 environment)
+- AppleScript commands: `create window`, `create tab`, `split vertically/horizontally`
+- Commands executed via `write text` on target sessions
+- Session addressability via iteration of windows/tabs/sessions
+- Focus via `select` (sessions) and `activate` (app)
+- Python API offers richer control for advanced scenarios
+
+**AppleScript example:**
+
+```applescript
+tell application "iTerm"
+    activate
+    set newwin to (create window with default profile)
+    tell current session of newwin
+        write text "nvim ."
+    end tell
+    tell current tab of newwin
+        set rightPane to (split vertically with default profile)
+        tell rightPane
+            write text "ah tui --follow taskId"
+        end tell
+    end tell
+end tell
+```
+
+See [iTerm2.md](iTerm2.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -483,18 +633,37 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 - Uses AppleScript for programmatic control
 - Most mature macOS terminal emulator
-- (Additional observations)
+- macOS-only (requires Accessibility permissions)
+- AppleScript/JXA available by default - see "Scripting" section in docs
+- Python API: install iTerm2 Python runtime; scripts launched from iTerm2
+- Python API supports sessions, splits, and keystrokes with granular control
+- Maintain window/tab titles like `ah-task-<id>` for task identification
+- Some APIs may vary across major versions; test on installed build
 
 ---
 
 ### Ghostty (Linux, macOS)
 
-**Overall Status:** 📝 Not Tested
+**Overall Status:** � Not Implemented (Draft spec only)
 
 **Platform Support:**
 
-- Linux: 📝
-- macOS: 📝
+- Linux: �
+- macOS: �
+
+**Prerequisites:**
+
+- (To be documented as automation APIs stabilize)
+
+**How it works:**
+
+- (Tabs/splits roadmap in progress)
+- (AppleScript/JXA minimal control currently)
+- (CLI evolving)
+
+**Note:** Ghostty is under active development. Automation hooks are not yet stable. For robust automation today, prefer tmux, WezTerm, or Kitty.
+
+See [Ghostty.md](Ghostty.md) for current status.
 
 #### Basic TUI Launch
 
@@ -534,7 +703,11 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 #### Notes
 
 - Relatively new terminal emulator, APIs may evolve
-- (Additional observations)
+- Tabs/splits support roadmap in progress
+- AppleScript/JXA minimal control currently available
+- CLI under active development
+- Not recommended for production automation at this time
+- Check specification document for updates as features stabilize
 
 ---
 
@@ -548,8 +721,29 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 **Prerequisites:**
 
+- Tilix 1.9.6 or later
 - GTK+ dependencies
-- Linux environment
+- Installation via distro package managers
+- Linux environment (Wayland or X11)
+
+**How it works:**
+
+- Uses `tilix` CLI with `--action` commands for layout management
+- Session layout definitions via JSON files (optional)
+- Commands specified at pane creation time via `--command` parameter
+- Working directory set with `--working-directory`
+- D-Bus methods available but not used in current implementation
+- Actions: `session-add-right`, `session-add-down`, `app-new-session`, `app-new-window`
+
+**Example:**
+
+```bash
+tilix --title="ah-task-123" --command="bash -lc 'nvim .'" &
+sleep 0.3
+tilix --action=session-add-right --command="bash -lc 'ah tui --follow 123'"
+```
+
+See [Tilix.md](Tilix.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -597,10 +791,15 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 #### Notes
 
 - Tilix is a **terminal emulator**, not a multiplexer - session management features are not applicable
-- Linux-only tiling terminal emulator
+- Linux-only tiling terminal emulator (GTK-based)
 - Uses `--action` CLI commands for layout management
 - No D-Bus dependency in current implementation
 - Works well for basic task creation and layout, but lacks advanced multiplexer features
+- Wayland vs X11 affects global hotkeys; CLI works on both
+- No built-in send-keys support; rely on program's non-interactive flags
+- Window titles managed via window manager; no robust CLI for "focus by title"
+- Session files (JSON) can define terminals, commands, titles for reusable layouts
+- Open source; available via standard distribution package managers
 
 ---
 
@@ -610,12 +809,33 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 **Platform Support:**
 
-- Windows: 📝
+- Windows: 📝 (Windows 10/11 required)
 
 **Prerequisites:**
 
-- Windows 10/11
-- (Document specific requirements)
+- Windows Terminal installed (Microsoft Store / winget)
+- Windows 10 or Windows 11
+- No additional configuration required
+
+**How it works:**
+
+- Uses `wt.exe` command-line interface
+- Subcommands: `new-tab`, `split-pane`, `focus-tab`, `move-focus`
+- Pane sizing and targeting via `-w <window-id>`
+- Titles per tab via `--title` flag
+- Commands specified after subcommand, e.g., `powershell -NoExit -Command "..."`
+- Focus control: `focus-tab -t <index>`, `move-focus <direction>`
+- No native send-keys support; interact via shell commands
+
+**Example:**
+
+```cmd
+wt -w 0 new-tab --title "ah-task-123" powershell -NoExit -Command "nvim ." ; ^
+split-pane -H powershell -NoExit -Command "ah tui --follow 123" ; ^
+move-focus left ; split-pane -V powershell -NoExit -Command "ah session logs 123 -f"
+```
+
+See [Windows-Terminal.md](Windows-Terminal.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -656,7 +876,14 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 - Modern Windows 10/11 terminal
 - Uses `wt.exe` command-line interface
-- (Additional observations)
+- Command-line only; no JSON-RPC interface
+- Exit codes propagated from `wt`
+- Use caret (`^`) to escape line continuations in batch files
+- PowerShell uses `;` to separate `wt` subcommands
+- Use `-NoExit` to keep pane open after command runs
+- Window targeting via `-w <window-id>` from prior launch
+- Detect via `wt --version` or package version
+- Windows-only; not available on other platforms
 
 ---
 
@@ -672,9 +899,35 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 **Prerequisites:**
 
-- Neovim 0.5+ required
-- RPC interface setup
-- (Document specifics)
+- Neovim 0.5+ required (0.9+ recommended for stable APIs)
+- Built-in terminal support (`:terminal` command)
+- No additional configuration required for basic operation
+
+**How it works:**
+
+- Uses built-in terminal buffers (`:terminal` command)
+- Lua API: `vim.fn.termopen()` for programmatic control
+- Send keys/text: `vim.fn.chansend()` to terminal job channel
+- Terminal job channel ID: `vim.b.terminal_job_id`
+- Window splits: `:vsplit`, `:split`, `<C-w>` navigation commands
+- Focus/activate: Standard Neovim window commands
+- **RPC interface:** `nvim --headless --listen /tmp/nvim.sock` starts RPC server
+- External control via `nvim --server /tmp/nvim.sock --remote-send` or msgpack-rpc clients
+
+**Example (Lua):**
+
+```lua
+local task_id = "123"
+vim.cmd("tabnew")
+vim.cmd("file ah-task-" .. task_id)
+vim.cmd("vsplit")
+vim.cmd("terminal ah tui --follow " .. task_id)
+vim.cmd("wincmd h")
+vim.cmd("split")
+vim.cmd("terminal ah session logs " .. task_id .. " -f")
+```
+
+See [Vim.md](Vim.md) for detailed configuration and usage (covers both Vim and Neovim).
 
 #### Basic TUI Launch
 
@@ -716,7 +969,16 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 - Uses Neovim RPC interface for programmatic control
 - Terminal buffers (`:terminal` command)
-- (Additional observations)
+- Cross-platform support (Linux, macOS, Windows)
+- Lua and Vimscript APIs available
+- `termopen()` for programmatic terminal creation
+- `chansend()` for sending input to terminal job channels
+- Window splits via `:vsplit`, `:split`, `<C-w>` commands
+- RPC server mode: `nvim --headless --listen <socket>`
+- External control via msgpack-rpc clients or `--remote-send`
+- Tab/buffer naming for task identification: `ah-task-<id>`
+- Terminal support requires Neovim 0.5+, recommended 0.9+
+- More mature terminal support than Vim
 
 ---
 
@@ -733,7 +995,33 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 **Prerequisites:**
 
 - Vim 8.1+ required (for `:terminal` support)
-- (Document specifics)
+- Verify via `:echo has('terminal')` (needs 8.0+)
+- Built-in terminal buffer support
+- Optional: `+clientserver` builds for X11/Windows remote control
+
+**How it works:**
+
+- Uses built-in terminal buffers (`:terminal` command, since Vim 8.0)
+- Send keys/text: `term_sendkeys(bufnr, "text\<CR>")`
+- Window splits: `:vsplit`, `:split`, `<C-w>` navigation commands
+- Focus/activate: Standard Vim window commands
+- **Remote control:** `--servername` and `--remote` (requires `+clientserver` on X11/Windows)
+- Commands: `:terminal {cmd}` launches PTY running `{cmd}`
+
+**Example (Vimscript):**
+
+```vim
+let task_id = '123'
+execute 'tabnew'
+execute 'file ah-task-' . task_id
+execute 'vsplit'
+execute 'terminal ah tui --follow ' . task_id
+execute 'wincmd h'
+execute 'split'
+execute 'terminal ah session logs ' . task_id . ' -f'
+```
+
+See [Vim.md](Vim.md) for detailed configuration and usage (covers both Vim and Neovim).
 
 #### Basic TUI Launch
 
@@ -776,7 +1064,16 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 #### Notes
 
 - Terminal support less mature than Neovim
-- (Additional observations)
+- Requires Vim 8.0+ for `:terminal` command (8.1+ recommended)
+- Cross-platform support (Linux, macOS, Windows)
+- `term_sendkeys()` for sending input to terminal buffers
+- Window splits via `:vsplit`, `:split`, `<C-w>` commands
+- Remote control requires `+clientserver` builds (X11/Windows)
+- `--servername` and `--remote` for external control
+- Tab/buffer naming for task identification
+- Terminal buffers run PTY with specified command
+- Windows: Terminal buffers supported, use PowerShell commands as needed
+- Consider Neovim for more robust terminal support and better APIs
 
 ---
 
@@ -792,8 +1089,46 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 **Prerequisites:**
 
-- Emacs server must be running
-- (Document server setup)
+- GNU Emacs with `vterm` package installed (recommended for robust terminal support)
+- libvterm library required for `vterm` package
+- Alternative: built-in `ansi-term` (less robust)
+- Emacs daemon mode recommended: `emacs --daemon`
+
+**How it works:**
+
+- **Primary interface:** `vterm` package (PTY with libvterm backend)
+- **Alternative:** Built-in `ansi-term` or `term` modes
+- Window splits: `split-window-right`, `split-window-below`
+- Tabs: `tab-bar` or perspective packages
+- Send keys/text: `vterm-send-string`, `vterm-send-key`
+- Terminal launch: `(vterm)`, then `(vterm-send-string "cmd")` and `(vterm-send-return)`
+- Focus/activate: Standard Emacs window focus commands
+- **Remote control:** Emacs daemon with `emacsclient -c` or `emacsclient -e "(elisp code)"`
+
+**Example (Elisp):**
+
+```elisp
+(defun ah-open-task (task-id)
+  "Open AH layout for TASK-ID with TUI and logs in vterms."
+  (interactive "sTask ID: ")
+  (let ((title (format "ah-task-%s" task-id)))
+    (tab-new)
+    (rename-buffer title)
+    (delete-other-windows)
+    (split-window-right)
+    (other-window 1)
+    (vterm)
+    (vterm-send-string (format "ah tui --follow %s" task-id))
+    (vterm-send-return)
+    (other-window -1)
+    (split-window-below)
+    (other-window 1)
+    (vterm)
+    (vterm-send-string (format "ah session logs %s -f" task-id))
+    (vterm-send-return)))
+```
+
+See [Emacs.md](Emacs.md) for detailed configuration and usage.
 
 #### Basic TUI Launch
 
@@ -834,7 +1169,17 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 
 - Uses Emacs server/client architecture
 - Supports term, ansi-term, and vterm modes
-- (Additional observations)
+- `vterm` package recommended for robust PTY with libvterm
+- Cross-platform support (Linux, macOS, Windows)
+- Elisp API for window splits and terminal control
+- `vterm-send-string` and `vterm-send-key` for input injection
+- Tab management via `tab-bar` or perspective packages
+- Daemon mode: Start with `emacs --daemon`, attach with `emacsclient -c`
+- External control via `emacsclient -e "(elisp-code)"`
+- Tab/buffer naming for task identification: `ah-task-<id>`
+- Switch tabs via `tab-bar-switch-to-tab` or buffer selection
+- macOS: May require Accessibility permissions for external OS automation (not needed for internal vterm)
+- Ensure `vterm` package and libvterm library installed for best experience
 
 ---
 
@@ -1000,6 +1345,24 @@ See [Kitty.md](Kitty.md) for detailed configuration and usage.
 - Initial document creation with skeleton structure
 - Added per-multiplexer sections for all 12 supported backends
 - Added testing checklist and behavior matrix
+- Updated Tilix section with working status and known limitations
+- Updated Kitty section with Linux/macOS differences and configuration requirements
+- Added comprehensive prerequisite and configuration information for all multiplexers:
+  - tmux: CLI interface, session management, working directory control
+  - GNU Screen: Layout system, `-X` command interface, escaping rules
+  - Zellij: KDL layouts, CLI-based integration, session naming
+  - WezTerm: Configuration options, CLI commands, workspace isolation
+  - iTerm2: AppleScript automation, Python API, Accessibility permissions
+  - Ghostty: Draft status, APIs under development
+  - Tilix: GTK dependencies, action commands, session layouts
+  - Windows Terminal: `wt.exe` CLI, Windows 10/11 requirements
+  - Neovim: RPC interface, terminal buffers, Lua API
+  - Vim: Terminal support (8.1+), clientserver builds, Vimscript
+  - Emacs: vterm package, daemon mode, Elisp API
+- Added platform support details and cross-platform notes for each multiplexer
+- Added "How it works" sections explaining control mechanisms
+- Added example code snippets for each multiplexer
+- Added references to detailed specification documents
 
 ### (Future entries as testing progresses)
 

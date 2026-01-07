@@ -643,17 +643,19 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
-            ModalType::AgentSelection { options } => {
-                if options.is_empty() {
+            ModalType::AgentSelection { options: _ } => {
+                // Navigation should respect filtered options, not the full list
+                if modal.filtered_options.is_empty() {
                     return false;
                 }
                 match direction {
                     NavigationDirection::Next => {
-                        modal.selected_index = (modal.selected_index + 1) % options.len();
+                        modal.selected_index =
+                            (modal.selected_index + 1) % modal.filtered_options.len();
                     }
                     NavigationDirection::Previous => {
                         if modal.selected_index == 0 {
-                            modal.selected_index = options.len() - 1;
+                            modal.selected_index = modal.filtered_options.len() - 1;
                         } else {
                             modal.selected_index -= 1;
                         }
@@ -7390,54 +7392,73 @@ fn create_modal_view_model(
             })
         }
         ModalState::ModelSearch => {
-            // Create model options from available models, with counts from current draft
-            let model_options: Vec<AgentSelectionViewModel> = available_models
-                .iter()
-                .enumerate()
-                .map(|(idx, model_info)| {
-                    let count = current_draft
-                        .as_ref()
-                        .and_then(|draft| {
-                            draft.selected_agents.iter().find(|m| {
-                                m.agent.software == model_info.agent.software
-                                    && m.agent.version == model_info.agent.version
-                                    && m.model == model_info.model
+            // If available_models is empty, show a loading placeholder
+            if available_models.is_empty() {
+                let loading_option = vec![FilteredOption::Option {
+                    text: "Loading agents...".to_string(),
+                    selected: true,
+                    original_index: None,
+                }];
+
+                Some(ModalViewModel {
+                    title: "Agent Selection".to_string(),
+                    input_value: String::new(),
+                    filtered_options: loading_option,
+                    selected_index: 0,
+                    modal_type: ModalType::AgentSelection {
+                        options: vec![],
+                    },
+                })
+            } else {
+                // Create model options from available models, with counts from current draft
+                let model_options: Vec<AgentSelectionViewModel> = available_models
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, model_info)| {
+                        let count = current_draft
+                            .as_ref()
+                            .and_then(|draft| {
+                                draft.selected_agents.iter().find(|m| {
+                                    m.agent.software == model_info.agent.software
+                                        && m.agent.version == model_info.agent.version
+                                        && m.model == model_info.model
+                                })
                             })
-                        })
-                        .map(|m| m.count)
-                        .unwrap_or(0);
-                    AgentSelectionViewModel {
-                        name: model_info.display_name(),
-                        count,
-                        is_selected: count > 0,
-                        original_index: idx,
-                    }
+                            .map(|m| m.count)
+                            .unwrap_or(0);
+                        AgentSelectionViewModel {
+                            name: model_info.display_name(),
+                            count,
+                            is_selected: count > 0,
+                            original_index: idx,
+                        }
+                    })
+                    .collect();
+
+                // Find selected index (first model with count > 0, or 0 if none)
+                let selected_index = model_options.iter().position(|opt| opt.is_selected).unwrap_or(0);
+
+                // Create initial filtered options (all models with their counts)
+                let filtered_options: Vec<FilteredOption> = model_options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, opt)| FilteredOption::Option {
+                        text: format!("{} (x{})", opt.name, opt.count),
+                        selected: i == selected_index,
+                        original_index: Some(i),
+                    })
+                    .collect();
+
+                Some(ModalViewModel {
+                    title: "Agent Selection".to_string(),
+                    input_value: String::new(),
+                    filtered_options,
+                    selected_index,
+                    modal_type: ModalType::AgentSelection {
+                        options: model_options,
+                    },
                 })
-                .collect();
-
-            // Find selected index (first model with count > 0, or 0 if none)
-            let selected_index = model_options.iter().position(|opt| opt.is_selected).unwrap_or(0);
-
-            // Create initial filtered options (all models with their counts)
-            let filtered_options: Vec<FilteredOption> = model_options
-                .iter()
-                .enumerate()
-                .map(|(i, opt)| FilteredOption::Option {
-                    text: format!("{} (x{})", opt.name, opt.count),
-                    selected: i == selected_index,
-                    original_index: Some(i),
-                })
-                .collect();
-
-            Some(ModalViewModel {
-                title: "Agent Selection".to_string(),
-                input_value: String::new(),
-                filtered_options,
-                selected_index,
-                modal_type: ModalType::AgentSelection {
-                    options: model_options,
-                },
-            })
+            }
         }
         ModalState::LaunchOptions => {
             // Launch options modal is created directly by open_launch_options_modal

@@ -935,6 +935,29 @@ pub fn render_model_selection_modal_with_hit_regions(
                     hit_registry.register(plus_rect, MouseAction::ModelIncrementCount(global_idx));
                 }
             }
+            crate::view_model::agents_selector_model::FilteredOption::Option {
+                text,
+                original_index: None,
+                ..
+            } => {
+                // Render placeholder message (e.g., "Loading agents...")
+                let style = if global_idx == modal.selected_index {
+                    Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted)
+                };
+                let message_span = Span::styled(text.clone(), style);
+                let rect = Rect {
+                    x: options_area.x,
+                    y,
+                    width: options_area.width,
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(message_span)).alignment(Alignment::Center),
+                    rect,
+                );
+            }
             crate::view_model::agents_selector_model::FilteredOption::Separator { label } => {
                 // Render separator
                 let label_text = label.as_deref().unwrap_or("");
@@ -951,7 +974,6 @@ pub fn render_model_selection_modal_with_hit_regions(
                 };
                 frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), rect);
             }
-            _ => {}
         }
     }
 }
