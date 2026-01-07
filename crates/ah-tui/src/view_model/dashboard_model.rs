@@ -1509,14 +1509,14 @@ impl ViewModel {
                 if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                     if let Some(card) = self.draft_cards.get_mut(idx) {
                         // Convert AgentSelectionViewModel to AgentChoice, filtering out models with count 0
+                        // Use original_index for reliable lookup instead of display name string comparison
                         card.selected_agents = options
                             .into_iter()
                             .filter(|opt| opt.count > 0)
                             .filter_map(|opt| {
-                                self.available_models
-                                    .iter()
-                                    .find(|model| model.display_name() == opt.name)
-                                    .map(|model| AgentChoice {
+                                // Use direct index lookup for reliability
+                                self.available_models.get(opt.original_index).map(|model| {
+                                    AgentChoice {
                                         agent: model.agent.clone(),
                                         model: model.model.clone(),
                                         count: opt.count,
@@ -1525,7 +1525,8 @@ impl ViewModel {
                                         acp_stdio_launch_command: model
                                             .acp_stdio_launch_command
                                             .clone(),
-                                    })
+                                    }
+                                })
                             })
                             .collect();
                         card.focus_element = CardFocusElement::TaskDescription;
@@ -1537,9 +1538,14 @@ impl ViewModel {
 
         // Close the modal and return focus to task description
         self.close_modal();
-        self.change_focus(DashboardFocusState::DraftTask(0));
-        if let Some(card) = self.draft_cards.get_mut(0) {
-            card.focus_element = CardFocusElement::TaskDescription;
+
+        // Restore focus to the draft card that was focused when the modal was opened
+        // (not hardcoded to card 0)
+        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+            self.change_focus(DashboardFocusState::DraftTask(idx));
+            if let Some(card) = self.draft_cards.get_mut(idx) {
+                card.focus_element = CardFocusElement::TaskDescription;
+            }
         }
     }
 
@@ -1784,6 +1790,8 @@ pub struct AgentSelectionViewModel {
     pub name: String,
     pub count: usize,
     pub is_selected: bool,
+    /// Index into the available_models vector for reliable lookup
+    pub original_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6292,7 +6300,8 @@ fn create_modal_view_model(
             // Create model options from available models, with counts from current draft
             let model_options: Vec<AgentSelectionViewModel> = available_models
                 .iter()
-                .map(|model_info| {
+                .enumerate()
+                .map(|(idx, model_info)| {
                     let count = current_draft
                         .as_ref()
                         .and_then(|draft| {
@@ -6308,6 +6317,7 @@ fn create_modal_view_model(
                         name: model_info.display_name(),
                         count,
                         is_selected: count > 0,
+                        original_index: idx,
                     }
                 })
                 .collect();

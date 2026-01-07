@@ -142,3 +142,234 @@ async fn test_agent_background_loading() {
 
     assert!(found, "Failed to load test agents within timeout");
 }
+
+/// Test that the agent selection modal is refreshed when agents finish loading
+/// This reproduces the bug where opening the modal before agents load results in an empty list
+#[tokio::test]
+async fn test_modal_refresh_on_agent_loading() {
+    use ah_tui::view_model::ModalState;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let catalog = create_test_catalog();
+    let agents_enumerator = Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(catalog));
+    let (mut vm, _rx) = create_test_view_model_with_agents(agents_enumerator);
+
+    // Start background loading but don't wait for it
+    vm.start_background_loading();
+
+    // Open the agent selection modal BEFORE agents are loaded
+    // This simulates the bug: user opens modal quickly after TUI starts
+    vm.open_modal(ModalState::ModelSearch);
+
+    // Verify modal is open
+    assert_eq!(vm.modal_state, ModalState::ModelSearch);
+
+    // At this point, the modal may have empty options because agents haven't loaded yet
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ah_tui::view_model::ModalType::AgentSelection { options } => {
+                // Modal should be empty initially
+                assert_eq!(
+                    options.len(),
+                    0,
+                    "Modal should start empty before agents load"
+                );
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    } else {
+        panic!("Modal should be open");
+    }
+
+    // Poll for background loading to complete
+    let start = std::time::Instant::now();
+    let timeout = Duration::from_secs(5);
+    let mut agents_loaded = false;
+
+    while start.elapsed() < timeout {
+        vm.check_background_loading();
+
+        // Check if agents have been loaded
+        if !vm.available_models.is_empty() {
+            agents_loaded = true;
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(agents_loaded, "Agents should have been loaded");
+
+    // Verify the modal is still open (it should not have been closed)
+    assert_eq!(vm.modal_state, ModalState::ModelSearch);
+
+    // NOW: Verify that the modal has been refreshed with the loaded agents
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ah_tui::view_model::ModalType::AgentSelection { options } => {
+                // The modal should now have the loaded agents (2 test agents)
+                assert_eq!(
+                    options.len(),
+                    2,
+                    "Modal should be refreshed with 2 loaded agents"
+                );
+
+                // Verify the agents are the correct ones
+                let has_agent_1 = options.iter().any(|opt| opt.name.contains("Test Agent 1"));
+                let has_agent_2 = options.iter().any(|opt| opt.name.contains("Test Agent 2"));
+                assert!(has_agent_1, "Should have Test Agent 1 in modal options");
+                assert!(has_agent_2, "Should have Test Agent 2 in modal options");
+
+                // Verify original_index is set correctly for each option
+                for (idx, option) in options.iter().enumerate() {
+                    assert_eq!(
+                        option.original_index, idx,
+                        "original_index should match the position in available_models"
+                    );
+                }
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    } else {
+        panic!("Modal should still be open");
+    }
+
+    // Additional check: Close and reopen the modal to verify it still has agents
+    let esc_result = vm.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+    assert!(esc_result, "ESC should close modal");
+    assert_eq!(vm.modal_state, ModalState::None);
+
+    // Reopen modal
+    vm.open_modal(ModalState::ModelSearch);
+    assert_eq!(vm.modal_state, ModalState::ModelSearch);
+
+    // Verify agents are still there
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ah_tui::view_model::ModalType::AgentSelection { options } => {
+                assert_eq!(
+                    options.len(),
+                    2,
+                    "Modal should have 2 agents after reopening"
+                );
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    }
+}
+
+/// Test that original_index is used for reliable agent lookup
+#[test]
+fn test_agent_selection_uses_original_index() {
+    use ah_tui::view_model::task_entry::CardFocusElement;
+    use ah_tui::view_model::{AgentSelectionViewModel, ModalState, ModalType};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let task_manager: Arc<dyn TaskManager> = Arc::new(MockRestClient::new());
+    let mock_client = MockRestClient::new();
+    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> = Arc::new(
+        ah_core::RemoteRepositoriesEnumerator::new(mock_client.clone(), "http://test".to_string()),
+    );
+    let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(
+        ah_core::RemoteBranchesEnumerator::new(mock_client, "http://test".to_string()),
+    );
+    let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = Arc::new(
+        ah_core::agent_catalog::MockAgentsEnumerator::new(create_test_catalog()),
+    );
+    let settings = ah_tui::settings::Settings::from_config()
+        .unwrap_or_else(|_| ah_tui::settings::Settings::default());
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        TuiConfig::default(),
+        None,
+        ui_tx,
+    );
+
+    // Manually set available models
+    let catalog = create_test_catalog();
+    vm.available_models = catalog.agents.into_iter().map(|m| m.to_agent_choice()).collect();
+
+    // Create a draft card to work with
+    vm.create_draft_task(
+        "Test task".to_string(),
+        "test-repo".to_string(),
+        "main".to_string(),
+        vec![],
+        CardFocusElement::TaskDescription,
+    );
+
+    // Open modal
+    vm.open_modal(ModalState::ModelSearch);
+
+    // Get the modal and verify original_index is set
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ModalType::AgentSelection { options } => {
+                assert_eq!(options.len(), 2);
+
+                // Verify original_index matches position in available_models
+                for (idx, option) in options.iter().enumerate() {
+                    assert_eq!(
+                        option.original_index, idx,
+                        "original_index should match position in available_models"
+                    );
+
+                    // Verify the option corresponds to the correct model
+                    let model_at_index = &vm.available_models[option.original_index];
+                    assert_eq!(
+                        model_at_index.display_name(),
+                        option.name,
+                        "original_index should point to correct model"
+                    );
+                }
+
+                // Create modified options with counts to test selection
+                let mut modified_options: Vec<AgentSelectionViewModel> = options.to_vec();
+                modified_options[0].count = 3;
+
+                // Apply selection using apply_modal_selection
+                let first_agent_name = modified_options[0].name.clone();
+                vm.apply_modal_selection(
+                    ModalType::AgentSelection {
+                        options: modified_options,
+                    },
+                    first_agent_name,
+                );
+
+                // Verify the selection was applied correctly using original_index
+                if let Some(card) = vm.draft_cards.first() {
+                    assert_eq!(
+                        card.selected_agents.len(),
+                        1,
+                        "Should have 1 selected agent"
+                    );
+                    assert_eq!(
+                        card.selected_agents[0].count, 3,
+                        "Agent should have count of 3"
+                    );
+                    // Verify it's the correct agent (first one in available_models)
+                    assert_eq!(
+                        card.selected_agents[0].agent.software,
+                        AgentSoftware::Claude
+                    );
+                }
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    }
+}
