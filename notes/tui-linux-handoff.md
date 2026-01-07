@@ -1,8 +1,8 @@
 # TUI Linux Handoff (tmux workflow)
 
-**Last Updated**: January 2, 2026  
+**Last Updated**: January 7, 2026  
 **Branch**: `tui-linux-dashboard`  
-**Tests**: `just test-rust`, `just lint-rust`, `pre-commit run` green on this branch
+**Tests**: `just test-rust`, `just lint-rust`, `just ci-lint` green on this branch
 
 ## Current tmux UX (intended)
 
@@ -24,6 +24,16 @@
 - `ah-tui-multiplexer`: threads env through `LayoutConfig` into all pane operations.
 - `ah-core`: captures `PATH` and injects it into task layouts.
 - `ah-cli`: injects `PATH` when creating the initial tmux dashboard window.
+
+### Blank-line background fix (BCE / TERM)
+
+- Symptom: in some tmux panes (notably Codex), fully blank lines render with a black background
+  while adjacent text lines are grey.
+- Hypothesis: some TUIs depend on background-color erase (BCE) semantics, but tmux panes default
+  to `TERM=tmux-256color` which may not advertise BCE.
+- Mitigation: when launching agents in tmux, wrap the command with
+  `env TERM=screen-256color-bce ...` (only if that TERM entry exists).
+- Code: `crates/ah-core/src/local_task_manager.rs`
 
 ### tmux windowing
 
