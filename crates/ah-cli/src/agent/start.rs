@@ -21,7 +21,7 @@ use uuid;
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::{AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat};
-use ah_fs_snapshots::WorkingCopyMode;
+use ah_fs_snapshots::{FsSnapshotProvider, PreparedWorkspace, WorkingCopyMode};
 
 /// Agent start command arguments
 #[derive(Args, Clone)]
@@ -210,6 +210,97 @@ impl AgentStartArgs {
             "No Python interpreter found. Install Python or set $PYTHON"
         ))
     }
+
+    /// Prepare an isolated workspace using the configured snapshot provider
+    async fn prepare_isolated_workspace(&self) -> anyhow::Result<PreparedWorkspace> {
+        let repo_path = if let Some(ref cwd) = self.cwd {
+            cwd.clone()
+        } else {
+            std::env::current_dir().context("Failed to get current directory")?
+        };
+
+        tracing::debug!(
+            "Preparing isolated workspace for {:?} with mode {:?}",
+            repo_path,
+            self.working_copy
+        );
+
+        // Select the snapshot provider based on fs_snapshots setting
+        let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
+            FsSnapshotsType::Auto => {
+                // Auto-detect the best available provider
+                ah_fs_snapshots::provider_for(&repo_path)
+                    .context("No filesystem snapshot provider available. Please ensure git is installed or use --working-copy=in-place")?
+            }
+            FsSnapshotsType::Git => {
+                #[cfg(feature = "git")]
+                {
+                    Box::new(ah_fs_snapshots::GitProvider::new())
+                }
+                #[cfg(not(feature = "git"))]
+                {
+                    return Err(anyhow::anyhow!(
+                        "Git provider not available. Please enable the git feature or use --fs-snapshots=auto"
+                    ));
+                }
+            }
+            FsSnapshotsType::Zfs => {
+                #[cfg(feature = "zfs")]
+                {
+                    Box::new(ah_fs_snapshots::ZfsProvider::new())
+                }
+                #[cfg(not(feature = "zfs"))]
+                {
+                    return Err(anyhow::anyhow!(
+                        "ZFS provider not available. Please enable the zfs feature or use --fs-snapshots=auto"
+                    ));
+                }
+            }
+            FsSnapshotsType::Btrfs => {
+                #[cfg(feature = "btrfs")]
+                {
+                    Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                }
+                #[cfg(not(feature = "btrfs"))]
+                {
+                    return Err(anyhow::anyhow!(
+                        "Btrfs provider not available. Please enable the btrfs feature or use --fs-snapshots=auto"
+                    ));
+                }
+            }
+            FsSnapshotsType::Agentfs => {
+                // AgentFS requires the daemon to be running
+                #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                {
+                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                }
+                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                {
+                    return Err(anyhow::anyhow!(
+                        "AgentFS is only available on Linux with the agentfs feature enabled"
+                    ));
+                }
+            }
+            FsSnapshotsType::Disable => {
+                return Err(anyhow::anyhow!(
+                    "Filesystem snapshots are disabled, but isolated workspace was requested. Use --working-copy=in-place or enable snapshots"
+                ));
+            }
+        };
+
+        tracing::info!(
+            "Using {:?} provider for workspace isolation",
+            provider.kind()
+        );
+
+        // Prepare the isolated workspace
+        let workspace = provider
+            .prepare_writable_workspace(&repo_path, self.working_copy)
+            .context("Failed to prepare isolated workspace")?;
+
+        Ok(workspace)
+    }
+
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
         // Convert CLI agent type to core agent type
@@ -232,8 +323,15 @@ impl AgentStartArgs {
             }
         };
 
+        // Prepare isolated workspace if not in-place mode
+        let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
+            Some(self.prepare_isolated_workspace().await?)
+        } else {
+            None
+        };
+
         // Handle LLM API proxy configuration
-        let config = if let Some(proxy_url) = &self.llm_api_proxy_url {
+        let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key = self
                 .prepare_proxy_session(proxy_url, agent.as_ref(), agent_type.clone())
                 .await?;
@@ -244,6 +342,17 @@ impl AgentStartArgs {
         } else {
             self.build_agent_config(agent_type)?
         };
+
+        // Override working directory if we prepared an isolated workspace
+        if let Some(ref workspace) = prepared_workspace {
+            tracing::info!(
+                "Using isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                workspace.exec_path.display(),
+                workspace.working_copy,
+                workspace.provider
+            );
+            config = config.working_dir(workspace.exec_path.clone());
+        }
 
         // Execute the agent (replace current process)
         if self.sandbox {
