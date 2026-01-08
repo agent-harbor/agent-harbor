@@ -70,7 +70,7 @@ use crate::view_model::{
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
-use ah_core::task_manager::{TaskEvent, TaskManager};
+use ah_core::task_manager::{TaskEvent, TaskLaunchParams, TaskManager};
 use ah_core::{WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, DraftTask, TaskExecution,
@@ -1277,7 +1277,7 @@ impl ViewModel {
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
 
-            let params = match builder.build() {
+            let base_params = match builder.build() {
                 Ok(params) => params,
                 Err(e) => {
                     self.status_bar.error_message = Some(format!("Invalid task parameters: {}", e));
@@ -1285,53 +1285,161 @@ impl ViewModel {
                 }
             };
 
-            // Create TaskExecution for the launched task (assume success for now)
-            let task_execution = TaskExecution {
-                id: format!("task_{}", chrono::Utc::now().timestamp()), // Temporary ID, will be updated when launch completes
-                repository: card_repository.clone(),
-                branch: card_branch.clone(),
-                agents: card_agents.clone(),
-                state: TaskState::Queued,
-                timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                activity: vec![],
-                delivery_status: vec![],
-            };
+            // Create one task card per agent instance that will be launched
+            // Expand each AgentChoice based on its count field
+            let mut task_launch_info: Vec<(Arc<Mutex<TaskExecutionViewModel>>, TaskLaunchParams)> =
+                Vec::new();
+            for agent in &card_agents {
+                // Create `count` task cards for this agent (e.g., if count=3, create 3 cards)
+                for _instance_idx in 0..agent.count {
+                    // Create a TaskExecution for each agent instance
+                    // Use UUID to ensure each task has a truly unique ID
+                    let unique_task_id = uuid::Uuid::new_v4().to_string();
+                    let task_execution = TaskExecution {
+                        id: unique_task_id.clone(),
+                        repository: card_repository.clone(),
+                        branch: card_branch.clone(),
+                        agents: vec![agent.clone()], // Each card tracks its own agent
+                        state: TaskState::Queued,
+                        timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        activity: vec![],
+                        delivery_status: vec![],
+                    };
 
-            // Add the task to the UI
-            let task_card = create_task_card_from_execution(task_execution.clone(), &self.settings);
-            let task_card_arc = Arc::new(Mutex::new(task_card));
-            self.task_cards.push(task_card_arc.clone());
+                    // Create and add a task card for this agent instance
+                    let task_card = create_task_card_from_execution(task_execution, &self.settings);
+                    let task_card_arc = Arc::new(Mutex::new(task_card));
+                    self.task_cards.push(task_card_arc.clone());
 
-            // Launch the task asynchronously (only if runtime is available)
+                    // Build params for this specific agent instance by recreating the builder
+                    // with just this one agent
+                    let mut agent_builder = ah_core::task_manager::TaskLaunchParams::builder()
+                        .starting_point(base_params.starting_point().clone())
+                        .working_copy_mode(*base_params.working_copy_mode())
+                        .description(base_params.description().to_string())
+                        .agents(vec![agent.clone()]) // Only this agent
+                        .agent_type(base_params.agent_type().clone())
+                        .split_mode(*base_params.split_mode())
+                        .focus(base_params.focus())
+                        .record(base_params.record())
+                        .output_config(*base_params.output_config())
+                        .task_id(unique_task_id.clone());
+
+                    // Copy over all advanced options if they were set
+                    if let Some(sandbox_profile) = base_params.sandbox_profile() {
+                        agent_builder = agent_builder.sandbox_profile(sandbox_profile.to_string());
+                    }
+                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
+                        agent_builder = agent_builder.fs_snapshots(fs_snapshots.to_string());
+                    }
+                    if let Some(devcontainer_path) = base_params.devcontainer_path() {
+                        agent_builder =
+                            agent_builder.devcontainer_path(devcontainer_path.to_string());
+                    }
+                    if let Some(allow_egress) = base_params.allow_egress() {
+                        agent_builder = agent_builder.allow_egress(allow_egress);
+                    }
+                    if let Some(allow_containers) = base_params.allow_containers() {
+                        agent_builder = agent_builder.allow_containers(allow_containers);
+                    }
+                    if let Some(allow_vms) = base_params.allow_vms() {
+                        agent_builder = agent_builder.allow_vms(allow_vms);
+                    }
+                    if let Some(allow_web_search) = base_params.allow_web_search() {
+                        agent_builder = agent_builder.allow_web_search(allow_web_search);
+                    }
+                    if let Some(interactive_mode) = base_params.interactive_mode() {
+                        agent_builder = agent_builder.interactive_mode(interactive_mode);
+                    }
+                    if let Some(record_output) = base_params.record_output() {
+                        agent_builder = agent_builder.record_output(record_output);
+                    }
+                    if let Some(timeout) = base_params.timeout() {
+                        agent_builder = agent_builder.timeout(timeout.to_string());
+                    }
+                    if let Some(llm_provider) = base_params.llm_provider() {
+                        agent_builder = agent_builder.llm_provider(llm_provider.to_string());
+                    }
+                    if let Some(env_vars) = base_params.environment_variables() {
+                        agent_builder = agent_builder.environment_variables(env_vars.to_vec());
+                    }
+                    if let Some(delivery_method) = base_params.delivery_method() {
+                        agent_builder = agent_builder.delivery_method(delivery_method.to_string());
+                    }
+                    if let Some(target_branch) = base_params.target_branch() {
+                        agent_builder = agent_builder.target_branch(target_branch.to_string());
+                    }
+                    if let Some(create_task_files) = base_params.create_task_files() {
+                        agent_builder = agent_builder.create_task_files(create_task_files);
+                    }
+                    if let Some(create_metadata_commits) = base_params.create_metadata_commits() {
+                        agent_builder =
+                            agent_builder.create_metadata_commits(create_metadata_commits);
+                    }
+                    if let Some(notifications) = base_params.notifications() {
+                        agent_builder = agent_builder.notifications(notifications);
+                    }
+                    if let Some(labels) = base_params.labels() {
+                        agent_builder = agent_builder.labels(labels.to_vec());
+                    }
+                    if let Some(fleet) = base_params.fleet() {
+                        agent_builder = agent_builder.fleet(fleet.to_string());
+                    }
+
+                    let agent_params = match agent_builder.build() {
+                        Ok(params) => params,
+                        Err(e) => {
+                            self.status_bar.error_message =
+                                Some(format!("Invalid agent task parameters: {}", e));
+                            return false;
+                        }
+                    };
+
+                    task_launch_info.push((task_card_arc, agent_params));
+                }
+            }
+
+            // Trigger UI redraw to show the newly created task cards
+            self.needs_redraw = true;
+
+            // Launch each agent as a separate task asynchronously (only if runtime is available)
             if tokio::runtime::Handle::try_current().is_ok() {
                 let task_manager_for_events = Arc::clone(&self.task_manager);
-                let task_card_for_events: Arc<Mutex<TaskExecutionViewModel>> =
-                    Arc::clone(&task_card_arc);
                 let settings_for_events = self.settings.clone();
 
                 tokio::spawn(async move {
-                    match task_manager_for_events.launch_task(params).await {
-                        ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
-                            debug!("Task launched successfully: {:?}", session_ids);
-                            // Handle events for all launched sessions
-                            for session_id in session_ids {
-                                let task_manager_for_session = Arc::clone(&task_manager_for_events);
-                                let task_card_for_session = Arc::clone(&task_card_for_events);
-                                let settings_for_session = settings_for_events.clone();
+                    // Launch each agent instance as a separate task
+                    for (task_card_arc, agent_params) in task_launch_info {
+                        let task_manager_clone = Arc::clone(&task_manager_for_events);
+                        let settings_clone = settings_for_events.clone();
 
-                                tokio::spawn(async move {
-                                    tracing::info!(
-                                        "Setting up event handling for session: {}",
-                                        session_id
-                                    );
+                        tokio::spawn(async move {
+                            match task_manager_clone.launch_task(agent_params).await {
+                                ah_core::task_manager::TaskLaunchResult::Success {
+                                    session_ids,
+                                } => {
+                                    debug!("Agent task launched successfully: {:?}", session_ids);
+                                    // Each launch should return exactly one session_id since we're launching one agent
+                                    if let Some(session_id) = session_ids.first() {
+                                        let task_manager_for_session =
+                                            Arc::clone(&task_manager_clone);
+                                        let task_card_for_session = Arc::clone(&task_card_arc);
+                                        let settings_for_session = settings_clone.clone();
+                                        let session_id = session_id.clone();
 
-                                    // Get the receiver for this session and start consuming events
-                                    let mut receiver =
-                                        task_manager_for_session.task_events_receiver(&session_id);
+                                        tokio::spawn(async move {
+                                            tracing::info!(
+                                                "Setting up event handling for session: {}",
+                                                session_id
+                                            );
 
-                                    // Start a loop to consume events and directly update the task card
-                                    loop {
-                                        #[allow(unreachable_patterns)]
+                                            // Get the receiver for this session and start consuming events
+                                            let mut receiver = task_manager_for_session
+                                                .task_events_receiver(&session_id);
+
+                                            // Start a loop to consume events and directly update the task card
+                                            loop {
+                                                #[allow(unreachable_patterns)]
                                         match receiver.recv().await {
                                             Ok(event) => {
                                                 debug!(
@@ -1374,32 +1482,27 @@ impl ViewModel {
                                                 break;
                                             }
                                         }
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                        }
-                        ah_core::task_manager::TaskLaunchResult::Failure { error } => {
-                            tracing::error!("Task launch failed: {}", error);
-                            // Update the task card to show failure state
-                            if let Ok(mut task_card) = task_card_for_events.lock() {
-                                use ah_domain_types::task::TaskState;
-                                // Update the domain task state to completed (since it failed)
-                                task_card.task.state = TaskState::Completed;
-                                // Change card type to completed to show it as finished
-                                task_card.card_type = TaskCardType::Completed {
-                                    delivery_indicators: "Failed".to_string(),
-                                };
-                                // Update metadata to reflect failure
-                                task_card.metadata.state = TaskState::Completed;
-                                // Add failure message as activity entry
-                                if let TaskCardType::Completed {
-                                    ref mut delivery_indicators,
-                                } = task_card.card_type
-                                {
-                                    *delivery_indicators = format!("Failed: {}", error);
+                                }
+                                ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                                    tracing::error!("Agent task launch failed: {}", error);
+                                    // Update this specific task card to show failure state
+                                    if let Ok(mut task_card) = task_card_arc.lock() {
+                                        use ah_domain_types::task::TaskState;
+                                        // Update the domain task state to completed (since it failed)
+                                        task_card.task.state = TaskState::Completed;
+                                        // Change card type to completed to show it as finished
+                                        task_card.card_type = TaskCardType::Completed {
+                                            delivery_indicators: format!("Failed: {}", error),
+                                        };
+                                        // Update metadata to reflect failure
+                                        task_card.metadata.state = TaskState::Completed;
+                                    }
                                 }
                             }
-                        }
+                        });
                     }
                 });
             }
