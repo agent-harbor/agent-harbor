@@ -1681,93 +1681,95 @@ impl ViewModel {
                 let settings_for_events = self.settings.clone();
 
                 tokio::spawn(async move {
-                    // Launch each agent instance as a separate task
+                    // Launch each agent instance as a separate task SEQUENTIALLY
+                    // This prevents race conditions where multiple agents try to split
+                    // the same "current pane" simultaneously and end up in the same tab
                     for (task_card_arc, agent_params) in task_launch_info {
                         let task_manager_clone = Arc::clone(&task_manager_for_events);
                         let settings_clone = settings_for_events.clone();
 
-                        tokio::spawn(async move {
-                            match task_manager_clone.launch_task(agent_params).await {
-                                ah_core::task_manager::TaskLaunchResult::Success {
-                                    session_ids,
-                                } => {
-                                    debug!("Agent task launched successfully: {:?}", session_ids);
-                                    // Each launch should return exactly one session_id since we're launching one agent
-                                    if let Some(session_id) = session_ids.first() {
-                                        let task_manager_for_session =
-                                            Arc::clone(&task_manager_clone);
-                                        let task_card_for_session = Arc::clone(&task_card_arc);
-                                        let settings_for_session = settings_clone.clone();
-                                        let session_id = session_id.clone();
+                        // Launch synchronously (await) to ensure each task gets its own tab
+                        match task_manager_clone.launch_task(agent_params).await {
+                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                                debug!("Agent task launched successfully: {:?}", session_ids);
+                                // Each launch should return exactly one session_id since we're launching one agent
+                                if let Some(session_id) = session_ids.first() {
+                                    let task_manager_for_session = Arc::clone(&task_manager_clone);
+                                    let task_card_for_session = Arc::clone(&task_card_arc);
+                                    let settings_for_session = settings_clone.clone();
+                                    let session_id = session_id.clone();
 
-                                        tokio::spawn(async move {
-                                            tracing::info!(
-                                                "Setting up event handling for session: {}",
+                                    tokio::spawn(async move {
+                                        tracing::info!(
+                                            "Setting up event handling for session: {}",
+                                            session_id
+                                        );
+
+                                        // Get the receiver for this session and start consuming events
+                                        let mut receiver = task_manager_for_session
+                                            .task_events_receiver(&session_id);
+
+                                        // Start a loop to consume events and directly update the task card
+                                        loop {
+                                            match receiver.recv().await {
+                                        Ok(event) => {
+                                            debug!(
+                                                "Received event for session {}: {:?}",
+                                                session_id, event
+                                            );
+                                            // Directly update the task card
+                                            if let Ok(mut task_card) =
+                                                task_card_for_session.lock()
+                                            {
+                                                task_card.process_task_event(
+                                                    event,
+                                                    &settings_for_session,
+                                                );
+                                            }
+                                        }
+                                        Err(
+                                            tokio::sync::broadcast::error::RecvError::Closed,
+                                        ) => {
+                                            debug!(
+                                                "Event receiver closed for session {}",
                                                 session_id
                                             );
-
-                                            // Get the receiver for this session and start consuming events
-                                            let mut receiver = task_manager_for_session
-                                                .task_events_receiver(&session_id);
-
-                                            // Start a loop to consume events and directly update the task card
-                                            loop {
-                                                match receiver.recv().await {
-                                            Ok(event) => {
-                                                debug!(
-                                                    "Received event for session {}: {:?}",
-                                                    session_id, event
-                                                );
-                                                // Directly update the task card
-                                                if let Ok(mut task_card) =
-                                                    task_card_for_session.lock()
-                                                {
-                                                    task_card.process_task_event(
-                                                        event,
-                                                        &settings_for_session,
-                                                    );
-                                                }
-                                            }
-                                            Err(
-                                                tokio::sync::broadcast::error::RecvError::Closed,
-                                            ) => {
-                                                debug!(
-                                                    "Event receiver closed for session {}",
-                                                    session_id
-                                                );
-                                                break;
-                                            }
-                                            Err(
-                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
-                                            ) => {
-                                                debug!(
-                                                    "Event receiver lagged for session {}, continuing",
-                                                    session_id
-                                                );
-                                                continue;
-                                            } // Removed unreachable catch-all Err(e) arm; specific variants handled above.
+                                            break;
                                         }
+                                        Err(
+                                            tokio::sync::broadcast::error::RecvError::Lagged(_),
+                                        ) => {
+                                            debug!(
+                                                "Event receiver lagged for session {}, continuing",
+                                                session_id
+                                            );
+                                            continue;
+                                        } // Removed unreachable catch-all Err(e) arm; specific variants handled above.
                                             }
-                                        });
-                                    }
-                                }
-                                ah_core::task_manager::TaskLaunchResult::Failure { error } => {
-                                    tracing::error!("Agent task launch failed: {}", error);
-                                    // Update this specific task card to show failure state
-                                    if let Ok(mut task_card) = task_card_arc.lock() {
-                                        use ah_domain_types::task::TaskState;
-                                        // Update the domain task state to completed (since it failed)
-                                        task_card.task.state = TaskState::Completed;
-                                        // Change card type to completed to show it as finished
-                                        task_card.card_type = TaskCardType::Completed {
-                                            delivery_indicators: format!("Failed: {}", error),
-                                        };
-                                        // Update metadata to reflect failure
-                                        task_card.metadata.state = TaskState::Completed;
-                                    }
+                                        }
+                                    });
                                 }
                             }
-                        });
+                            ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                                tracing::error!("Agent task launch failed: {}", error);
+                                // Update this specific task card to show failure state
+                                if let Ok(mut task_card) = task_card_arc.lock() {
+                                    use ah_domain_types::task::TaskState;
+                                    // Update the domain task state to completed (since it failed)
+                                    task_card.task.state = TaskState::Completed;
+                                    // Change card type to completed to show it as finished
+                                    task_card.card_type = TaskCardType::Completed {
+                                        delivery_indicators: format!("Failed: {}", error),
+                                    };
+                                    // Update metadata to reflect failure
+                                    task_card.metadata.state = TaskState::Completed;
+                                }
+                            }
+                        }
+
+                        // Small delay to give multiplexer time to create tab/window
+                        // before next agent tries to find "current pane"
+                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
                 });
             }
