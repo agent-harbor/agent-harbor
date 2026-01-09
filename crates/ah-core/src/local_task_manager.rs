@@ -432,12 +432,80 @@ where
         }
 
         let base_task_id = params.task_id().to_string();
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let starting_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         tracing::info!(
-            "Using base task ID: {}, working directory: {}",
+            "Using base task ID: {}, starting directory: {}",
             base_task_id,
-            current_dir.display()
+            starting_dir.display()
         );
+
+        // Prepare isolated workspace if not in-place mode
+        let working_dir = if *params.working_copy_mode() != crate::WorkingCopyMode::InPlace {
+            tracing::info!("Preparing isolated workspace using ah workspace prepare command");
+
+            // Get the full path to the ah binary
+            let ah_path = match crate::agent_executor::ah_full_path() {
+                Ok(path) => path,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!("Failed to get ah path: {}", e),
+                    };
+                }
+            };
+
+            // Construct the workspace prepare command
+            let working_copy_arg = match params.working_copy_mode() {
+                crate::WorkingCopyMode::Snapshots => "auto",
+                crate::WorkingCopyMode::InPlace => "in-place",
+            };
+
+            let mut cmd_args = vec![
+                ah_path.clone(),
+                "agent".to_string(),
+                "workspace".to_string(),
+                "prepare".to_string(),
+                "--working-copy".to_string(),
+                working_copy_arg.to_string(),
+                "--cwd".to_string(),
+                starting_dir.to_string_lossy().to_string(),
+            ];
+
+            // Add fs-snapshots parameter if specified
+            if let Some(fs_snapshots) = params.fs_snapshots() {
+                cmd_args.push("--fs-snapshots".to_string());
+                cmd_args.push(fs_snapshots.to_string());
+            }
+
+            // Execute the workspace prepare command and capture output
+            let output = match std::process::Command::new(&cmd_args[0])
+                .args(&cmd_args[1..])
+                .output()
+            {
+                Ok(output) => output,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!("Failed to execute workspace prepare command: {}", e),
+                    };
+                }
+            };
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return TaskLaunchResult::Failure {
+                    error: format!("Workspace preparation failed: {}", stderr),
+                };
+            }
+
+            // Parse the output to get the workspace path
+            let workspace_path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let workspace_path = std::path::PathBuf::from(workspace_path_str);
+
+            tracing::info!("Prepared isolated workspace at: {}", workspace_path.display());
+            workspace_path
+        } else {
+            tracing::info!("Using in-place mode, no workspace isolation");
+            starting_dir.clone()
+        };
 
         // Extract working copy mode and snapshot from starting point
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
@@ -521,7 +589,7 @@ where
                     &params,
                     model,
                     &session_id,
-                    Some(&current_dir),
+                    Some(&working_dir),
                     snapshot_id.clone(),
                     task_manager_socket_path.as_deref(),
                     None,
@@ -561,7 +629,7 @@ where
                 // Create a multiplexer layout for the task
                 let layout_config = LayoutConfig {
                     task_id: &session_id,
-                    working_dir: &current_dir,
+                    working_dir: &working_dir,
                     editor_cmd: Some("lazygit"), // Launch lazygit in the editor pane
                     agent_cmd: &agent_cmd_inner,
                     log_cmd: None, // No separate log command for now

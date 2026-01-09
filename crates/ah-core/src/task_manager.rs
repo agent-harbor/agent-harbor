@@ -353,7 +353,7 @@ impl TaskLaunchParamsBuilder {
     pub fn new() -> Self {
         Self {
             starting_point: None,
-            working_copy_mode: Some(crate::WorkingCopyMode::InPlace), // Default working copy mode
+            working_copy_mode: Some(crate::WorkingCopyMode::Snapshots), // Default to isolated execution
             description: None,
             models: None,
             agent_type: Some(AgentSoftware::Codex), // Default agent type

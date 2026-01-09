@@ -1500,7 +1500,17 @@ impl ViewModel {
                     branch: card_branch.clone(),
                 }
             });
-            let working_copy_mode = working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::InPlace);
+            
+            // Parse working_copy_mode from advanced options or use safe default
+            let working_copy_mode = if let Some(options) = &advanced_options {
+                match options.working_copy_mode.as_str() {
+                    "in-place" => ah_core::WorkingCopyMode::InPlace,
+                    _ => ah_core::WorkingCopyMode::Snapshots, // Auto/worktree/cow-overlay all use Snapshots
+                }
+            } else {
+                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Snapshots) // Safe default
+            };
+            
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
@@ -2215,6 +2225,8 @@ pub enum LaunchOptionsColumn {
 pub struct AdvancedLaunchOptions {
     // Sandbox & Environment
     pub sandbox_profile: String,
+    /// Working copy mode: "auto" (isolated workspace), "worktree" (git worktree),
+    /// "cow-overlay" (copy-on-write), "in-place" (⚠️ NOT isolated - modifies current workspace)
     pub working_copy_mode: String,
     pub fs_snapshots: String,
     pub devcontainer_path: String,
@@ -2250,7 +2262,7 @@ impl Default for AdvancedLaunchOptions {
     fn default() -> Self {
         Self {
             sandbox_profile: "disabled".to_string(),
-            working_copy_mode: "auto".to_string(),
+            working_copy_mode: "auto".to_string(), // Auto mode uses isolated workspaces (worktree/cow-overlay)
             fs_snapshots: "auto".to_string(),
             devcontainer_path: "".to_string(),
             allow_egress: DEFAULT_ALLOW_NETWORK,

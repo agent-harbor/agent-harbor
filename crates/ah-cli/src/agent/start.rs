@@ -212,12 +212,30 @@ impl AgentStartArgs {
     }
 
     /// Prepare an isolated workspace using the configured snapshot provider
-    async fn prepare_isolated_workspace(&self) -> anyhow::Result<PreparedWorkspace> {
+    ///
+    /// If the cwd is already in an isolated workspace (detected by path patterns like
+    /// ~/.cache/ah/git-worktrees/), this function skips preparation and returns None.
+    async fn prepare_isolated_workspace(&self) -> anyhow::Result<Option<PreparedWorkspace>> {
         let repo_path = if let Some(ref cwd) = self.cwd {
             cwd.clone()
         } else {
             std::env::current_dir().context("Failed to get current directory")?
         };
+
+        // Check if we're already in an isolated workspace by looking for common patterns
+        let repo_path_str = repo_path.to_string_lossy();
+        let is_already_isolated = repo_path_str.contains("/.cache/ah/git-worktrees/")
+            || repo_path_str.contains("/.cache/ah/agentfs/")
+            || repo_path_str.contains("/.cache/ah/zfs/")
+            || repo_path_str.contains("/.cache/ah/btrfs/");
+
+        if is_already_isolated {
+            tracing::info!(
+                "Already in isolated workspace at {}, skipping workspace preparation",
+                repo_path.display()
+            );
+            return Ok(None);
+        }
 
         tracing::debug!(
             "Preparing isolated workspace for {:?} with mode {:?}",
@@ -298,7 +316,7 @@ impl AgentStartArgs {
             .prepare_writable_workspace(&repo_path, self.working_copy)
             .context("Failed to prepare isolated workspace")?;
 
-        Ok(workspace)
+        Ok(Some(workspace))
     }
 
     /// Run the agent start command
@@ -325,7 +343,7 @@ impl AgentStartArgs {
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
-            Some(self.prepare_isolated_workspace().await?)
+            self.prepare_isolated_workspace().await?
         } else {
             None
         };

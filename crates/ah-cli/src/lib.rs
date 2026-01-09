@@ -92,6 +92,7 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::fs::AgentFsCommands,
     },
+    Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
     AccessPoint(agent::access_point::AccessPointArgs),
     Start(agent::start::AgentStartArgs),
