@@ -14,6 +14,9 @@ mod common;
 
 use ah_tui::settings::{FontStyle, SelectionDialogStyle, Settings};
 use ah_tui::view_model::settings_dialog::{ConfigurationScope, SettingsDialogState, SettingsTab};
+use ah_tui::view_model::{
+    ActiveAgentsTabState, AgentSettingsTabState, GeneralTabState, KeyboardShortcutsTabState,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use tempfile::tempdir;
@@ -446,5 +449,285 @@ fn test_state_has_project_root() {
         state.project_root.unwrap(),
         project_root,
         "Should match provided root (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mcp_config_path_persistence() {
+    let (mut log, log_path) = common::create_test_log("mcp_config_path");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    // Target the Project scope so config_path is under the temp project root
+    state.config_scope = ConfigurationScope::Project;
+
+    // Set MCP config path
+    state.agent.mcp_config_path =
+        Some("/home/user/.config/agent-harbor/mcp-config.json".to_string());
+
+    writeln!(log, "Saving settings with MCP config path").expect("write log");
+
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[agent]"),
+        "Config should contain [agent] section (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("mcp-config-path = \"/home/user/.config/agent-harbor/mcp-config.json\""),
+        "Config should persist mcp-config-path (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mcp_config_path_omitted_when_none() {
+    let (mut log, log_path) = common::create_test_log("mcp_config_path_none");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    // Target the Project scope so config_path is under the temp project root
+    state.config_scope = ConfigurationScope::Project;
+
+    // Ensure MCP config path is None
+    state.agent.mcp_config_path = None;
+
+    writeln!(log, "Saving settings without MCP config path").expect("write log");
+
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
+
+    let config_path = ConfigurationScope::Project
+        .config_path(Some(&project_root))
+        .expect("config path should resolve");
+
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read generated config");
+
+    writeln!(log, "Config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        contents.contains("[agent]"),
+        "Config should contain [agent] section (log: {log_hint})"
+    );
+    assert!(
+        !contents.contains("mcp-config-path"),
+        "Config should NOT contain mcp-config-path when None (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_field_count() {
+    let (mut log, log_path) = common::create_test_log("agent_field_count");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let state = SettingsDialogState::new(&settings, None);
+
+    writeln!(
+        log,
+        "Agent settings field count: {}",
+        state.agent.field_count
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.field_count, 10,
+        "Agent settings should have 10 fields (including MCP config path) (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_mcp_config_path_whitespace_handling() {
+    let (mut log, log_path) = common::create_test_log("mcp_whitespace");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Navigate to Agent Settings tab
+    state.active_tab = SettingsTab::AgentSettings;
+    // Select the MCP config path field (index 9)
+    state.agent.selected_field = 9;
+
+    // Start editing the MCP config path field
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let enter_event = KeyEvent {
+        code: KeyCode::Enter,
+        modifiers: KeyModifiers::empty(),
+        kind: ratatui::crossterm::event::KeyEventKind::Press,
+        state: ratatui::crossterm::event::KeyEventState::empty(),
+    };
+
+    // First Enter starts editing
+    let handled = state.handle_key_event(&enter_event, &settings);
+    assert!(handled, "First Enter key should be handled");
+    assert!(
+        state.agent.mcp_config_path_editing,
+        "Should enter editing mode"
+    );
+    assert!(
+        state.agent.mcp_config_path_buffer.is_empty(),
+        "Buffer should start empty"
+    );
+
+    // Set the buffer to whitespace-only input
+    state.agent.mcp_config_path_buffer = "   \t  \n  ".to_string();
+
+    // Second Enter saves the whitespace
+    let handled = state.handle_key_event(&enter_event, &settings);
+    assert!(handled, "Second Enter key should be handled");
+
+    writeln!(
+        log,
+        "MCP config path after saving whitespace: {:?}",
+        state.agent.mcp_config_path
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.mcp_config_path, None,
+        "Whitespace-only input should result in None (log: {log_hint})"
+    );
+    assert!(
+        !state.agent.mcp_config_path_editing,
+        "Should exit editing mode"
+    );
+    assert!(
+        state.agent.mcp_config_path_buffer.is_empty(),
+        "Buffer should be cleared"
+    );
+    assert!(
+        state.has_unsaved_changes,
+        "Should mark as having unsaved changes"
+    );
+}
+
+#[test]
+fn test_load_mcp_config_path_from_toml() {
+    let (mut log, log_path) = common::create_test_log("load_mcp_from_toml");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    // Create a TOML file with MCP config path
+    let config_path = project_root.join(".agents").join("config.toml");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("create config dir");
+
+    let toml_content = r#"[agent]
+sandbox-profile = "local"
+working-copy-mode = "auto"
+fs-snapshots-provider = "auto"
+tui-style = "animated"
+output-format = "text"
+output-flavor = "native"
+allow-network = true
+record-sessions = true
+mcp-config-path = "/home/user/.config/agent-harbor/mcp-config.json"
+"#;
+
+    std::fs::write(&config_path, toml_content).expect("write test config");
+
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+
+    // Target the Project scope so it loads from our test config
+    state.config_scope = ConfigurationScope::Project;
+
+    // Re-load from settings (which should trigger TOML loading)
+    state.load_from_settings(&settings);
+
+    writeln!(
+        log,
+        "MCP config path after loading: {:?}",
+        state.agent.mcp_config_path
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.mcp_config_path,
+        Some("/home/user/.config/agent-harbor/mcp-config.json".to_string()),
+        "MCP config path should be loaded from TOML (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_load_mcp_config_path_none_from_toml() {
+    let (mut log, log_path) = common::create_test_log("load_mcp_none_from_toml");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+
+    // Use a temporary project root so we don't touch real user config
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    // Create a TOML file without MCP config path
+    let config_path = project_root.join(".agents").join("config.toml");
+    std::fs::create_dir_all(config_path.parent().unwrap()).expect("create config dir");
+
+    let toml_content = r#"[agent]
+sandbox-profile = "local"
+working-copy-mode = "auto"
+fs-snapshots-provider = "auto"
+tui-style = "animated"
+output-format = "text"
+output-flavor = "native"
+allow-network = true
+record-sessions = true
+"#;
+
+    std::fs::write(&config_path, toml_content).expect("write test config");
+
+    // Create state with Project scope from the start
+    let mut state = SettingsDialogState {
+        active_tab: SettingsTab::General,
+        config_scope: ConfigurationScope::Project, // Set to Project scope first
+        scope_selector_focused: false,
+        general: GeneralTabState::default(),
+        keyboard: KeyboardShortcutsTabState::default(),
+        agent: AgentSettingsTabState::default(),
+        active_agents: ActiveAgentsTabState::default(),
+        has_unsaved_changes: false,
+        project_root: Some(project_root.clone()),
+    };
+
+    // Load from settings (which should trigger TOML loading from Project scope)
+    state.load_from_settings(&settings);
+
+    writeln!(
+        log,
+        "MCP config path after loading: {:?}",
+        state.agent.mcp_config_path
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.mcp_config_path, None,
+        "MCP config path should be None when not present in TOML (log: {log_hint})"
     );
 }
