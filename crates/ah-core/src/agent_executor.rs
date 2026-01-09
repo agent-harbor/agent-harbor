@@ -165,8 +165,9 @@ impl AgentExecutor {
         match working_copy_mode {
             WorkingCopyMode::Snapshots => {
                 agent_args.push("--working-copy".to_string());
-                // Codex CLI expects the worktree label for snapshot-backed working copies
-                agent_args.push("worktree".to_string());
+                // Use "auto" to let the agent CLI select the best available snapshot provider
+                // (AgentFS, ZFS, Btrfs, or Git worktree as fallback)
+                agent_args.push("auto".to_string());
             }
             WorkingCopyMode::InPlace => {
                 agent_args.push("--working-copy".to_string());

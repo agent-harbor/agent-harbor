@@ -5,3 +5,4 @@ pub mod access_point;
 pub mod fs;
 pub mod models;
 pub mod start;
+pub mod workspace;
