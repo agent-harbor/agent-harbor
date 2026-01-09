@@ -1,7 +1,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-include = ["specs/**/*.md", "apps/docs.agent-harbor.dev/**/*.md"]
+include = ["specs/**/*.md", "apps/docs.agent-harbor.com/**/*.md"]
 exclude = [
   # Vendor directory (external dependencies, not our code)
   ".*/vendor/.*",
@@ -136,7 +136,7 @@ exclude = [
   "https://www.withsecure.com/.*",
   # Project badges and docs site sometimes fail TLS/redirect checks in CI
   "https://img.shields.io/.*",
-  "https://docs.agent-harbor.dev/.*",
+  "https://docs.agent-harbor.com/.*",
   "https://opensource.org/.*",
   # Nix sites often rate-limit or block CI TLS handshakes
   "https://nixos.org/.*",

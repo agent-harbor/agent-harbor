@@ -2,7 +2,7 @@
 
 [![CI Status](https://img.shields.io/github/actions/workflow/status/blocksense-network/agent-harbor/ci-badge.yml?branch=main&style=for-the-badge)](https://github.com/blocksense-network/agent-harbor/actions/workflows/ci.yml?query=event%3Amerge_group)
 [![License](https://img.shields.io/badge/License-AGPL_v3-blue.svg?style=for-the-badge)](https://opensource.org/license/agpl-v3)
-[![Docs](https://img.shields.io/badge/Docs-Nextra-blue?style=for-the-badge&logo=nextra)](https://docs.agent-harbor.dev)
+[![Docs](https://img.shields.io/badge/Docs-Nextra-blue?style=for-the-badge&logo=nextra)](https://docs.agent-harbor.com)
 
 **Instantly spawn dozens of YOLO agents in the most advanced local sandbox for macOS and Linux. Steer them with precision with agent session forking.**
 
