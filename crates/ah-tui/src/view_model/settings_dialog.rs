@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use tracing::error;
 
 /// Configuration scope determines which configuration file to write to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +249,12 @@ pub struct AgentSettingsTabState {
     pub allow_network: bool,
     /// Record sessions toggle
     pub record_sessions: bool,
+    /// MCP config path
+    pub mcp_config_path: Option<String>,
+    /// Whether MCP config path is being edited
+    pub mcp_config_path_editing: bool,
+    /// Buffer for editing MCP config path
+    pub mcp_config_path_buffer: String,
     /// Scroll offset
     pub scroll_offset: usize,
 }
@@ -256,7 +263,7 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 9, // sandbox, working_copy, fs_snapshots, tui_style, output_format, output_flavor, allow_network, record_sessions, strict_output
+            field_count: 10, // sandbox, working_copy, fs_snapshots, tui_style, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
@@ -265,6 +272,9 @@ impl Default for AgentSettingsTabState {
             output_flavor: "native".to_string(),
             allow_network: true,
             record_sessions: true,
+            mcp_config_path: None,
+            mcp_config_path_editing: false,
+            mcp_config_path_buffer: String::new(),
             scroll_offset: 0,
         }
     }
@@ -370,7 +380,185 @@ impl SettingsDialogState {
             self.active_agents.enabled_agents = agents.clone();
         }
 
+        // Load agent settings from TOML config
+        self.load_agent_settings_from_toml();
+
         self.has_unsaved_changes = false;
+    }
+
+    /// Load agent settings from TOML configuration files
+    fn load_agent_settings_from_toml(&mut self) {
+        use std::fs;
+
+        // Try to load from the current config scope
+        if let Some(config_path) = self.config_scope.config_path(self.project_root.as_ref()) {
+            if config_path.exists() {
+                match fs::read_to_string(&config_path) {
+                    Ok(content) => {
+                        match toml::from_str::<toml::Value>(&content) {
+                            Ok(toml_value) => {
+                                self.load_agent_settings_from_toml_value(&toml_value);
+                            }
+                            Err(e) => {
+                                // Log error but don't fail - use defaults
+                                error!(
+                                    "Failed to parse TOML config at {}: {}",
+                                    config_path.display(),
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Log error but don't fail - use defaults
+                        error!(
+                            "Failed to read TOML config at {}: {}",
+                            config_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load agent settings from parsed TOML value
+    fn load_agent_settings_from_toml_value(&mut self, toml_value: &toml::Value) {
+        if let Some(agent_table) = toml_value.get("agent") {
+            if let Some(agent_table) = agent_table.as_table() {
+                // Load sandbox profile
+                if let Some(sandbox_profile) = agent_table.get("sandbox-profile") {
+                    if let Some(s) = sandbox_profile.as_str() {
+                        self.agent.sandbox_profile = s.to_string();
+                    }
+                }
+
+                // Load working copy mode
+                if let Some(working_copy_mode) = agent_table.get("working-copy-mode") {
+                    if let Some(s) = working_copy_mode.as_str() {
+                        self.agent.working_copy_mode = s.to_string();
+                    }
+                }
+
+                // Load fs snapshots provider
+                if let Some(fs_snapshots_provider) = agent_table.get("fs-snapshots-provider") {
+                    if let Some(s) = fs_snapshots_provider.as_str() {
+                        self.agent.fs_snapshots_provider = s.to_string();
+                    }
+                }
+
+                // Load TUI style
+                if let Some(tui_style) = agent_table.get("tui-style") {
+                    if let Some(s) = tui_style.as_str() {
+                        self.agent.tui_style = s.to_string();
+                    }
+                }
+
+                // Load output format
+                if let Some(output_format) = agent_table.get("output-format") {
+                    if let Some(s) = output_format.as_str() {
+                        self.agent.output_format = s.to_string();
+                    }
+                }
+
+                // Load output flavor
+                if let Some(output_flavor) = agent_table.get("output-flavor") {
+                    if let Some(s) = output_flavor.as_str() {
+                        self.agent.output_flavor = s.to_string();
+                    }
+                }
+
+                // Load allow network
+                if let Some(allow_network) = agent_table.get("allow-network") {
+                    if let Some(b) = allow_network.as_bool() {
+                        self.agent.allow_network = b;
+                    }
+                }
+
+                // Load record sessions
+                if let Some(record_sessions) = agent_table.get("record-sessions") {
+                    if let Some(b) = record_sessions.as_bool() {
+                        self.agent.record_sessions = b;
+                    }
+                }
+
+                // Load MCP config path
+                if let Some(mcp_config_path) = agent_table.get("mcp-config-path") {
+                    if let Some(s) = mcp_config_path.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            self.agent.mcp_config_path = Some(trimmed.to_string());
+                        } else {
+                            self.agent.mcp_config_path = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Load general settings from TOML
+        if let Some(general_table) = toml_value.get("general") {
+            if let Some(general_table) = general_table.as_table() {
+                // Load theme
+                if let Some(theme) = general_table.get("theme") {
+                    if let Some(s) = theme.as_str() {
+                        self.general.theme = s.to_string();
+                    }
+                }
+
+                // Load font style
+                if let Some(font_style) = general_table.get("font-style") {
+                    if let Some(s) = font_style.as_str() {
+                        self.general.font_style = match s {
+                            "unicode" => FontStyle::Unicode,
+                            "nerd-font" => FontStyle::NerdFont,
+                            "ascii" => FontStyle::Ascii,
+                            _ => FontStyle::Unicode,
+                        };
+                    }
+                }
+
+                // Load high contrast
+                if let Some(high_contrast) = general_table.get("high-contrast") {
+                    if let Some(b) = high_contrast.as_bool() {
+                        self.general.high_contrast = b;
+                    }
+                }
+
+                // Load activity lines
+                if let Some(activity_lines) = general_table.get("activity-lines") {
+                    if let Some(n) = activity_lines.as_integer() {
+                        self.general.activity_lines = n as u16;
+                    }
+                }
+
+                // Load card height
+                if let Some(card_height) = general_table.get("card-height") {
+                    if let Some(n) = card_height.as_integer() {
+                        self.general.card_height = n as u16;
+                    }
+                }
+
+                // Load dialog style
+                if let Some(dialog_style) = general_table.get("dialog-style") {
+                    if let Some(s) = dialog_style.as_str() {
+                        self.general.dialog_style = match s {
+                            "modal" => SelectionDialogStyle::Modal,
+                            "inline" => SelectionDialogStyle::Inline,
+                            "default" => SelectionDialogStyle::Default,
+                            _ => SelectionDialogStyle::Default,
+                        };
+                    }
+                }
+
+                // Load word wrap
+                if let Some(word_wrap) = general_table.get("word-wrap") {
+                    if let Some(b) = word_wrap.as_bool() {
+                        self.general.word_wrap = b;
+                    }
+                }
+            }
+        }
     }
 
     /// Check if current scope is writable
@@ -613,6 +801,9 @@ impl SettingsDialogState {
         // Apply active agents
         new_settings.default_agents = Some(self.active_agents.enabled_agents.clone());
 
+        // TODO: Apply MCP config path when Settings struct has the field
+        // new_settings.mcp_config_path = self.agent.mcp_config_path.clone();
+
         // TODO: Apply other settings as Settings struct is expanded
 
         new_settings
@@ -746,10 +937,15 @@ impl SettingsDialogState {
             .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(
             &mut toml,
-            "record-sessions = {}\n",
+            "record-sessions = {}",
             self.agent.record_sessions
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        if let Some(path) = &self.agent.mcp_config_path {
+            writeln!(&mut toml, "mcp-config-path = \"{}\"", path)
+                .map_err(|e| format!("Failed to write TOML: {}", e))?;
+        }
+        writeln!(&mut toml).map_err(|e| format!("Failed to write TOML: {}", e))?;
 
         // Write default agents section if any are enabled
         if !self.active_agents.enabled_agents.is_empty() {
@@ -983,6 +1179,54 @@ impl SettingsDialogState {
             }
         }
 
+        // Handle MCP config path editing mode
+        if self.agent.mcp_config_path_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    // Cancel editing without saving
+                    self.agent.mcp_config_path_editing = false;
+                    self.agent.mcp_config_path_buffer.clear();
+                    return true;
+                }
+                KeyCode::Enter => {
+                    // Save buffer to mcp_config_path
+                    let trimmed = self.agent.mcp_config_path_buffer.trim();
+                    if trimmed.is_empty() {
+                        self.agent.mcp_config_path = None;
+                    } else {
+                        self.agent.mcp_config_path = Some(trimmed.to_string());
+                    }
+                    self.agent.mcp_config_path_editing = false;
+                    self.agent.mcp_config_path_buffer.clear();
+                    self.has_unsaved_changes = true;
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    // Remove last character from buffer
+                    self.agent.mcp_config_path_buffer.pop();
+                    return true;
+                }
+                KeyCode::Char('u')
+                    if key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    // Clear the buffer
+                    self.agent.mcp_config_path_buffer.clear();
+                    return true;
+                }
+                KeyCode::Char(c)
+                    if key.modifiers.is_empty()
+                        || key
+                            .modifiers
+                            .contains(ratatui::crossterm::event::KeyModifiers::SHIFT) =>
+                {
+                    // Append character to buffer
+                    self.agent.mcp_config_path_buffer.push(c);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 self.agent.previous_field();
@@ -993,16 +1237,31 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                // For MCP config path field (field 9), enter edit mode
+                if self.agent.selected_field == 9 {
+                    self.agent.mcp_config_path_editing = true;
+                    self.agent.mcp_config_path_buffer =
+                        self.agent.mcp_config_path.clone().unwrap_or_default();
+                    return true;
+                }
                 // Toggle boolean fields or cycle enum values
                 self.cycle_current_field(true);
                 true
             }
             KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                // Don't cycle for MCP config path field
+                if self.agent.selected_field == 9 {
+                    return false;
+                }
                 // Cycle through enum values backward
                 self.cycle_current_field(false);
                 true
             }
             KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                // Don't cycle for MCP config path field
+                if self.agent.selected_field == 9 {
+                    return false;
+                }
                 // Cycle through enum values forward
                 self.cycle_current_field(true);
                 true

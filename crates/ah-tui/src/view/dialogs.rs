@@ -518,6 +518,60 @@ fn render_agent_settings_tab(
         ]));
     }
 
+    // Add blank line separator
+    lines.push(Line::from(""));
+
+    // Add MCP Tools section header
+    lines.push(Line::from(
+        Span::styled("MCP Tools", Style::default().fg(theme.primary)).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(""));
+
+    // Add MCP Config Path field (field index 9)
+    let is_mcp_selected = 9 == settings_state.agent.selected_field;
+
+    let mcp_label_style = if is_mcp_selected {
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.muted)
+    };
+
+    let mcp_value_display = if settings_state.agent.mcp_config_path_editing {
+        // Show buffer with editing indicator
+        format!(
+            "{} (editing...)",
+            settings_state.agent.mcp_config_path_buffer
+        )
+    } else {
+        // Show current value or "none"
+        match &settings_state.agent.mcp_config_path {
+            Some(path) => {
+                // Truncate if too long
+                if path.len() > 50 {
+                    format!("{}...", &path[..47])
+                } else {
+                    path.clone()
+                }
+            }
+            None => "none".to_string(),
+        }
+    };
+
+    let mcp_field_style = if is_mcp_selected {
+        Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(theme.text)
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {:<25}", "Config Path"), mcp_label_style),
+        Span::styled(format!("{:<20}", mcp_value_display), mcp_field_style),
+        Span::styled(
+            "Path to mcp-config.json file",
+            Style::default().fg(theme.muted).italic(),
+        ),
+    ]));
+
     let content = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(content, area);
 }
