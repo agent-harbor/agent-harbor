@@ -730,15 +730,15 @@ test-cgroups:
 
 # Build Agent Harbor Dev site (Next.js static export)
 website-build:
-    yarn workspace @agent-harbor/agent-harbor.dev run build
+    yarn workspace @agent-harbor/agent-harbor.com run build
 
 # Run Agent Harbor Dev site development server
 website-dev:
-    yarn workspace @agent-harbor/agent-harbor.dev run dev
+    yarn workspace @agent-harbor/agent-harbor.com run dev
 
 # Lint Agent Harbor Dev site
 website-lint:
-    yarn workspace @agent-harbor/agent-harbor.dev run lint
+    yarn workspace @agent-harbor/agent-harbor.com run lint
 
 # WebUI Development Targets
 # ========================
