@@ -7,7 +7,7 @@
       "webui/shared",
       "webui/mock-server",
       "webui/e2e-tests",
-      "apps/docs.agent-harbor.dev",
+      "apps/docs.agent-harbor.com",
       "apps/agent-harbor.com"
     ]
   },

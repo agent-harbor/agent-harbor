@@ -39,9 +39,9 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@agent-harbor/docs.agent-harbor.dev@workspace:apps/docs.agent-harbor.dev":
+"@agent-harbor/docs.agent-harbor.com@workspace:apps/docs.agent-harbor.com":
   version: 0.0.0-use.local
-  resolution: "@agent-harbor/docs.agent-harbor.dev@workspace:apps/docs.agent-harbor.dev"
+  resolution: "@agent-harbor/docs.agent-harbor.com@workspace:apps/docs.agent-harbor.com"
   dependencies:
     "@tailwindcss/postcss": "npm:^4.1.17"
     "@types/node": "npm:24.10.1"
