@@ -1586,11 +1586,17 @@ impl ViewModel {
 
                     // Build params for this specific agent instance by recreating the builder
                     // with just this one agent
+                    // IMPORTANT: Set count to 1 since we're already creating separate task cards
+                    // for each instance. If we keep the original count, local_task_manager will
+                    // spawn agent.count instances again, doubling the number of agents!
+                    let mut single_instance_agent = agent.clone();
+                    single_instance_agent.count = 1;
+
                     let mut agent_builder = ah_core::task_manager::TaskLaunchParams::builder()
                         .starting_point(base_params.starting_point().clone())
                         .working_copy_mode(*base_params.working_copy_mode())
                         .description(base_params.description().to_string())
-                        .agents(vec![agent.clone()]) // Only this agent
+                        .agents(vec![single_instance_agent]) // Only this agent with count=1
                         .agent_type(base_params.agent_type().clone())
                         .split_mode(*base_params.split_mode())
                         .focus(base_params.focus())
