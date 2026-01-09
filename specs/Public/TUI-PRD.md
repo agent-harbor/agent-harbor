@@ -274,6 +274,7 @@ The settings dialog uses tabs to organize configuration options:
   - **Provider Mappings**: Mapping editor for adding tuples (in agent software X, map model X to provider Y's model Z)
 
 - **MCP Tools List**: Available Model Context Protocol tools for agents
+  - **Config Path**: Path to the mcp-config.json file which contains MCP server configurations
   - **Filesystem Access**: File reading, writing, directory operations
   - **Git Operations**: Repository management, commit history
   - **Terminal Commands**: Safe command execution with restrictions
