@@ -8,7 +8,7 @@
       "webui/mock-server",
       "webui/e2e-tests",
       "apps/docs.agent-harbor.dev",
-      "apps/agent-harbor.dev"
+      "apps/agent-harbor.com"
     ]
   },
   "scripts": {

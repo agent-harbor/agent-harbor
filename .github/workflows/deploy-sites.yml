@@ -47,7 +47,7 @@ jobs:
           - label: Website
             cf_project: agent-harbor
             build_command: just website-build
-            dist_path: apps/agent-harbor.dev/out
+            dist_path: apps/agent-harbor.com/out
     uses: ./.github/workflows/reusable-deploy-site.yml
     permissions:
       contents: read
