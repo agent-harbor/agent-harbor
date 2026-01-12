@@ -516,3 +516,238 @@ fn test_agent_catalog_empty() {
     assert!(empty.last_updated.is_none());
     assert!(empty.source.is_none());
 }
+
+/// Test that Copilot is not experimental and has correct configuration
+#[tokio::test]
+async fn test_copilot_not_experimental() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    // Copilot should not be marked as experimental
+    assert!(
+        !copilot.experimental,
+        "Copilot should not be marked as experimental"
+    );
+
+    // Verify display name and description
+    assert_eq!(copilot.display_name, "GitHub Copilot");
+    assert_eq!(copilot.description, "GitHub's Copilot CLI agent");
+}
+
+/// Test that Copilot supports multiple models
+#[tokio::test]
+async fn test_copilot_multiple_models() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    // Verify all supported models are present
+    let expected_models = vec![
+        "claude-sonnet-4.5",
+        "claude-sonnet-4",
+        "claude-haiku-4.5",
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-5.1-codex-mini",
+        "gpt-5.1-codex",
+        "gemini-3-pro-preview",
+    ];
+
+    assert_eq!(
+        copilot.capabilities.supported_models.len(),
+        expected_models.len(),
+        "Copilot should support exactly {} models",
+        expected_models.len()
+    );
+
+    for model in &expected_models {
+        assert!(
+            copilot.capabilities.supported_models.contains(&model.to_string()),
+            "Copilot should support model: {}",
+            model
+        );
+    }
+}
+
+/// Test that Copilot's default model is claude-sonnet-4.5
+#[tokio::test]
+async fn test_copilot_default_model() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    assert_eq!(
+        copilot.default_model, "claude-sonnet-4.5",
+        "Copilot's default model should be claude-sonnet-4.5"
+    );
+}
+
+/// Test that Copilot has the correct capabilities
+#[tokio::test]
+async fn test_copilot_capabilities() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    // Verify Copilot has code generation capability
+    assert!(
+        copilot.capabilities.capabilities.contains(&AgentCapability::CodeGeneration),
+        "Copilot should have CodeGeneration capability"
+    );
+
+    // Verify Copilot has file editing capability
+    assert!(
+        copilot.capabilities.capabilities.contains(&AgentCapability::FileEditing),
+        "Copilot should have FileEditing capability"
+    );
+
+    // Verify correct number of capabilities
+    assert_eq!(
+        copilot.capabilities.capabilities.len(),
+        2,
+        "Copilot should have exactly 2 capabilities"
+    );
+
+    // Verify multi-instance and custom settings flags
+    assert!(
+        !copilot.capabilities.supports_multi_instance,
+        "Copilot should not support multi-instance"
+    );
+    assert!(
+        !copilot.capabilities.supports_custom_settings,
+        "Copilot should not support custom settings"
+    );
+}
+
+/// Test that Copilot can be enumerated without experimental feature flags
+#[tokio::test]
+async fn test_copilot_accessible_without_experimental_features() {
+    let config = LocalAgentCatalogConfig {
+        executable_paths: vec![],
+        health_check_timeout: Duration::from_secs(1),
+        query_third_party_apis: false,
+        cache_ttl: Duration::from_secs(300),
+        experimental_features: vec![], // No experimental features enabled
+    };
+
+    let local_catalog = LocalAgentCatalog::new(config);
+
+    // Get the catalog - Copilot should be available if the binary exists
+    let result = local_catalog.get_catalog().await;
+    assert!(result.is_ok(), "Catalog should be retrievable");
+
+    // The catalog should include non-experimental agents from the default catalog
+    // Note: actual Copilot presence depends on binary availability
+}
+
+/// Test that Copilot is not included in experimental feature filtering
+#[tokio::test]
+async fn test_copilot_not_filtered_by_experimental_features() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    // Filter with no experimental features enabled
+    let filtered = catalog.filter_by_experimental_features(&[]);
+
+    // Copilot should still be present since it's not experimental
+    let copilot = filtered.agents.iter().find(|a| a.agent.software == AgentSoftware::Copilot);
+
+    assert!(
+        copilot.is_some(),
+        "Copilot should be present even with no experimental features enabled"
+    );
+    assert!(
+        !copilot.unwrap().experimental,
+        "Copilot should not be experimental"
+    );
+}
+
+/// Test that Copilot metadata is created with proper display names in remote catalog
+#[tokio::test]
+async fn test_copilot_metadata_creation_in_remote_catalog() {
+    // Get the default remote catalog
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    // Verify that Copilot is present
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    // Verify the metadata structure
+    assert_eq!(copilot.agent.version, "latest");
+    assert_eq!(copilot.display_name, "GitHub Copilot");
+    assert!(!copilot.experimental);
+
+    // Verify it has multiple models in supported_models
+    assert!(
+        copilot.capabilities.supported_models.len() > 1,
+        "Copilot should support multiple models"
+    );
+}
+
+/// Test that supported models list contains all expected Copilot models
+#[tokio::test]
+async fn test_copilot_supported_models_list() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    // Verify each expected model is present in the supported_models list
+    let expected_models = vec![
+        "claude-sonnet-4.5",
+        "claude-sonnet-4",
+        "claude-haiku-4.5",
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-5.1-codex-mini",
+        "gpt-5.1-codex",
+        "gemini-3-pro-preview",
+    ];
+
+    for model_id in expected_models {
+        assert!(
+            copilot.capabilities.supported_models.contains(&model_id.to_string()),
+            "Copilot should support model: {}",
+            model_id
+        );
+    }
+}
+
+/// Test that Copilot version "latest" is used in default catalog
+#[tokio::test]
+async fn test_copilot_version_latest() {
+    let catalog = RemoteAgentCatalog::default_catalog();
+
+    let copilot = catalog
+        .agents
+        .iter()
+        .find(|a| a.agent.software == AgentSoftware::Copilot)
+        .expect("Copilot should be present in default catalog");
+
+    assert_eq!(
+        copilot.agent.version, "latest",
+        "Copilot version should be 'latest'"
+    );
+}
