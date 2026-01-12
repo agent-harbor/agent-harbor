@@ -346,29 +346,6 @@ impl RemoteAgentCatalog {
             },
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GitHub Copilot".to_string(),
-                description: "GitHub's Copilot CLI agent".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
-                    supports_multi_instance: false,
-                    supports_custom_settings: false,
-                    capabilities: vec![
-                        ah_domain_types::AgentCapability::CodeGeneration,
-                        ah_domain_types::AgentCapability::FileEditing,
-                    ],
-                },
-                default_model: "default".to_string(),
-                default_count: 1,
-                default_settings: std::collections::HashMap::new(),
-                settings_schema_ref: None,
-                acp_stdio_launch_command: None,
-            },
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Copilot,
                     version: "latest".to_string(),
                 },
@@ -376,7 +353,16 @@ impl RemoteAgentCatalog {
                 description: "GitHub's Copilot CLI agent".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
+                    supported_models: vec![
+                        "claude-sonnet-4.5".to_string(),
+                        "claude-sonnet-4".to_string(),
+                        "claude-haiku-4.5".to_string(),
+                        "gpt-5".to_string(),
+                        "gpt-5.1".to_string(),
+                        "gpt-5.1-codex-mini".to_string(),
+                        "gpt-5.1-codex".to_string(),
+                        "gemini-3-pro-preview".to_string(),
+                    ],
                     supports_multi_instance: false,
                     supports_custom_settings: false,
                     capabilities: vec![
@@ -384,7 +370,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::FileEditing,
                     ],
                 },
-                default_model: "default".to_string(),
+                default_model: "claude-sonnet-4.5".to_string(),
                 default_count: 1,
                 default_settings: std::collections::HashMap::new(),
                 settings_schema_ref: None,
@@ -707,9 +693,18 @@ fn _default_catalog() -> AgentCatalog {
         },
         display_name: "GitHub Copilot".to_string(),
         description: "GitHub Copilot CLI agent for AI-powered code assistance".to_string(),
-        experimental: true,
+        experimental: false,
         capabilities: AgentCapabilities {
-            supported_models: vec!["default".to_string()],
+            supported_models: vec![
+                "claude-sonnet-4.5".to_string(),
+                "claude-sonnet-4".to_string(),
+                "claude-haiku-4.5".to_string(),
+                "gpt-5".to_string(),
+                "gpt-5.1".to_string(),
+                "gpt-5.1-codex-mini".to_string(),
+                "gpt-5.1-codex".to_string(),
+                "gemini-3-pro-preview".to_string(),
+            ],
             supports_multi_instance: false,
             supports_custom_settings: false,
             capabilities: vec![
@@ -717,7 +712,7 @@ fn _default_catalog() -> AgentCatalog {
                 AgentCapability::FileEditing,
             ],
         },
-        default_model: "default".to_string(),
+        default_model: "claude-sonnet-4.5".to_string(),
         default_count: 1,
         default_settings: std::collections::HashMap::new(),
         settings_schema_ref: None,
@@ -901,10 +896,7 @@ impl LocalAgentCatalog {
 
         // Check if experimental features are enabled for experimental agents
         match software {
-            AgentSoftware::Copilot
-            | AgentSoftware::Gemini
-            | AgentSoftware::CursorCli
-            | AgentSoftware::Goose => {
+            AgentSoftware::Gemini | AgentSoftware::CursorCli | AgentSoftware::Goose => {
                 // For experimental agents, check both availability and feature flag
                 if !self.is_experimental_feature_enabled(software) {
                     return None;
@@ -927,7 +919,6 @@ impl LocalAgentCatalog {
     /// Check if an experimental feature is enabled for the given agent software
     fn is_experimental_feature_enabled(&self, software: &AgentSoftware) -> bool {
         let feature = match software {
-            AgentSoftware::Copilot => ExperimentalFeature::Copilot,
             AgentSoftware::Gemini => ExperimentalFeature::Gemini,
             AgentSoftware::CursorCli => ExperimentalFeature::CursorCli,
             AgentSoftware::Goose => ExperimentalFeature::Goose,
@@ -1065,6 +1056,51 @@ impl LocalAgentCatalog {
                         model_id: "gemini-flash".to_string(),
                         name: "gemini-flash".to_string(),
                         description: None,
+                    },
+                ],
+                None,
+            ),
+            AgentSoftware::Copilot => (
+                vec![
+                    ModelInfo {
+                        model_id: "claude-sonnet-4.5".to_string(),
+                        name: "claude-sonnet-4.5".to_string(),
+                        description: Some("Claude Sonnet 4.5".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "claude-sonnet-4".to_string(),
+                        name: "claude-sonnet-4".to_string(),
+                        description: Some("Claude Sonnet 4".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "claude-haiku-4.5".to_string(),
+                        name: "claude-haiku-4.5".to_string(),
+                        description: Some("Claude Haiku 4.5".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5".to_string(),
+                        name: "gpt-5".to_string(),
+                        description: Some("GPT-5".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1".to_string(),
+                        name: "gpt-5.1".to_string(),
+                        description: Some("GPT-5.1".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex-mini".to_string(),
+                        name: "gpt-5.1-codex-mini".to_string(),
+                        description: Some("GPT-5.1 Codex Mini".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gpt-5.1-codex".to_string(),
+                        name: "gpt-5.1-codex".to_string(),
+                        description: Some("GPT-5.1 Codex".to_string()),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-3-pro-preview".to_string(),
+                        name: "gemini-3-pro-preview".to_string(),
+                        description: Some("Gemini 3 Pro Preview".to_string()),
                     },
                 ],
                 None,
@@ -1311,7 +1347,7 @@ impl LocalAgentCatalog {
                 AgentSoftware::Copilot => (
                     "Copilot".to_string(),
                     "GitHub Copilot CLI agent".to_string(),
-                    true,
+                    false,
                     vec![
                         AgentCapability::CodeGeneration,
                         AgentCapability::FileEditing,
@@ -1395,6 +1431,17 @@ impl LocalAgentCatalog {
                 "gpt-5.1-codex-high" => "GPT-5.1 Codex (High)".to_string(),
                 "gpt-5.1-codex-medium" => "GPT-5.1 Codex (Medium)".to_string(),
                 "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
+                _ => format!("{} {}", base_display_name, model),
+            },
+            AgentSoftware::Copilot => match model.as_str() {
+                "claude-sonnet-4.5" => "GitHub Copilot (Claude Sonnet 4.5)".to_string(),
+                "claude-sonnet-4" => "GitHub Copilot (Claude Sonnet 4)".to_string(),
+                "claude-haiku-4.5" => "GitHub Copilot (Claude Haiku 4.5)".to_string(),
+                "gpt-5" => "GitHub Copilot (GPT-5)".to_string(),
+                "gpt-5.1" => "GitHub Copilot (GPT-5.1)".to_string(),
+                "gpt-5.1-codex-mini" => "GitHub Copilot (GPT-5.1 Codex Mini)".to_string(),
+                "gpt-5.1-codex" => "GitHub Copilot (GPT-5.1 Codex)".to_string(),
+                "gemini-3-pro-preview" => "GitHub Copilot (Gemini 3 Pro Preview)".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Opencode => {
