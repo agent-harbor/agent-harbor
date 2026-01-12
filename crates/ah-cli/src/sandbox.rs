@@ -41,8 +41,12 @@ use std::path::{Path, PathBuf};
 enum FsProviderArg {
     /// Auto-detect the best available snapshot provider
     Auto,
-    /// AgentFS overlay filesystem
+    /// AgentFS overlay filesystem (auto-selects best mode for platform)
     Agentfs,
+    /// AgentFS using FUSE mode (requires libfuse on Linux or macFUSE on macOS)
+    AgentfsFuse,
+    /// AgentFS using interpose mode (macOS only)
+    AgentfsInterpose,
     /// Git shadow commits
     Git,
     /// ZFS filesystem snapshots
@@ -1147,6 +1151,8 @@ fn convert_fs_snapshots_type(fs_snapshots: FsSnapshotsType) -> FsProviderArg {
     match fs_snapshots {
         FsSnapshotsType::Auto => FsProviderArg::Auto,
         FsSnapshotsType::Agentfs => FsProviderArg::Agentfs,
+        FsSnapshotsType::AgentfsFuse => FsProviderArg::AgentfsFuse,
+        FsSnapshotsType::AgentfsInterpose => FsProviderArg::AgentfsInterpose,
         FsSnapshotsType::Git => FsProviderArg::Git,
         FsSnapshotsType::Zfs => FsProviderArg::Zfs,
         FsSnapshotsType::Btrfs => FsProviderArg::Btrfs,
@@ -1363,6 +1369,132 @@ pub async fn prepare_workspace_with_fallback(
             {
                 return Err(anyhow::anyhow!(
                     "AgentFS provider requested but not compiled (missing 'agentfs' feature)"
+                ));
+            }
+        }
+        FsProviderArg::AgentfsFuse => {
+            #[cfg(feature = "agentfs")]
+            {
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    provider_requested = "agentfs-fuse",
+                    workspace_path = %workspace_path.display(),
+                    platform = std::env::consts::OS,
+                    "AgentFS FUSE mode explicitly requested for sandbox"
+                );
+
+                let provider =
+                    ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+                let capabilities = provider.detect_capabilities(workspace_path);
+
+                if capabilities.score > 0 {
+                    let mode = WorkingCopyMode::CowOverlay;
+                    let result = if let Some(existing_branch) = branch_id {
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
+                    } else {
+                        provider.prepare_writable_workspace(workspace_path, mode)
+                    };
+
+                    match result {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                target: "ah::sandbox::agentfs",
+                                provider = "AgentFS-FUSE",
+                                mode = ?mode,
+                                exec_path = %workspace.exec_path.display(),
+                                "Successfully prepared AgentFS FUSE workspace"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                target: "ah::sandbox::agentfs",
+                                error = %err,
+                                "AgentFS FUSE mode failed"
+                            );
+                        }
+                    }
+                }
+                return Err(anyhow::anyhow!(
+                    "AgentFS FUSE mode explicitly requested but failed. \
+                     On macOS, ensure macFUSE is installed and a FUSE mount is active. \
+                     On Linux, ensure libfuse is available."
+                ));
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                return Err(anyhow::anyhow!(
+                    "AgentFS FUSE provider requested but not compiled (missing 'agentfs' feature)"
+                ));
+            }
+        }
+        FsProviderArg::AgentfsInterpose => {
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            {
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    provider_requested = "agentfs-interpose",
+                    workspace_path = %workspace_path.display(),
+                    "AgentFS interpose mode explicitly requested for sandbox"
+                );
+
+                let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
+                    ah_fs_snapshots::AgentFsMode::Interpose,
+                );
+                let capabilities = provider.detect_capabilities(workspace_path);
+
+                if capabilities.score > 0 {
+                    let mode = WorkingCopyMode::CowOverlay;
+                    let result = if let Some(existing_branch) = branch_id {
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
+                    } else {
+                        provider.prepare_writable_workspace(workspace_path, mode)
+                    };
+
+                    match result {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                target: "ah::sandbox::agentfs",
+                                provider = "AgentFS-Interpose",
+                                mode = ?mode,
+                                exec_path = %workspace.exec_path.display(),
+                                "Successfully prepared AgentFS interpose workspace"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                target: "ah::sandbox::agentfs",
+                                error = %err,
+                                "AgentFS interpose mode failed"
+                            );
+                        }
+                    }
+                }
+                return Err(anyhow::anyhow!(
+                    "AgentFS interpose mode explicitly requested but failed. \
+                     Ensure the AgentFS daemon is running: just start-ah-fs-snapshots-daemon"
+                ));
+            }
+            #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+            {
+                return Err(anyhow::anyhow!(
+                    "AgentFS interpose mode is only supported on macOS. \
+                     Use --fs-snapshots=agentfs-fuse on Linux."
+                ));
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                return Err(anyhow::anyhow!(
+                    "AgentFS interpose provider requested but not compiled (missing 'agentfs' feature)"
                 ));
             }
         }

@@ -48,16 +48,75 @@ const META_SOCKET_PATH: &str = "agentfs.socket.path";
 #[allow(dead_code)] // Reserved for future use
 const META_SNAPSHOT_ID: &str = "agentfs.snapshot.id";
 
+/// AgentFS operation mode.
+///
+/// On macOS, AgentFS supports two modes:
+/// - **Fuse**: Uses macFUSE kernel extension for true filesystem mounting
+/// - **Interpose**: Uses DYLD_INSERT_LIBRARIES to intercept syscalls (no kernel extension needed)
+///
+/// On Linux, only FUSE mode is supported (using libfuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentFsMode {
+    /// Auto-detect the best mode for the platform:
+    /// - Linux: FUSE (only option)
+    /// - macOS: Interpose (default, no kernel extension needed)
+    #[default]
+    Auto,
+    /// Use FUSE mode (requires libfuse on Linux or macFUSE on macOS)
+    Fuse,
+    /// Use interpose mode (macOS only, uses DYLD injection)
+    Interpose,
+}
+
 pub struct AgentFsProvider {
     platform: PlatformSupport,
+    mode: AgentFsMode,
     _state: Arc<Mutex<AgentFsState>>,
 }
 
 impl AgentFsProvider {
+    /// Create a new AgentFsProvider with auto-detected mode.
     pub fn new() -> Self {
+        Self::with_mode(AgentFsMode::Auto)
+    }
+
+    /// Create a new AgentFsProvider with a specific mode.
+    pub fn with_mode(mode: AgentFsMode) -> Self {
         Self {
             platform: PlatformSupport::detect(),
+            mode,
             _state: Arc::new(Mutex::new(AgentFsState::default())),
+        }
+    }
+
+    /// Get the configured mode.
+    pub fn mode(&self) -> AgentFsMode {
+        self.mode
+    }
+
+    /// Resolve the effective mode for the current platform.
+    ///
+    /// - On Linux: Always returns Fuse (interpose not supported)
+    /// - On macOS with Auto: Returns Interpose (default)
+    /// - On macOS with explicit mode: Returns that mode
+    #[allow(dead_code)]
+    fn effective_mode(&self) -> AgentFsMode {
+        match self.mode {
+            AgentFsMode::Auto => {
+                #[cfg(target_os = "linux")]
+                {
+                    AgentFsMode::Fuse
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    AgentFsMode::Interpose
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    AgentFsMode::Fuse // Default fallback
+                }
+            }
+            other => other,
         }
     }
 
@@ -84,7 +143,8 @@ impl AgentFsProvider {
         )))
     }
 
-    #[cfg(all(feature = "agentfs", target_os = "linux"))]
+    // FUSE workspace preparation is available on both Linux and macOS
+    #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
     fn prepare_fuse_workspace(
         &self,
         repo: &Path,
@@ -97,7 +157,9 @@ impl AgentFsProvider {
     ///
     /// If `branch_id` is provided, binds to that branch instead of creating a new one.
     /// This allows files to persist across sandbox invocations.
-    #[cfg(all(feature = "agentfs", target_os = "linux"))]
+    ///
+    /// On macOS, this requires macFUSE to be installed and a FUSE mount to be active.
+    #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
     fn prepare_fuse_workspace_impl(
         &self,
         repo: &Path,
@@ -140,11 +202,23 @@ impl AgentFsProvider {
             mode: requested_mode,
         };
 
-        self._state
-            .lock()
-            .expect("AgentFS provider state poisoned")
-            .sessions
-            .insert(cleanup_token.clone(), session);
+        // Insert session into state - on macOS, wrap in MacOsSession::Fuse
+        #[cfg(target_os = "linux")]
+        {
+            self._state
+                .lock()
+                .expect("AgentFS provider state poisoned")
+                .sessions
+                .insert(cleanup_token.clone(), session);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self._state
+                .lock()
+                .expect("AgentFS provider state poisoned")
+                .sessions
+                .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
+        }
 
         Ok(PreparedWorkspace {
             exec_path: workspace.workspace_path,
@@ -335,6 +409,39 @@ impl FsSnapshotProvider for AgentFsProvider {
 
         #[cfg(all(feature = "agentfs", target_os = "macos"))]
         {
+            // On macOS, AgentFS can use either FUSE (macFUSE) or interpose mode.
+            // The mode is determined by the configured AgentFsMode.
+            let effective_mode = self.effective_mode();
+            tracing::info!(mode = ?effective_mode, "AgentFS mode for macOS");
+
+            match effective_mode {
+                AgentFsMode::Fuse => {
+                    // FUSE mode requested - this requires macFUSE and a FUSE mount
+                    tracing::info!("Using macOS FUSE mode");
+                    match self.prepare_fuse_workspace(repo, mode) {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                workspace = %workspace.exec_path.display(),
+                                "Successfully prepared macOS FUSE workspace"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(e) => {
+                            // FUSE was explicitly requested but failed - don't fall back
+                            return Err(Error::provider(format!(
+                                "AgentFS FUSE mode failed (explicitly requested): {}",
+                                e
+                            )));
+                        }
+                    }
+                }
+                AgentFsMode::Auto | AgentFsMode::Interpose => {
+                    // Use interpose mode (default on macOS)
+                    tracing::info!("Using macOS interpose mode");
+                }
+            }
+
+            // Use interpose mode
             let requested_mode = match mode {
                 WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
                 other => return Self::unsupported_mode(other),
@@ -465,55 +572,92 @@ impl FsSnapshotProvider for AgentFsProvider {
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
         #[cfg(all(feature = "agentfs", target_os = "macos"))]
         {
-            let (harness, cleanup_token, branch_id) = {
-                let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-                let session = state_guard.sessions.get(&ws.cleanup_token).ok_or_else(|| {
-                    Error::provider(format!(
-                        "Unknown AgentFS workspace cleanup token: {}",
-                        ws.cleanup_token
-                    ))
-                })?;
-                (
-                    session.harness.clone(),
-                    session.cleanup_token.clone(),
-                    session.branch_id.clone(),
-                )
-            };
+            let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+            let session = state_guard.sessions.get(&ws.cleanup_token).ok_or_else(|| {
+                Error::provider(format!(
+                    "Unknown AgentFS workspace cleanup token: {}",
+                    ws.cleanup_token
+                ))
+            })?;
 
-            let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-            let snapshot = client
-                .snapshot_create(label.map(|s| s.to_string()))
-                .map_err(|e| Error::provider(e.to_string()))?;
+            match session {
+                MacOsSession::Interpose(interpose_session) => {
+                    let harness = interpose_session.harness.clone();
+                    let cleanup_token = interpose_session.cleanup_token.clone();
+                    let branch_id = interpose_session.branch_id.clone();
+                    drop(state_guard);
 
-            // Update session's latest snapshot.
-            if let Some(state_session) = self
-                ._state
-                .lock()
-                .expect("AgentFS provider state poisoned")
-                .sessions
-                .get(&ws.cleanup_token)
-            {
-                *state_session
-                    .current_snapshot
-                    .lock()
-                    .expect("AgentFS session snapshot state poisoned") = Some(snapshot.id.clone());
+                    let mut client =
+                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                    let snapshot = client
+                        .snapshot_create(label.map(|s| s.to_string()))
+                        .map_err(|e| Error::provider(e.to_string()))?;
+
+                    // Update session's latest snapshot.
+                    if let Some(MacOsSession::Interpose(state_session)) = self
+                        ._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .get(&ws.cleanup_token)
+                    {
+                        *state_session
+                            .current_snapshot
+                            .lock()
+                            .expect("AgentFS session snapshot state poisoned") =
+                            Some(snapshot.id.clone());
+                    }
+
+                    let mut meta = HashMap::new();
+                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                    meta.insert(META_BRANCH_ID.into(), branch_id);
+                    meta.insert(
+                        META_SOCKET_PATH.into(),
+                        harness.socket_path().display().to_string(),
+                    );
+                    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+
+                    Ok(SnapshotRef {
+                        id: snapshot.id,
+                        label: snapshot.name,
+                        provider: SnapshotProviderKind::AgentFs,
+                        meta,
+                    })
+                }
+                MacOsSession::Fuse(fuse_session) => {
+                    let control = fuse_session.control.clone();
+                    let branch_id = fuse_session.branch_id.clone();
+                    drop(state_guard);
+
+                    let snapshot = control.snapshot_create(label)?;
+
+                    if let Some(MacOsSession::Fuse(session)) = self
+                        ._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .get(&ws.cleanup_token)
+                    {
+                        *session
+                            .current_snapshot
+                            .lock()
+                            .expect("AgentFS session snapshot state poisoned") =
+                            Some(snapshot.id.clone());
+                    }
+
+                    let mut meta = HashMap::new();
+                    meta.insert(META_SESSION_TOKEN.into(), ws.cleanup_token.clone());
+                    meta.insert(META_BRANCH_ID.into(), branch_id);
+                    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+
+                    return Ok(SnapshotRef {
+                        id: snapshot.id,
+                        label: snapshot.label,
+                        provider: SnapshotProviderKind::AgentFs,
+                        meta,
+                    });
+                }
             }
-
-            let mut meta = HashMap::new();
-            meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
-            meta.insert(META_BRANCH_ID.into(), branch_id);
-            meta.insert(
-                META_SOCKET_PATH.into(),
-                harness.socket_path().display().to_string(),
-            );
-            meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
-
-            Ok(SnapshotRef {
-                id: snapshot.id,
-                label: snapshot.name,
-                provider: SnapshotProviderKind::AgentFs,
-                meta,
-            })
         }
 
         #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -579,53 +723,68 @@ impl FsSnapshotProvider for AgentFsProvider {
             let snapshot_id =
                 snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
 
-            let (harness, _workspace_path) = {
-                let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-                let session = state_guard.sessions.get(&session_token).ok_or_else(|| {
-                    Error::provider(format!(
-                        "AgentFS session referenced by snapshot not found: {}",
-                        session_token
-                    ))
-                })?;
-                (session.harness.clone(), session.workspace_path.clone())
-            };
-
-            let export = {
-                let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                client
-                    .snapshot_export(&snapshot_id)
-                    .map_err(|e| Error::provider(e.to_string()))?
-            };
-
-            let readonly_path = export.path.clone();
-            let cleanup_token = export.cleanup_token.clone();
-            let mut missing_session = false;
-
-            {
-                let mut state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-                if let Some(session) = state_guard.sessions.get_mut(&session_token) {
-                    session.readonly_exports.push(ReadonlyExport {
-                        cleanup_token: cleanup_token.clone(),
-                    });
-                } else {
-                    missing_session = true;
-                }
-            }
-
-            if missing_session {
-                let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                client
-                    .snapshot_export_release(&cleanup_token)
-                    .map_err(|e| Error::provider(e.to_string()))?;
-                return Err(Error::provider(format!(
+            let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+            let session = state_guard.sessions.get(&session_token).ok_or_else(|| {
+                Error::provider(format!(
                     "AgentFS session referenced by snapshot not found: {}",
                     session_token
-                )));
-            }
+                ))
+            })?;
 
-            // Snapshot exports are currently control-plane only; populate the mount by mirroring
-            // the prepared workspace contents so read-only consumers observe the same tree.
-            Ok(readonly_path)
+            match session {
+                MacOsSession::Interpose(interpose_session) => {
+                    let harness = interpose_session.harness.clone();
+                    drop(state_guard);
+
+                    let export = {
+                        let mut client =
+                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                        client
+                            .snapshot_export(&snapshot_id)
+                            .map_err(|e| Error::provider(e.to_string()))?
+                    };
+
+                    let readonly_path = export.path.clone();
+                    let cleanup_token = export.cleanup_token.clone();
+                    let mut missing_session = false;
+
+                    {
+                        let mut state_guard =
+                            self._state.lock().expect("AgentFS provider state poisoned");
+                        if let Some(MacOsSession::Interpose(session)) =
+                            state_guard.sessions.get_mut(&session_token)
+                        {
+                            session.readonly_exports.push(ReadonlyExport {
+                                cleanup_token: cleanup_token.clone(),
+                            });
+                        } else {
+                            missing_session = true;
+                        }
+                    }
+
+                    if missing_session {
+                        let mut client =
+                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                        client
+                            .snapshot_export_release(&cleanup_token)
+                            .map_err(|e| Error::provider(e.to_string()))?;
+                        return Err(Error::provider(format!(
+                            "AgentFS session referenced by snapshot not found: {}",
+                            session_token
+                        )));
+                    }
+
+                    // Snapshot exports are currently control-plane only; populate the mount by mirroring
+                    // the prepared workspace contents so read-only consumers observe the same tree.
+                    Ok(readonly_path)
+                }
+                MacOsSession::Fuse(_) => {
+                    drop(state_guard);
+                    Err(Error::provider(
+                        "AgentFS FUSE snapshot exports are not yet supported on macOS",
+                    ))
+                }
+            }
         }
 
         #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -665,66 +824,110 @@ impl FsSnapshotProvider for AgentFsProvider {
                 other => return Self::unsupported_mode(other),
             };
 
-            let (harness, workspace_path, source_repo, session_mode) = {
-                let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-                let session = state_guard.sessions.get(session_token).ok_or_else(|| {
-                    Error::provider(format!(
-                        "AgentFS session referenced by snapshot not found: {}",
-                        session_token
-                    ))
-                })?;
-                let workspace_path =
-                    session.harness.workspace_path().map_err(|e| Error::provider(e.to_string()))?;
-                (
-                    session.harness.clone(),
-                    workspace_path,
-                    session.source_repo.clone(),
-                    session.mode,
-                )
-            };
+            let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
+            let session = state_guard.sessions.get(session_token).ok_or_else(|| {
+                Error::provider(format!(
+                    "AgentFS session referenced by snapshot not found: {}",
+                    session_token
+                ))
+            })?;
 
-            if requested_mode != session_mode {
-                return Err(Error::provider(format!(
-                    "AgentFS workspace was prepared with {:?} but {:?} was requested",
-                    session_mode, requested_mode
-                )));
+            match session {
+                MacOsSession::Interpose(interpose_session) => {
+                    let harness = interpose_session.harness.clone();
+                    let workspace_path = interpose_session
+                        .harness
+                        .workspace_path()
+                        .map_err(|e| Error::provider(e.to_string()))?;
+                    let source_repo = interpose_session.source_repo.clone();
+                    let session_mode = interpose_session.mode;
+                    drop(state_guard);
+
+                    if requested_mode != session_mode {
+                        return Err(Error::provider(format!(
+                            "AgentFS workspace was prepared with {:?} but {:?} was requested",
+                            session_mode, requested_mode
+                        )));
+                    }
+
+                    let mut client =
+                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                    let branch_name = format!("branch-{}", generate_unique_id());
+                    let branch = client
+                        .branch_create(&snapshot_id, Some(branch_name))
+                        .map_err(|e| Error::provider(e.to_string()))?;
+                    client
+                        .branch_bind(&branch.id, Some(std::process::id()))
+                        .map_err(|e| Error::provider(e.to_string()))?;
+
+                    let cleanup_token = generate_unique_id();
+                    let session = AgentFsSession {
+                        harness,
+                        cleanup_token: cleanup_token.clone(),
+                        workspace_path: workspace_path.clone(),
+                        source_repo,
+                        branch_id: branch.id.clone(),
+                        current_snapshot: Mutex::new(Some(snapshot_id.clone())),
+                        mode: requested_mode,
+                        readonly_exports: Vec::new(),
+                    };
+
+                    self._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
+
+                    Ok(PreparedWorkspace {
+                        exec_path: workspace_path,
+                        working_copy: requested_mode,
+                        provider: SnapshotProviderKind::AgentFs,
+                        cleanup_token,
+                    })
+                }
+                MacOsSession::Fuse(fuse_session) => {
+                    let control = fuse_session.control.clone();
+                    let workspace_path = fuse_session.workspace_path.clone();
+                    let mount_root = fuse_session.mount_root.clone();
+                    let session_mode = fuse_session.mode;
+                    drop(state_guard);
+
+                    if requested_mode != session_mode {
+                        return Err(Error::provider(format!(
+                            "AgentFS workspace was prepared with {:?} but {:?} was requested",
+                            session_mode, requested_mode
+                        )));
+                    }
+
+                    let branch_name = format!("branch-{}", generate_unique_id());
+                    let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
+                    control.branch_bind(&branch.id, Some(std::process::id()))?;
+
+                    let cleanup_token = generate_unique_id();
+                    let session = FuseSession {
+                        control,
+                        cleanup_token: cleanup_token.clone(),
+                        workspace_path: workspace_path.clone(),
+                        mount_root,
+                        branch_id: branch.id.clone(),
+                        current_snapshot: Mutex::new(Some(snapshot_id.clone())),
+                        mode: requested_mode,
+                    };
+
+                    self._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
+
+                    Ok(PreparedWorkspace {
+                        exec_path: workspace_path,
+                        working_copy: requested_mode,
+                        provider: SnapshotProviderKind::AgentFs,
+                        cleanup_token,
+                    })
+                }
             }
-
-            let mut client = harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-            let branch_name = format!("branch-{}", generate_unique_id());
-            let branch = client
-                .branch_create(&snapshot_id, Some(branch_name))
-                .map_err(|e| Error::provider(e.to_string()))?;
-            client
-                .branch_bind(&branch.id, Some(std::process::id()))
-                .map_err(|e| Error::provider(e.to_string()))?;
-
-            let cleanup_token = generate_unique_id();
-            let session = AgentFsSession {
-                harness,
-                cleanup_token: cleanup_token.clone(),
-                workspace_path: workspace_path.clone(),
-                source_repo,
-                branch_id: branch.id.clone(),
-                current_snapshot: Mutex::new(Some(snapshot_id.clone())),
-                mode: requested_mode,
-                readonly_exports: Vec::new(),
-            };
-
-            self._state
-                .lock()
-                .expect("AgentFS provider state poisoned")
-                .sessions
-                .insert(cleanup_token.clone(), session);
-
-            let workspace = PreparedWorkspace {
-                exec_path: workspace_path,
-                working_copy: requested_mode,
-                provider: SnapshotProviderKind::AgentFs,
-                cleanup_token,
-            };
-
-            Ok(workspace)
         }
 
         #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -807,10 +1010,13 @@ impl FsSnapshotProvider for AgentFsProvider {
         #[cfg(all(feature = "agentfs", target_os = "macos"))]
         {
             let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-            let session = state_guard
-                .sessions
-                .values()
-                .find(|session| session.workspace_path == directory);
+
+            // Find session matching the directory - could be either interpose or FUSE
+            let session = state_guard.sessions.values().find(|session| match session {
+                MacOsSession::Interpose(s) => s.workspace_path == directory,
+                MacOsSession::Fuse(s) => s.workspace_path == directory,
+            });
+
             let session = match session {
                 Some(s) => s,
                 None => {
@@ -821,31 +1027,69 @@ impl FsSnapshotProvider for AgentFsProvider {
                 }
             };
 
-            let mut client =
-                session.harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-            let snapshots = client.snapshot_list().map_err(|e| Error::provider(e.to_string()))?;
+            match session {
+                MacOsSession::Interpose(interpose_session) => {
+                    let harness = interpose_session.harness.clone();
+                    let cleanup_token = interpose_session.cleanup_token.clone();
+                    let branch_id = interpose_session.branch_id.clone();
+                    drop(state_guard);
 
-            let results = snapshots
-                .into_iter()
-                .map(|record| SnapshotInfo {
-                    snapshot: SnapshotRef {
-                        id: record.id.clone(),
-                        label: record.name.clone(),
-                        provider: SnapshotProviderKind::AgentFs,
-                        meta: {
-                            let mut meta = HashMap::new();
-                            meta.insert(META_SESSION_TOKEN.into(), session.cleanup_token.clone());
-                            meta.insert(META_BRANCH_ID.into(), session.branch_id.clone());
-                            meta.insert(META_SNAPSHOT_ID.into(), record.id.clone());
-                            meta
-                        },
-                    },
-                    created_at: 0,
-                    session_id: None,
-                })
-                .collect();
+                    let mut client =
+                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                    let snapshots =
+                        client.snapshot_list().map_err(|e| Error::provider(e.to_string()))?;
 
-            Ok(results)
+                    let results = snapshots
+                        .into_iter()
+                        .map(|record| SnapshotInfo {
+                            snapshot: SnapshotRef {
+                                id: record.id.clone(),
+                                label: record.name.clone(),
+                                provider: SnapshotProviderKind::AgentFs,
+                                meta: {
+                                    let mut meta = HashMap::new();
+                                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                                    meta.insert(META_BRANCH_ID.into(), branch_id.clone());
+                                    meta.insert(META_SNAPSHOT_ID.into(), record.id.clone());
+                                    meta
+                                },
+                            },
+                            created_at: 0,
+                            session_id: None,
+                        })
+                        .collect();
+
+                    Ok(results)
+                }
+                MacOsSession::Fuse(fuse_session) => {
+                    let control = fuse_session.control.clone();
+                    let cleanup_token = fuse_session.cleanup_token.clone();
+                    let branch_id = fuse_session.branch_id.clone();
+                    drop(state_guard);
+
+                    let snapshots = control.snapshot_list()?;
+                    let results = snapshots
+                        .into_iter()
+                        .map(|record| SnapshotInfo {
+                            snapshot: SnapshotRef {
+                                id: record.id.clone(),
+                                label: record.label.clone(),
+                                provider: SnapshotProviderKind::AgentFs,
+                                meta: {
+                                    let mut meta = HashMap::new();
+                                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                                    meta.insert(META_BRANCH_ID.into(), branch_id.clone());
+                                    meta.insert(META_SNAPSHOT_ID.into(), record.id);
+                                    meta
+                                },
+                            },
+                            created_at: 0,
+                            session_id: None,
+                        })
+                        .collect();
+                    return Ok(results);
+                }
+            }
         }
 
         #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -910,7 +1154,28 @@ impl FsSnapshotProvider for AgentFsProvider {
             };
 
             if let Some(session) = session {
-                session.release_exports()?;
+                match session {
+                    MacOsSession::Interpose(interpose_session) => {
+                        interpose_session.release_exports()?;
+                    }
+                    MacOsSession::Fuse(fuse_session) => {
+                        // FUSE cleanup: attempt to delete the branch to reclaim storage
+                        if let Err(err) =
+                            fuse_session.control.branch_delete(&fuse_session.branch_id)
+                        {
+                            tracing::debug!(
+                                branch_id = %fuse_session.branch_id,
+                                error = %err,
+                                "Failed to delete AgentFS FUSE branch during cleanup (non-fatal)"
+                            );
+                        } else {
+                            tracing::debug!(
+                                branch_id = %fuse_session.branch_id,
+                                "Successfully deleted AgentFS FUSE branch during cleanup"
+                            );
+                        }
+                    }
+                }
             }
 
             Ok(())
@@ -1007,7 +1272,7 @@ impl AgentFsProvider {
             .lock()
             .expect("AgentFS provider state poisoned")
             .sessions
-            .insert(cleanup_token.clone(), session);
+            .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
 
         tracing::info!(
             target: "ah::sandbox::agentfs",
@@ -1167,10 +1432,17 @@ impl AgentFsProvider {
     }
 }
 
+// On macOS, sessions can be either interpose-based (AgentFsSession) or FUSE-based (FuseSession)
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+enum MacOsSession {
+    Interpose(AgentFsSession),
+    Fuse(FuseSession),
+}
+
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[derive(Default)]
 struct AgentFsState {
-    sessions: HashMap<String, AgentFsSession>,
+    sessions: HashMap<String, MacOsSession>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
@@ -1219,7 +1491,10 @@ impl AgentFsSession {
     }
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+// FUSE module is available on both Linux and macOS.
+// On Linux, FUSE is the primary mechanism for AgentFS.
+// On macOS, FUSE can be used alongside or instead of interpose (requires macFUSE).
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 mod fuse {
     use super::*;
     use agentfs_proto::{Request, Response};
@@ -1300,6 +1575,7 @@ mod fuse {
         /// Create a FuseWorkspace from an explicit socket path and external workspace path.
         /// This is used when the workspace is outside the FUSE mount (for bind-mount scenarios).
         /// The socket_path should point to the control file (e.g., `$XDG_RUNTIME_DIR/agentfs/.agentfs/control`).
+        #[allow(dead_code)] // Reserved for bind-mount scenarios and testing
         pub fn from_socket(socket_path: &Path, workspace_path: &Path) -> Result<Self> {
             let control = ControlClient::new(socket_path.to_path_buf())?;
 
@@ -1534,7 +1810,8 @@ mod fuse {
     }
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+// FuseSession is used on both Linux and macOS when FUSE mode is active
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 struct FuseSession {
     control: fuse::ControlClient,
     cleanup_token: String,

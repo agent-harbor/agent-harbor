@@ -8,7 +8,8 @@
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 use ah_logging::test_utils::strip_ansi_codes;
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+// FuseHarness is now available on both Linux and macOS
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use fs_snapshots_test_harness::agentfs;
 #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
 use fs_snapshots_test_harness::assert_driver_exists;
@@ -211,6 +212,108 @@ fn provider_core_behavior_agentfs() {
         stdout.contains("AgentFS provider matrix completed successfully"),
         "expected agentfs matrix success message in stdout, got:\n{}",
         stdout
+    );
+}
+
+/// Test AgentFS FUSE mode on macOS using the provider-matrix harness driver.
+/// This test exercises the FUSE transport (via macFUSE) instead of interpose mode.
+/// Requires macFUSE to be installed and the ah-fs-snapshots-daemon to be running with FUSE mounted.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs_fuse)]
+#[test]
+fn provider_core_behavior_agentfs_fuse() {
+    let harness = match agentfs::FuseHarness::new() {
+        Ok(harness) => harness,
+        Err(err) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Skipping AgentFS FUSE provider core test on macOS: {err}"
+            );
+            return;
+        }
+    };
+
+    if !harness.socket_path().exists() {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping AgentFS FUSE provider core test on macOS: daemon socket missing at {}. \
+             Start daemon with: just start-ah-fs-snapshots-daemon",
+            harness.socket_path().display()
+        );
+        return;
+    }
+
+    // Try to prepare a repo to verify FUSE mount is available
+    if let Err(err) = harness.prepare_repo("agentfs-provider-core-fuse-macos") {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping AgentFS FUSE provider core test on macOS: unable to create repo root ({}). \
+             Ensure macFUSE is installed and FUSE mount is active at {}.",
+            err,
+            harness.mount_point().display()
+        );
+        return;
+    }
+
+    let driver = match assert_driver_exists() {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Skipping AgentFS FUSE provider core test on macOS: {err}"
+            );
+            return;
+        }
+    };
+
+    // Configure environment for FUSE mode
+    env::set_var(agentfs::ENV_TRANSPORT, "fuse");
+    env::set_var(
+        "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+        harness.socket_path().to_string_lossy().to_string(),
+    );
+    env::set_var(
+        "AGENTFS_FUSE_MOUNT_POINT",
+        harness.mount_point().to_string_lossy().to_string(),
+    );
+    env::set_var(
+        "AGENTFS_FUSE_REPO_ROOT",
+        harness.repo_root().to_string_lossy().to_string(),
+    );
+    env::set_var("AGENTFS_BACKSTORE_MATRIX", "inmemory");
+
+    let output = StdCommand::new(&driver)
+        .arg("provider-matrix")
+        .arg("--provider")
+        .arg("agentfs")
+        .env(agentfs::ENV_TRANSPORT, "fuse")
+        .env("AH_ENABLE_AGENTFS_PROVIDER", "1")
+        .output()
+        .expect("failed to execute fs-snapshots harness provider-matrix agentfs (FUSE) scenario");
+
+    assert!(
+        output.status.success(),
+        "provider-matrix agentfs (FUSE) scenario on macOS exited with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("stdout not valid utf-8");
+    if env::var_os("FS_SNAPSHOTS_HARNESS_DEBUG").is_some() {
+        let _ = writeln!(
+            io::stdout(),
+            "AgentFS FUSE provider matrix stdout (macOS):\n{}",
+            stdout
+        );
+    }
+
+    // Strip ANSI color codes from the output for parsing
+    let clean_stdout = strip_ansi_codes(&stdout);
+    assert!(
+        clean_stdout.contains("AgentFS provider matrix completed successfully"),
+        "expected agentfs (FUSE) matrix success message in stdout, got:\n{}",
+        clean_stdout
     );
 }
 

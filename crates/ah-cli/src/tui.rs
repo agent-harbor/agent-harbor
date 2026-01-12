@@ -77,8 +77,12 @@ pub enum FsSnapshotsType {
     Zfs,
     /// Btrfs filesystem snapshots
     Btrfs,
-    /// AgentFS overlay filesystem
+    /// AgentFS overlay filesystem (auto-selects best mode for platform)
     Agentfs,
+    /// AgentFS using FUSE (requires libfuse on Linux or macFUSE on macOS)
+    AgentfsFuse,
+    /// AgentFS using interpose/DYLD injection (macOS only)
+    AgentfsInterpose,
     /// Git shadow commits
     Git,
     /// Disable filesystem snapshots
@@ -93,9 +97,21 @@ impl FsSnapshotsType {
             FsSnapshotsType::Zfs => "zfs",
             FsSnapshotsType::Btrfs => "btrfs",
             FsSnapshotsType::Agentfs => "agentfs",
+            FsSnapshotsType::AgentfsFuse => "agentfs-fuse",
+            FsSnapshotsType::AgentfsInterpose => "agentfs-interpose",
             FsSnapshotsType::Git => "git",
             FsSnapshotsType::Disable => "disable",
         }
+    }
+
+    /// Check if this is any AgentFS variant
+    pub fn is_agentfs(&self) -> bool {
+        matches!(
+            self,
+            FsSnapshotsType::Agentfs
+                | FsSnapshotsType::AgentfsFuse
+                | FsSnapshotsType::AgentfsInterpose
+        )
     }
 }
 

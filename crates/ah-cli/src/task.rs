@@ -1055,6 +1055,8 @@ impl TaskCreateArgs {
             crate::tui::FsSnapshotsType::Zfs => "zfs",
             crate::tui::FsSnapshotsType::Btrfs => "btrfs",
             crate::tui::FsSnapshotsType::Agentfs => "agentfs",
+            crate::tui::FsSnapshotsType::AgentfsFuse => "agentfs-fuse",
+            crate::tui::FsSnapshotsType::AgentfsInterpose => "agentfs-interpose",
             crate::tui::FsSnapshotsType::Git => "git",
             crate::tui::FsSnapshotsType::Disable => "disable",
         }
