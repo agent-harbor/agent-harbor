@@ -378,11 +378,23 @@ impl AgentFsClient {
     /// the export path and an opaque cleanup token. Call [`snapshot_export_release`] once the
     /// caller is finished with the exported view so the daemon can tear it down promptly.
     ///
+    /// # Arguments
+    /// * `snapshot_id` - The snapshot ID to export
+    /// * `export_path` - Optional subtree path to export. If Some, only exports the contents
+    ///   under that path. If None, exports the entire snapshot.
+    ///
     /// # Errors
     ///
     /// Returns an error if the daemon rejects the request or if the response cannot be decoded.
-    pub fn snapshot_export(&mut self, snapshot_id: &str) -> Result<SnapshotExportRecord> {
-        let response = self.send_request(Request::snapshot_export(snapshot_id.to_string()))?;
+    pub fn snapshot_export(
+        &mut self,
+        snapshot_id: &str,
+        export_path: Option<&str>,
+    ) -> Result<SnapshotExportRecord> {
+        let response = self.send_request(Request::snapshot_export(
+            snapshot_id.to_string(),
+            export_path.map(|p| p.to_string()),
+        ))?;
         match response {
             Response::SnapshotExport(SnapshotExportResponse {
                 path,

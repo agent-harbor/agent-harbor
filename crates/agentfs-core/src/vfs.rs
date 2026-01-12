@@ -1948,13 +1948,90 @@ impl FsCore {
         snapshots.values().map(|s| (s.id, s.name.clone())).collect()
     }
 
-    pub fn export_snapshot(&self, snapshot_id: SnapshotId, target: &Path) -> FsResult<()> {
+    /// Export a snapshot (or a subtree of it) to a target directory.
+    ///
+    /// # Arguments
+    /// * `snapshot_id` - The snapshot to export
+    /// * `target` - The target directory to export to
+    /// * `export_path` - Optional subtree path to export. If Some, only exports the
+    ///   contents under that path. The export root will be the specified path itself.
+    ///   If None, exports the entire snapshot.
+    pub fn export_snapshot(
+        &self,
+        snapshot_id: SnapshotId,
+        target: &Path,
+        export_path: Option<&Path>,
+    ) -> FsResult<()> {
         fs::create_dir_all(target)?;
         let snapshot = {
             let snapshots = self.snapshots.lock().unwrap();
             snapshots.get(&snapshot_id).cloned().ok_or(FsError::NotFound)?
         };
-        self.export_node_overlay(snapshot.root_id, Path::new("/"), target)
+
+        // Determine the starting node and absolute path for export
+        let (start_node_id, start_absolute_path) = if let Some(scoped_path) = export_path {
+            // Resolve the scoped path within the snapshot to find the starting node
+            let node_id = self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?;
+            (node_id, scoped_path.to_path_buf())
+        } else {
+            (snapshot.root_id, PathBuf::from("/"))
+        };
+
+        self.export_node_overlay(start_node_id, &start_absolute_path, target)
+    }
+
+    /// Resolve a path within a snapshot's node tree.
+    ///
+    /// This is a simplified path resolution that walks from a root node through
+    /// the VFS node tree without branch/PID handling (since snapshots are frozen).
+    fn resolve_path_in_snapshot(&self, root_id: NodeId, path: &Path) -> FsResult<NodeId> {
+        let components: Vec<&str> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+
+        if components.is_empty() {
+            return Ok(root_id);
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        let mut current_node_id = root_id;
+
+        for component in components {
+            let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::Directory { children } => {
+                    if let Some(child_id) = children.get(component) {
+                        current_node_id = *child_id;
+                    } else {
+                        // Component not found in overlay - check lower_fs
+                        // For now, return NotFound; scoped export expects the path to exist
+                        // in the snapshot's overlay (modifications)
+                        return Err(FsError::NotFound);
+                    }
+                }
+                NodeKind::Symlink { target } => {
+                    // Follow symlinks during resolution (simplified - assumes absolute target)
+                    // For complex symlink resolution, we'd need recursive handling
+                    tracing::debug!(
+                        "resolve_path_in_snapshot: encountered symlink to {} at component {}",
+                        target,
+                        component
+                    );
+                    return Err(FsError::NotFound);
+                }
+                NodeKind::File { .. } => {
+                    // Can't traverse into a file
+                    return Err(FsError::NotADirectory);
+                }
+            }
+        }
+
+        Ok(current_node_id)
     }
 
     fn export_node_overlay(

@@ -918,9 +918,18 @@ impl AgentFsDaemon {
             }
             Request::SnapshotExport((_, export_req)) => {
                 let snapshot_id = parse_snapshot_id_bytes(&export_req.snapshot)?;
-                self.handle_snapshot_export(snapshot_id, Some(client_pid)).map(|(path, token)| {
-                    Response::snapshot_export(path.to_string_lossy().to_string(), token)
-                })
+                // Parse optional export_path from request (empty = full export)
+                let scoped_path = if export_req.export_path.is_empty() {
+                    None
+                } else {
+                    let path_str = std::str::from_utf8(&export_req.export_path)
+                        .map_err(|_| "invalid UTF-8 in export_path")?;
+                    Some(PathBuf::from(path_str))
+                };
+                self.handle_snapshot_export(snapshot_id, Some(client_pid), scoped_path.as_deref())
+                    .map(|(path, token)| {
+                        Response::snapshot_export(path.to_string_lossy().to_string(), token)
+                    })
             }
             Request::SnapshotExportRelease((_, release_req)) => {
                 let token = decode_string(&release_req.cleanup_token)?;
@@ -1651,10 +1660,17 @@ impl AgentFsDaemon {
         format!("agentfs-export-{}", self.export_counter)
     }
 
+    /// Handle a snapshot export request.
+    ///
+    /// # Arguments
+    /// * `snapshot_id` - The snapshot to export
+    /// * `requester_pid` - Optional PID of the requesting process (for permission adjustment)
+    /// * `scoped_path` - Optional subtree path to export (None = full export)
     pub fn handle_snapshot_export(
         &mut self,
         snapshot_id: SnapshotId,
         requester_pid: Option<u32>,
+        scoped_path: Option<&Path>,
     ) -> Result<(PathBuf, String), String> {
         let temp_dir = tempfile::Builder::new()
             .prefix("agentfs_ro_")
@@ -1663,10 +1679,11 @@ impl AgentFsDaemon {
         let export_path = temp_dir.path().to_path_buf();
 
         // Materialize the snapshot contents into the export directory
+        // If scoped_path is provided, only export that subtree
         self.core
             .lock()
             .unwrap()
-            .export_snapshot(snapshot_id, &export_path)
+            .export_snapshot(snapshot_id, &export_path, scoped_path)
             .map_err(|e| format!("failed to export snapshot contents: {:?}", e))?;
 
         let token = self.next_export_token();
@@ -1835,11 +1852,28 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             }
                         };
 
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .handle_snapshot_export(snapshot_id, Some(client_pid))
-                        {
+                        // Parse optional export_path from request (empty = full export)
+                        let scoped_path = if export_req.export_path.is_empty() {
+                            None
+                        } else {
+                            match std::str::from_utf8(&export_req.export_path) {
+                                Ok(path_str) => Some(PathBuf::from(path_str)),
+                                Err(_) => {
+                                    let response = Response::error(
+                                        "invalid UTF-8 in export_path".to_string(),
+                                        Some(22),
+                                    );
+                                    send_response(&mut stream, &response);
+                                    continue;
+                                }
+                            }
+                        };
+
+                        match daemon.lock().unwrap().handle_snapshot_export(
+                            snapshot_id,
+                            Some(client_pid),
+                            scoped_path.as_deref(),
+                        ) {
                             Ok((path, token)) => {
                                 let response = Response::snapshot_export(
                                     path.to_string_lossy().to_string(),
