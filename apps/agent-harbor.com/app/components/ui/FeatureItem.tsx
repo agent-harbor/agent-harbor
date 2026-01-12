@@ -9,7 +9,7 @@ import { IconCheck } from '../icons/Icon';
 interface FeatureItemProps {
   icon: ReactNode;
   title: string;
-  features: string[];
+  features: ReactNode[];
   demo: ReactNode;
   reverse?: boolean;
 }

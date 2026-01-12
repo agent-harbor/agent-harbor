@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ReactElement } from 'react';
+import { ReactElement, ReactNode } from 'react';
 import SandboxDemo from '../demos/SandboxDemo';
 import TaskManager from '../demos/TaskManager';
 import MultiOSValidation from '../demos/MultiOSValidation';
@@ -12,7 +12,7 @@ import { IconSandbox, IconFilter, IconAntiHalting } from '../icons/Icon';
 export interface Feature {
   icon: ReactElement;
   title: string;
-  features: string[];
+  features: ReactNode[];
   demo: ReactElement;
   reverse?: boolean;
 }
@@ -20,29 +20,46 @@ export interface Feature {
 export const features: Feature[] = [
   {
     icon: <IconSandbox />,
-    title: 'A sandbox built for YOLO mode',
+    title: 'A sandbox made for YOLO mode',
     features: [
-      'Near-instant agent startup and perfect environment replication in a copy-on-write file system',
-      'Roll back to any local snapshot and fork agents to continue prompting with your agent/model of choice',
+      <>
+        <strong>10x faster</strong> than git worktrees. Run many concurrent local agents without
+        eating up disk space.
+      </>,
+      <>
+        Roll back to any local snapshot and <strong>fork agents</strong> to explore different paths
+      </>,
     ],
     demo: <SandboxDemo />,
   },
   {
     icon: <IconAntiHalting />,
-    title: 'Anti-halting features for long-horizon tasks',
+    title: 'Anti-halting keeps agents running for hours',
     features: [
-      'Automated diagnosis of stuck processes to overcome deadlocks, infinite loops and connection failures in test suites',
-      'Supervisor agent conducts targeted web research to overcome challenges and re-prompt for higher quality responses',
+      <>
+        Agents detect failures and rollback themselves. <strong>Self-healing</strong>. No human
+        needed.
+      </>,
+      <>
+        Advanced supervisor agent with <strong>targeted web research</strong> abilities to overcome
+        challenges.
+      </>,
     ],
     demo: <TaskManager />,
     reverse: true,
   },
   {
     icon: <IconFilter />,
-    title: 'Designed for professional development',
+    title: 'Built for professional development',
     features: [
-      'Let agents run test suites and validate patches on all operating systems in parallel with advanced leader/follower orchestration',
-      'Every task, command, and transcript can be recorded for later review, debugging, and compliance',
+      <>
+        Run test suites and validate patches on <strong>every operating system</strong> with
+        advanced leader-follower orchestration
+      </>,
+      <>
+        <strong>Every task, command, and transcript</strong> recorded for later review, debugging,
+        and compliance
+      </>,
     ],
     demo: <MultiOSValidation />,
   },
