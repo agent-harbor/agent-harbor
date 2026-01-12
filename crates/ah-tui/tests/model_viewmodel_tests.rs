@@ -1094,8 +1094,8 @@ mod viewmodel_tests {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options } => {
-                    // Should have all available models (9 default agents including ACP wrappers)
-                    assert_eq!(options.len(), 9);
+                    // Should have all available models (8 default agents including ACP wrappers)
+                    assert_eq!(options.len(), 8);
                     // Find the "Claude Code" that was selected
                     let test_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(test_model.count, 1);

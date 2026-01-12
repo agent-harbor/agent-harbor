@@ -38,7 +38,7 @@ Gemini CLI can be started with a specific task prompt in several ways:
 4. **With specific model**:
 
    ```bash
-   gemini --model gemini-pro "Refactor this legacy code"
+   gemini --model gemini-2.5-pro "Refactor this legacy code"
    ```
 
 5. **With checkpointing enabled**:
