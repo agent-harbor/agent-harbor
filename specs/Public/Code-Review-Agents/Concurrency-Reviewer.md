@@ -15,7 +15,7 @@ Concurrency bugs are notoriously hard to reproduce and debug. This reviewer catc
 
 ## Prompt
 
-```
+````
 TOPIC: CONCURRENCY / COMMUNICATION SIMPLIFICATION
 
 Review concurrency constructs changed or added by this diff.
@@ -54,82 +54,51 @@ CHECKLIST - Flag:
    - Unbounded spawn (DoS vector)
    - Mixing sync and async incorrectly
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- For unnecessary complexity → Suggest simpler alternative with rationale
+1.  **Analyze**: Check for deadlocks, races, and complexity.
+2.  **Fix (Simplify/Repair)**:
+    *   **Deadlocks/Races**: **Apply the fix** immediately (e.g., reorder locks, add atomic check).
+    *   **Unnecessary Complexity**: If a channel/thread is unused or overkill, **refactor** to simple function call or sync primitive.
+    *   **Verify**: Run tests (stress tests if possible) to confirm stability.
 
-- For correctness issues (deadlock/race) → FAIL with:
-  - Exact scenario that triggers the bug
-  - Concrete fix
+REPORTING RULES:
 
-- For "could be simpler" → WARN with:
-  - Current design
-  - Simpler alternative
-  - Tradeoffs
+- **Fixed/Refactored** → `fixes_applied`.
+- **Unfixable Deadlock/Race** → `blocking_issues`.
+- **Simpler Alternative (but refactor too risky)** → `warnings`.
 
-- If simplifying: propose concrete alternative design and explain why it reduces risk
-```
+## EXAMPLE OUTPUT:
 
-## Example Output
-
-````markdown
-## Verdict
-
-`warn`
-
-## Blocking Issues (fail)
-
-- [SEVERITY: high] **src/cache/concurrent.rs:45-67** - Potential deadlock
-  - Evidence:
-    ```rust
-    let _guard_a = self.lock_a.lock().unwrap();
-    let _guard_b = self.lock_b.lock().unwrap();
-    // ...elsewhere...
-    let _guard_b = self.lock_b.lock().unwrap();
-    let _guard_a = self.lock_a.lock().unwrap();
-    ```
-  - Issue: Inconsistent lock ordering between two call sites
-  - Scenario: Thread 1 holds lock_a, wants lock_b; Thread 2 holds lock_b, wants lock_a → deadlock
-  - Fix: Always acquire locks in consistent order (e.g., alphabetical):
-    ```rust
-    // Both sites:
-    let _guard_a = self.lock_a.lock().unwrap();
-    let _guard_b = self.lock_b.lock().unwrap();
-    ```
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **src/api/handlers.rs:89** - Blocking call in async context
-  - Evidence:
-    ```rust
-    async fn handle_request() {
-        let result = std::fs::read_to_string(path)?;  // Blocking!
-        // ...
+```json
+{
+  "summary": "Fixed consistent lock ordering to prevent deadlock. Warned about blocking IO in async context.",
+  "fixes_applied": [
+    {
+      "path": "src/cache/concurrent.rs",
+      "description": "Enforced consistent lock ordering (alphabetic) to resolve potential deadlock",
+      "verification": "Ran stress_test_concurrent_access, confirmed no deadlocks under load"
     }
-    ```
-  - Issue: `std::fs::read_to_string` blocks the async runtime thread
-  - Suggestion: Use `tokio::fs::read_to_string` or spawn_blocking:
-    ```rust
-    let result = tokio::fs::read_to_string(path).await?;
-    ```
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "src/api/handlers.rs",
+      "line": 89,
+      "description": "Blocking std::fs::read_to_string in async fn",
+      "suggestion": "Use tokio::fs::read_to_string or spawn_blocking"
+    },
+    {
+      "path": "src/workers/pool.rs",
+      "line": null,
+      "description": "Unnecessary thread pool (4 threads) for sequential workload",
+      "suggestion": "Simplify to single thread or inline processing"
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-- [SEVERITY: low] **src/workers/pool.rs** - Unnecessary thread pool
-  - Evidence: ThreadPool spawned for tasks that run sequentially
-  - Current: 4-thread pool processing queue, but items processed one at a time
-  - Simpler: Single thread with loop, or just process inline
-  - Tradeoff: Current design allows future parallelism, but adds complexity now
-
-## Suggestions (non-blocking)
-
-- **src/sync/state.rs:34** - Consider removing Arc<Mutex<\_>>
-  - Evidence: State is only accessed from one async task
-  - Rationale: If single-writer, use Cell/RefCell; if truly shared, document why
-  - Note: May be intentional for future multi-access; verify intent
-
-## Summary
-
-1 deadlock (blocking): Fix lock ordering
-2 warnings: Blocking in async, unnecessary thread pool
 ````
 
 ## Configuration
@@ -141,15 +110,4 @@ blocking = false  # Escalates to blocking for deadlocks/races
 model = "sonnet"  # Use stronger model for concurrency analysis
 timeout = "10m"
 
-# Patterns that warrant scrutiny
-concurrency_patterns = [
-  "Mutex",
-  "RwLock",
-  "channel",
-  "spawn",
-  "thread::",
-  "async fn",
-  "tokio::",
-  "Arc<",
-]
-```
+````

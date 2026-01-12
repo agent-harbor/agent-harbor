@@ -15,8 +15,11 @@ Accessible software benefits everyone and is often legally required. AI-generate
 
 ## Prompt
 
-```
+````
 TOPIC: ACCESSIBILITY (UI/TUI)
+
+CONTEXT:
+- Target WCAG Level: ${wcag_level}
 
 Review mode depends on context:
 - DIFF ONLY: Review the diff for accessibility patterns and antipatterns
@@ -75,86 +78,52 @@ RUNTIME VALIDATION (if available):
    - Consistent?
    - Don't conflict with OS/browser?
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Provide step-by-step reproduction for issues found
-- Propose minimal fix with code snippet
-- For runtime findings, include exact navigation path
+1.  **Analyze**: Find missing attributes, structure issues, or traps.
+2.  **Fix**:
+    *   **Add Attributes**: **Apply** `aria-label`, `alt`, `role`, etc.
+    *   **Fix Mechanics**: **Add** key handlers (Esc to close), restore focus visibility.
+    *   **Verify**: Check that the structure is now valid HTML/TUI.
 
-- Severity:
-  - HIGH: Completely inaccessible (keyboard trap, no labels)
-  - MEDIUM: Degraded experience (focus not visible, missing states)
-  - LOW: Enhancement (could be more accessible)
-```
+REPORTING RULES:
 
-## Example Output
+- **Fixed (Added attributes/handlers)** → `fixes_applied`.
+- **Unfixable** → `blocking_issues` (e.g., fundamental UI design flaw).
 
-````markdown
-## Verdict
+## EXAMPLE OUTPUT:
 
-`warn`
-
-## Warnings (warn)
-
-- [SEVERITY: high] **src/tui/components/modal.rs:45** - Keyboard trap
-  - Evidence: Modal creates focus but has no escape handling:
-    ```rust
-    fn handle_key(&mut self, key: KeyEvent) -> Action {
-        match key.code {
-            KeyCode::Enter => self.confirm(),
-            // Missing: KeyCode::Esc => self.close()
-            _ => Action::None,
-        }
+```json
+{
+  "summary": "Fixed missing labels on icon buttons. Identified a critical keyboard trap that requires structural changes.",
+  "fixes_applied": [
+    {
+      "path": "src/webui/components/Button.tsx",
+      "description": "Added missing aria-label to icon-only Delete button",
+      "verification": "Verified valid JSX and presence of aria-label"
     }
-    ```
-  - Issue: User can enter modal but not exit with keyboard
-  - Fix: Add escape key handler:
-    ```rust
-    KeyCode::Esc => self.close(),
-    ```
-  - Repro: Tab to button that opens modal, press Enter, then try Esc
+  ],
+  "blocking_issues": [
+    {
+      "path": "src/tui/components/modal.rs",
+      "line": 45,
+      "description": "Keyboard trap: Modal captures focus but has no Escape key handler",
+      "evidence": "handle_key matches Enter but ignores Esc",
+      "why_unfixed": "Requires re-architecting the global event loop to support modal overlay stacks"
+    }
+  ],
+  "warnings": [
+    {
+      "path": "src/tui/widgets/list.rs",
+      "line": 89,
+      "description": "List does not announce item count (e.g., 'Item 3 of 10')",
+      "suggestion": "Add state announcement to list focus handler"
+    }
+  ],
+  "verdict": "fail"
+}
+````
 
-- [SEVERITY: medium] **src/webui/components/Button.tsx:12** - Icon button without label
-  - Evidence:
-    ```tsx
-    <button onClick={onDelete}>
-      <TrashIcon />
-    </button>
-    ```
-  - Issue: Screen reader announces nothing meaningful
-  - Fix: Add accessible label:
-    ```tsx
-    <button onClick={onDelete} aria-label="Delete item">
-      <TrashIcon aria-hidden="true" />
-    </button>
-    ```
-
-## Suggestions (non-blocking)
-
-- **src/tui/widgets/list.rs:89** - Consider adding item count announcement
-  - Evidence: List shows items but doesn't announce total
-  - Enhancement: "Item 3 of 10" style announcement on focus
-  - Note: Not blocking, but improves screen reader experience
-
-## Runtime Validation Results (if performed)
-
-**Keyboard Navigation:**
-
-- [PASS] Tab order is logical
-- [FAIL] Settings modal is a keyboard trap (see warning above)
-- [PASS] All buttons/links are focusable
-
-**Screen Reader (simulated):**
-
-- [WARN] Delete buttons announce only "button" (see warning above)
-- [PASS] Form inputs have labels
-- [PASS] Errors are announced via aria-live
-
-## Summary
-
-1 high-priority keyboard trap in modal (blocking navigation)
-1 medium issue with unlabeled icon buttons
-Keyboard navigation otherwise functional
 ````
 
 ## Configuration
@@ -169,9 +138,6 @@ timeout = "5m"
 # Whether to attempt runtime validation
 runtime_validation = false  # Set true if agent can interact with running app
 
-# UI frameworks to apply specific checks
-frameworks = ["react", "ratatui", "html"]
-
 # WCAG level to target
 wcag_level = "AA"  # A, AA, or AAA
-```
+````

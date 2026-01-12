@@ -19,7 +19,7 @@ AI-generated code often shows "looks plausible" but non-idiomatic patterns. Thes
 
 ## Prompt
 
-```
+````
 TOPIC: IDIOMS, CONVENTIONS, "PAVED ROAD"
 
 Check whether the diff follows established patterns. You will be provided with:
@@ -47,20 +47,18 @@ CHECKLIST - Review for:
    - Feature flag conventions
    - Lint configuration alignment
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Do NOT nitpick formatting if automated formatting exists (rustfmt, prettier, etc.)
-- Focus on idioms that affect:
-  - Clarity for future readers
-  - Safety (e.g., iterator vs manual loop in Rust)
-  - Future changes (e.g., tight coupling that will bite later)
+1.  **Analyze**: Identify non-idiomatic patterns.
+2.  **Fix (Refactor)**:
+    *   **Refactor**: **Apply the idiomatic pattern** (e.g., convert loop to iterator, replace `.unwrap()` with `?`, use standard library method).
+    *   **Verify**: Run tests to ensure the behavior is identical.
+    *   **Constraint**: Do not refactor if it reduces clarity significantly (subjective, but favor standard idioms).
 
-- Provide "before/after" snippets for recommended idiomatic refactors
+REPORTING RULES:
 
-- Mark severity based on impact:
-  - HIGH: Pattern will cause bugs or major confusion
-  - MEDIUM: Pattern diverges from project norms, hurts consistency
-  - LOW: Could be more idiomatic, minor improvement
+- **Refactored** → `fixes_applied`.
+- **Suggestions (risky/subjective)** → `warnings`.
 
 EXAMPLES OF IDIOMATIC ISSUES:
 
@@ -79,45 +77,38 @@ Python:
 - Manual iteration instead of list comprehension
 - type() checks instead of isinstance()
 - String concatenation instead of f-strings
-```
 
-## Example Output
+## EXAMPLE OUTPUT:
 
-````markdown
-## Verdict
-
-`warn`
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **src/parser/mod.rs:45-52** - Manual loop instead of iterator
-  - Evidence:
-    ```rust
-    let mut results = Vec::new();
-    for item in items {
-        if item.is_valid() {
-            results.push(item.transform());
-        }
+```json
+{
+  "summary": "Refactored manual loop to iterator chain. Flagged non-idiomatic error handling.",
+  "fixes_applied": [
+    {
+      "path": "src/parser/mod.rs",
+      "description": "Replaced manual `for` loop with functional `.iter().filter().map()` chain",
+      "verification": "Ran unit tests, confirmed logic is preserved and concise"
     }
-    ```
-  - Suggestion: Use iterator chain for clarity:
-    ```rust
-    let results: Vec<_> = items
-        .iter()
-        .filter(|item| item.is_valid())
-        .map(|item| item.transform())
-        .collect();
-    ```
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "src/api/handlers.rs",
+      "line": 23,
+      "description": "Verbose match statement used for error propagation",
+      "suggestion": "Replace `match result { ... }` with `result?` operator"
+    },
+    {
+      "path": "src/config/mod.rs",
+      "line": 78,
+      "description": "Non-idiomatic config key naming (camelCase vs snake_case)",
+      "suggestion": "Rename `apiKey` to `api_key` to match project conventions"
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-## Suggestions (non-blocking)
-
-- **src/api/handlers.rs:23** - Consider using `?` operator
-  - Evidence: `match result { Ok(v) => v, Err(e) => return Err(e) }`
-  - Rationale: `result?` is the idiomatic Rust pattern
-
-- **src/config/mod.rs:78** - Project convention uses `snake_case` for config keys
-  - Evidence: `apiKey` should be `api_key` per project conventions
-  - Rationale: Consistency with other config files
 ````
 
 ## Configuration
@@ -132,6 +123,4 @@ timeout = "5m"
 # Path to project conventions document (optional)
 conventions_file = "CONTRIBUTING.md"
 
-# Languages to apply ecosystem idiom checks
-languages = ["rust", "typescript", "python"]
-```
+````

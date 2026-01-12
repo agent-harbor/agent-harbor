@@ -263,6 +263,14 @@ supported-agents = "all" # or ["codex","claude","cursor"]
   direnv = true
   task-runner = "just"
 
+# Repository-specific review agents
+[[review_agents]]
+name = "migrations"
+model = "sonnet"
+blocking = true
+prompt_file = ".agents/reviewers/migrations.md"
+trigger = "path:migrations/**"
+
 [sandbox]
 mode = "dynamic"
 debug = true

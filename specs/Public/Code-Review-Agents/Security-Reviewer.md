@@ -20,99 +20,124 @@ AI-generated code has a documented tendency to introduce vulnerabilities at non-
 
 ## Prompt
 
-```
+````
 TOPIC: SECURITY REVIEW (blocking by default)
 
 Inspect only the changed code for security vulnerabilities and insecure defaults.
 
 CHECKLIST - Flag issues in these areas:
 
-1. INJECTION RISKS
-   - SQL injection (string concatenation in queries, unparameterized queries)
-   - Command injection (shell commands with user input, unsanitized exec/spawn)
-   - Template injection (user input in template strings)
-   - Regex injection (user-controlled patterns)
-   - Path traversal (../ sequences, unsanitized file paths)
+CHECKLIST - Scrutinize code for these BROAD vulnerability categories:
 
-2. AUTHENTICATION & AUTHORIZATION
-   - Auth bypass (missing checks, default-allow patterns)
-   - Missing authorization checks on sensitive operations
-   - Privilege escalation (role confusion, improper permission inheritance)
-   - Hardcoded credentials or API keys
-   - Insecure session handling
+CHECKLIST - Scrutinize code for these DETAILED vulnerability categories:
 
-3. SENSITIVE DATA EXPOSURE
-   - Secrets, tokens, or PII in logs or error messages
-   - Credentials in source code or config files
-   - Sensitive data in URLs (GET parameters)
-   - Missing encryption for sensitive data at rest or in transit
+1.  **INPUT VALIDATION & INJECTION (The "Trust No One" Rule)**
+    *   **SQL Injection (SQLi)**: Improperly parameterized queries or string concatenation.
+    *   **Cross-Site Scripting (XSS)**: Unescaped user input in HTML/JS contexts.
+    *   **Command Injection**: Executing shell commands with unsanitized arguments.
+    *   **Path Traversal**: Accessing files via `../` or unvalidated paths.
+    *   **SSRF (Server-Side Request Forgery)**: Trickling the server into calling internal/unintended URLs.
+    *   **Deserialization**: Unsafe parsing of untrusted data (pickles, Java objects, etc).
+    *   **XXE (XML External Entity)**: Processing hostile XML input.
 
-4. CRYPTOGRAPHIC ISSUES
-   - Weak randomness (Math.random(), non-cryptographic PRNGs for security)
-   - Homegrown crypto implementations
-   - Insecure modes (ECB, weak hash algorithms for passwords)
-   - Hardcoded IVs, salts, or keys
+2.  **AUTHENTICATION & SESSION MANAGEMENT**
+    *   **Broken Auth**: Weak password policies, insecure recovery flows, or missing MFA.
+    *   **Session Hijacking**: Tokens exposed in URLs, logs, or not invalidated on logout.
+    *   **Weak Cookies**: Missing `HttpOnly`, `Secure`, or `SameSite` flags.
+    *   **Credential Stuffing**: Lack of rate limiting on login endpoints.
 
-5. SESSION & STATE INTEGRITY
-   - CSRF vulnerabilities (missing tokens, improper validation)
-   - SSRF (server-side request forgery)
-   - Insecure deserialization
-   - Race conditions affecting security state
+3.  **ACCESS CONTROL (Authorization)**
+    *   **IDOR (Insecure Direct Object References)**: Accessing resources by ID without ownership checks.
+    *   **Privilege Escalation**: Vertical (user->admin) or horizontal (user->user) bypasses.
+    *   **Missing Access Controls**: Endpoints or actions reachable without permission checks.
 
-OUTPUT RULES:
+4.  **CRYPTOGRAPHIC FAILURES**
+    *   **Weak Algorithms**: Use of MD5, SHA1, DES, RC4.
+    *   **Hardcoded Secrets**: AWS keys, passwords, or tokens in source code.
+    *   **Insecure Randomness**: Using `Math.random()` for security-critical values.
+    *   **Missing Encryption**: PII/secrets stored plaintext or transferred over HTTP.
 
-- Any clear vulnerability → FAIL with:
-  - Exact location (file:line)
-  - Vulnerability type
-  - Attack vector description
-  - Concrete fix (code snippet preferred)
-  - Minimal reproduction or attack sketch (NO working exploit code)
+5.  **SENSITIVE DATA EXPOSURE**
+    *   **Logging Secrets**: Printing auth tokens, PII, or keys to stdout/logs.
+    *   **Verbose Errors**: Stack traces or internal DB errors exposed to users.
+    *   **Client-Side Exposure**: Leaking internal logic or secrets in JS bundles.
 
-- If you suspect a vulnerability but lack context → WARN with:
-  - What you suspect
-  - Exactly what information is missing
-  - What to check
+6.  **SECURITY MISCONFIGURATION**
+    *   **Default Credentials**: Using standard/documented passwords.
+    *   **Unnecessary Features**: Debug modes or admin panels enabled in production.
+    *   **Insecure Headers**: Missing HSTS, CSP, X-Frame-Options.
 
-- If the diff touches security-sensitive code but appears correct → note in Summary
+7.  **VULNERABLE COMPONENTS (Supply Chain)**
+    *   **Outdated Dependencies**: Using libraries with known CVEs.
+    *   **Typosquatting**: Installing similarly named malicious packages.
 
-SEVERITY GUIDE:
-- CRITICAL: Remote code execution, auth bypass, direct data exposure
-- HIGH: Injection, privilege escalation, crypto misuse
-- MEDIUM: Information disclosure, CSRF, missing security headers
-- LOW: Defense-in-depth improvements, hardening suggestions
-```
+8.  **MEMORY SAFETY & MANAGEMENT** (Native Code)
+    *   **Buffer Overflows**: Unchecked writes outside memory bounds.
+    *   **Use-After-Free**: Assessment of memory after deallocation.
+    *   **Race Conditions**: Unsynchronized access to shared resources.
 
-## Example Output
+9.  **BUSINESS LOGIC FLAWS**
+    *   **Workflow Bypass**: Skipping steps in a multi-stage process.
+    *   **Price/Quantity Tampering**: Manipulating transactions (e.g., buying for negative price).
+    *   **Timing Attacks**: Leaking information via response time differences.
 
-````markdown
-## Verdict
+10. **WEB & API SECURITY**
+    *   **CSRF (Cross-Site Request Forgery)**: Missing anti-CSRF tokens on state-changing actions.
+    *   **Unvalidated Redirects**: forwarding users to malicious sites via `NEXT` param.
+    *   **Mass Assignment**: Binding user input to internal object fields (e.g., `role: admin`).
+    *   **Rate Limiting**: Missing controls on API endpoints (DoS risk).
 
-`fail`
+ACTION RULES:
 
-## Blocking Issues (fail)
+- Any Confirmed Vulnerability:
+  1.  **Reproduce**: Create a minimal test case that demonstrates the flaw (if safe/possible).
+  2.  **Fix**: Apply the standard remediation (e.g., replace `query(fmt!(...))` with `query(sql).bind(...)`).
+  3.  **Verify**: Run the test case to confirm the fix.
+  4.  **Report**: Log in `fixes_applied` (JSON).
 
-- [SEVERITY: high] **src/api/users.rs:45** - SQL injection vulnerability
-  - Evidence: `format!("SELECT * FROM users WHERE id = {}", user_input)`
-  - Attack: Attacker can inject SQL via `user_input` parameter
-  - Fix: Use parameterized query:
-    ```rust
-    sqlx::query("SELECT * FROM users WHERE id = $1")
-        .bind(user_input)
-        .fetch_one(&pool)
-        .await
-    ```
+- Unfixable Vulnerability (e.g., requires architectural redesign):
+  1.  **Log in Blocking Issues** (JSON).
+  2.  **Explain**: Why it cannot be fixed locally (e.g., "Depends on external service change").
 
-## Warnings (warn)
+- Suspicion without Proof:
+  1.  **Investigate**: Use your tools to read nearby code.
+  2.  If still unsure, log in `warnings` as "Needs Investigation".
 
-- [SEVERITY: medium] **src/auth/session.rs:89** - Session token generation may use weak randomness
-  - Evidence: `use rand::Rng` without specifying cryptographic RNG
-  - Suggestion: Verify this uses `rand::rngs::OsRng` or `getrandom` for session tokens
+## EXAMPLE OUTPUT:
 
-## Suggestions (non-blocking)
-
-- **src/api/mod.rs:12** - Consider adding rate limiting to auth endpoints
-  - Rationale: Defense-in-depth against brute force attacks
+```json
+{
+  "summary": "Fixed XSS vulnerability in profile view. Blocked by hardcoded secrets and SQL injection requiring major refactor.",
+  "fixes_applied": [
+    {
+      "path": "src/views/profile.html",
+      "description": "Fixed XSS by replacing innerHTML with innerText for user bio",
+      "verification": "Verified script tags are rendered as text in output"
+    }
+  ],
+  "blocking_issues": [
+    {
+      "path": "src/api/query.rs",
+      "line": 45,
+      "description": "Critical SQL Injection vulnerability",
+      "evidence": "format!(\"SELECT * FROM users WHERE name = '{}'\", user_input)",
+      "why_unfixed": "Requires switching entire app to SQLx or Diesel (too large for review fix)"
+    },
+    {
+      "path": "src/auth/jwt.rs",
+      "line": 12,
+      "description": "Hardcoded JWT secret token",
+      "evidence": "const SECRET = \"change_me\";",
+      "why_unfixed": "Needs secrets management infrastructure setup"
+    }
+  ],
+  "warnings": [],
+  "verdict": "fail"
+}
 ````
+
+````
+
 
 ## Configuration
 
@@ -123,10 +148,4 @@ blocking = true
 model = "sonnet"
 timeout = "10m"
 
-# Additional patterns to flag (regex)
-custom_patterns = [
-  "eval\\s*\\(",
-  "dangerouslySetInnerHTML",
-  "innerHTML\\s*=",
-]
-```
+````

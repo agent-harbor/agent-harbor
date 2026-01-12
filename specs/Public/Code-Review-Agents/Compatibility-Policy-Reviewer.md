@@ -15,7 +15,7 @@ Pre-release projects often accumulate unnecessary compatibility shims, deprecate
 
 ## Prompt
 
-```
+````
 TOPIC: COMPATIBILITY & BREAKING CHANGE POLICY
 
 IMPORTANT CONTEXT: Assume the product is NOT SHIPPED YET. Therefore:
@@ -53,57 +53,49 @@ LEGITIMATE COMPATIBILITY:
 - Wire protocols with deployed clients
 - File formats with existing data
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Needless compatibility → WARN, or FAIL if it adds material complexity
+1.  **Analyze**: Detect unused compatibility layers or accidental breaking changes.
+2.  **Fix**:
+    *   **Remove Legacy**: If product is not shipped, **delete** deprecated/legacy code paths.
+    *   **Revert Breakage**: If a breaking change is accidental/unjustified, **revert it** to match previous API.
+    *   **Verify**: Ensure build passes and other tests (clients) still compile.
 
-- Breaking changes without justification → WARN
+REPORTING RULES:
 
-- Breaking changes that ARE intentional → note and verify docs/tests updated
+- **Cleaned up / Reverted** → `fixes_applied`.
+- **Unsure (Intent ambiguous)** → `warnings` (ask "Is this intentional?").
 
-- If unsure whether compatibility is needed → ask in Questions section
-```
+## EXAMPLE OUTPUT:
 
-## Example Output
-
-````markdown
-## Verdict
-
-`warn`
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **src/api/v1/mod.rs** - Unnecessary v1/v2 split
-  - Evidence: Both `/api/v1/tasks` and `/api/v2/tasks` exist
-  - Issue: Product not shipped; v1 has no consumers
-  - Suggestion: Remove v1, use only current API structure
-  - Impact: ~200 lines of duplicated handlers can be removed
-
-- [SEVERITY: low] **src/config/mod.rs:34** - Deprecated config format support
-  - Evidence:
-    ```rust
-    // Support old YAML format for compatibility
-    if path.extension() == Some("yml") {
-        return parse_legacy_yaml(path);
+```json
+{
+  "summary": "Removed legacy config support and deleted unused v1 API. Flagged potentially unused handshake version.",
+  "fixes_applied": [
+    {
+      "path": "src/api/v1/mod.rs",
+      "description": "Removed unused v1 API (codebase uses v2)",
+      "verification": "Deleted directory, grep confirmed no internal consumers."
+    },
+    {
+      "path": "src/config/mod.rs",
+      "description": "Removed support for legacy .yml format (only .toml supported in new version)",
+      "verification": "Tests updated to use .toml fixtures."
     }
-    ```
-  - Issue: No shipped version uses this format
-  - Suggestion: Remove legacy parser, use only current format
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "src/protocol/handshake.rs",
+      "line": 67,
+      "description": "Version negotiation supports v1-v3, but only v3 is active",
+      "suggestion": "Verify if v1/v2 clients exist, otherwise simplify to v3 only"
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-## Suggestions (non-blocking)
-
-- **Cargo.toml:3** - Consider 0.x version for pre-release
-  - Evidence: `version = "1.0.0"` but product not shipped
-  - Rationale: Semver 0.x signals API instability to any early adopters
-  - Note: Optional, but conventional for pre-release software
-
-## Questions / Required Follow-ups
-
-- Question about **src/protocol/handshake.rs:67**: The version negotiation supports v1-v3. Are there deployed clients using v1/v2, or can we simplify to v3 only?
-
-## Summary
-
-2 warnings about unnecessary compatibility code that should be removed to reduce maintenance burden. No blocking issues.
 ````
 
 ## Configuration
@@ -123,13 +115,4 @@ stable_paths = [
   # "src/api/public/",  # Uncomment when we have public API
 ]
 
-# Patterns suggesting unnecessary compat code
-compat_patterns = [
-  "legacy",
-  "deprecated",
-  "compat",
-  "v1.*v2",
-  "old_format",
-  "backward",
-]
-```
+````
