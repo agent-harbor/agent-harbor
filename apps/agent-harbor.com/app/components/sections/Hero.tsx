@@ -9,15 +9,15 @@ import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { scrollToElement } from '../../lib/utils';
 
-const words = ['Claude', 'Gemini', 'Codex'];
+const words = ['Claude', 'Gemini', 'Codex', 'Copilot', 'Cursor'];
 
 export default function Hero() {
   const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
     const interval = setInterval(() => {
-      setActiveIndex(prev => (prev + 1) % 3);
-    }, 3000);
+      setActiveIndex(prev => (prev + 1) % 5);
+    }, 2000);
 
     return () => clearInterval(interval);
   }, []);
