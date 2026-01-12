@@ -29,6 +29,8 @@ pub enum WorkingCopyMode {
 pub struct AgentExecutionConfig {
     /// Optional config file to pass to agent commands
     pub config_file: Option<String>,
+    /// Optional MCP config file path to pass to agent commands
+    pub mcp_config_path: Option<String>,
     /// Whether recording is disabled (e.g., when fs-snapshots is set to disable)
     pub recording_disabled: bool,
 }
@@ -36,7 +38,7 @@ pub struct AgentExecutionConfig {
 /// Agent executor for spawning and managing agent processes
 #[derive(Debug)]
 pub struct AgentExecutor {
-    config: AgentExecutionConfig,
+    config: std::sync::Mutex<AgentExecutionConfig>,
 }
 
 pub fn ah_full_path() -> Result<String, String> {
@@ -51,12 +53,20 @@ pub fn ah_full_path() -> Result<String, String> {
 impl AgentExecutor {
     /// Create a new agent executor
     pub fn new(config: AgentExecutionConfig) -> Self {
-        Self { config }
+        Self {
+            config: std::sync::Mutex::new(config),
+        }
     }
 
     /// Get the configuration
-    pub fn config(&self) -> &AgentExecutionConfig {
-        &self.config
+    pub fn config(&self) -> std::sync::MutexGuard<'_, AgentExecutionConfig> {
+        self.config.lock().unwrap()
+    }
+
+    /// Update the MCP config path in the configuration
+    pub fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
+        let mut config = self.config.lock().unwrap();
+        config.mcp_config_path = mcp_config_path;
     }
 
     /// Get the recordings directory path based on AH_HOME or platform defaults.
@@ -133,10 +143,24 @@ impl AgentExecutor {
             agent_args.push(prompt.to_string());
         }
 
+        let config = self.config.lock().unwrap();
+
         // Add config file to start command if specified
-        if let Some(ref config_file) = self.config.config_file {
+        let config_file_clone = config.config_file.clone();
+        let mcp_config_path_clone = config.mcp_config_path.clone();
+
+        // Drop the lock before using the cloned values
+        drop(config);
+
+        if let Some(ref config_file) = config_file_clone {
             agent_args.push("--config".to_string());
             agent_args.push(config_file.clone());
+        }
+
+        // Add MCP config file to start command if specified
+        if let Some(ref mcp_config_path) = mcp_config_path_clone {
+            agent_args.push("--mcp-config".to_string());
+            agent_args.push(mcp_config_path.clone());
         }
 
         // Add model argument
@@ -185,8 +209,8 @@ impl AgentExecutor {
                 cmd_parts.push(recording_path.to_string_lossy().to_string());
             }
 
-            // Add config file to record command if specified
-            if let Some(ref config_file) = self.config.config_file {
+            // Add config file to record command if specified (reuse cloned value)
+            if let Some(ref config_file) = config_file_clone {
                 cmd_parts.push("--config".to_string());
                 cmd_parts.push(config_file.clone());
             }
@@ -437,7 +461,9 @@ impl AgentExecutor {
         let model = model.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.map(|p| p.to_path_buf());
-        let config_file = self.config.config_file.clone();
+        let config = self.config.lock().unwrap();
+        let config_file = config.config_file.clone();
+        let mcp_config_path = config.mcp_config_path.clone();
         let session_socket_path = session_socket_path.clone();
 
         // Build the command: ah agent record --session-id <id> -- <agent_command>
@@ -449,6 +475,7 @@ impl AgentExecutor {
                 // Create a temporary executor to get the command (since we can't call async methods in spawn)
                 let temp_config = AgentExecutionConfig {
                     config_file: config_file.clone(),
+                    mcp_config_path: mcp_config_path.clone(),
                     recording_disabled: false, // Not relevant for temp executor
                 };
                 let temp_executor = AgentExecutor::new(temp_config);

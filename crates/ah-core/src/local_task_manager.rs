@@ -53,6 +53,11 @@ impl<M> GenericLocalTaskManager<M>
 where
     M: Multiplexer + Send + Sync + 'static,
 {
+    /// Update the MCP config path for the agent executor
+    pub fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
+        self.agent_executor.set_mcp_config_path(mcp_config_path);
+    }
+
     /// Create a new generic local task manager with the specified multiplexer
     pub fn new(config: crate::AgentExecutionConfig, multiplexer: M) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
@@ -405,6 +410,10 @@ impl<M> TaskManager for GenericLocalTaskManager<M>
 where
     M: Multiplexer + Send + Sync + 'static,
 {
+    fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
+        self.agent_executor.set_mcp_config_path(mcp_config_path);
+    }
+
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
         tracing::info!(
             "Starting task launch for description: {} with {} model(s)",

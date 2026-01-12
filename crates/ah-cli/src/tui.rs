@@ -758,6 +758,10 @@ impl TuiArgs {
                 DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
             );
 
+            // Load settings early to get MCP config path for task manager
+            let settings = Settings::from_config().unwrap_or_else(|_| Settings::default());
+            let mcp_config_path = settings.mcp_config_path();
+
             // Use shared task manager initialization
             let recording_disabled = matches!(fs_snapshots, FsSnapshotsType::Disable);
             let multiplexer_preference = match multiplexer {
@@ -809,6 +813,7 @@ impl TuiArgs {
                 ah_core::TaskManagerConfig {
                     recording_disabled,
                     config_file: None, // Use default configuration
+                    mcp_config_path,
                 },
                 multiplexer_preference,
             )
@@ -836,7 +841,7 @@ impl TuiArgs {
                 repositories_enumerator,
                 branches_enumerator,
                 agents_enumerator: agents_enumerator.clone(),
-                settings: Settings::from_config().unwrap_or_else(|_| Settings::default()),
+                settings,
                 tui_config,
                 current_repository,
                 experimental_features,
@@ -952,6 +957,10 @@ impl NullTaskManager {
 
 #[async_trait]
 impl ah_core::TaskManager for NullTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {
+        // Null task manager doesn't need to store MCP config path
+    }
+
     async fn launch_task(
         &self,
         _params: ah_core::task_manager::TaskLaunchParams,
