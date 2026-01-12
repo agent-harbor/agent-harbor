@@ -391,14 +391,32 @@ fn handle_client_after_handshake(
                             }
                         };
 
+                        // Parse optional export_path from request (empty = full export)
+                        let scoped_path = if export_req.export_path.is_empty() {
+                            None
+                        } else {
+                            match std::str::from_utf8(&export_req.export_path) {
+                                Ok(path_str) => Some(std::path::PathBuf::from(path_str)),
+                                Err(_) => {
+                                    let response = Response::error(
+                                        "invalid UTF-8 in export_path".to_string(),
+                                        Some(22),
+                                    );
+                                    send_response(&mut stream, &response);
+                                    continue;
+                                }
+                            }
+                        };
+
                         // Capture result before the match to release locks before send_response
                         // NOTE: handle_snapshot_export does blocking I/O (temp dir creation,
                         // snapshot materialization, permission changes) - this is unavoidable,
                         // but we at least release the lock before send_response
-                        let result = daemon
-                            .lock()
-                            .unwrap()
-                            .handle_snapshot_export(snapshot_id, Some(client_pid));
+                        let result = daemon.lock().unwrap().handle_snapshot_export(
+                            snapshot_id,
+                            Some(client_pid),
+                            scoped_path.as_deref(),
+                        );
                         match result {
                             Ok((path, token)) => {
                                 let response = Response::snapshot_export(

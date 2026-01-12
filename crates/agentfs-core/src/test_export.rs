@@ -63,8 +63,8 @@ fn test_export_snapshot_overlay() {
     // Create a snapshot
     let snapshot_id = core.snapshot_create_for_pid(&pid, Some("snap1")).unwrap();
 
-    // Export the snapshot
-    core.export_snapshot(snapshot_id, &export_dir).unwrap();
+    // Export the snapshot (full export, no scoped path)
+    core.export_snapshot(snapshot_id, &export_dir, None).unwrap();
 
     // Verify marker exists in export
     let exported_marker = export_dir.join("marker.txt");
@@ -150,8 +150,8 @@ fn test_export_snapshot_upper_layer() {
     // Create a snapshot
     let snapshot_id = core.snapshot_create_for_pid(&pid, Some("snap1")).unwrap();
 
-    // Export the snapshot
-    core.export_snapshot(snapshot_id, &export_dir).unwrap();
+    // Export the snapshot (full export, no scoped path)
+    core.export_snapshot(snapshot_id, &export_dir, None).unwrap();
 
     // Verify upper file exists in export
     let exported_file = export_dir.join("upper.txt");

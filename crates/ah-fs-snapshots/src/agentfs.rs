@@ -47,6 +47,36 @@ const META_BRANCH_ID: &str = "agentfs.branch.id";
 const META_SOCKET_PATH: &str = "agentfs.socket.path";
 #[allow(dead_code)] // Reserved for future use
 const META_SNAPSHOT_ID: &str = "agentfs.snapshot.id";
+/// Metadata key for scoped export path. When set, mount_readonly will only
+/// export the subtree at this path instead of the entire snapshot.
+#[allow(dead_code)] // Reserved for future use
+const META_EXPORT_SCOPE: &str = "agentfs.export.scope";
+
+/// Compute the VFS-relative path for a workspace directory.
+///
+/// In interpose mode, the daemon's lower_root is set to AGENTFS_INTERPOSE_REPO_ROOT
+/// (or AGENTFS_REPO_ROOT). The workspace directory is typically a subdirectory
+/// within this root. This function computes the VFS path by stripping the
+/// repo root prefix.
+///
+/// Returns None if:
+/// - No repo root env var is set
+/// - The workspace path is not inside the repo root
+fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String> {
+    // Try AGENTFS_INTERPOSE_REPO_ROOT first (set by test harness), then AGENTFS_REPO_ROOT
+    let repo_root = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
+        .or_else(|_| std::env::var("AGENTFS_REPO_ROOT"))
+        .ok()?;
+
+    let repo_root_path = std::path::Path::new(&repo_root);
+
+    // Strip the repo root prefix to get the VFS-relative path
+    let relative = workspace_path.strip_prefix(repo_root_path).ok()?;
+
+    // Convert to VFS absolute path (starts with /)
+    let vfs_path = std::path::Path::new("/").join(relative);
+    Some(vfs_path.to_string_lossy().into_owned())
+}
 
 /// AgentFS operation mode.
 ///
@@ -617,6 +647,13 @@ impl FsSnapshotProvider for AgentFsProvider {
                     );
                     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
 
+                    // Compute export scope: the VFS-relative path to the workspace.
+                    // This allows mount_readonly to export only the workspace subtree
+                    // instead of the entire repo, which is much faster.
+                    if let Some(vfs_path) = compute_vfs_relative_path(&ws.exec_path) {
+                        meta.insert(META_EXPORT_SCOPE.into(), vfs_path);
+                    }
+
                     Ok(SnapshotRef {
                         id: snapshot.id,
                         label: snapshot.name,
@@ -736,11 +773,15 @@ impl FsSnapshotProvider for AgentFsProvider {
                     let harness = interpose_session.harness.clone();
                     drop(state_guard);
 
+                    // Extract optional export scope from snapshot metadata.
+                    // If META_EXPORT_SCOPE is set, export only that subtree for efficiency.
+                    let export_scope = snap.meta.get(META_EXPORT_SCOPE).map(|s| s.as_str());
+
                     let export = {
                         let mut client =
                             harness.connect().map_err(|e| Error::provider(e.to_string()))?;
                         client
-                            .snapshot_export(&snapshot_id)
+                            .snapshot_export(&snapshot_id, export_scope)
                             .map_err(|e| Error::provider(e.to_string()))?
                     };
 

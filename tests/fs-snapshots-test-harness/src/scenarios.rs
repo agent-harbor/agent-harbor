@@ -259,14 +259,38 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                     // FUSE mode: repo must be inside the FUSE mount point
                     agentfs_provider_matrix_fuse()
                 } else {
-                    // Interpose mode or default: can use any temp directory
+                    // Interpose mode: temp directories must be inside the workspace because
+                    // the interpose shim intercepts ALL filesystem operations and restricts
+                    // them to the workspace root.
                     #[cfg(target_os = "macos")]
                     {
-                        let temp_dir = tempfile::tempdir()
-                            .context("failed to create AgentFS matrix repository")?;
+                        // Check if we have the repo root from the daemon (set by the test harness).
+                        // If so, create temp directories inside the workspace.
+                        let temp_dir =
+                            if let Ok(repo_root) = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT") {
+                                let workspace_tmp = std::path::Path::new(&repo_root).join("tmp");
+                                // Ensure the tmp directory exists (this happens inside the workspace)
+                                std::fs::create_dir_all(&workspace_tmp)
+                                    .context("failed to create workspace tmp directory")?;
+                                tempfile::Builder::new()
+                                    .prefix("agentfs-matrix-")
+                                    .tempdir_in(&workspace_tmp)
+                                    .context(
+                                        "failed to create AgentFS matrix repository in workspace",
+                                    )?
+                            } else {
+                                // Fallback to system temp (this will fail under interpose mode but
+                                // might work in standalone scenarios without the shim active)
+                                tempfile::tempdir()
+                                    .context("failed to create AgentFS matrix repository")?
+                            };
                         populate_test_repo(temp_dir.path())?;
 
                         let provider = AgentFsProvider::new();
+
+                        // Run full matrix test. Scoped export is now automatic via META_EXPORT_SCOPE
+                        // metadata set in snapshot_now, which tells mount_readonly to export only
+                        // the workspace subtree instead of the entire repo.
                         let outcome = run_matrix_common(
                             "AgentFS",
                             &provider,
@@ -274,12 +298,15 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                             WorkingCopyMode::CowOverlay,
                             Some(WorkingCopyMode::CowOverlay),
                         )?;
+
                         verify_performance(
                             "AgentFS",
                             &outcome,
                             Duration::from_secs_f32(5.0),
                             Duration::from_secs_f32(5.0),
                         )?;
+
+                        // Run additional tests
                         run_concurrency_test(
                             "AgentFS",
                             outcome.repo_path.as_path(),
@@ -292,6 +319,13 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                             WorkingCopyMode::CowOverlay,
                             AgentFsProvider::new,
                         )?;
+                        run_branch_reuse_error_test(
+                            "AgentFS",
+                            outcome.repo_path.as_path(),
+                            WorkingCopyMode::CowOverlay,
+                            AgentFsProvider::new,
+                        )?;
+
                         Ok(())
                     }
                     #[cfg(target_os = "linux")]

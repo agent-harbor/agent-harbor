@@ -11,7 +11,33 @@ use crate::{Attributes, DirEntry, LowerFs};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Lexically normalize a path by resolving `.` and `..` components without touching the filesystem.
+/// This is different from `canonicalize()` which requires the path to exist.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components: Vec<Component> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                // Pop the last normal component if there is one
+                if matches!(components.last(), Some(Component::Normal(_))) {
+                    components.pop();
+                } else {
+                    // Keep the `..` if we can't resolve it (e.g., at the start of a relative path)
+                    components.push(component);
+                }
+            }
+            Component::CurDir => {
+                // Skip `.` components
+            }
+            _ => {
+                components.push(component);
+            }
+        }
+    }
+    components.iter().collect()
+}
 
 /// Host filesystem implementation of LowerFs trait
 /// This provides access to the underlying host filesystem for overlay operations.
@@ -28,12 +54,33 @@ impl HostLowerFs {
         }
         Ok(Self { root })
     }
+
+    /// Convert an overlay path to a host filesystem path.
+    ///
+    /// Handles two cases:
+    /// 1. Absolute paths that are already inside self.root (e.g., /Users/.../agentfs-mac/target/...)
+    ///    -> Use the path directly after normalization
+    /// 2. Overlay-relative paths (e.g., /target/debug/...) that need to be joined with root
+    ///    -> Join with self.root after stripping leading /
+    ///
+    /// The path is first normalized to resolve `.` and `..` components, which is necessary
+    /// because paths like `/root/subdir/../../target/debug/file` won't match starts_with()
+    /// until normalized.
+    fn to_host_path(&self, abs_path: &Path) -> PathBuf {
+        let normalized = normalize_path(abs_path);
+        if normalized.starts_with(&self.root) {
+            // Path is already absolute and inside the root - use it directly
+            normalized
+        } else {
+            // Relative overlay path - join with root
+            self.root.join(normalized.strip_prefix("/").unwrap_or(&normalized))
+        }
+    }
 }
 
 impl LowerFs for HostLowerFs {
     fn stat(&self, abs_path: &Path) -> FsResult<Attributes> {
-        // Convert overlay path to host path
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         // Use symlink_metadata (lstat) to get symlink info without following
         // This is important for:
         // 1. Correctly detecting symlinks (is_symlink = true)
@@ -105,7 +152,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn open_ro(&self, abs_path: &Path) -> FsResult<Box<dyn Read + Send>> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+        let host_path = self.to_host_path(abs_path);
         let file = std::fs::File::open(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
@@ -117,7 +164,7 @@ impl LowerFs for HostLowerFs {
     }
 
     fn readdir(&self, abs_dir: &Path) -> FsResult<Vec<DirEntry>> {
-        let host_path = self.root.join(abs_dir.strip_prefix("/").unwrap_or(abs_dir));
+        let host_path = self.to_host_path(abs_dir);
         let entries = std::fs::read_dir(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
@@ -143,8 +190,8 @@ impl LowerFs for HostLowerFs {
         Ok(result)
     }
 
-    fn readlink(&self, abs_path: &Path) -> FsResult<std::path::PathBuf> {
-        let host_path = self.root.join(abs_path.strip_prefix("/").unwrap_or(abs_path));
+    fn readlink(&self, abs_path: &Path) -> FsResult<PathBuf> {
+        let host_path = self.to_host_path(abs_path);
         std::fs::read_link(&host_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound
@@ -200,5 +247,82 @@ mod tests {
         // Test readdir
         let entries = lower_fs.readdir(Path::new("/")).unwrap();
         assert!(entries.iter().any(|e| e.name == "test.txt"));
+    }
+
+    #[test]
+    fn test_normalize_path() {
+        // Basic path should remain unchanged
+        assert_eq!(
+            normalize_path(Path::new("/usr/bin/ls")),
+            PathBuf::from("/usr/bin/ls")
+        );
+
+        // Single .. should be resolved
+        assert_eq!(
+            normalize_path(Path::new("/usr/bin/../lib")),
+            PathBuf::from("/usr/lib")
+        );
+
+        // Multiple .. should be resolved
+        assert_eq!(
+            normalize_path(Path::new("/a/b/c/../../d")),
+            PathBuf::from("/a/d")
+        );
+
+        // . should be removed
+        assert_eq!(
+            normalize_path(Path::new("/usr/./bin/./ls")),
+            PathBuf::from("/usr/bin/ls")
+        );
+
+        // Complex path with both . and ..
+        assert_eq!(
+            normalize_path(Path::new("/a/b/./c/../d/./e/../f")),
+            PathBuf::from("/a/b/d/f")
+        );
+
+        // The exact path from the failing test
+        assert_eq!(
+            normalize_path(Path::new(
+                "/Users/zahary/blocksense/agent-harbor/agentfs-mac/tests/fs-snapshots-test-harness/../../target/debug/fs-snapshots-harness-driver"
+            )),
+            PathBuf::from(
+                "/Users/zahary/blocksense/agent-harbor/agentfs-mac/target/debug/fs-snapshots-harness-driver"
+            )
+        );
+    }
+
+    #[test]
+    fn test_to_host_path_with_parent_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().to_path_buf();
+
+        // Create a subdirectory structure and a file
+        let subdir = root.join("subdir").join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let test_file = root.join("target").join("debug");
+        std::fs::create_dir_all(&test_file).unwrap();
+        std::fs::write(test_file.join("binary"), b"content").unwrap();
+
+        let lower_fs = HostLowerFs::new(root.clone()).unwrap();
+
+        // Test that path with .. components inside root is resolved correctly
+        // Path: /root/subdir/nested/../../target/debug/binary
+        // Should resolve to: /root/target/debug/binary
+        let path_with_dotdot = root
+            .join("subdir")
+            .join("nested")
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("debug")
+            .join("binary");
+
+        let host_path = lower_fs.to_host_path(&path_with_dotdot);
+        assert_eq!(host_path, root.join("target").join("debug").join("binary"));
+
+        // Verify we can actually stat the file through this path
+        let attrs = lower_fs.stat(&path_with_dotdot).unwrap();
+        assert_eq!(attrs.len, 7); // "content" is 7 bytes
     }
 }

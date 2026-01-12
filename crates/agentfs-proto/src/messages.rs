@@ -242,6 +242,10 @@ pub struct SnapshotListResponse {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct SnapshotExportRequest {
     pub snapshot: Vec<u8>,
+    /// Optional subtree path to export (empty = export entire snapshot).
+    /// When specified, only the contents under this path are exported,
+    /// with the export root being the specified path itself.
+    pub export_path: Vec<u8>,
 }
 
 /// Snapshot export response payload
@@ -1511,11 +1515,17 @@ impl Request {
         Self::SnapshotList(b"1".to_vec())
     }
 
-    pub fn snapshot_export(snapshot: String) -> Self {
+    /// Create a snapshot export request.
+    ///
+    /// # Arguments
+    /// * `snapshot` - The snapshot ID to export
+    /// * `export_path` - Optional subtree path to export (None = entire snapshot)
+    pub fn snapshot_export(snapshot: String, export_path: Option<String>) -> Self {
         Self::SnapshotExport((
             b"1".to_vec(),
             SnapshotExportRequest {
                 snapshot: snapshot.into_bytes(),
+                export_path: export_path.unwrap_or_default().into_bytes(),
             },
         ))
     }
