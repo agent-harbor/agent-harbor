@@ -10,6 +10,8 @@ exclude = [
   "https://lapcatsoftware.com/articles/2023/6/1.html.*",
   # External blog tends to fail TLS/cert checks intermittently
   "https://www.trio.so/.*",
+  # External blog intermittently closes connections in CI
+  "https://www.funtoimagine.com/blog/electron-mac-sign-and-notarize/.*",
   # Absolute, site-scoped doc paths used as examples in specs
   "^/en/docs/.*",
   # Volatile or gated docs that frequently 403/redirect or move

@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use tracing::info;
 #[cfg(not(all(feature = "fuse", target_os = "linux")))]
 use tracing::warn;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 struct Args {
@@ -88,7 +89,11 @@ fn load_config(config_path: Option<PathBuf>) -> Result<FsConfig> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .init();
 
     let args = Args::parse();
 
