@@ -430,6 +430,9 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
+    use fs_snapshots_test_harness::run_subprocess_with_timeout;
+    use std::time::Duration;
+
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
     let client = DaemonClient::new();
@@ -448,19 +451,47 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("agentfs")
-        .env("DYLD_INSERT_LIBRARIES", shim_path);
+        .env("DYLD_INSERT_LIBRARIES", &shim_path);
     let _socket_dir = configure_agentfs_env(&mut command, driver.as_path());
-    let output = command
-        .output()
-        .context("failed to run harness driver provider-matrix agentfs")?;
 
-    fs_snapshots_test_harness::assert_provider_matrix_success(&output);
+    // Use internal timeout (50s) shorter than nextest's global timeout (60s)
+    // to ensure we capture and print output before being killed externally.
+    let result =
+        run_subprocess_with_timeout(command, Duration::from_secs(50), "AgentFS provider-matrix")?;
 
-    let stdout = String::from_utf8(output.stdout)?;
+    // Check for timeout
+    if result.timed_out {
+        anyhow::bail!(
+            "AgentFS provider-matrix subprocess timed out.\n\
+             This may indicate the daemon is not responding or the test is hanging.\n\
+             STDOUT:\n{}\n\
+             STDERR:\n{}",
+            result.stdout,
+            result.stderr
+        );
+    }
+
+    // Check exit status
+    let status = result
+        .status
+        .ok_or_else(|| anyhow::anyhow!("subprocess did not produce an exit status"))?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "AgentFS provider-matrix failed with exit code {:?}.\n\
+             STDOUT:\n{}\n\
+             STDERR:\n{}",
+            status.code(),
+            result.stdout,
+            result.stderr
+        );
+    }
+
+    // Verify expected success message
     assert!(
-        stdout.contains("AgentFS provider matrix completed successfully"),
+        result.stdout.contains("AgentFS provider matrix completed successfully"),
         "expected matrix success message in stdout, got:\n{}",
-        stdout
+        result.stdout
     );
 
     Ok(())
