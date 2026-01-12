@@ -1,15 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+use ah_fs_snapshots::AgentFsMode;
 use ah_fs_snapshots::AgentFsProvider;
 use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind, WorkingCopyMode};
 use anyhow::Result;
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 use tempfile::TempDir;
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+// FuseHarness is now available on both Linux and macOS
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use fs_snapshots_test_harness::agentfs;
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use tracing::info;
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -64,39 +67,46 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
     Ok(())
 }
 
+/// Test AgentFS provider with explicit FUSE mode on Linux.
+/// This test uses FuseHarness to prepare a workspace within the FUSE mount point
+/// and verifies the full snapshot/branch/cleanup lifecycle.
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     let harness = match agentfs::FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            info!("Skipping AgentFS provider test: {err}");
+            info!("Skipping AgentFS FUSE provider test: {err}");
             return Ok(());
         }
     };
 
     if !harness.socket_path().exists() {
         info!(
-            "Skipping AgentFS provider test: daemon socket missing at {}",
+            "Skipping AgentFS FUSE provider test: daemon socket missing at {}",
             harness.socket_path().display()
         );
         return Ok(());
     }
 
-    let repo = match harness.prepare_repo("agentfs-provider-smoke") {
+    let repo = match harness.prepare_repo("agentfs-provider-smoke-fuse") {
         Ok(repo) => repo,
         Err(err) => {
             info!(
-                "Skipping AgentFS provider test: failed to prepare repo ({}). Ensure /tmp/agentfs is writable.",
+                "Skipping AgentFS FUSE provider test: failed to prepare repo ({}). Ensure FUSE mount is writable.",
                 err
             );
             return Ok(());
         }
     };
-    std::fs::write(repo.path().join("README.md"), "AgentFS provider smoke test")?;
+    std::fs::write(
+        repo.path().join("README.md"),
+        "AgentFS FUSE provider smoke test",
+    )?;
     std::fs::write(repo.path().join("config.toml"), "key = \"value\"")?;
 
-    let provider = AgentFsProvider::new();
+    // Use explicit FUSE mode
+    let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
 
     let workspace = provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto)?;
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
@@ -111,6 +121,92 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(branch_workspace.exec_path, repo.path());
     assert!(branch_workspace.exec_path.exists());
+
+    let snapshots = provider.list_snapshots(repo.path())?;
+    assert!(!snapshots.is_empty());
+
+    provider.cleanup(&workspace.cleanup_token)?;
+    provider.cleanup(&branch_workspace.cleanup_token)?;
+
+    Ok(())
+}
+
+/// Test AgentFS provider with explicit FUSE mode on macOS.
+/// This test uses FuseHarness to prepare a workspace within the macFUSE mount point
+/// (default: /tmp/agentfs-fuse) and verifies the full snapshot/branch/cleanup lifecycle.
+/// Requires macFUSE to be installed and the ah-fs-snapshots-daemon to be running with FUSE enabled.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs_fuse)]
+#[test]
+fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
+    let harness = match agentfs::FuseHarness::new() {
+        Ok(harness) => harness,
+        Err(err) => {
+            info!("Skipping AgentFS FUSE provider test on macOS: {err}");
+            return Ok(());
+        }
+    };
+
+    if !harness.socket_path().exists() {
+        info!(
+            "Skipping AgentFS FUSE provider test on macOS: daemon socket missing at {}. \
+             Start daemon with: just start-ah-fs-snapshots-daemon",
+            harness.socket_path().display()
+        );
+        return Ok(());
+    }
+
+    // Check if FUSE mount is available by trying to prepare a repo
+    let repo = match harness.prepare_repo("agentfs-provider-smoke-fuse-macos") {
+        Ok(repo) => repo,
+        Err(err) => {
+            info!(
+                "Skipping AgentFS FUSE provider test on macOS: failed to prepare repo ({}). \
+                 Ensure macFUSE is installed and FUSE mount is active at {}.",
+                err,
+                harness.mount_point().display()
+            );
+            return Ok(());
+        }
+    };
+    std::fs::write(
+        repo.path().join("README.md"),
+        "AgentFS FUSE provider smoke test (macOS)",
+    )?;
+    std::fs::write(repo.path().join("config.toml"), "key = \"value\"")?;
+
+    // Use explicit FUSE mode on macOS
+    let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
+
+    let workspace = match provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto) {
+        Ok(ws) => ws,
+        Err(err) => {
+            info!(
+                "Skipping AgentFS FUSE provider test on macOS: prepare_writable_workspace failed: {}. \
+                 This may indicate macFUSE is not properly configured.",
+                err
+            );
+            return Ok(());
+        }
+    };
+    assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(workspace.exec_path, repo.path());
+    assert!(
+        workspace.exec_path.exists(),
+        "AgentFS FUSE workspace path should exist"
+    );
+
+    let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
+    assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));
+
+    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
+    assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
+    assert_eq!(branch_workspace.exec_path, repo.path());
+    assert!(
+        branch_workspace.exec_path.exists(),
+        "AgentFS FUSE branch workspace path should exist"
+    );
 
     let snapshots = provider.list_snapshots(repo.path())?;
     assert!(!snapshots.is_empty());

@@ -25,7 +25,7 @@ mod btrfs;
 mod git;
 
 #[cfg(feature = "agentfs")]
-pub use agentfs::AgentFsProvider;
+pub use agentfs::{AgentFsMode, AgentFsProvider};
 
 #[cfg(feature = "zfs")]
 pub use zfs::ZfsProvider;

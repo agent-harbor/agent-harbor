@@ -26,7 +26,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon"
 /// with sandboxed processes. On Linux, it uses a traditional /tmp location or XDG runtime dir.
 ///
 /// The path can be overridden via the `AH_FS_SNAPSHOTS_DAEMON_SOCKET` environment variable.
-fn get_default_socket_path() -> String {
+pub fn get_default_socket_path() -> String {
     if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
         return socket_path;
     }

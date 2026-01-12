@@ -49,7 +49,7 @@ use ah_fs_snapshots_btrfs::BtrfsProvider;
 #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
 use ah_fs_snapshots::AgentFsProvider;
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use crate::agentfs;
 
 struct MatrixOutcome {
@@ -251,47 +251,55 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
         }
         #[cfg(feature = "agentfs")]
         "agentfs" => {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                let temp_dir =
-                    tempfile::tempdir().context("failed to create AgentFS matrix repository")?;
-                populate_test_repo(temp_dir.path())?;
+                // Check if we're running in FUSE mode (transport=fuse)
+                let transport = std::env::var(agentfs::ENV_TRANSPORT).unwrap_or_default();
+                if transport == "fuse" {
+                    // FUSE mode: repo must be inside the FUSE mount point
+                    agentfs_provider_matrix_fuse()
+                } else {
+                    // Interpose mode or default: can use any temp directory
+                    #[cfg(target_os = "macos")]
+                    {
+                        let temp_dir = tempfile::tempdir()
+                            .context("failed to create AgentFS matrix repository")?;
+                        populate_test_repo(temp_dir.path())?;
 
-                let provider = AgentFsProvider::new();
-                let outcome = run_matrix_common(
-                    "AgentFS",
-                    &provider,
-                    temp_dir.path(),
-                    WorkingCopyMode::CowOverlay,
-                    Some(WorkingCopyMode::CowOverlay),
-                )?;
-                verify_performance(
-                    "AgentFS",
-                    &outcome,
-                    Duration::from_secs_f32(5.0),
-                    Duration::from_secs_f32(5.0),
-                )?;
-                run_concurrency_test(
-                    "AgentFS",
-                    outcome.repo_path.as_path(),
-                    WorkingCopyMode::CowOverlay,
-                    3,
-                    AgentFsProvider::new,
-                )?;
-                run_error_handling_test(
-                    "AgentFS",
-                    WorkingCopyMode::CowOverlay,
-                    AgentFsProvider::new,
-                )?;
-                // Note: Branch reuse test for AgentFS on macOS would require
-                // the interpose shim infrastructure. For now, we skip it here
-                // and test it via the FUSE path on Linux.
-                Ok(())
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                agentfs_provider_matrix_linux()
+                        let provider = AgentFsProvider::new();
+                        let outcome = run_matrix_common(
+                            "AgentFS",
+                            &provider,
+                            temp_dir.path(),
+                            WorkingCopyMode::CowOverlay,
+                            Some(WorkingCopyMode::CowOverlay),
+                        )?;
+                        verify_performance(
+                            "AgentFS",
+                            &outcome,
+                            Duration::from_secs_f32(5.0),
+                            Duration::from_secs_f32(5.0),
+                        )?;
+                        run_concurrency_test(
+                            "AgentFS",
+                            outcome.repo_path.as_path(),
+                            WorkingCopyMode::CowOverlay,
+                            3,
+                            AgentFsProvider::new,
+                        )?;
+                        run_error_handling_test(
+                            "AgentFS",
+                            WorkingCopyMode::CowOverlay,
+                            AgentFsProvider::new,
+                        )?;
+                        Ok(())
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Linux non-FUSE: use the FUSE harness anyway for consistency
+                        agentfs_provider_matrix_fuse()
+                    }
+                }
             }
 
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -330,21 +338,23 @@ fn provider_matrix_git() -> Result<MatrixOutcome> {
     )
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
-fn agentfs_provider_matrix_linux() -> Result<()> {
+/// AgentFS provider matrix for FUSE mode (Linux and macOS).
+/// Creates the test repo inside the FUSE mount point.
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+fn agentfs_provider_matrix_fuse() -> Result<()> {
     use std::env;
 
     let harness = match agentfs::FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            tracing::info!("Skipping AgentFS provider matrix: {err}");
+            tracing::info!("Skipping AgentFS FUSE provider matrix: {err}");
             return Ok(());
         }
     };
     let repo = match harness.prepare_repo("agentfs-matrix") {
         Ok(repo) => repo,
         Err(err) => {
-            tracing::info!("Skipping AgentFS provider matrix: unable to create repo ({err})");
+            tracing::info!("Skipping AgentFS FUSE provider matrix: unable to create repo ({err})");
             return Ok(());
         }
     };

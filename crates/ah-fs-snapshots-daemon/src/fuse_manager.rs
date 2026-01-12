@@ -25,7 +25,18 @@ use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
 };
 
-const DEFAULT_RUNTIME_DIR: &str = "/run/agentfs-fuse";
+// Platform-specific default runtime directory for daemon state (logs, pid, config).
+// IMPORTANT: This MUST be different from the mount point to avoid the FUSE mount
+// shadowing the runtime files (config, logs, pid) when it mounts.
+// - Linux: /run/agentfs-fuse-runtime (standard systemd runtime location)
+// - macOS: /tmp/agentfs-fuse-runtime (since /run doesn't exist on macOS)
+#[cfg(target_os = "linux")]
+const DEFAULT_RUNTIME_DIR: &str = "/run/agentfs-fuse-runtime";
+#[cfg(target_os = "macos")]
+const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-fuse-runtime";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-fuse-runtime";
+
 const DEFAULT_HOST_BIN: &str = "agentfs-fuse-host";
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -851,11 +862,32 @@ async fn terminate_child(child: &mut Child) -> std::io::Result<()> {
 }
 
 async fn try_unmount(path: &Path) -> Result<(), FuseError> {
-    if run_umount("fusermount", &["-u"], path).await.is_ok() {
-        return Ok(());
+    // Platform-specific unmount strategies:
+    // - Linux: Try fusermount -u first (preferred for FUSE), then umount as fallback
+    // - macOS: Use umount directly (fusermount doesn't exist on macOS)
+    #[cfg(target_os = "linux")]
+    {
+        if run_umount("fusermount", &["-u"], path).await.is_ok() {
+            return Ok(());
+        }
+        let _ = run_umount("umount", &[], path).await;
     }
 
-    let _ = run_umount("umount", &[], path).await;
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, use umount directly. The -f flag forces unmount if needed.
+        if run_umount("umount", &[], path).await.is_ok() {
+            return Ok(());
+        }
+        // Fall back to diskutil if umount fails
+        let _ = run_umount("diskutil", &["unmount"], path).await;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = run_umount("umount", &[], path).await;
+    }
+
     Ok(())
 }
 

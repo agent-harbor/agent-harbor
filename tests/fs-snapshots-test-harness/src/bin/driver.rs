@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -15,7 +15,7 @@ use std::env;
 use std::fs;
 use tracing::info;
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use fs_snapshots_test_harness::agentfs::{BackstoreSpec, FuseHarness};
 
 #[derive(Parser, Debug)]
@@ -124,13 +124,16 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                 }
             }
             Transport::Fuse => {
-                #[cfg(all(feature = "agentfs", target_os = "linux"))]
+                #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
                 {
                     run_agentfs_fuse_matrix()?;
                     return Ok(());
                 }
 
-                #[cfg(not(all(feature = "agentfs", target_os = "linux")))]
+                #[cfg(not(all(
+                    feature = "agentfs",
+                    any(target_os = "linux", target_os = "macos")
+                )))]
                 {
                     info!("AgentFS FUSE transport unavailable on this platform");
                     return Ok(());
@@ -142,7 +145,7 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     scenarios::provider_matrix(&provider)
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 fn run_agentfs_fuse_matrix() -> Result<()> {
     let harness = match FuseHarness::new() {
         Ok(harness) => harness,
@@ -158,6 +161,8 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
     }
 
     std::env::set_var(agentfs::ENV_TRANSPORT, "fuse");
+    // Enable the AgentFS provider (required for capability scoring on macOS).
+    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
     std::env::set_var(
         "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
         harness.socket_path().to_string_lossy().to_string(),
@@ -193,7 +198,7 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentfsFuseStatusData) {
     let mount_point = String::from_utf8_lossy(&status.mount_point);
     let log_path = String::from_utf8_lossy(&status.log_path);
