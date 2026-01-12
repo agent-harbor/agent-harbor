@@ -6,7 +6,7 @@
 //! helpers that tests (from other crates) can call to spawn the external driver
 //! binary that loads the AgentFS interpose shim in a production-like manner.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::path::{Path, PathBuf};
 use tracing::{debug, error};
 
@@ -116,4 +116,170 @@ pub fn assert_provider_matrix_success(output: &std::process::Output) -> bool {
         panic!("driver exited with status {:?}", output.status.code());
     }
     true
+}
+
+/// Result from running a subprocess with timeout and output capture.
+pub struct SubprocessResult {
+    /// Exit status if the process completed within the timeout.
+    pub status: Option<std::process::ExitStatus>,
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+    /// Whether the process timed out.
+    pub timed_out: bool,
+}
+
+/// Run a subprocess with timeout, capturing and streaming output.
+///
+/// This function runs the given command with an internal timeout that's shorter
+/// than nextest's test timeout, ensuring we can capture and print output before
+/// the test is killed externally.
+///
+/// # Arguments
+/// * `command` - The command to run (must have stdout/stderr set to piped)
+/// * `timeout` - Maximum time to wait for the subprocess
+/// * `description` - Human-readable description for logging
+///
+/// # Returns
+/// A `SubprocessResult` containing the captured output and status.
+pub fn run_subprocess_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    description: &str,
+) -> Result<SubprocessResult> {
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    // Ensure output is piped
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+
+    let start = Instant::now();
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn subprocess: {}", description))?;
+
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    let stderr = child.stderr.take().expect("stderr should be piped");
+
+    // Spawn threads to capture output
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+
+    let stdout_thread = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        let mut lines = Vec::new();
+        // Print to stdout for real-time visibility during test execution.
+        // Use map_while to stop on first error (safer than flatten which could loop forever).
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = writeln!(io::stdout(), "[subprocess stdout] {}", line);
+            lines.push(line);
+        }
+        let _ = stdout_tx.send(lines.join("\n"));
+    });
+
+    let stderr_thread = thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        let mut lines = Vec::new();
+        // Print to stderr for real-time visibility.
+        // Use map_while to stop on first error (safer than flatten which could loop forever).
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = writeln!(io::stderr(), "[subprocess stderr] {}", line);
+            lines.push(line);
+        }
+        let _ = stderr_tx.send(lines.join("\n"));
+    });
+
+    // Poll for process completion with timeout
+    let poll_interval = std::time::Duration::from_millis(100);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    // Timeout reached, kill the process
+                    let _ = writeln!(
+                        io::stderr(),
+                        "[{}] subprocess timed out after {:?}, killing...",
+                        description,
+                        start.elapsed()
+                    );
+                    let _ = child.kill();
+                    timed_out = true;
+                    // Wait for process to actually terminate after kill
+                    match child.wait() {
+                        Ok(status) => break Some(status),
+                        Err(_) => break None,
+                    }
+                }
+                thread::sleep(poll_interval);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "[{}] error waiting for subprocess: {}",
+                    description,
+                    e
+                );
+                break None;
+            }
+        }
+    };
+
+    // Wait for output threads to finish (they should finish once the process is dead)
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    let stdout_content = stdout_rx.recv().unwrap_or_default();
+    let stderr_content = stderr_rx.recv().unwrap_or_default();
+
+    let elapsed = start.elapsed();
+    if timed_out {
+        let _ = writeln!(
+            io::stderr(),
+            "\n=== {} TIMED OUT after {:?} ===",
+            description.to_uppercase(),
+            elapsed
+        );
+    } else {
+        let _ = writeln!(
+            io::stderr(),
+            "\n=== {} completed in {:?} with status {:?} ===",
+            description.to_uppercase(),
+            elapsed,
+            status.map(|s| s.code())
+        );
+    }
+
+    // Always print captured output summary on completion (useful for debugging)
+    if !stdout_content.is_empty() || !stderr_content.is_empty() {
+        let _ = writeln!(
+            io::stderr(),
+            "--- Captured STDOUT ({} bytes) ---",
+            stdout_content.len()
+        );
+        if stdout_content.is_empty() {
+            let _ = writeln!(io::stderr(), "(empty)");
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "--- Captured STDERR ({} bytes) ---",
+            stderr_content.len()
+        );
+        if stderr_content.is_empty() {
+            let _ = writeln!(io::stderr(), "(empty)");
+        }
+    }
+
+    Ok(SubprocessResult {
+        status,
+        stdout: stdout_content,
+        stderr: stderr_content,
+        timed_out,
+    })
 }
