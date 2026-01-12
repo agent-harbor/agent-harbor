@@ -15,7 +15,7 @@ interface FeatureItemProps {
 }
 
 export default function FeatureItem({
-  icon,
+  icon: _icon,
   title,
   features,
   demo,
@@ -23,12 +23,9 @@ export default function FeatureItem({
 }: FeatureItemProps) {
   return (
     <div
-      className={`flex flex-col ${reverse ? 'lg:flex-row-reverse' : 'lg:flex-row'} items-center gap-12 lg:gap-20`}
+      className={`flex flex-col ${reverse ? 'lg:flex-row-reverse' : 'lg:flex-row'} items-start gap-12 lg:gap-20`}
     >
-      <div className="flex-1 space-y-6">
-        <div className="h-12 w-12 bg-brand-light rounded-xl flex items-center justify-center text-brand mb-4 border border-brand/20">
-          {icon}
-        </div>
+      <div className="flex-1 space-y-4 pt-10">
         <h3 className="text-3xl font-bold text-white">{title}</h3>
         <ul className="space-y-4">
           {features.map((item, index) => (
