@@ -15,103 +15,97 @@ Maintaining clean architecture requires constant vigilance. Small violations acc
 
 ## Prompt
 
-```
+````
 TOPIC: ARCHITECTURE / LAYERING / MODULE BOUNDARIES
 
 Validate that the diff improves or preserves architecture.
 
-CHECKLIST - Flag:
+CHECKLIST - Flag violations in these specific categories:
 
-1. LAYERING VIOLATIONS
-   - UI/presentation layer importing storage/database directly
-   - High-level modules depending on low-level implementation details
-   - Business logic importing transport/protocol specifics
-   - Wrong dependency direction (should depend on abstractions)
+1.  THE DEPENDENCY RULE (Critical)
+    *   **Inner → Outer Violation**: Domain/Core entities importing Infrastructure/DB/UI components. (e.g., `User` entity calling `UserRepository` to save itself).
+    *   **"Back-call" Violations**: Low-level modules invoking high-level modules directly.
+    *   **"Skip-call" Violations**: UI layer bypassing the Controller/Service layer to access the Database directly.
+    *   **Cyclic Dependencies**: A imports B, B imports A (direct); or A->B->C->A (transitive).
 
-2. CYCLIC DEPENDENCIES
-   - Direct cycles: A imports B, B imports A
-   - Transitive cycles: A → B → C → A
-   - Type-level cycles (even if runtime is fine)
+2.  LEAKY ABSTRACTIONS (Implementation details leaking out)
+    *   **Data Leakage**: DB entities (ORMs) returned directly in API responses or UI components.
+    *   **Interface Leakage**: Interfaces exposing implementation details (e.g., `save_to_postgres(connection_string)` instead of `save()`).
+    *   **Platform Leakage**: Shared "Core" business logic containing `#[cfg(target_os)]` or platform-specific paths.
+    *   **Temporal Coupling**: Objects requiring non-obvious initialization sequences (e.g., "must call .init() before .process()").
 
-3. CROSS-PLATFORM DESIGN REGRESSIONS
-   - Platform-specific code leaking into shared core
-   - #[cfg] blocks growing in shared modules
-   - Platform abstractions being bypassed
+3.  CROSS-PLATFORM ISOLATION (Write once, run anywhere)
+    *   **Core Purity**: Shared business logic MUST NOT import platform-specific crates (e.g., `winapi`, `cocoa`).
+    *   **Leaky Paths**: Hardcoded path separators (`/` or `\`) in logic layers instead of using strict path abstractions.
+    *   **Conditional Compilation Sprawl**: `#[cfg(target_os)]` blocks appearing inside business logic functions. These should be behind a Platform Abstraction Layer (PAL) interface.
+    *   **FileSystem Assumptions**: Assuming specific root structures (e.g. `/tmp` vs `C:\Temp`) in domain code.
 
-4. MODULE RESPONSIBILITY ISSUES
-   - "Misc" or "utils" modules growing unboundedly
-   - Single module doing too many things
-   - Related functionality split across unrelated modules
-   - Public API surface larger than necessary
+4.  SEPARATION OF CONCERNS (Cohesion)
+    *   **God Modules / Utils Drawers**: generic `utils/` or `common/` modules growing unboundedly (low cohesion).
+    *   **Logic in Views**: UI components containing complex business rules or calculation logic.
+    *   **Infra in Logic**: pure business functions performing side effects (HTTP calls, File I/O) explicitly instead of via dependency injection.
 
-EXPECTED LAYERING (typical project):
-```
+4.  INTERFACE DESIGN
+    *   **Over-broad Interfaces**: Traits/Interfaces forcing specific implementations to define unused methods (ISP violation).
+    *   **Concrete dependency**: High-level modules depending on concrete structs rather than abstract traits/interfaces.
 
-┌─────────────────────────────────┐
-│ UI / CLI / API │ ← Can import: domain, infra adapters
-├─────────────────────────────────┤
-│ Domain / Core │ ← Can import: nothing external
-├─────────────────────────────────┤
-│ Infrastructure Adapters │ ← Can import: domain (implements traits)
-├─────────────────────────────────┤
-│ External (DB, HTTP, FS) │ ← External crates only
-└─────────────────────────────────┘
+EXPECTED LAYERING:
 
-```
+Verified against the project-specific architecture description provided below:
 
-OUTPUT RULES:
+${architecture_description}
 
-- Only request refactors if the change will:
-  - Create recurring friction
-  - Block future work
-  - Make testing significantly harder
+ANALYSIS & ACTION APPROACH:
 
-- When failing, propose:
-  - Concrete alternative module split
-  - Correct dependency direction
-  - Migration path if refactor is large
+1.  **Analyze**: Map dependencies and layers. Identify violations.
+2.  **Fix (Refactor)**:
+    *   **Simple Moves**: If a file is in the wrong place, **use system commands** (`git mv` or `mv`) to move it. This guarantees content preservation. **NEVER** read the file and re-write it to a new location, as this risks truncation.
+    *   **Utils/Common Splitting**: If generic "utils" or "common" modules are growing, **extract** distinct sub-modules (e.g., `string_utils`) matching the domain.
+        *   *Safe Split Strategy*: **Copy** the original file to the new name, then **use tools like `sed`** to delete the unwanted sections. This prevents errors associated with generating large files from scratch.
+    *   **Dependency Injection**: If A depends on B (concrete), change A to depend on an abstract interface, and lift the instantiation. **Apply this refactor**.
+3.  **Verify**: Ensure the build still passes and tests run.
 
-- For "utils" creep: suggest specific module names based on responsibility
-```
+REPORTING RULES:
 
-## Example Output
+- If you **refactored/fixed**:
+    - List under `fixes_applied`.
+    - Verification = "Build passed after moving X to Y".
 
-````markdown
-## Verdict
+- If **unfixable** (requires massive architectural change):
+    - List under `blocking_issues` (if severe cycle) or `warnings`.
+    - Propose the migration plan in `description`.
 
-`warn`
+## EXAMPLE OUTPUT:
 
-## Warnings (warn)
+```json
+{
+  "summary": "Detected and fixed a layering violation by introducing a trait. Identified a platform-specific leak in core.",
+  "fixes_applied": [
+    {
+      "path": "src/api/handlers/users.rs",
+      "description": "Refactored direct database dependency to use domain trait",
+      "verification": "Compiled and verified that handler no longer depends on crate::db::postgres"
+    }
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "core/src/lib.rs",
+      "line": 45,
+      "description": "Platform-specific code in shared core (#[cfg(target_os = \"linux\")])",
+      "suggestion": "Move to platform-linux/ crate and expose via trait"
+    },
+    {
+      "path": "src/utils/mod.rs",
+      "line": null,
+      "description": "Utils module growing too large (12 submodules)",
+      "suggestion": "Split into strings/ and paths/ crates"
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-- [SEVERITY: medium] **src/api/handlers/users.rs:12** - Layering violation
-  - Evidence: Direct import of database module:
-    ```rust
-    use crate::db::postgres::UserRepository;
-    ```
-  - Issue: API layer should depend on domain trait, not concrete implementation
-  - Suggestion: Import the trait instead:
-    ```rust
-    use crate::domain::repositories::UserRepository;
-    ```
-    Inject the concrete implementation at startup.
-
-- [SEVERITY: medium] **crates/core/src/lib.rs** - Platform code in shared core
-  - Evidence: Added `#[cfg(target_os = "linux")]` block with 45 lines
-  - Issue: Core crate should be platform-agnostic
-  - Suggestion: Move to `crates/platform-linux/` and expose via trait
-
-## Suggestions (non-blocking)
-
-- **src/utils/mod.rs** - Utils module growing (now 12 submodules)
-  - Evidence: Added `string_helpers.rs` and `path_helpers.rs`
-  - Rationale: Consider splitting into purpose-specific crates:
-    - `crates/ah-strings/` for string utilities
-    - `crates/ah-paths/` for path manipulation
-  - Note: Not blocking, but worth addressing before it grows further
-
-## Questions / Required Follow-ups
-
-- Question about **src/domain/user.rs:89**: This imports `reqwest::Client`. Is HTTP fetching part of domain logic, or should this be an injected service?
 ````
 
 ## Configuration
@@ -123,14 +117,10 @@ blocking = false  # Escalates to blocking for cycles
 model = "haiku"
 timeout = "5m"
 
-# Define expected layer structure
-[code_review.architecture.layers]
-presentation = ["src/api/", "src/cli/", "src/tui/"]
-domain = ["src/domain/", "crates/ah-domain-types/"]
-infrastructure = ["src/infra/", "src/adapters/"]
+# Path to the architecture description file
+architecture_doc = "specs/architecture.md"
 
-# Forbidden imports (from → to)
+# Forbidden imports (from → to) can still be defined here if not in the doc
 [code_review.architecture.forbidden]
-"src/domain/" = ["src/api/", "src/infra/", "reqwest", "sqlx"]
-"crates/ah-domain-types/" = ["tokio", "axum"]
-```
+# "domain" = ["infra"]
+````

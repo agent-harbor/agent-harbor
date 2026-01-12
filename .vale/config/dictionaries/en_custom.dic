@@ -1,4 +1,4 @@
-1577
+1582
 "fa\xE7ade"
 "Fran\xE7ois"
 abuf
@@ -564,6 +564,7 @@ hostfs
 hostfwd
 hostnames
 hotspots
+HSTS
 htons
 httptest
 HWCT
@@ -572,6 +573,7 @@ iconset
 iconutil
 icotool
 idents
+IDOR
 idxs
 IFCHR
 ifdef
@@ -1343,6 +1345,7 @@ tcsetattr
 tcsetpgrp
 TEAMID
 teardown
+teardowns
 tempfile
 tengu
 TERMCAP
@@ -1437,6 +1440,8 @@ Unsandboxed
 UNSANDBOXED
 unsanitized
 unshares
+unsynchronized
+unvalidated
 updateable
 uppercased
 upperdir

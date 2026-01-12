@@ -11,7 +11,7 @@ Reviews dependency-related changes for supply chain risks, version inconsistenci
 
 ## Rationale
 
-LLM-generated code can introduce "package hallucinations"—references to packages that don't exist or are typo-squatted variants of legitimate packages. This is a documented supply-chain attack vector in AI-assisted development.
+LLM-generated code can introduce "package hallucinations"—references to packages that don't exist or are typo-squatted variants of legitimate packages. Additionally, LLMs suffer from "Knowledge Cutoff," often recommending outdated dependency versions from their training era rather than the latest stable releases. This is a documented supply-chain attack vector and technical debt source in AI-assisted development.
 
 **References:**
 
@@ -19,7 +19,7 @@ LLM-generated code can introduce "package hallucinations"—references to packag
 
 ## Prompt
 
-```
+````
 TOPIC: DEPENDENCIES & SUPPLY CHAIN
 
 Review all dependency-related changes including:
@@ -27,6 +27,10 @@ Review all dependency-related changes including:
 - Lockfiles (package-lock.json, Cargo.lock, poetry.lock, go.sum, etc.)
 - Build scripts and CI configurations
 - Container images and base image references
+
+CONFIGURATION:
+- Trusted Registries: ${trusted_registries}
+- Always Flag: ${review_required_packages}
 
 CHECKLIST - Flag issues in these areas:
 
@@ -53,58 +57,83 @@ CHECKLIST - Flag issues in these areas:
    - New package registries or mirrors
    - Sudo/elevated permissions during install
 
-5. PACKAGE HALLUCINATIONS
+5. KNOWLEDGE CUTOFF / OUTDATED VERSIONS
+   - Dependency versions that were "latest" years ago (e.g., React 16 in 2025)
+   - Deprecated APIs being used because the LLM trained on old data
+   - Major version mismatches (e.g., using v3 features with v4 dependency)
+   - Missing security patches due to old version pinning
+
+6. PACKAGE HALLUCINATIONS
    - Newly referenced packages that might not exist
    - Packages with names suspiciously similar to popular packages (typosquatting)
    - Packages with very recent creation dates and no community adoption
    - Import statements for packages not in the manifest
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- For version drift/inconsistency → Propose the smallest change that restores consistency (single source of truth, workspace-level pin)
+1.  **Analyze**: Check manifests, lockfiles, and imports.
+2.  **Verify**: **Use `search_web`** to check:
+    *   Does this package exist? (Hallucination check)
+    *   What is the latest stable version? (Cutoff check)
+    *   Are these dependencies mutually compatible?
+3.  **Fix**:
+    *   **Version Drift**: **Update** the manifest/lockfile to unify versions (e.g., set `serde = "1.0.193"` everywhere).
+    *   **Missing Locks**: **Run the package manager** (e.g., `npm install`, `cargo generate-lockfile`) to generate/update the lockfile.
+    *   **Hallucinations/Typos**: If a package name is wrong (typo), **correct it** in the manifest if the intent is obvious and the correct package is known and safe.
+3.  **Verify**: Run the build/install command to confirm validity.
 
-- For new dependencies → Request justification if not obvious from the change context
+REPORTING RULES:
 
-- For risky patterns → FAIL if actively dangerous; WARN if potentially problematic
-
-- For suspected hallucinations → FAIL and require verification that the package exists and is the intended one
-
-- If suggesting upgrades → Require compatibility notes or test evidence
+- **Fixed issues** (unified versions, updated lockfile) → `fixes_applied`.
+- **Unfixable/Dangerous** (unknown package, risky install script) → `blocking_issues`.
+- **New Dependencies** (valid but heavy) → `warnings` (asking for justification).
 
 VERIFICATION STEPS (for hallucination checks):
 - Note packages you cannot verify exist
 - Flag packages where the name differs slightly from well-known packages
 - Flag packages imported but not declared in manifests
-```
+- Flag packages where the name differs slightly from well-known packages
+- Flag packages imported but not declared in manifests
 
-## Example Output
+## EXAMPLE OUTPUT:
 
-```markdown
-## Verdict
+```json
+{
+  "summary": "Updated lockfiles and unified serde versions. Blocked on suspicious 'reqeusts' package.",
+  "fixes_applied": [
+    {
+      "path": "package-lock.json",
+      "description": "Ran `npm install` to update lockfile matching package.json",
+      "verification": "Git diff shows lockfile synchronization"
+    },
+    {
+      "path": "Cargo.toml",
+      "description": "Unified serde version to use workspace derivation",
+      "verification": "Ran `cargo build` to confirm graph consistency"
+    }
+  ],
+  "blocking_issues": [
+    {
+      "path": "requirements.txt",
+      "line": 8,
+      "description": "Suspected package hallucination/typosquatting: 'reqeusts'",
+      "evidence": "reqeusts==2.31.0",
+      "why_unfixed": "Needs human confirmation that this isn't malicious before correcting to 'requests'"
+    }
+  ],
+  "warnings": [
+    {
+      "path": "src/utils/colors.rs",
+      "line": 3,
+      "description": "Imports 'chroma_rs' which is not in Cargo.toml",
+      "suggestion": "Add dependency or remove import"
+    }
+  ],
+  "verdict": "fail"
+}
+````
 
-`warn`
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **package.json:34** - New dependency without lockfile update
-  - Evidence: Added `"lodash": "^4.17.0"` but package-lock.json unchanged
-  - Suggestion: Run `npm install` to update lockfile
-
-- [SEVERITY: medium] **Cargo.toml:12** - Version inconsistency
-  - Evidence: `serde = "1.0"` here but `serde = "1.0.193"` in workspace Cargo.toml
-  - Suggestion: Use workspace inheritance: `serde.workspace = true`
-
-## Blocking Issues (fail)
-
-- [SEVERITY: high] **requirements.txt:8** - Suspected package hallucination
-  - Evidence: `reqeusts==2.31.0` - typo of `requests`?
-  - Risk: Typosquatted package could contain malicious code
-  - Fix: Verify package name and correct to `requests==2.31.0`
-
-## Questions / Required Follow-ups
-
-- Question about **src/utils/colors.rs:3**: `use chroma_rs::*;` - is `chroma-rs` an intended dependency? Not found in Cargo.toml.
-```
+````
 
 ## Configuration
 
@@ -127,4 +156,4 @@ review_required_packages = [
   "node-gyp",
   "esbuild",
 ]
-```
+````

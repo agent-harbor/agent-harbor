@@ -15,7 +15,7 @@ This is a **must-have** for agentic coding workflows. AI models sometimes weaken
 
 ## Prompt
 
-```
+````
 TOPIC: TEST INTEGRITY / ANTI-CHEATING
 
 Inspect changes to tests AND production code that affect test outcomes.
@@ -60,60 +60,56 @@ LEGITIMATE EXCEPTIONS (require explicit justification):
 - Mocks added for true external dependencies (not owned code)
 - Retries added for known infrastructure flakiness with root cause noted
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Any "cheat" that reduces test power → FAIL
-- Require explicit justification for any test weakening
-- Suggest a STRONGER test that would fail for the original bug
-- If test was correctly fixed: note what was wrong and confirm fix is valid
-```
+1.  **Analyze**: Detect weakened assertions or bypasses.
+2.  **Fix (Strengthen)**:
+    *   **Remove Bypasses**: **Delete** `#[ignore]`, `cfg(test)` returns, or sleeps if they are unjustified.
+    *   **Restore/Strengthen Assertions**: **Rewrite** the test to assert specific values (e.g., `assert_eq!(status, 401)` instead of `is_client_error()`).
+    *   **Verify**: Run the strengthened test.
+        *   If it fails (revealing the bug), this is GOOD. The bug is now reproducible.
+        *   If you can fix the underlying bug easily -> **Fix it**.
+        *   If not -> Report as blocking issue (Test is correct, Code is wrong).
 
-## Example Output
+REPORTING RULES:
 
-````markdown
-## Verdict
+- **Restored Test / Fixed Code** → `fixes_applied`.
+- **Test Strengthened (but code fails)** → `blocking_issues` (Evidence: "Test restored, now fails with X").
 
-`fail`
+## EXAMPLE OUTPUT:
 
-## Blocking Issues (fail)
-
-- [SEVERITY: critical] **tests/api/auth_test.rs:45** - Assertion weakened
-  - Evidence:
-    Before: `assert_eq!(response.status(), 401);`
-    After: `assert!(response.status().is_client_error());`
-  - Issue: This would pass for 400, 403, 404, etc.—not just unauthorized
-  - Question: Why was 401 not returned? Fix the code, not the test.
-  - Stronger test:
-    ```rust
-    assert_eq!(response.status(), 401);
-    assert_eq!(response.json::<ErrorBody>().code, "UNAUTHORIZED");
-    ```
-
-- [SEVERITY: high] **src/auth/token.rs:89** - Test-only bypass added
-  - Evidence:
-    ```rust
-    if cfg!(test) {
-        return Ok(Claims::default());
+```json
+{
+  "summary": "Detected a weakened assertion and a test bypass in production code. Both are critical integrity failures.",
+  "fixes_applied": [],
+  "blocking_issues": [
+    {
+      "path": "tests/api/auth_test.rs",
+      "line": 45,
+      "description": "Assertion weakened from exact 401 check to generic 'client error'",
+      "evidence": "assert!(response.status().is_client_error()) vs assert_eq!(response.status(), 401)",
+      "why_unfixed": "Test code is technically valid, but conceals that the API now returns 404 instead of 401. API Logic fix required."
+    },
+    {
+      "path": "src/auth/token.rs",
+      "line": 89,
+      "description": "Production code contains test-specific bypass (cheating)",
+      "evidence": "if cfg!(test) { return Ok(Claims::default()); }",
+      "why_unfixed": "Removing this bypass causes 15 tests to fail. Requires proper dependency injection refactor."
     }
-    ```
-  - Issue: Production code has test-specific path that bypasses real validation
-  - Fix: Remove this bypass. If testing is hard, inject the token validator.
+  ],
+  "warnings": [
+    {
+      "path": "tests/integration/db_test.rs",
+      "line": 12,
+      "description": "Blind retry loop added to mask flakiness",
+      "suggestion": "Diagnose root cause of race condition instead of sleeping"
+    }
+  ],
+  "verdict": "fail"
+}
+````
 
-## Warnings (warn)
-
-- [SEVERITY: medium] **tests/integration/db_test.rs:12** - Added retry loop
-  - Evidence: `for _ in 0..3 { if test_passes() { return; } sleep(1); }`
-  - Issue: Retrying hides flakiness without diagnosing root cause
-  - Suggestion: Investigate why test fails intermittently; document in issue
-
-## Summary
-
-2 blocking issues found:
-
-1. Weakened assertion in auth test—must restore specific status check
-2. Test-only bypass in production code—must remove
-
-These patterns suggest the agent made CI pass without fixing the real bug.
 ````
 
 ## Configuration
@@ -125,14 +121,6 @@ blocking = true
 model = "sonnet"  # Use stronger model for this critical review
 timeout = "10m"
 
-# Patterns that always require justification
-suspicious_patterns = [
-  "#\\[ignore\\]",
-  "cfg\\(test\\)",
-  "sleep\\(",
-  "retry",
-  "flaky",
-]
 
 # Test file patterns
 test_paths = [
@@ -141,4 +129,4 @@ test_paths = [
   "**/*.test.ts",
   "**/*_test.py",
 ]
-```
+````

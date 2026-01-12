@@ -1,119 +1,100 @@
 ---
 title: Duplication & DRY Reviewer
 status: Draft
-last_updated: 2025-12-13
+last_updated: 2025-01-15
 blocking: warn
 ---
 
 # Duplication & DRY Reviewer
 
-Reviews code changes for duplicated logic that could be extracted into shared abstractions. This is a **warning-level** review stream that helps maintain code quality without blocking progress.
+Reviews code changes for duplicated logic that violates the "Don't Repeat Yourself" (DRY) principle. This reviewer helps maintain code quality by identifying **essential** duplication while avoiding the trap of premature abstraction for **incidental** duplication.
 
 ## Rationale
 
-Code duplication increases maintenance burden and bug surface area. However, premature abstraction can be worse than duplication. This reviewer identifies meaningful duplication while respecting the "Rule of Three" and avoiding abstraction for its own sake.
+True DRY violations (duplication of _knowledge_ or _intent_) are maintenance hazards; if one copy changes, the others usually must change too. However, **incidental** duplication (code that happens to look the same but serves different purposes) should often be left alone to avoid "coupling unrelated concepts." Ideally, we follow the "Rule of Three" before extracting abstractions.
 
 ## Prompt
 
-```
-TOPIC: DUPLICATION / DRY
+````
+TOPIC: DUPLICATION / DRY (Essential vs. Incidental)
 
-Find duplicated logic introduced or worsened by this diff.
+Find duplicated *knowledge* or *logic* introduced or worsened by this diff.
+
+CRITICAL DISTINCTION:
+- **ESSENTIAL DUPLICATION (Bad)**: Same business rule, same bug fix required in multiple places. If you change one, you MUST change the others. -> **FIX THIS.**
+- **INCIDENTAL DUPLICATION (Acceptable)**: Code looks similar but evolves independently (e.g., two different API endpoints coincidentally have the same validation logic *for now*). -> **IGNORE THIS.**
+
+CONFIGURATION:
+- Min Lines: ${min_duplicate_lines}
+- Min Instances: ${min_instances}
+- Exclude Paths: ${exclude_paths}
 
 CHECKLIST - Identify:
 
-1. CLONE-AND-TWEAK FUNCTIONS
-   - Functions that differ only in small details
-   - Copy-pasted code with minor modifications
-   - Parallel implementations that should share logic
+1. KNOWLEDGE DUPLICATION (The Core DRY Violation)
+   - Business rules defined in multiple places (e.g., pricing logic, tax calculation).
+   - Magic strings/constants repeated (should be a named constant).
+   - Configuration values hardcoded in multiple files.
+   - Schema definitions repeated across layers (without code gen).
 
-2. REPEATED VALIDATION/PARSING
-   - Similar validation logic in multiple modules
-   - Repeated parsing patterns (dates, URLs, configs)
-   - Duplicated error message construction
+2. ALGORITHMIC / LOGIC DUPLICATION
+   - Complex algorithms copy-pasted (e.g., sorting, retry logic, parsing).
+   - "Clone-and-tweak": Functions that are 90% identical with one small difference.
+   - Flow control structures (if/else chains) repeated exactly.
 
-3. PLATFORM-SPECIFIC DUPLICATION
-   - Copy-pasted implementations for different platforms
-   - Conditional compilation blocks with mostly-identical code
-   - Platform adapters that could share a core abstraction
+3. STRUCTURAL DUPLICATION (Boilerplate)
+   - Repeated implementation patterns (e.g., identical setup code in every handler).
+   - Interface implementations that are identical across many types.
+   - Error handling blocks copy-pasted everywhere.
 
 4. TEST DUPLICATION
-   - Nearly identical test cases
-   - Repeated test setup/teardown that could be fixtures
-   - Copy-pasted assertion patterns
+   - Test setups/teardowns that are identical (missing fixture).
+   - Large blocks of test data defined inline repeatedly.
+   - NOT DRY: Assertions. (Repeated assertions are often fine for test readability. Use judgement.)
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Consider the "Rule of Three": minor duplication (2 instances) may be acceptable
-- Only flag duplication that:
-  - Spans 5+ lines of meaningful logic
-  - Exists in 3+ places, OR
-  - Is in a critical path where divergence would cause bugs
+1.  **Analyze**:
+    *   Identify duplication.
+    *   **Apply the "Rule of Three"**: Is it used 3+ times? (If only 2, usually wait).
+    *   **Check Intent**: Is it Essential or Incidental?
+2.  **Refactor (Fix)**:
+    *   **Extract Method/Function**: For algorithmic duplication.
+    *   **Extract Constant**: For magical values.
+    *   **Introduce Abstraction**: (Strategy pattern, shared class) ONLY if 100% sure it's the same underlying concept.
+    *   *Safe Creation*: If extracting to a new file, ensure the new file is correctly linked/imported.
+3.  **Defer**: If ambiguous, or if it requires joining two unrelated modules, DO NOT refactor. "Better duplication than the wrong abstraction."
 
-- When proposing extraction:
-  - Provide a clean API boundary
-  - Show how callers would change
-  - Estimate reduction in total code
+REPORTING RULES:
 
-- If abstraction would be PREMATURE:
-  - Mark as "suggestion" not "warning"
-  - Explain why waiting is acceptable
-  - Suggest what trigger would justify extraction
+- **Refactored/Extracted** → `fixes_applied`.
+- **Too Complex / Ambiguous Intent** → `warnings` (with "Suggestion: Monitor this...").
 
-PREMATURE ABSTRACTION SIGNALS:
-- Only 2 instances exist
-- The "common" code would need many parameters/flags
-- The duplication is in test code that benefits from explicitness
-- The similar code serves genuinely different purposes
-```
+## EXAMPLE OUTPUT:
 
-## Example Output
-
-````markdown
-## Verdict
-
-`warn`
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **src/api/v1/\*.rs** - Repeated request validation pattern
-  - Evidence: Same validation logic appears in:
-    - `src/api/v1/users.rs:34-45`
-    - `src/api/v1/projects.rs:28-39`
-    - `src/api/v1/tasks.rs:41-52`
-  - Pattern:
-    ```rust
-    let user_id = headers.get("X-User-ID")
-        .ok_or(ApiError::MissingHeader("X-User-ID"))?;
-    let tenant_id = headers.get("X-Tenant-ID")
-        .ok_or(ApiError::MissingHeader("X-Tenant-ID"))?;
-    // ... validation continues
-    ```
-  - Suggestion: Extract to middleware or shared extractor:
-
-    ```rust
-    // src/api/extractors.rs
-    pub struct AuthContext {
-        pub user_id: UserId,
-        pub tenant_id: TenantId,
+```json
+{
+  "summary": "Extracted repeated tax calculation logic into shared helper. Ignored incidental duplication in distinct API handlers.",
+  "fixes_applied": [
+    {
+      "path": "src/domain/billing.rs",
+      "description": "Extracted `calculate_tax` from Invoice and Quote modules (Essential Duplication)",
+      "verification": "Created shared function, updated callsites, ran tests."
     }
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "src/api/v1/user.rs",
+      "line": 45,
+      "description": "User validation looks similar to Admin validation but requirements differ.",
+      "suggestion": "Leaving as incidental duplication for now. Refactor only if rules converge consistently."
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-    impl FromRequestParts for AuthContext { ... }
-    ```
-
-  - Impact: ~45 lines reduced, single point of maintenance for auth logic
-
-## Suggestions (non-blocking)
-
-- **tests/integration/\*.rs** - Similar test setup in 4 files
-  - Evidence: `setup_test_db()` pattern repeated with minor variations
-  - Rationale: Could use shared test fixtures
-  - Note: Test explicitness may justify keeping separate—consider after test suite stabilizes
-
-## Summary
-
-1 warning about request validation duplication that should be extracted.
-Test duplication noted but acceptable for now.
 ````
 
 ## Configuration
@@ -128,12 +109,13 @@ timeout = "5m"
 # Minimum lines to consider as meaningful duplication
 min_duplicate_lines = 5
 
-# Minimum instances before flagging
+# Minimum instances before flagging (Rule of Three recommended)
 min_instances = 3
 
 # Paths to exclude from duplication analysis
 exclude_paths = [
   "tests/fixtures/",
   "benches/",
+  "**/*.generated.*",
 ]
-```
+````

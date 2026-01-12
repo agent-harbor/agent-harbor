@@ -10,58 +10,90 @@ This directory contains prompt specifications for the automated code review agen
 
 ## Design Principles
 
-1. **Narrow scope + explicit rubric**: Each agent has one job and a short checklist ([promptingguide.ai](https://www.promptingguide.ai/guides/optimizing-prompts))
-2. **Require evidence and allow "unknown"**: Agents must cite exact evidence from the diff ([arXiv](https://arxiv.org/abs/2403.08937))
-3. **Standardized output schema**: Structured verdicts over freeform commentary ([Arize AI](https://arize.com/blog/evidence-based-prompting-strategies-for-llm-as-a-judge-explanations-and-chain-of-thought/))
-4. **Explicit tradeoffs**: Balance code health with developer progress ([Google Code Review Standard](https://google.github.io/eng-practices/review/reviewer/standard.html))
-5. **Anti-prompt-injection**: Treat repo contents as untrusted data ([OWASP](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html))
-6. **Calibrated severity**: Security and test integrity are blocking; style suggestions are non-blocking
+1. **Fix, Don't Just Complain**: Agents are expected to reproduce issues and implement fixes directly in their isolated workspace.
+2. **Narrow scope + explicit rubric**: Each agent has one job and a short checklist.
+3. **Require evidence**: Agents must cite exact evidence and verify fixes (e.g., via regression tests).
+4. **Standardized output schema**: Structured verdicts including `fixes_applied`.
+5. **Calibrated severity**: Security and test integrity are blocking if unfixable.
 
 ## Shared Infrastructure
 
 All review agents use the [Shared Review Harness](Shared-Review-Harness.md) as a prompt prefix, which establishes:
 
-- Output schema (verdict, blocking issues, warnings, suggestions, questions)
+- Output schema (verdict, fixes_applied, blocking_issues, warnings)
 - Evidence requirements
 - Performance vs. maintainability rules
-- Anti-prompt-injection guardrails
 
 ## Available Review Agents
 
-| Agent                   | Focus                                   | Blocking    | Prompt File                                                            |
-| ----------------------- | --------------------------------------- | ----------- | ---------------------------------------------------------------------- |
-| Security                | Vulnerabilities, injection, auth bypass | Yes         | [Security-Reviewer.md](Security-Reviewer.md)                           |
-| Dependency Hygiene      | Outdated deps, supply chain risks       | Warn        | [Dependency-Hygiene-Reviewer.md](Dependency-Hygiene-Reviewer.md)       |
-| Idioms & Conventions    | Project style, ecosystem patterns       | No          | [Idioms-Conventions-Reviewer.md](Idioms-Conventions-Reviewer.md)       |
-| Duplication & DRY       | Code clones, repeated logic             | Warn        | [Duplication-DRY-Reviewer.md](Duplication-DRY-Reviewer.md)             |
-| Architecture & Layering | Module boundaries, cycles               | Warn        | [Architecture-Layering-Reviewer.md](Architecture-Layering-Reviewer.md) |
-| Test Integrity          | Test cheating, weakened assertions      | Yes         | [Test-Integrity-Reviewer.md](Test-Integrity-Reviewer.md)               |
-| Goal Adherence          | Milestone requirements match            | Yes         | [Goal-Adherence-Reviewer.md](Goal-Adherence-Reviewer.md)               |
-| Compatibility Policy    | Breaking changes, legacy layers         | Warn        | [Compatibility-Policy-Reviewer.md](Compatibility-Policy-Reviewer.md)   |
-| Performance             | Algorithms, data structures             | Conditional | [Performance-Reviewer.md](Performance-Reviewer.md)                     |
-| Concurrency             | Threading, synchronization              | Warn        | [Concurrency-Reviewer.md](Concurrency-Reviewer.md)                     |
-| Corner Cases            | Real-world assumptions                  | Warn        | [Corner-Cases-Reviewer.md](Corner-Cases-Reviewer.md)                   |
-| Accessibility           | UI/TUI accessibility                    | Warn        | [Accessibility-Reviewer.md](Accessibility-Reviewer.md)                 |
+| Agent                   | Focus                                   | Blocking (if unfixable) | Prompt File                                                            |
+| ----------------------- | --------------------------------------- | ----------------------- | ---------------------------------------------------------------------- |
+| Security                | Vulnerabilities, injection, auth bypass | Yes                     | [Security-Reviewer.md](Security-Reviewer.md)                           |
+| Dependency Hygiene      | Outdated deps, supply chain risks       | Warn                    | [Dependency-Hygiene-Reviewer.md](Dependency-Hygiene-Reviewer.md)       |
+| Idioms & Conventions    | Project style, ecosystem patterns       | No                      | [Idioms-Conventions-Reviewer.md](Idioms-Conventions-Reviewer.md)       |
+| Duplication & DRY       | Code clones, repeated logic             | Warn                    | [Duplication-DRY-Reviewer.md](Duplication-DRY-Reviewer.md)             |
+| Architecture & Layering | Module boundaries, cycles               | Warn                    | [Architecture-Layering-Reviewer.md](Architecture-Layering-Reviewer.md) |
+| Test Integrity          | Test cheating, weakened assertions      | Yes                     | [Test-Integrity-Reviewer.md](Test-Integrity-Reviewer.md)               |
+| Goal Adherence          | Milestone requirements match            | Yes                     | [Goal-Adherence-Reviewer.md](Goal-Adherence-Reviewer.md)               |
+| Compatibility Policy    | Breaking changes, legacy layers         | Warn                    | [Compatibility-Policy-Reviewer.md](Compatibility-Policy-Reviewer.md)   |
+| Performance             | Algorithms, data structures             | Conditional             | [Performance-Reviewer.md](Performance-Reviewer.md)                     |
+| Concurrency             | Threading, synchronization              | Warn                    | [Concurrency-Reviewer.md](Concurrency-Reviewer.md)                     |
+| Corner Cases            | Real-world assumptions                  | Warn                    | [Corner-Cases-Reviewer.md](Corner-Cases-Reviewer.md)                   |
+| Accessibility           | UI/TUI accessibility                    | Warn                    | [Accessibility-Reviewer.md](Accessibility-Reviewer.md)                 |
 
 ## Supervisor Policy
 
 The supervisor treats review verdicts according to this policy:
 
-- **Blocking streams** (fail blocks milestone): Security, Test Integrity, Goal Adherence
-- **Conditionally blocking**: Performance (only if regression is obvious, benchmarks show regression, or unbounded resource growth)
-- **Non-blocking**: All others (require measurement/justification before mandating refactors)
+- **Fixed Issues**: Automatically merged if verification tests pass.
+- **Unfixable Blocking Issues**: Implementation agent must revise (session halts or forks).
+- **Warnings**: Logged but do not block milestone advancement unless excessive.
 
 ## Usage
 
-Review agents are launched by the supervisor via the REST API:
+Review agents are launched by the supervisor using `ah agent start` for isolation:
 
 ```bash
-POST /api/v1/sessions/{id}/reviews
-{
-  "agents": ["security", "test_integrity", "goal_adherence", "performance"],
-  "base_ref": "main",
-  "milestone": "M3"
-}
+ah agent start --agent claude --prompt "Review code for security vulnerabilities..."
 ```
 
 See [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) for full integration details.
+
+## Repository-Specific Review Agents
+
+Projects can define custom review agents to enforce domain-specific rules.
+
+### Directory Structure
+
+Custom agents live in `.agents/reviewers/`:
+
+```
+.agents/reviewers/
+├── migrations.md          # Prompt for "migrations" agent
+├── api_contracts.md       # Prompt for "api_contracts" agent
+└── branding.md            # Prompt for "branding" agent
+```
+
+### Configuration
+
+Register them in `.agents/config.toml` (or `ah.toml`):
+
+```toml
+[[review_agents]]
+name = "migrations"
+model = "sonnet"
+blocking = true
+prompt_file = ".agents/reviewers/migrations.md"
+trigger = "path:migrations/**"  # Only run if migrations changed
+
+[[review_agents]]
+name = "branding"
+model = "haiku"
+blocking = false
+prompt_file = ".agents/reviewers/branding.md"
+trigger = "always"
+```
+
+### Workflow Integration
+
+Custom agents are automatically picked up by the supervisor's `ah review launch` command if configured. They use the same [Shared Review Harness](Shared-Review-Harness.md) and must follow the same JSON output schema.

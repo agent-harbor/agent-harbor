@@ -19,14 +19,14 @@ AI-generated code often makes simplifying assumptions that work in test environm
 
 ## Prompt
 
-```
+````
 TOPIC: REAL-WORLD ASSUMPTIONS CHECK
 
 Check the diff for incorrect assumptions about system behavior.
 
 IMPORTANT: Only flag issues that are PLAUSIBLE given the code and environment. Cite the exact assumption in code that may be incorrect.
 
-DOMAINS TO CHECK:
+DOMAINS TO CHECK (Platforms: ${target_platforms}):
 
 1. TIME ASSUMPTIONS
    - Timezone naivety (assuming local time, ignoring DST)
@@ -71,72 +71,54 @@ DOMAINS TO CHECK:
    - Assuming numeric types are big enough
    - Division by zero possibilities
 
-OUTPUT RULES:
+ANALYSIS & ACTION APPROACH:
 
-- Only flag if the assumption is VISIBLE in the diff
-- Explain the real-world scenario that would break
-- Provide a defensive fix
+1.  **Analyze**: Identify brittle assumptions (time, OS, etc.).
+2.  **Fix (Harden)**:
+    *   **Defensive Coding**: **Apply the fix** (e.g., use `Path::join`, use timeout on HTTP client, use correct TZ aware method).
+    *   **Verify**: Create a reproduction of the edge case if possible (e.g., test with specific input).
 
-- Severity based on likelihood and impact:
-  - HIGH: Common scenario, data corruption or security issue
-  - MEDIUM: Edge case but possible, causes visible bug
-  - LOW: Rare scenario, minor impact
-```
+REPORTING RULES:
 
-## Example Output
+- **Fixed/Hardened** → `fixes_applied`.
+- **Unfixable (Architectural assumption)** → `blocking_issues` or `warnings` depending on severity.
 
-````markdown
-## Verdict
+## EXAMPLE OUTPUT:
 
-`warn`
+```json
+{
+  "summary": "Fixed path separator bug for Windows support. Added missing timeout to network client. Warned about DST assumption.",
+  "fixes_applied": [
+    {
+      "path": "src/storage/files.rs",
+      "description": "Replaced hardcoded '/' separator with Path::join",
+      "verification": "Cross-platform path construction verified by test_file_paths"
+    },
+    {
+      "path": "src/api/download.rs",
+      "description": "Added 30s timeout to http client request",
+      "verification": "Verified code compiles and client configuration includes timeout"
+    }
+  ],
+  "blocking_issues": [],
+  "warnings": [
+    {
+      "path": "src/scheduler/cron.rs",
+      "line": 45,
+      "description": "DST Naivety: '24 hours' != 'same time tomorrow'. Will break on DST transition.",
+      "suggestion": "Use calendar-aware arithmetic (e.g., chrono::Date::succ)"
+    },
+    {
+      "path": "src/parser/text.rs",
+      "line": 67,
+      "description": "UTF-8 Grapheme Assumption: chars().nth() counts codepoints, breaks on Emojis",
+      "suggestion": "Use unicode-segmentation if user-visible indexing is needed"
+    }
+  ],
+  "verdict": "pass"
+}
+````
 
-## Warnings (warn)
-
-- [SEVERITY: high] **src/scheduler/cron.rs:45** - DST assumption bug
-  - Evidence:
-    ```rust
-    let next_run = current_time + Duration::hours(24);
-    ```
-  - Assumption: "24 hours from now is tomorrow at the same time"
-  - Breaks when: DST transition makes days 23 or 25 hours
-  - Fix: Use calendar arithmetic:
-    ```rust
-    let next_run = current_time.date().succ()?.and_time(current_time.time());
-    ```
-
-- [SEVERITY: medium] **src/storage/files.rs:89** - Path separator assumption
-  - Evidence: `let path = format!("{}/{}", dir, filename);`
-  - Assumption: Path separator is always `/`
-  - Breaks on: Windows (native paths use `\`)
-  - Fix: Use `std::path::Path::join`:
-    ```rust
-    let path = Path::new(dir).join(filename);
-    ```
-
-- [SEVERITY: medium] **src/api/download.rs:34** - Missing timeout
-  - Evidence: `let response = client.get(url).send().await?;`
-  - Assumption: Remote server will respond in reasonable time
-  - Breaks when: Server hangs, network issues
-  - Fix: Add timeout:
-    ```rust
-    let response = client.get(url)
-        .timeout(Duration::from_secs(30))
-        .send().await?;
-    ```
-
-## Suggestions (non-blocking)
-
-- **src/parser/text.rs:67** - UTF-8 grapheme cluster assumption
-  - Evidence: `text.chars().nth(n)` for "nth character"
-  - Note: This counts codepoints, not grapheme clusters
-  - Impact: Emoji (👨‍👩‍👧‍👦) or accented chars may not work as expected
-  - Suggestion: Use `unicode-segmentation` crate if user-visible indexing
-
-## Summary
-
-2 medium warnings about platform assumptions
-1 high warning about time handling that will cause bugs on DST days
-1 suggestion about Unicode edge case
 ````
 
 ## Configuration
@@ -148,15 +130,7 @@ blocking = false
 model = "haiku"
 timeout = "5m"
 
-# Focus areas (domains to check)
-check_domains = [
-  "time",
-  "filesystem",
-  "networking",
-  "encoding",
-  "numeric",
-]
 
 # Platform targets to consider
 target_platforms = ["linux", "macos", "windows"]
-```
+````

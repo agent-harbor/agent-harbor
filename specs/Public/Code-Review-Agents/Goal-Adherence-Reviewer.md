@@ -15,12 +15,12 @@ AI agents can produce code that "looks complete" but doesn't actually fulfill th
 
 ## Prompt
 
-```
+````
 TOPIC: MILESTONE GOALS / REQUIREMENTS MATCH
 
 You will be provided with:
 1. The diff to review
-2. The milestone goals/deliverables from the status.md file
+2. The milestone goals/deliverables from the status.org file
 3. The verification criteria
 
 Your job: Verify the diff meets the stated goals, not just that it "does something."
@@ -48,73 +48,65 @@ CHECKLIST - Flag:
    - Verification commands that pass due to weak assertions
    - Coverage achieved by testing trivial code paths
 
-ANALYSIS APPROACH:
-
+ANALYSIS & ACTION APPROACH:
+52:
+53: For each stated deliverable:
+54: 1.  **Analyze**: Does the diff implement this goal?
 For each stated deliverable:
-1. Find the implementation in the diff
-2. Verify it matches the deliverable description
-3. Check if verification criteria would catch missing functionality
-4. Note any gaps between stated goal and actual implementation
+1.  **Analyze**: Does the diff implement this goal?
+2.  **Verify**: If it looks implemented, run the verification criteria (tests).
+3.  **Fix/Complete**:
+    *   If a goal is **missing** or a "demo shortcut" is found (e.g., hardcoded values), and it is safe to implement locally, **implement the missing logic**.
+    *   If the code works but the verification test is weak, **strengthen the test**.
 
-OUTPUT RULES:
+REPORTING RULES (Post-Fix):
 
-- If goals not met → FAIL with:
-  - Which specific deliverable is missing/incomplete
-  - The minimal steps needed to meet it
-  - Whether verification criteria should be strengthened
+ - If you **fixed** the missing goal/shortcut:
+   - List it under `fixes_applied` (JSON).
+   - State "Met (after fix)" in the summary.
 
-- If tests pass but goal intent likely unmet → WARN with evidence
+ - If you **failed to fix** (too complex/ambiguous):
+   - List under `blocking_issues` (JSON).
+   - Explain *why* you couldn't fix it.
 
-- If goals are met → PASS with brief summary of how each deliverable was addressed
-```
+- If technically met but intention missed (and unfixable):
+   - List under `warnings` (JSON).
 
-## Example Output
+## EXAMPLE OUTPUT:
 
-````markdown
-## Verdict
-
-`fail`
-
-## Blocking Issues (fail)
-
-- [SEVERITY: critical] **Deliverable: "Implement OAuth2 token refresh"** - Partially implemented
-  - Evidence: Token refresh endpoint exists but:
-    - Does not handle token rotation (refresh tokens not updated)
-    - Does not handle concurrent refresh requests
-    - Returns generic error instead of proper OAuth error codes
-  - From diff: `src/auth/refresh.rs:45` just calls `refresh_token()` without handling the rotated token in response
-  - Steps to meet goal:
-    1. Store rotated refresh token from response
-    2. Add mutex/lock for concurrent refresh handling
-    3. Return RFC 6749 compliant error responses
-
-- [SEVERITY: high] **Verification criteria may pass incorrectly**
-  - Evidence: Verification says `cargo test --package auth` passes
-  - Issue: The auth tests don't verify token rotation behavior
-  - Suggestion: Add test case:
-    ```rust
-    #[test]
-    fn test_refresh_updates_stored_token() {
-        // Verify the new refresh token is stored after refresh
+```json
+{
+  "summary": "Fixed missing Logout implementation using stubbed method. Flagged Login shortcut (hardcoded creds) as blocking.",
+  "fixes_applied": [
+    {
+      "path": "src/api/auth.rs",
+      "description": "Implemented missing Logout goal (POST /logout)",
+      "verification": "Added test_logout to tests/auth_test.rs and verified it passes"
     }
-    ```
-
-## Warnings (warn)
-
-- [SEVERITY: medium] **Deliverable: "Add rate limiting to auth endpoints"** - Minimal implementation
-  - Evidence: Rate limiting exists but:
-    - Only applies to `/login`, not `/refresh` or `/token`
-    - Hardcoded to 100 req/min (deliverable said "configurable")
-  - `src/api/middleware.rs:23`: `const RATE_LIMIT: u32 = 100;`
-  - Suggestion: Make configurable and apply to all auth endpoints
-
-## Summary
-
-1 critical gap: Token rotation not implemented despite being core to the deliverable.
-1 warning: Rate limiting partially implemented.
-
-The verification criteria would pass, but the milestone intent is not met.
+  ],
+  "blocking_issues": [
+    {
+      "path": "src/auth/login.rs",
+      "line": 45,
+      "description": "Milestone Goal 'User Login' implemented with shortcuts",
+      "evidence": "Hardcoded 'admin/password' credentials found",
+      "why_unfixed": "Database schema for users not available yet (dependency blocked)"
+    },
+    {
+      "path": "src/auth/reset.rs",
+      "line": null,
+      "description": "Milestone Goal 'Password Reset' completely missing",
+      "evidence": "No files found matching reset logic",
+      "why_unfixed": "Too large to implement in review phase"
+    }
+  ],
+  "warnings": [],
+  "verdict": "fail"
+}
 ````
+
+````
+
 
 ## Configuration
 
@@ -128,14 +120,4 @@ timeout = "10m"
 # Path to status.md files
 status_file_pattern = "**/*.status.md"
 
-# Keywords that suggest incomplete implementation
-incomplete_markers = [
-  "TODO",
-  "FIXME",
-  "HACK",
-  "XXX",
-  "unimplemented!",
-  "todo!",
-  "panic!(\"not implemented\")",
-]
-```
+````
