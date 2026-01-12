@@ -444,7 +444,8 @@ where
         }
 
         let base_task_id = params.task_id().to_string();
-        let starting_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let starting_dir =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         tracing::info!(
             "Using base task ID: {}, starting directory: {}",
             base_task_id,
@@ -489,17 +490,15 @@ where
             }
 
             // Execute the workspace prepare command and capture output
-            let output = match std::process::Command::new(&cmd_args[0])
-                .args(&cmd_args[1..])
-                .output()
-            {
-                Ok(output) => output,
-                Err(e) => {
-                    return TaskLaunchResult::Failure {
-                        error: format!("Failed to execute workspace prepare command: {}", e),
-                    };
-                }
-            };
+            let output =
+                match std::process::Command::new(&cmd_args[0]).args(&cmd_args[1..]).output() {
+                    Ok(output) => output,
+                    Err(e) => {
+                        return TaskLaunchResult::Failure {
+                            error: format!("Failed to execute workspace prepare command: {}", e),
+                        };
+                    }
+                };
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -512,7 +511,10 @@ where
             let workspace_path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let workspace_path = std::path::PathBuf::from(workspace_path_str);
 
-            tracing::info!("Prepared isolated workspace at: {}", workspace_path.display());
+            tracing::info!(
+                "Prepared isolated workspace at: {}",
+                workspace_path.display()
+            );
             workspace_path
         } else {
             tracing::info!("Using in-place mode, no workspace isolation");

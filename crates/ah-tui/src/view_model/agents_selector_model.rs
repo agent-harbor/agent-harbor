@@ -1566,7 +1566,7 @@ impl ViewModel {
                     branch: card_branch.clone(),
                 }
             });
-            
+
             // Parse working_copy_mode from advanced options or use safe default
             let working_copy_mode = if let Some(options) = &advanced_options {
                 match options.working_copy_mode.as_str() {
@@ -1576,7 +1576,7 @@ impl ViewModel {
             } else {
                 working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Snapshots) // Safe default
             };
-            
+
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
