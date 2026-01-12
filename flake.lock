@@ -119,14 +119,15 @@
       "locked": {
         "lastModified": 1764033248,
         "narHash": "sha256-1VZrwxtGHAtUlTsBBKokfztt96rQN9eY/y+fRz1mXjI=",
+        "owner": "blocksense-network",
+        "repo": "codex",
         "rev": "bd9b20980b125df9ff005c9aa5b19861f0c3d83f",
-        "revCount": 2155,
-        "type": "git",
-        "url": "file:./vendor/codex"
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "file:./vendor/codex"
+        "owner": "blocksense-network",
+        "repo": "codex",
+        "type": "github"
       }
     },
     "crane": {
@@ -1012,14 +1013,17 @@
     "pjdfstest-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1762315127,
-        "narHash": "sha256-2Kedquw9Ly/G69ybXmvKDvWuct6/r5jo1DWuhUzv6YM=",
-        "type": "tarball",
-        "url": "https://github.com/pjd/pjdfstest/archive/master.tar.gz"
+        "lastModified": 1766876143,
+        "narHash": "sha256-CUl9Hlz8Y/6mGTnm5CHNJOOJjda0sv7yPp1meoaJEN8=",
+        "owner": "pjd",
+        "repo": "pjdfstest",
+        "rev": "03eb25706d8dbf3611c3f820b45b7a5e09a36c06",
+        "type": "github"
       },
       "original": {
-        "type": "tarball",
-        "url": "https://github.com/pjd/pjdfstest/archive/master.tar.gz"
+        "owner": "pjd",
+        "repo": "pjdfstest",
+        "type": "github"
       }
     },
     "root": {

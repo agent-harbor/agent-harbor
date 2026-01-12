@@ -30,10 +30,8 @@
       inputs.treefmt-nix.follows = "nixos-modules/treefmt-nix";
     };
     codex = {
-      url = "git+file:./vendor/codex";
+      url = "github:blocksense-network/codex";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.flake-utils.follows = "nixos-modules/flake-utils";
-      inputs.rust-overlay.follows = "rust-overlay";
     };
     sosumi-docs-downloader = {
       url = "git+https://github.com/blocksense-network/sosumi-docs-downloader.git";
@@ -42,7 +40,7 @@
       inputs.rust-overlay.follows = "rust-overlay";
     };
     pjdfstest-src = {
-      url = "https://github.com/pjd/pjdfstest/archive/master.tar.gz";
+      url = "github:pjd/pjdfstest";
       flake = false;
     };
     codetracer-python-recorder = {
