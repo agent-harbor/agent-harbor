@@ -2933,7 +2933,21 @@ impl ViewModel {
                 if key.code == KeyCode::Esc {
                     return self.handle_dismiss_overlay();
                 }
-                // Delegate to settings dialog's input handler
+
+                // Enter applies any pending changes from the settings dialog
+                // and closes the modal. This mirrors the behavior of other
+                // modals where Enter activates the current item, but here it
+                // commits dialog state back into the ViewModel's Settings.
+                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    if settings_dialog.has_unsaved_changes {
+                        let updated_settings = settings_dialog.apply_changes(&self.settings);
+                        self.settings = updated_settings;
+                    }
+                    self.close_modal();
+                    return true;
+                }
+
+                // Delegate other keys to the settings dialog's input handler
                 if settings_dialog.handle_key_event(&key, &self.settings) {
                     return true;
                 }
