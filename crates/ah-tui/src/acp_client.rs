@@ -98,6 +98,10 @@ impl NullTaskManager {
 
 #[async_trait::async_trait]
 impl TaskManager for NullTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {
+        // Null task manager doesn't need to store MCP config path
+    }
+
     async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
         TaskLaunchResult::Failure {
             error: "task launching not supported in ACP client stub".into(),

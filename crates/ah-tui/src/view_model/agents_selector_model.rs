@@ -3777,6 +3777,13 @@ impl ViewModel {
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
 
+                        // Update task manager with new MCP config path
+                        if let Some(mcp_config_path) = self.settings.mcp_config_path() {
+                            self.task_manager.set_mcp_config_path(Some(mcp_config_path));
+                        } else {
+                            self.task_manager.set_mcp_config_path(None);
+                        }
+
                         // Keep ViewModel flags in sync with dialog state
                         self.word_wrap_enabled = settings_state.general.word_wrap;
                         self.tui_config.high_contrast = Some(settings_state.general.high_contrast);
@@ -3793,6 +3800,13 @@ impl ViewModel {
 
                         let updated_settings = settings_state.apply_changes(&self.settings);
                         self.settings = updated_settings;
+
+                        // Update task manager with new MCP config path
+                        if let Some(mcp_config_path) = self.settings.mcp_config_path() {
+                            self.task_manager.set_mcp_config_path(Some(mcp_config_path));
+                        } else {
+                            self.task_manager.set_mcp_config_path(None);
+                        }
 
                         // Update runtime flags from dialog state
                         self.word_wrap_enabled = settings_state.general.word_wrap;

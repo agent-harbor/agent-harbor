@@ -177,6 +177,10 @@ impl MockRestClient {
 
 #[async_trait]
 impl TaskManager for MockRestClient {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {
+        // Mock client doesn't need to store MCP config path
+    }
+
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
         // Validate parameters
         if let Err(error) = self.validate_params(&params) {

@@ -255,6 +255,10 @@ impl<C> TaskManager for GenericRestTaskManager<C>
 where
     C: RestApiClient + Clone + 'static,
 {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {
+        // REST task manager doesn't have local agent execution, so this is a no-op
+    }
+
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
         // Parse repository URL (validation already done in TaskLaunchParams::new)
         let repo_url = url::Url::parse(params.repository())

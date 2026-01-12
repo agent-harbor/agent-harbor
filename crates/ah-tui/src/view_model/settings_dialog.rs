@@ -496,69 +496,69 @@ impl SettingsDialogState {
             }
         }
 
-        // Load general settings from TOML
-        if let Some(general_table) = toml_value.get("general") {
-            if let Some(general_table) = general_table.as_table() {
-                // Load theme
-                if let Some(theme) = general_table.get("theme") {
-                    if let Some(s) = theme.as_str() {
-                        self.general.theme = s.to_string();
-                    }
-                }
-
-                // Load font style
-                if let Some(font_style) = general_table.get("font-style") {
-                    if let Some(s) = font_style.as_str() {
-                        self.general.font_style = match s {
-                            "unicode" => FontStyle::Unicode,
-                            "nerd-font" => FontStyle::NerdFont,
-                            "ascii" => FontStyle::Ascii,
-                            _ => FontStyle::Unicode,
-                        };
-                    }
-                }
-
-                // Load high contrast
-                if let Some(high_contrast) = general_table.get("high-contrast") {
-                    if let Some(b) = high_contrast.as_bool() {
-                        self.general.high_contrast = b;
-                    }
-                }
-
-                // Load activity lines
-                if let Some(activity_lines) = general_table.get("activity-lines") {
-                    if let Some(n) = activity_lines.as_integer() {
-                        self.general.activity_lines = n as u16;
-                    }
-                }
-
-                // Load card height
-                if let Some(card_height) = general_table.get("card-height") {
-                    if let Some(n) = card_height.as_integer() {
-                        self.general.card_height = n as u16;
-                    }
-                }
-
-                // Load dialog style
-                if let Some(dialog_style) = general_table.get("dialog-style") {
-                    if let Some(s) = dialog_style.as_str() {
-                        self.general.dialog_style = match s {
-                            "modal" => SelectionDialogStyle::Modal,
-                            "inline" => SelectionDialogStyle::Inline,
-                            "default" => SelectionDialogStyle::Default,
-                            _ => SelectionDialogStyle::Default,
-                        };
-                    }
-                }
-
-                // Load word wrap
-                if let Some(word_wrap) = general_table.get("word-wrap") {
-                    if let Some(b) = word_wrap.as_bool() {
-                        self.general.word_wrap = b;
-                    }
-                }
-            }
-        }
+        // DISABLED:         // Load general settings from TOML
+        // DISABLED:         if let Some(general_table) = toml_value.get("general") {
+        // DISABLED:             if let Some(general_table) = general_table.as_table() {
+        // DISABLED:                 // Load theme
+        // DISABLED:                 if let Some(theme) = general_table.get("theme") {
+        // DISABLED:                     if let Some(s) = theme.as_str() {
+        // DISABLED:                         self.general.theme = s.to_string();
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load font style
+        // DISABLED:                 if let Some(font_style) = general_table.get("font-style") {
+        // DISABLED:                     if let Some(s) = font_style.as_str() {
+        // DISABLED:                         self.general.font_style = match s {
+        // DISABLED:                             "unicode" => FontStyle::Unicode,
+        // DISABLED:                             "nerd-font" => FontStyle::NerdFont,
+        // DISABLED:                             "ascii" => FontStyle::Ascii,
+        // DISABLED:                             _ => FontStyle::Unicode,
+        // DISABLED:                         };
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load high contrast
+        // DISABLED:                 if let Some(high_contrast) = general_table.get("high-contrast") {
+        // DISABLED:                     if let Some(b) = high_contrast.as_bool() {
+        // DISABLED:                         self.general.high_contrast = b;
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load activity lines
+        // DISABLED:                 if let Some(activity_lines) = general_table.get("activity-lines") {
+        // DISABLED:                     if let Some(n) = activity_lines.as_integer() {
+        // DISABLED:                         self.general.activity_lines = n as u16;
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load card height
+        // DISABLED:                 if let Some(card_height) = general_table.get("card-height") {
+        // DISABLED:                     if let Some(n) = card_height.as_integer() {
+        // DISABLED:                         self.general.card_height = n as u16;
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load dialog style
+        // DISABLED:                 if let Some(dialog_style) = general_table.get("dialog-style") {
+        // DISABLED:                     if let Some(s) = dialog_style.as_str() {
+        // DISABLED:                         self.general.dialog_style = match s {
+        // DISABLED:                             "modal" => SelectionDialogStyle::Modal,
+        // DISABLED:                             "inline" => SelectionDialogStyle::Inline,
+        // DISABLED:                             "default" => SelectionDialogStyle::Default,
+        // DISABLED:                             _ => SelectionDialogStyle::Default,
+        // DISABLED:                         };
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:
+        // DISABLED:                 // Load word wrap
+        // DISABLED:                 if let Some(word_wrap) = general_table.get("word-wrap") {
+        // DISABLED:                     if let Some(b) = word_wrap.as_bool() {
+        // DISABLED:                         self.general.word_wrap = b;
+        // DISABLED:                     }
+        // DISABLED:                 }
+        // DISABLED:             }
+        // DISABLED:         }
     }
 
     /// Check if current scope is writable
@@ -801,8 +801,8 @@ impl SettingsDialogState {
         // Apply active agents
         new_settings.default_agents = Some(self.active_agents.enabled_agents.clone());
 
-        // TODO: Apply MCP config path when Settings struct has the field
-        // new_settings.mcp_config_path = self.agent.mcp_config_path.clone();
+        // Apply MCP config path
+        new_settings.mcp_config_path = self.agent.mcp_config_path.clone();
 
         // TODO: Apply other settings as Settings struct is expanded
 

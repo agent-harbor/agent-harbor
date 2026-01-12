@@ -587,12 +587,8 @@ fn test_mcp_config_path_whitespace_handling() {
         state.agent.mcp_config_path_editing,
         "Should enter editing mode"
     );
-    assert!(
-        state.agent.mcp_config_path_buffer.is_empty(),
-        "Buffer should start empty"
-    );
 
-    // Set the buffer to whitespace-only input
+    // Set the buffer to whitespace-only input (regardless of what was initially loaded)
     state.agent.mcp_config_path_buffer = "   \t  \n  ".to_string();
 
     // Second Enter saves the whitespace

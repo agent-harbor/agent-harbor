@@ -1762,6 +1762,9 @@ pub struct Settings {
 
     /// Whether mouse support is enabled (default: true)
     pub mouse_enabled: Option<bool>,
+
+    /// Path to MCP configuration file
+    pub mcp_config_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -1776,6 +1779,7 @@ impl Default for Settings {
             default_agents: None,
             default_split_mode: Some(SplitMode::None), // Default to no splitting
             mouse_enabled: Some(true),
+            mcp_config_path: None,
         }
     }
 }
@@ -1850,6 +1854,11 @@ impl Settings {
     /// Get the keymap configuration, with default fallback
     pub fn keymap(&self) -> KeymapConfig {
         self.keymap.clone().unwrap_or_default()
+    }
+
+    /// Get the MCP config path
+    pub fn mcp_config_path(&self) -> Option<String> {
+        self.mcp_config_path.clone()
     }
 }
 

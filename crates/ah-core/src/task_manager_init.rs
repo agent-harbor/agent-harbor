@@ -106,6 +106,8 @@ pub struct TaskManagerConfig {
     pub recording_disabled: bool,
     /// Optional path to agent configuration file
     pub config_file: Option<String>,
+    /// Optional path to MCP configuration file
+    pub mcp_config_path: Option<String>,
 }
 
 /// Result of terminal environment analysis for multiplexer choice
@@ -227,6 +229,7 @@ pub fn create_dashboard_task_manager() -> Result<Arc<dyn TaskManager>, String> {
     create_local_task_manager(TaskManagerConfig {
         recording_disabled: false,
         config_file: None,
+        mcp_config_path: None,
     })
 }
 
@@ -235,6 +238,7 @@ pub fn create_session_viewer_task_manager() -> Result<Arc<dyn TaskManager>, Stri
     create_local_task_manager(TaskManagerConfig {
         recording_disabled: false,
         config_file: None,
+        mcp_config_path: None,
     })
 }
 
@@ -341,6 +345,7 @@ pub fn create_local_task_manager_with_multiplexer(
 ) -> Result<Arc<dyn TaskManager>, String> {
     let agent_config = AgentExecutionConfig {
         config_file: config.config_file,
+        mcp_config_path: config.mcp_config_path,
         recording_disabled: config.recording_disabled,
     };
 
@@ -539,6 +544,7 @@ pub fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, String
     create_local_task_manager(TaskManagerConfig {
         recording_disabled: true,
         config_file: None,
+        mcp_config_path: None,
     })
 }
 
@@ -552,6 +558,7 @@ mod tests {
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
+            mcp_config_path: None,
         };
 
         // Tmux should always work (it's the default fallback)
@@ -580,6 +587,7 @@ mod tests {
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
+            mcp_config_path: None,
         };
 
         // Test with a multiplexer that's likely not available
@@ -640,6 +648,7 @@ mod tests {
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
+            mcp_config_path: None,
         };
 
         // Auto should always succeed by falling back to tmux
@@ -662,6 +671,7 @@ mod tests {
         let config = TaskManagerConfig {
             recording_disabled: true,
             config_file: None,
+            mcp_config_path: None,
         };
 
         // Test each variant to ensure they don't panic

@@ -941,6 +941,9 @@ pub enum TaskEvent {
 /// - Mock: Simulate task execution for testing
 #[async_trait]
 pub trait TaskManager: Send + Sync {
+    /// Update the MCP config path for agent execution
+    fn set_mcp_config_path(&self, mcp_config_path: Option<String>);
+
     /// Launch a task with the given parameters
     ///
     /// Returns a TaskLaunchResult indicating success or failure.

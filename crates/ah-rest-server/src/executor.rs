@@ -139,6 +139,7 @@ impl TaskExecutor {
         // Create agent executor configuration
         let config = AgentExecutionConfig {
             config_file,
+            mcp_config_path: None, // TODO: Get MCP config path from request or global config
             recording_disabled: false, // TODO: Check fs-snapshots setting from request or global config
         };
 
