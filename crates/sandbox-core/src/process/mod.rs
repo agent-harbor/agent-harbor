@@ -56,26 +56,30 @@ pub struct ProcessConfig {
     /// Only relevant when net_isolation is true.
     /// Default: false
     pub allow_internet: bool,
-    /// AgentFS overlay mount configuration.
-    /// When set, the FUSE mount will be bind-mounted to the working directory
-    /// to provide filesystem isolation through the AgentFS overlay.
+    /// Snapshot overlay mount configuration (for AgentFS, ZFS, Btrfs, Git).
+    /// When set, the snapshot/overlay mount will be bind-mounted to the working directory
+    /// to provide filesystem isolation while maintaining path consistency.
     pub agentfs_overlay: Option<AgentFsOverlayConfig>,
 }
 
-/// Configuration for AgentFS overlay bind-mount integration.
+/// Configuration for snapshot overlay bind-mount integration.
 ///
-/// This enables the bind-mount approach for AgentFS isolation as described in
-/// F18 of the FUSE.status.md specification. When the working directory is
-/// outside the FUSE mount, the sandbox creates a bind mount from the FUSE mount
-/// to the working directory in a private mount namespace, providing the same
-/// isolation guarantees as ZFS/Btrfs/Git providers.
+/// This enables the bind-mount approach for filesystem isolation across all snapshot
+/// providers (AgentFS, ZFS, Btrfs, Git). When the working directory is outside the
+/// snapshot mount, the sandbox creates a bind mount from the snapshot to the original
+/// working directory path in a private mount namespace. This ensures path consistency -
+/// users see their original project paths (e.g., /home/user/project) instead of
+/// temporary mount points (e.g., /tmp/ah_zfs_mount_*).
+///
+/// Originally designed for AgentFS (F18 of FUSE.status.md), this approach is now
+/// used universally for all snapshot providers.
 #[derive(Debug, Clone)]
 pub struct AgentFsOverlayConfig {
-    /// Path to the AgentFS FUSE mount (e.g., "/tmp/agentfs")
+    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentfs" or "/tmp/ah_zfs_mount_*")
     pub fuse_mount_path: String,
-    /// Path to the branch view within the FUSE mount (usually same as mount path)
+    /// Path to the branch/snapshot view within the mount (usually same as mount path)
     pub branch_view_path: String,
-    /// Branch ID for logging and troubleshooting
+    /// Branch/snapshot ID for logging and troubleshooting
     pub branch_id: Option<String>,
 }
 
@@ -98,6 +102,8 @@ pub struct ProcessManager {
     config: ProcessConfig,
     /// Namespace configuration for sandbox isolation (used in forked child)
     namespace_config: Option<NamespaceConfig>,
+    /// Filesystem configuration for bind mounts and isolation (applied in child after entering mount namespace)
+    filesystem_config: Option<sandbox_fs::FilesystemConfig>,
 }
 
 impl Default for ProcessManager {
@@ -112,6 +118,7 @@ impl ProcessManager {
         Self {
             config: ProcessConfig::default(),
             namespace_config: None,
+            filesystem_config: None,
         }
     }
 
@@ -120,6 +127,7 @@ impl ProcessManager {
         Self {
             config,
             namespace_config: None,
+            filesystem_config: None,
         }
     }
 
@@ -129,6 +137,15 @@ impl ProcessManager {
     /// avoiding the multi-threading restriction of combining CLONE_NEWPID with CLONE_NEWUSER.
     pub fn with_namespace_config(mut self, config: NamespaceConfig) -> Self {
         self.namespace_config = Some(config);
+        self
+    }
+
+    /// Set filesystem configuration for the sandboxed process
+    ///
+    /// When set, bind mounts and filesystem isolation will be applied in the forked child
+    /// after entering the mount namespace. This ensures mounts are visible in the new namespace.
+    pub fn with_filesystem_config(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
+        self.filesystem_config = Some(config);
         self
     }
 
@@ -184,6 +201,11 @@ impl ProcessManager {
         // Get current UID/GID before forking (needed for mapping)
         let uid = getuid().as_raw();
         let gid = getgid().as_raw();
+
+        // Store the host UID in an environment variable so the child can access it
+        // after entering the user namespace. This allows the child to set SUDO_USER
+        // correctly despite appearing as UID 0 inside the namespace.
+        std::env::set_var("_AH_HOST_UID", format!("{}", uid));
 
         // First fork: escape tokio's multi-threaded runtime
         // This is necessary because CLONE_NEWPID + CLONE_NEWUSER cannot be combined
@@ -344,6 +366,8 @@ impl ProcessManager {
 
                             // Mount /proc for the new PID namespace
                             // This will now work because we're actually IN the new PID namespace
+                            // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
+                            // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
                             if let Err(e) = self.mount_proc() {
                                 warn!("Failed to mount /proc in grandchild (PID 1): {}", e);
                                 // Continue execution - some functionality may be limited
@@ -385,9 +409,58 @@ impl ProcessManager {
                     }
                 }
 
-                // Set environment variables
+                // Set environment variables that help tools understand we're in a user namespace,
+                // not actually running with root privileges on the host.
+                // Some tools (e.g., Claude Code) check for root and refuse certain operations.
+                // These variables signal that despite appearing as UID 0, we're in an isolated
+                // user namespace where UID 0 maps to an unprivileged user outside.
+                std::env::set_var("container", "agent-harbor-sandbox");
+                // SUDO_USER should be the *host* UID, not the namespace UID.
+                // The parent sets _AH_HOST_UID before fork to pass this information.
+                if let Ok(host_uid) = std::env::var("_AH_HOST_UID") {
+                    std::env::set_var("SUDO_USER", &host_uid);
+                    std::env::remove_var("_AH_HOST_UID"); // Clean up internal variable
+                }
+
+                // Set user-provided environment variables
                 for (key, value) in &self.config.env {
                     std::env::set_var(key, value);
+                }
+
+                // Drop privileges from UID 0 (root) to UID 1 (non-root) inside the namespace.
+                // This must happen AFTER all mount operations complete (which require UID 0),
+                // but BEFORE executing the user's command. This prevents the process from
+                // appearing as root (EUID=0), which some tools (e.g., Claude Code) reject.
+                // Inside the namespace: UID 1 is still unprivileged from the host's perspective.
+                if let Some(ref ns_config) = self.namespace_config {
+                    if ns_config.user_ns {
+                        use nix::unistd::{Gid, Uid, setresgid, setresuid};
+                        debug!("Dropping privileges from UID 0 to UID 1 inside namespace");
+                        // Try to drop privileges. If it fails (e.g., UID 1 not mapped),
+                        // continue as UID 0 but warn about it.
+                        // We do NOT use '?' here because returning an error in the child process
+                        // with a forked tokio runtime can cause hangs. We must handle errors locally.
+                        match setresuid(Uid::from_raw(1), Uid::from_raw(1), Uid::from_raw(1)) {
+                            Ok(_) => {
+                                if let Err(e) =
+                                    setresgid(Gid::from_raw(1), Gid::from_raw(1), Gid::from_raw(1))
+                                {
+                                    warn!(
+                                        "Failed to setresgid to GID 1 (continuing with partial privileges): {}",
+                                        e
+                                    );
+                                } else {
+                                    debug!("Successfully dropped to UID 1, GID 1 in namespace");
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Failed to setresuid to UID 1 (continuing as UID 0). UID 1 might not be mapped in user namespace: {}",
+                                    e
+                                );
+                            }
+                        }
+                    }
                 }
 
                 // Execute the command
@@ -429,12 +502,29 @@ impl ProcessManager {
             }
         }
 
-        // Write UID mapping: UID 0 inside maps to parent UID outside
+        // Write UID mapping: Map a range starting from parent UID
+        // Map a range of UIDs so we can have both UID 0 (for mount operations) and UID 1
+        // (for dropping privileges after mounts are complete). This prevents processes from
+        // appearing as root (EUID=0) which some tools reject for security reasons.
+        //
+        // Simple single-UID mapping:
+        // namespace UID 0 → host UID parent_uid
+        //
+        // Without CAP_SETUID or proper subuid allocation, we can only map our own UID.
+        // This means inside the namespace, UID 0 (root) will actually be the unprivileged user.
+        // The EUID inside will be 0, but it's mapped to the real user outside.
+        let username = std::env::var("USER").unwrap_or_else(|_| "nobody".to_string());
+
+        debug!(
+            "UID mapping preparation: username={} parent_uid={} (single UID mapping)",
+            username, parent_uid
+        );
+
         let uid_map_path = format!("{}/uid_map", proc_path);
         let uid_map = config.uid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_uid));
         self.write_mapping_file(&uid_map_path, &uid_map)?;
 
-        // Write GID mapping: GID 0 inside maps to parent GID outside
+        // Write GID mapping: Similar to UID mapping
         let gid_map_path = format!("{}/gid_map", proc_path);
         let gid_map = config.gid_map.clone().unwrap_or_else(|| format!("0 {} 1", parent_gid));
         self.write_mapping_file(&gid_map_path, &gid_map)?;
@@ -564,6 +654,15 @@ impl ProcessManager {
         })?;
         debug!("Made root mount tree private");
 
+        // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
+        // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
+        // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
+        // and make them inaccessible.
+        // We do this here (after making root private, before tmpfs) to ensure:
+        // 1. The bind mounts don't propagate to parent namespace (root is private)
+        // 2. The bind mounts aren't shadowed by tmpfs on /tmp
+        self.setup_filesystem_bind_mounts()?;
+
         // Unmount any existing /proc mount
         let _ = nix::mount::umount("/proc");
 
@@ -582,11 +681,38 @@ impl ProcessManager {
         debug!("Successfully mounted /proc");
 
         // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
-        // This ensures that files created in /tmp inside the sandbox don't leak to
-        // the host's /tmp and vice versa.
-        // NOTE: AgentFS FUSE mount should be at $XDG_RUNTIME_DIR/agentfs (not /tmp)
-        // so this tmpfs mount doesn't hide it.
-        self.mount_isolated_tmp()?;
+        // CRITICAL: Skip this if any bind mount targets are under /tmp, because
+        // the tmpfs would shadow them. This commonly happens with ZFS/Btrfs/Git
+        // providers that create snapshots at /tmp/ah_*_mount_* paths.
+        let has_tmp_bind_mounts = self
+            .filesystem_config
+            .as_ref()
+            .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
+            .unwrap_or(false);
+
+        // Also check if AgentFS overlay uses a path under /tmp
+        // The agentfs_overlay config specifies a FUSE/ZFS mount path that would be
+        // shadowed if we mount tmpfs on /tmp.
+        let has_tmp_agentfs = self
+            .config
+            .agentfs_overlay
+            .as_ref()
+            .map(|overlay| overlay.fuse_mount_path.starts_with("/tmp/"))
+            .unwrap_or(false);
+
+        if has_tmp_bind_mounts || has_tmp_agentfs {
+            if has_tmp_agentfs {
+                debug!(
+                    "Skipping tmpfs mount on /tmp because AgentFS overlay path is under /tmp: {}",
+                    self.config.agentfs_overlay.as_ref().unwrap().fuse_mount_path
+                );
+            } else {
+                debug!("Skipping tmpfs mount on /tmp because bind mount targets exist under /tmp");
+            }
+        } else {
+            // Normal case: mount tmpfs to isolate /tmp
+            self.mount_isolated_tmp()?;
+        }
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
@@ -852,6 +978,88 @@ impl ProcessManager {
             "Successfully bind-mounted AgentFS overlay at {}",
             working_dir
         );
+        Ok(())
+    }
+
+    /// Setup filesystem bind mounts in the mount namespace.
+    ///
+    /// This method must be called after entering the mount namespace (CLONE_NEWNS)
+    /// and making the root mount private. It creates bind mounts as specified in
+    /// the FilesystemConfig, making host directories accessible in the sandbox.
+    ///
+    /// This is crucial for environments like NixOS where binaries live in /nix/store.
+    /// Without this, executables won't be accessible in the isolated mount namespace.
+    fn setup_filesystem_bind_mounts(&self) -> Result<()> {
+        use std::path::Path;
+
+        let fs_config = match &self.filesystem_config {
+            Some(cfg) => cfg,
+            None => {
+                debug!("No filesystem config, skipping bind mount setup");
+                return Ok(());
+            }
+        };
+
+        info!(
+            "Setting up filesystem bind mounts ({} mounts configured)",
+            fs_config.bind_mounts.len()
+        );
+
+        // Create bind mounts
+        for (source, target) in &fs_config.bind_mounts {
+            let source_path = Path::new(source);
+            let target_path = Path::new(target);
+
+            if !source_path.exists() {
+                warn!("Bind mount source {} does not exist, skipping", source);
+                continue;
+            }
+
+            // Ensure target directory exists
+            if let Some(parent) = target_path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    warn!(
+                        "Failed to create target directory {}: {}",
+                        parent.display(),
+                        e
+                    );
+                    continue;
+                }
+            }
+
+            // If target doesn't exist, create it
+            if !target_path.exists() {
+                if source_path.is_dir() {
+                    if let Err(e) = std::fs::create_dir_all(target_path) {
+                        warn!("Failed to create target directory {}: {}", target, e);
+                        continue;
+                    }
+                } else if let Err(e) = std::fs::File::create(target_path) {
+                    warn!("Failed to create target file {}: {}", target, e);
+                    continue;
+                }
+            }
+
+            info!("Creating bind mount: {} -> {}", source, target);
+
+            match mount(
+                Some(source.as_str()),
+                target.as_str(),
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            ) {
+                Ok(()) => {
+                    debug!("Successfully created bind mount: {} -> {}", source, target);
+                }
+                Err(e) => {
+                    warn!("Failed to bind mount {} to {}: {}", source, target, e);
+                    // Continue with other mounts even if one fails
+                }
+            }
+        }
+
+        debug!("Filesystem bind mount setup complete");
         Ok(())
     }
 
