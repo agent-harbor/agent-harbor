@@ -742,6 +742,20 @@ impl SettingsDialogState {
                     // High contrast toggle
                     self.general.high_contrast = !self.general.high_contrast;
                 }
+                3 => {
+                    // Activity Lines: increment/decrement by 1 (bounded)
+                    let delta: i16 = if forward { 1 } else { -1 };
+                    let current = self.general.activity_lines as i16;
+                    let next = (current + delta).clamp(1, 99);
+                    self.general.activity_lines = next as u16;
+                }
+                4 => {
+                    // Card Height: increment/decrement by 1 (bounded)
+                    let delta: i16 = if forward { 1 } else { -1 };
+                    let current = self.general.card_height as i16;
+                    let next = (current + delta).clamp(4, 120);
+                    self.general.card_height = next as u16;
+                }
                 5 => {
                     // Dialog style cycling
                     self.general.dialog_style = match self.general.dialog_style {
@@ -1452,18 +1466,6 @@ impl SettingsDialogState {
             2 => {
                 // High Contrast
                 self.general.high_contrast = !self.general.high_contrast;
-            }
-            3 => {
-                // Activity Lines: increment by 1 (bounded)
-                let current = self.general.activity_lines as i16;
-                let next = (current + 1).clamp(1, 99);
-                self.general.activity_lines = next as u16;
-            }
-            4 => {
-                // Card Height: increment by 1 (bounded)
-                let current = self.general.card_height as i16;
-                let next = (current + 1).clamp(4, 120);
-                self.general.card_height = next as u16;
             }
             6 => {
                 // Word Wrap
