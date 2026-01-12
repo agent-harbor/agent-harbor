@@ -16,10 +16,11 @@
   --color-gray-850: #1f2937;
   --color-gray-900: #111827;
   --color-gray-950: #030712;
+  --color-gray-975: #0a0f1a;
 
   /* Font families */
-  --font-family-sans: var(--font-manrope), 'Manrope', sans-serif;
-  --font-family-mono: var(--font-jetbrains-mono), 'JetBrains Mono', 'Fira Code', monospace;
+  --font-sans: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 }
 
 /* Global scrollbar styles for main layout */
