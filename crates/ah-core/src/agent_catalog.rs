@@ -383,9 +383,13 @@ impl RemoteAgentCatalog {
                 },
                 display_name: "Google Gemini".to_string(),
                 description: "Google's Gemini CLI agent for code assistance".to_string(),
-                experimental: true,
+                experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gemini-pro".to_string(), "gemini-flash".to_string()],
+                    supported_models: vec![
+                        "gemini-2.5-pro".to_string(),
+                        "gemini-2.5-flash".to_string(),
+                        "gemini-2.5-flash-lite".to_string(),
+                    ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
                     capabilities: vec![
@@ -394,7 +398,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "gemini-pro".to_string(),
+                default_model: "gemini-2.5-pro".to_string(),
                 default_count: 1,
                 default_settings: std::collections::HashMap::new(),
                 settings_schema_ref: Some("/api/v1/schemas/agents/gemini.json".to_string()),
@@ -720,7 +724,11 @@ fn _default_catalog() -> AgentCatalog {
     });
 
     // Experimental agents
-    for model in &["gemini-pro", "gemini-flash"] {
+    for model in &[
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    ] {
         agents.push(AgentMetadata {
             agent: AgentSoftwareBuild {
                 software: AgentSoftware::Gemini,
@@ -728,7 +736,7 @@ fn _default_catalog() -> AgentCatalog {
             },
             display_name: format!("Google Gemini ({})", model),
             description: "Google's Gemini CLI agent for code assistance".to_string(),
-            experimental: true,
+            experimental: false,
             capabilities: AgentCapabilities {
                 supported_models: vec![model.to_string()],
                 supports_multi_instance: true,
@@ -896,7 +904,7 @@ impl LocalAgentCatalog {
 
         // Check if experimental features are enabled for experimental agents
         match software {
-            AgentSoftware::Gemini | AgentSoftware::CursorCli | AgentSoftware::Goose => {
+            AgentSoftware::CursorCli | AgentSoftware::Goose => {
                 // For experimental agents, check both availability and feature flag
                 if !self.is_experimental_feature_enabled(software) {
                     return None;
@@ -919,7 +927,6 @@ impl LocalAgentCatalog {
     /// Check if an experimental feature is enabled for the given agent software
     fn is_experimental_feature_enabled(&self, software: &AgentSoftware) -> bool {
         let feature = match software {
-            AgentSoftware::Gemini => ExperimentalFeature::Gemini,
             AgentSoftware::CursorCli => ExperimentalFeature::CursorCli,
             AgentSoftware::Goose => ExperimentalFeature::Goose,
             // Non-experimental agents don't have feature flags
@@ -1048,13 +1055,18 @@ impl LocalAgentCatalog {
             AgentSoftware::Gemini => (
                 vec![
                     ModelInfo {
-                        model_id: "gemini-pro".to_string(),
-                        name: "gemini-pro".to_string(),
+                        model_id: "gemini-2.5-pro".to_string(),
+                        name: "gemini-2.5-pro".to_string(),
                         description: None,
                     },
                     ModelInfo {
-                        model_id: "gemini-flash".to_string(),
-                        name: "gemini-flash".to_string(),
+                        model_id: "gemini-2.5-flash".to_string(),
+                        name: "gemini-2.5-flash".to_string(),
+                        description: None,
+                    },
+                    ModelInfo {
+                        model_id: "gemini-2.5-flash-lite".to_string(),
+                        name: "gemini-2.5-flash-lite".to_string(),
                         description: None,
                     },
                 ],
@@ -1357,7 +1369,7 @@ impl LocalAgentCatalog {
                 AgentSoftware::Gemini => (
                     "Google Gemini".to_string(),
                     "Google's Gemini CLI agent".to_string(),
-                    true,
+                    false,
                     vec![
                         AgentCapability::CodeGeneration,
                         AgentCapability::FileEditing,

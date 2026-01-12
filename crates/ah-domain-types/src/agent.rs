@@ -233,7 +233,6 @@ impl AgentMetadata {
 
         // Map agent software to experimental feature
         let required_feature = match self.agent.software {
-            AgentSoftware::Gemini => Some(ExperimentalFeature::Gemini),
             AgentSoftware::CursorCli => Some(ExperimentalFeature::CursorCli),
             AgentSoftware::Goose => Some(ExperimentalFeature::Goose),
             _ => None, // Non-experimental agents

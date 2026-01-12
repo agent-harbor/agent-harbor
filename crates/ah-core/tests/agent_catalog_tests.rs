@@ -97,14 +97,14 @@ async fn test_catalog_merging() {
                 },
                 display_name: "Google Gemini".to_string(),
                 description: "Google's Gemini agent".to_string(),
-                experimental: true,
+                experimental: false,
                 capabilities: AgentCapabilities {
-                    supported_models: vec!["gemini-pro".to_string()],
+                    supported_models: vec!["gemini-2.5-pro".to_string()],
                     supports_multi_instance: false,
                     supports_custom_settings: false,
                     capabilities: vec![AgentCapability::CodeGeneration],
                 },
-                default_model: "gemini-pro".to_string(),
+                default_model: "gemini-2.5-pro".to_string(),
                 default_count: 1,
                 default_settings: std::collections::HashMap::new(),
                 settings_schema_ref: None,
@@ -152,7 +152,7 @@ async fn test_catalog_merging() {
         .find(|a| a.agent.software == AgentSoftware::Gemini)
         .unwrap();
     assert_eq!(gemini.agent.version, "1.0");
-    assert!(gemini.experimental);
+    assert!(!gemini.experimental);
 }
 
 /// Test deduplication behavior - later catalogs take precedence
@@ -262,15 +262,18 @@ async fn test_experimental_feature_gating() {
 async fn test_experimental_feature_filtering() {
     let catalog = RemoteAgentCatalog::default_catalog();
 
-    // Filter with only Gemini enabled
-    let filtered = catalog.filter_by_experimental_features(&[ExperimentalFeature::Gemini]);
+    // Filter with only CursorCli enabled
+    let filtered = catalog.filter_by_experimental_features(&[ExperimentalFeature::CursorCli]);
 
-    // Should only include non-experimental agents plus Gemini
+    // Should only include non-experimental agents plus CursorCli
     let experimental_agents: Vec<_> = filtered.agents.iter().filter(|a| a.experimental).collect();
     assert_eq!(experimental_agents.len(), 1);
-    assert_eq!(experimental_agents[0].agent.software, AgentSoftware::Gemini);
+    assert_eq!(
+        experimental_agents[0].agent.software,
+        AgentSoftware::CursorCli
+    );
 
-    // Non-experimental agents should still be present
+    // Non-experimental agents should still be present (including Gemini which is now stable)
     let non_experimental_count = filtered.agents.iter().filter(|a| !a.experimental).count();
     assert!(non_experimental_count > 0);
 }
@@ -400,8 +403,8 @@ async fn test_default_catalog_contents() {
         .unwrap();
 
     assert!(
-        gemini.experimental,
-        "Gemini should be marked as experimental"
+        !gemini.experimental,
+        "Gemini should NOT be marked as experimental"
     );
     assert!(
         cursor_cli.experimental,
