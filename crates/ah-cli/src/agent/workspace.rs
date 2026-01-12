@@ -57,7 +57,7 @@ impl WorkspacePrepareArgs {
             let cwd = self
                 .cwd
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            println!("{}", cwd.display());
+            tracing::info!("{}", cwd.display());
             return Ok(());
         }
 
@@ -76,7 +76,9 @@ impl WorkspacePrepareArgs {
                 }
                 #[cfg(not(feature = "git"))]
                 {
-                    anyhow::bail!("Git provider not available. Please enable the git feature or use auto");
+                    anyhow::bail!(
+                        "Git provider not available. Please enable the git feature or use auto"
+                    );
                 }
             }
             FsSnapshotsType::Zfs => {
@@ -86,7 +88,9 @@ impl WorkspacePrepareArgs {
                 }
                 #[cfg(not(feature = "zfs"))]
                 {
-                    anyhow::bail!("ZFS provider not available. Please enable the zfs feature or use auto");
+                    anyhow::bail!(
+                        "ZFS provider not available. Please enable the zfs feature or use auto"
+                    );
                 }
             }
             FsSnapshotsType::Btrfs => {
@@ -96,7 +100,9 @@ impl WorkspacePrepareArgs {
                 }
                 #[cfg(not(feature = "btrfs"))]
                 {
-                    anyhow::bail!("Btrfs provider not available. Please enable the btrfs feature or use auto");
+                    anyhow::bail!(
+                        "Btrfs provider not available. Please enable the btrfs feature or use auto"
+                    );
                 }
             }
             FsSnapshotsType::Agentfs => {
@@ -106,7 +112,9 @@ impl WorkspacePrepareArgs {
                 }
                 #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
                 {
-                    anyhow::bail!("AgentFS is only available on Linux with the agentfs feature enabled");
+                    anyhow::bail!(
+                        "AgentFS is only available on Linux with the agentfs feature enabled"
+                    );
                 }
             }
             FsSnapshotsType::Auto => ah_fs_snapshots::provider_for(&repo_path).context(
@@ -123,12 +131,13 @@ impl WorkspacePrepareArgs {
             .context("Failed to prepare isolated workspace")?;
 
         // Output the workspace path to stdout (for task manager to capture)
-        println!("{}", workspace.exec_path.display());
+        tracing::info!("{}", workspace.exec_path.display());
 
         // Log details to stderr (won't interfere with stdout capture)
-        eprintln!(
+        tracing::error!(
             "Prepared isolated workspace (mode: {:?}, provider: {:?})",
-            workspace.working_copy, workspace.provider
+            workspace.working_copy,
+            workspace.provider
         );
 
         Ok(())

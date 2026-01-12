@@ -602,15 +602,17 @@ impl SandboxRunArgs {
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
 
-            // F18: Bind-mount approach for AgentFS isolation.
-            // When using AgentFS, the FUSE mount (exec_dir) is bind-mounted to the
-            // original working directory (workspace_path) inside the sandbox's private
-            // mount namespace. This provides the same isolation guarantees as ZFS/Btrfs/Git.
+            // F18: Bind-mount approach for filesystem isolation.
+            // For all snapshot providers (AgentFS, ZFS, Btrfs, Git), when the snapshot
+            // mount (exec_dir) is different from the original workspace (workspace_path),
+            // we bind-mount the snapshot to the original workspace path inside the sandbox's
+            // private mount namespace. This ensures path consistency - users see their original
+            // project paths, not temporary mount points like /tmp/ah_zfs_mount_*.
             //
             // The key insight: if workspace_path != exec_dir, the working directory is
-            // outside the FUSE mount, and we need to bind-mount the overlay view.
-            let (sandbox_working_dir, agentfs_overlay_config) =
-                if provider_kind == SnapshotProviderKind::AgentFs && workspace_path != exec_dir {
+            // outside the snapshot mount, and we need to bind-mount the snapshot view.
+            let (sandbox_working_dir, agentfs_overlay_config) = if workspace_path != exec_dir {
+                if provider_kind == SnapshotProviderKind::AgentFs {
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
                         fuse_mount = %exec_dir.display(),
@@ -633,10 +635,33 @@ impl SandboxRunArgs {
                     // Use original workspace path as working directory
                     (workspace_path.clone(), config)
                 } else {
-                    // Either not AgentFS, or workspace is already inside the FUSE mount
-                    // (no bind mount needed - access the FUSE mount directly)
-                    (exec_dir.clone(), None)
-                };
+                    tracing::info!(
+                        target: "ah::sandbox::snapshot",
+                        snapshot_mount = %exec_dir.display(),
+                        working_dir = %workspace_path.display(),
+                        provider = ?provider_kind,
+                        "Configuring snapshot bind-mount: {} -> {}",
+                        exec_dir.display(),
+                        workspace_path.display()
+                    );
+
+                    // For ZFS/Btrfs/Git, use the same bind-mount approach:
+                    // The snapshot mount is treated like a "branch view" that gets
+                    // bind-mounted to the original workspace path.
+                    let config = Some(AgentFsOverlayConfig {
+                        fuse_mount_path: exec_dir.to_string_lossy().to_string(),
+                        branch_view_path: exec_dir.to_string_lossy().to_string(),
+                        branch_id: Some(cleanup_token.clone()),
+                    });
+
+                    // Use original workspace path as working directory
+                    (workspace_path.clone(), config)
+                }
+            } else {
+                // Workspace is already inside the snapshot mount
+                // (no bind mount needed - access the mount directly)
+                (exec_dir.clone(), None)
+            };
 
             tracing::info!(
                 workspace_path = %sandbox_working_dir.display(),
@@ -648,7 +673,7 @@ impl SandboxRunArgs {
                 debug_enabled = debug_enabled,
                 mount_rw = ?mount_rw,
                 overlay = ?overlay,
-                agentfs_bind_mount = agentfs_overlay_config.is_some(),
+                snapshot_bind_mount = agentfs_overlay_config.is_some(),
                 "Running command inside sandbox workspace"
             );
 
@@ -673,7 +698,7 @@ impl SandboxRunArgs {
                 // When allow_network is true, slirp4netns provides internet access
                 net_isolation: true,           // Always isolate for security
                 allow_internet: allow_network, // Internet access via slirp4netns if requested
-                // F18: Configure AgentFS overlay bind-mount for filesystem isolation
+                // Configure snapshot overlay bind-mount for filesystem isolation with path consistency
                 agentfs_overlay: agentfs_overlay_config,
             });
 
@@ -1957,7 +1982,11 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     let mut fs_config = sandbox_core::FilesystemConfig::default();
 
     if let Some(dir) = args.working_dir {
-        fs_config.working_dir = Some(dir.to_string_lossy().to_string());
+        let dir_str = dir.to_string_lossy().to_string();
+        fs_config.working_dir = Some(dir_str.clone());
+        // Bind-mount the working directory so it's accessible in the sandbox's mount namespace.
+        // This is critical for ZFS/Btrfs/Git providers that create mounts outside the sandbox.
+        fs_config.bind_mounts.push((dir_str.clone(), dir_str));
     }
 
     for path in args.mount_rw {
