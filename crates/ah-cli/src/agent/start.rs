@@ -489,6 +489,33 @@ impl AgentStartArgs {
                     ));
                 }
 
+                // Prepare mounts - include /nix if it exists (for Nix-based environments)
+                let mut mount_rw = self.mount_rw.clone();
+                if PathBuf::from("/nix").exists()
+                    && !mount_rw.iter().any(|p| p == &PathBuf::from("/nix"))
+                {
+                    mount_rw.push(PathBuf::from("/nix"));
+                    tracing::debug!("Added /nix to sandbox mounts for Nix environment access");
+                }
+
+                // Determine sandbox working directory from prepared workspace.
+                // When using snapshot providers (ZFS, Btrfs, Git), the agent works directly
+                // inside the snapshot mount (exec_path). The sandbox's create_sandbox function
+                // will bind-mount this path to itself, ensuring it survives the tmpfs on /tmp.
+                let sandbox_working_dir = if let Some(ref workspace) = prepared_workspace {
+                    tracing::info!(
+                        target: "ah::agent::sandbox",
+                        exec_path = %workspace.exec_path.display(),
+                        provider = ?workspace.provider,
+                        cleanup_token = %workspace.cleanup_token,
+                        "Agent will work inside snapshot mount"
+                    );
+                    workspace.exec_path.clone()
+                } else {
+                    // No prepared workspace - use config.working_dir as-is
+                    config.working_dir.clone()
+                };
+
                 // Create sandbox configuration from CLI parameters
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
@@ -497,9 +524,9 @@ impl AgentStartArgs {
                     self.allow_kvm.unwrap_or(false),
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
-                    &self.mount_rw,
+                    &mount_rw,
                     &self.overlay,
-                    Some(&config.working_dir),
+                    Some(&sandbox_working_dir),
                 )?;
 
                 // Prepare command
@@ -510,7 +537,7 @@ impl AgentStartArgs {
                 let mut full_cmd = vec![program];
                 full_cmd.extend(args);
 
-                // Extract env vars
+                // Extract env vars from the command
                 let mut env_vars = Vec::new();
                 for (key, val) in cmd.as_std().get_envs() {
                     if let Some(val_str) = val {
@@ -521,18 +548,49 @@ impl AgentStartArgs {
                     }
                 }
 
+                // Preserve critical environment variables needed for direnv/nix
+                // These are necessary when working in ZFS clones or other isolated workspaces
+                let critical_env_vars = [
+                    "PATH",
+                    "LD_LIBRARY_PATH",
+                    "NIX_PATH",
+                    "NIX_SSL_CERT_FILE",
+                    "SSL_CERT_FILE",
+                    "LOCALE_ARCHIVE",
+                    "DIRENV_DIR",
+                    "DIRENV_WATCHES",
+                    "DIRENV_DIFF",
+                ];
+
+                for env_var in &critical_env_vars {
+                    if let Ok(val) = std::env::var(env_var) {
+                        // Only add if not already present
+                        if !env_vars.iter().any(|(k, _)| k == env_var) {
+                            env_vars.push((env_var.to_string(), val));
+                        }
+                    }
+                }
+
                 let allow_network = self.allow_network.unwrap_or(false);
                 let process_config = ProcessConfig {
-                    command: full_cmd,
-                    working_dir: Some(config.working_dir.to_string_lossy().to_string()),
-                    env: env_vars,
+                    command: full_cmd.clone(),
+                    working_dir: Some(sandbox_working_dir.to_string_lossy().to_string()),
+                    env: env_vars.clone(),
                     tmpfs_size: None,    // Use default tmpfs size for /tmp isolation
                     net_isolation: true, // Network isolation enabled by default
                     allow_internet: allow_network, // Internet access via slirp4netns if requested
-                    agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
+                    agentfs_overlay: None, // Not needed - working_dir bind-mounts itself
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
+
+                tracing::info!(
+                    command = ?full_cmd,
+                    sandbox_working_dir = %sandbox_working_dir.display(),
+                    snapshot_mount = ?prepared_workspace.as_ref().map(|w| w.exec_path.display().to_string()),
+                    env_count = env_vars.len(),
+                    "Executing agent in sandbox"
+                );
 
                 let exec_result = sandbox.exec_process().await;
 

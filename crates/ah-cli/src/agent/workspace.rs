@@ -57,7 +57,7 @@ impl WorkspacePrepareArgs {
             let cwd = self
                 .cwd
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            println!("{}", cwd.display());
+            tracing::info!("{}", cwd.display());
             return Ok(());
         }
 
@@ -131,12 +131,13 @@ impl WorkspacePrepareArgs {
             .context("Failed to prepare isolated workspace")?;
 
         // Output the workspace path to stdout (for task manager to capture)
-        println!("{}", workspace.exec_path.display());
+        tracing::info!("{}", workspace.exec_path.display());
 
         // Log details to stderr (won't interfere with stdout capture)
-        eprintln!(
+        tracing::error!(
             "Prepared isolated workspace (mode: {:?}, provider: {:?})",
-            workspace.working_copy, workspace.provider
+            workspace.working_copy,
+            workspace.provider
         );
 
         Ok(())
