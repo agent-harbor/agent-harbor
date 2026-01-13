@@ -49,7 +49,7 @@ export default function Hero() {
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 1, y: -10 }}
                 transition={{
-                  duration: 1,
+                  duration: 0.2,
                   ease: [0.68, -0.55, 0.265, 1.55],
                 }}
                 className="inline-block"
