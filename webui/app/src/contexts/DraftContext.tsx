@@ -11,11 +11,9 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  onCleanup,
   onMount,
 } from 'solid-js';
 
-import { apiClient, DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
@@ -30,6 +28,40 @@ import {
 } from '../components/task-feed/draft/draftCardUtils';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
+// Draft types matching LiveStore schema
+export interface DraftAgent {
+  type: string;
+  version: string;
+  instances: number;
+}
+
+export interface DraftTask {
+  id: string;
+  prompt: string;
+  repo: {
+    mode: 'git' | 'upload' | 'none';
+    url?: string;
+    branch?: string;
+  };
+  agents: DraftAgent[];
+  runtime: {
+    type: 'devcontainer' | 'local' | 'disabled';
+  };
+  delivery: {
+    mode: 'pr' | 'branch' | 'patch';
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DraftUpdate {
+  prompt?: string;
+  repo?: Partial<DraftTask['repo']>;
+  agents?: DraftAgent[];
+  runtime?: Partial<DraftTask['runtime']>;
+  delivery?: Partial<DraftTask['delivery']>;
+}
+
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
   prompt: '',
@@ -42,28 +74,26 @@ const createFallbackDraft = (): DraftTask => ({
 });
 
 // DraftContext provides CRUD operations for drafts
-// Draft data itself comes from route-level fetching via props (progressive enhancement)
 interface DraftContextValue {
   error: () => string | null;
   drafts: () => DraftTask[];
-  setInitialDrafts: (drafts: DraftTask[] | undefined) => void;
   requestDraftsRefresh: () => void;
   handleDraftTaskCreated: (draft: DraftTask, taskId: string) => Promise<void>;
   registerDraftCallbacks: (callbacks: {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
   }) => void;
-  createDraft: (draft: DraftCreate) => Promise<DraftTask | null>;
+  createDraft: (
+    draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'>,
+  ) => Promise<DraftTask | null>;
   removeDraft: (id: string) => Promise<boolean>;
   updateDraft: (id: string, updates: Partial<DraftUpdate>) => Promise<boolean>;
-  onDraftChanged?: () => void; // Callback for components to refetch after changes
 }
 
 const DraftContext = createContext<DraftContextValue>();
 
 interface DraftProviderProps {
   children: JSX.Element;
-  onDraftChanged?: () => void; // Optional callback when drafts change
 }
 
 export const DraftProvider: Component<DraftProviderProps> = props => {
@@ -74,7 +104,6 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
   } = {};
-  const notifyDraftChanged = () => props.onDraftChanged?.();
 
   const drafts = createMemo<DraftTask[]>(() => {
     const items = clientDrafts();
@@ -84,72 +113,34 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     return items;
   });
 
-  const setInitialDrafts = (initialDrafts: DraftTask[] | undefined) => {
-    setClientDrafts(initialDrafts ?? []);
-  };
-
   const requestDraftsRefresh = () => {
     setRefreshTrigger(prev => prev + 1);
   };
 
-  const refetchDrafts = async () => {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    try {
-      const data = await apiClient.listDrafts();
-      setClientDrafts(data.items ?? []);
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to load draft tasks';
-      setError(errorMessage);
-      console.error('Failed to fetch drafts:', err);
-    }
-  };
-
+  // Drafts will be managed by LiveStore - this is a simplified version
   createEffect(() => {
     refreshTrigger();
-    if (typeof window !== 'undefined') {
-      void refetchDrafts();
-    }
+    // Data comes from LiveStore queries in components
   });
 
-  onMount(() => {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    const handleDraftCreated = () => {
-      requestDraftsRefresh();
-    };
-
-    window.addEventListener('draft-created', handleDraftCreated);
-
-    onCleanup(() => {
-      window.removeEventListener('draft-created', handleDraftCreated);
-    });
-  });
-
-  const createDraft = async (draft: DraftCreate): Promise<DraftTask | null> => {
+  const createDraft = async (
+    draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'>,
+  ): Promise<DraftTask | null> => {
     try {
       setError(null);
-      if (!import.meta.env.PROD) {
-        console.log('[DraftContext] Creating draft...', draft);
-      }
-      const fullDraft = await apiClient.createDraft(draft);
-      if (!import.meta.env.PROD) {
-        console.log('[DraftContext] Draft created:', fullDraft);
-      }
+      const now = new Date().toISOString();
+      const fullDraft: DraftTask = {
+        ...draft,
+        id: `draft-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
 
+      console.log('[DraftContext] Draft created:', fullDraft);
       setClientDrafts(prev => [fullDraft, ...prev]);
-
-      notifyDraftChanged();
 
       // Dispatch custom event for components to listen to
       if (typeof window !== 'undefined') {
-        if (!import.meta.env.PROD) {
-          console.log('[DraftContext] Dispatching draft-created event');
-        }
         window.dispatchEvent(new CustomEvent('draft-created', { detail: fullDraft }));
       }
 
@@ -165,9 +156,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const removeDraft = async (id: string): Promise<boolean> => {
     try {
       setError(null);
-      await apiClient.deleteDraft(id);
       setClientDrafts(prev => prev.filter(draft => draft.id !== id));
-      notifyDraftChanged();
       draftCallbacks.onDraftRemoved?.(id);
       return true;
     } catch (err) {
@@ -181,7 +170,6 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const updateDraft = async (id: string, updates: Partial<DraftUpdate>): Promise<boolean> => {
     try {
       setError(null);
-      await apiClient.updateDraft(id, updates);
       setClientDrafts(prev =>
         prev.map(current => {
           if (current.id !== id) {
@@ -201,10 +189,10 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
             ...current,
             ...updates,
             repo: nextRepo,
+            updatedAt: new Date().toISOString(),
           } as DraftTask;
         }),
       );
-      notifyDraftChanged();
       return true;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to update draft';
@@ -229,7 +217,6 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const value: DraftContextValue = {
     error,
     drafts,
-    setInitialDrafts,
     requestDraftsRefresh,
     handleDraftTaskCreated,
     registerDraftCallbacks,
@@ -368,28 +355,23 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         throw new Error('No repository selected');
       }
 
-      const taskData: CreateTaskRequest = {
+      // TODO: Implement via LiveStore event
+      console.log('Submit task:', {
         prompt: autoSave.prompt(),
         repo: {
           mode: 'git' as const,
           url: repository.url,
           branch: selectedBranch(),
         },
-        runtime: {
-          type: 'devcontainer' as const,
-        },
         agent: {
           type: primaryAgent.type,
           version: primaryAgent.version,
         },
-        output: {
-          format: 'text',
-          flavor: 'native',
-        },
-      };
+      });
 
-      const response = await apiClient.createTask(taskData);
-      await Promise.all(response.session_ids.map(id => handleDraftTaskCreated(draft(), id)));
+      // Simulate task creation
+      const taskId = `session-${Date.now()}`;
+      await handleDraftTaskCreated(draft(), taskId);
     } catch (error) {
       console.error('Failed to create task:', error);
     } finally {

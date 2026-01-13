@@ -11,10 +11,13 @@ import { resolve } from 'path';
 
 export default defineConfig({
   plugins: [
+    // @ts-expect-error -- Vite version mismatch between root and webui/app
     devtools({
       autoname: true,
     }),
+    // @ts-expect-error -- Vite version mismatch between root and webui/app
     solid(),
+    // @ts-expect-error -- Vite version mismatch between root and webui/app
     solidSvg({ defaultAsComponent: false }),
   ],
   test: {

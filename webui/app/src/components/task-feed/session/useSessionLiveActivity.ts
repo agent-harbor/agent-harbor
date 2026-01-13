@@ -3,10 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { createMemo, createSignal } from 'solid-js';
 
-import type { Session, SessionEvent } from '../../../lib/api.js';
-import { subscribeToSession } from '../../../lib/sse-manager.js';
+import type { Session } from '../../../lib/api.js';
 
 export type ActivityRow =
   | { type: 'thinking'; text: string }
@@ -23,17 +22,6 @@ type LiveActivityState = {
   rows: ActivityRow[];
   currentTool: string | null;
 };
-
-const ACTIVE_SESSION_STATUSES: Session['status'][] = [
-  'running',
-  'queued',
-  'provisioning',
-  'paused',
-  'resuming',
-  'stopping',
-];
-
-const isActiveStatus = (status: Session['status']) => ACTIVE_SESSION_STATUSES.includes(status);
 
 const convertEventToRow = (event: any): ActivityRow | null => {
   if (event.thought) {
@@ -78,16 +66,25 @@ const formatActivityRow = (row: ActivityRow): string[] => {
   }
 };
 
+/**
+ * Hook that provides live activity state for a session.
+ * Note: In the LiveStore-based architecture, real-time updates come from LiveStore
+ * subscriptions rather than direct SSE connections. This hook provides a simplified
+ * interface for components that need activity display.
+ */
 export const useSessionLiveActivity = (session: () => Session) => {
-  const initialRows: ActivityRow[] = (session().recent_events || [])
+  // Convert recent_events to initial rows if available
+  const sessionData = session();
+  const recentEvents = (sessionData as any).recent_events || [];
+  const initialRows: ActivityRow[] = recentEvents
     .map(convertEventToRow)
-    .filter((row): row is ActivityRow => row !== null);
+    .filter((row: ActivityRow | null): row is ActivityRow => row !== null);
 
-  const [liveActivityState, setLiveActivityState] = createSignal<LiveActivityState>({
+  const [liveActivityState, _setLiveActivityState] = createSignal<LiveActivityState>({
     rows: initialRows,
     currentTool: null,
   });
-  const [sessionStatus, setSessionStatus] = createSignal(session().status);
+  const [sessionStatus, _setSessionStatus] = createSignal(session().status);
 
   const liveActivityLines = createMemo(() => {
     const activity = liveActivityState();
@@ -108,91 +105,9 @@ export const useSessionLiveActivity = (session: () => Session) => {
     ['queued', 'provisioning', 'running', 'paused'].includes(sessionStatus()),
   );
 
-  onMount(() => {
-    if (typeof window === 'undefined') return;
-
-    if (!isActiveStatus(session().status)) {
-      return;
-    }
-
-    if (!import.meta.env.PROD) {
-      console.log(`[SessionCard] Subscribing to SSE for session ${session().id}`);
-    }
-
-    const unsubscribe = subscribeToSession(session().id, (event: SessionEvent) => {
-      if (!import.meta.env.PROD) {
-        console.log(`[SessionCard ${session().id}] SSE event received:`, event);
-      }
-
-      if (event.type === 'status') {
-        if (!import.meta.env.PROD) {
-          console.log(`[SessionCard ${session().id}] Updating status to:`, event.status);
-        }
-        setSessionStatus(event.status as Session['status']);
-        return;
-      }
-
-      setLiveActivityState(current => {
-        const nextState: LiveActivityState = { ...current };
-
-        if (event.type === 'thinking') {
-          const newRow: ActivityRow = { type: 'thinking', text: event.thought };
-          nextState.rows = [...current.rows, newRow].slice(-3);
-        } else if (event.type === 'tool_execution' && !event.tool_output && !event.last_line) {
-          const newRow: ActivityRow = { type: 'tool', name: event.tool_name };
-          nextState.rows = [...current.rows, newRow].slice(-3);
-          nextState.currentTool = event.tool_name;
-        } else if (event.type === 'tool_execution') {
-          const lastLine = event.last_line;
-          const toolOutput = event.tool_output;
-
-          if (typeof lastLine === 'string') {
-            nextState.rows = current.rows.map(row => {
-              if (row.type === 'tool' && row.name === current.currentTool) {
-                return { ...row, lastLine };
-              }
-              return row;
-            });
-          } else if (typeof toolOutput === 'string') {
-            const toolStatus = event.tool_status;
-            nextState.rows = current.rows.map(row => {
-              if (row.type === 'tool' && row.name === current.currentTool) {
-                return {
-                  type: 'tool' as const,
-                  name: row.name,
-                  ...(typeof toolOutput === 'string' && { output: toolOutput }),
-                  ...(typeof toolStatus === 'string' && { status: toolStatus }),
-                };
-              }
-              return row;
-            });
-            nextState.currentTool = null;
-          }
-        } else if (event.type === 'file_edit') {
-          const newRow: ActivityRow = {
-            type: 'file',
-            path: event.file_path,
-            linesAdded: event.lines_added || 0,
-            linesRemoved: event.lines_removed || 0,
-          };
-          nextState.rows = [...current.rows, newRow].slice(-3);
-        }
-
-        if (!import.meta.env.PROD) {
-          console.log(`[SessionCard ${session().id}] Live activity rows:`, nextState.rows.length);
-        }
-
-        return nextState;
-      });
-    });
-
-    onCleanup(() => {
-      if (!import.meta.env.PROD) {
-        console.log(`[SessionCard] Unsubscribing from SSE for session ${session().id}`);
-      }
-      unsubscribe();
-    });
-  });
+  // In the LiveStore architecture, session events are stored in the session_events table
+  // and can be queried reactively. For now, we just show initial state.
+  // TODO: Subscribe to LiveStore session events table for real-time updates
 
   return {
     sessionStatus,

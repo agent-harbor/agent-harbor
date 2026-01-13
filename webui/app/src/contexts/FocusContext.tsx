@@ -5,7 +5,8 @@
 
 import { Component, JSX, createContext, createSignal, useContext } from 'solid-js';
 
-import type { DraftTask, Session } from '../lib/api';
+import type { DraftTask } from '../lib/api';
+import type { Session } from './SessionContext';
 
 interface FocusState {
   focusedElement: 'draft-textarea' | 'session-card' | 'none';

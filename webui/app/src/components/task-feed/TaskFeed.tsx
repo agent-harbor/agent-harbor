@@ -9,18 +9,13 @@ import { useNavigate } from '@solidjs/router';
 import { useFocus } from '../../contexts/FocusContext';
 import { useSession } from '../../contexts/SessionContext';
 import { useDrafts } from '../../contexts/DraftContext';
-import { type DraftTask } from '../../lib/api.js';
-import { type SessionsResponse } from '../../lib/server-data.js';
 import { TaskFeedHeader } from './TaskFeedHeader';
 import { TaskFeedDraftsSection } from './draft/TaskFeedDraftsSection';
 import { TaskFeedSessionsSection } from './session/TaskFeedSessionsSection';
 
 type TaskFeedProps = {
-  draftTasks?: DraftTask[];
   onDraftTaskCreated?: (taskId: string) => void;
   onDraftTaskRemoved?: (draftId: string) => void;
-  initialSessions?: SessionsResponse;
-  initialDrafts?: DraftTask[];
 };
 
 export const TaskFeed = (props: TaskFeedProps) => {
@@ -34,20 +29,12 @@ export const TaskFeed = (props: TaskFeedProps) => {
     getActiveDescendantId,
     registerCollections,
   } = useFocus();
-  const { drafts, setInitialDrafts, registerDraftCallbacks, requestDraftsRefresh } = useDrafts();
-  const {
-    filteredSessions,
-    statusFilter,
-    requestSessionsRefresh,
-    setInitialSessions,
-    setSelectedSessionId,
-  } = useSession();
+  const { drafts, registerDraftCallbacks, requestDraftsRefresh } = useDrafts();
+  const { filteredSessions, statusFilter, requestSessionsRefresh, setSelectedSessionId } =
+    useSession();
 
   onMount(() => {
-    if (props.initialDrafts || props.draftTasks) {
-      setInitialDrafts(props.initialDrafts ?? props.draftTasks);
-    }
-    setInitialSessions(props.initialSessions);
+    // Refresh data from LiveStore
     requestSessionsRefresh();
     requestDraftsRefresh();
 

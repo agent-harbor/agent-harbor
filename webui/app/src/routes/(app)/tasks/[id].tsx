@@ -3,20 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import {
-  Show,
-  For,
-  createSignal,
-  createMemo,
-  createResource,
-  createEffect,
-  onCleanup,
-  onMount,
-} from 'solid-js';
+import { Show, For, createSignal, createMemo, createEffect, onCleanup, onMount } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
-import { apiClient } from '../../../lib/api.js';
+import { useStore } from '../../../livestore/LiveStoreProvider';
+import { tables } from '../../../livestore/schema';
 import {
   mockModifiedFiles,
   getDiffContentForFile,
@@ -30,21 +22,26 @@ export default function TaskDetailsPage() {
   const params = useParams();
   const navigate = useNavigate();
   const { setBreadcrumbs } = useBreadcrumbs();
+  const store = useStore();
 
   const taskId = createMemo(() => params['id']);
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal('all');
 
-  const [taskData] = createResource(taskId, async id => {
+  // Query session from LiveStore
+  const task = createMemo(() => {
+    const id = taskId();
     if (!id) return null;
+
     try {
-      return await apiClient.getSession(id);
+      // Query the sessions table directly from LiveStore
+      const sessions = store.query(tables.sessions.select().where({ id }).limit(1));
+      return sessions[0] || null;
     } catch (error) {
       console.error('Failed to load task details:', error);
       return null;
     }
   });
-  const task = () => taskData();
 
   createEffect(() => {
     const currentTask = task();
