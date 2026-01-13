@@ -19,3 +19,7 @@ mod interpose;
 
 pub use fuse::FuseMode;
 pub use interpose::InterposeMode;
+
+// Re-export utility functions for macOS interpose mode
+#[cfg(target_os = "macos")]
+pub use interpose::{find_daemon_path, find_dylib_path};
