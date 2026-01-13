@@ -122,7 +122,8 @@ fn renders_dimmed_when_scrolled_up() {
     ];
 
     let mut vm = support::vm_with_events("dim-session", events, 2);
-    apply_keys(&mut vm, &[key(KeyCode::PageUp)]); // scroll up via keyboard to disable auto-follow
+    // Switch focus to Timeline first (default is now Instructions), then scroll up to disable auto-follow
+    apply_keys(&mut vm, &[key(KeyCode::Tab), key(KeyCode::PageUp)]);
 
     assert_snapshots_all_sizes_and_themes("agent_activity_view_dimmed", &vm);
 }

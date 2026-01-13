@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
 };
 use tokio::process::Child;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::mcp_config::McpServerConfig;
 
@@ -185,6 +185,12 @@ pub trait AgentExecutor: Send + Sync {
     ///
     /// This replaces the current process image with the agent process using execve.
     /// Unlike launch(), this does not return and the current process is replaced.
+    ///
+    /// ## Log File Preservation
+    ///
+    /// Because agents may run with a different HOME directory than the parent process,
+    /// we preserve the current log file path via the `AH_LOG_FILE` environment variable.
+    /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
         let mut cmd = self.prepare_launch(config).await?;
         // Convert tokio command to std command and exec
@@ -196,6 +202,22 @@ pub trait AgentExecutor: Send + Sync {
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
         let command_line = format!("{} {}", program, args.join(" "));
         info!("Executing agent command: {}", command_line);
+
+        // Preserve the current log file path for the child process.
+        // This is critical because prepare_launch() may set a different HOME directory,
+        // which would cause the child to log to a different file if we don't override.
+        //
+        // We use get_current_log_file_path() which returns the actual log file path that was
+        // used during logging initialization (e.g., from --log CLI argument), rather than
+        // computing a default path based on the current HOME.
+        if let Some(log_path) = ah_logging::get_current_log_file_path() {
+            cmd.as_std_mut().env(ah_logging::AH_LOG_FILE_ENV, &log_path);
+            debug!(
+                log_path = %log_path.display(),
+                "Setting {} for child process",
+                ah_logging::AH_LOG_FILE_ENV
+            );
+        }
 
         let err = cmd
             .as_std_mut()

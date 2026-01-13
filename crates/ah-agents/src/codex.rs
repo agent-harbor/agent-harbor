@@ -59,22 +59,21 @@ pub async fn prepare_session_codex_home(
         })?;
     }
 
-    // Copy credentials from system home if requested and they don't already exist
+    // Copy credentials from system home if requested.
+    // Always copy fresh credentials to ensure we have the latest tokens (they may have been
+    // refreshed in the user's home). This is safe because we're copying FROM the user's
+    // credentials TO the session directory, not the other way around.
     if copy_credentials {
         if let Some(system_home) = dirs::home_dir() {
             if system_home != session_home {
-                let auth_file = codex_home.join("auth.json");
-                // Only copy if the destination doesn't exist (don't overwrite credential manager)
-                if !auth_file.exists() {
-                    let paths = credential_paths();
-                    if let Err(e) =
-                        crate::credentials::copy_files(&paths, &system_home, session_home).await
-                    {
-                        debug!(
-                            "Failed to copy Codex credentials (may not exist in system home): {}",
-                            e
-                        );
-                    }
+                let paths = credential_paths();
+                if let Err(e) =
+                    crate::credentials::copy_files(&paths, &system_home, session_home).await
+                {
+                    debug!(
+                        "Failed to copy Codex credentials (may not exist in system home): {}",
+                        e
+                    );
                 }
             }
         }

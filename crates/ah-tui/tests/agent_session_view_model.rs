@@ -64,9 +64,24 @@ fn vm_with_events_and_settings(
     vm
 }
 
+/// Creates a view model with focus explicitly set to Timeline.
+/// Since the default focus is now Instructions (for immediate typing),
+/// tests that need to verify scroll/navigation behavior should use this helper.
+fn vm_with_timeline_focus(
+    title: &str,
+    events: Vec<TaskEvent>,
+    viewport_rows: usize,
+) -> AgentSessionViewModel {
+    let mut vm = vm_with_events_and_settings(title, events, viewport_rows);
+    // Tab cycles: Instructions -> Timeline -> Control...
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
+    assert!(matches!(vm.focus(), FocusArea::Timeline));
+    vm
+}
+
 #[test]
 fn test_auto_follow_toggle() {
-    let mut vm = vm_with_events_and_settings("test", vec![], 3);
+    let mut vm = vm_with_timeline_focus("test", vec![], 3);
 
     // Auto-follow should keep the newest rows in view.
     vm.handle_task_event(&TaskEvent::Thought {
@@ -118,7 +133,7 @@ fn test_scroll_behavior() {
             ts: chrono::Utc::now(),
         });
     }
-    let mut vm = vm_with_events_and_settings("test", events, 2);
+    let mut vm = vm_with_timeline_focus("test", events, 2);
 
     // PageUp should move scroll and disable auto-follow
     vm.handle_key_with_minor_modes(mk_key(KeyCode::PageUp));
@@ -144,7 +159,7 @@ fn test_cycle_control_box() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("test", events, 2);
+    let mut vm = vm_with_timeline_focus("test", events, 2);
 
     // Select bottom row
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
@@ -220,7 +235,7 @@ fn test_navigate_cards_boundary() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("bounds", events, 2);
+    let mut vm = vm_with_timeline_focus("bounds", events, 2);
 
     // Up at top should stay at zero
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Home));
@@ -240,7 +255,7 @@ fn test_leave_control_box() {
         reasoning: None,
         ts: chrono::Utc::now(),
     }];
-    let mut vm = vm_with_events_and_settings("focus", events, 2);
+    let mut vm = vm_with_timeline_focus("focus", events, 2);
 
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
@@ -269,7 +284,7 @@ fn test_navigate_cards_vertical() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("vertical", events, 2);
+    let mut vm = vm_with_timeline_focus("vertical", events, 2);
 
     // First Up selects the prior row from the implicit last selection.
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Up));
@@ -290,7 +305,7 @@ fn test_scroll_to_extremes() {
             ts: chrono::Utc::now(),
         });
     }
-    let mut vm = vm_with_events_and_settings("extremes", events, 3);
+    let mut vm = vm_with_timeline_focus("extremes", events, 3);
 
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Home));
     assert_eq!(vm.selected(), Some(0));
@@ -309,7 +324,7 @@ fn test_focus_control_box() {
         reasoning: None,
         ts: chrono::Utc::now(),
     }];
-    let mut vm = vm_with_events_and_settings("focus-cycle", events, 2);
+    let mut vm = vm_with_timeline_focus("focus-cycle", events, 2);
 
     // Timeline -> Copy
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
@@ -338,12 +353,10 @@ fn test_draft_mode_entry() {
         reasoning: None,
         ts: chrono::Utc::now(),
     }];
+    // Use vm_with_events_and_settings because we want to start on Instructions
     let mut vm = vm_with_events_and_settings("draft", events, 2);
 
-    // Move focus into instructions card
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
+    // Default focus is now Instructions
     assert!(matches!(vm.focus(), FocusArea::Instructions));
 
     // Typing should be routed to task entry (simulated by MoveToBeginningOfLine)
@@ -410,7 +423,7 @@ fn test_enter_search_mode() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("search", events, 3);
+    let mut vm = vm_with_timeline_focus("search", events, 3);
 
     vm.set_search_query("history");
     let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
@@ -438,7 +451,7 @@ fn test_search_navigation() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("search-nav", events, 3);
+    let mut vm = vm_with_timeline_focus("search-nav", events, 3);
 
     vm.set_search_query("match");
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));
@@ -470,7 +483,7 @@ fn test_search_selection_moves_to_first_match() {
             ts: chrono::Utc::now(),
         },
     ];
-    let mut vm = vm_with_events_and_settings("search-select", events, 3);
+    let mut vm = vm_with_timeline_focus("search-select", events, 3);
 
     // Pre-select a non-matching row to prove search moves selection to first hit.
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
@@ -499,7 +512,7 @@ fn test_exit_search() {
         reasoning: None,
         ts: chrono::Utc::now(),
     }];
-    let mut vm = vm_with_events_and_settings("search-exit", events, 2);
+    let mut vm = vm_with_timeline_focus("search-exit", events, 2);
 
     vm.set_search_query("search");
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('/')));

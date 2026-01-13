@@ -77,6 +77,9 @@ tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
 
+[dependencies.ah-logging]
+path = "../ah-logging"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 

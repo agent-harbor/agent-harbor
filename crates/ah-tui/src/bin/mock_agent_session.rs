@@ -155,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         activity_entries: activity,
         live_activity_rx: None,
         prompt_tx: None,
+        show_task_entry: true,
     };
 
     run_session_viewer(deps).await

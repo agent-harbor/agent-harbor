@@ -15,6 +15,7 @@ default = []
 json = []
 tokio = ["dep:tokio"]
 test-utils = ["dep:regex"]
+exec-test-bins = []
 
 [dependencies]
 anyhow = { workspace = true }
@@ -28,3 +29,25 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
 
 [dev-dependencies]
+tempfile = "3.10"
+
+# Test binaries for exec() logging tests
+[[bin]]
+name = "exec-test-parent"
+path = "src/bin/exec-test-parent.rs"
+required-features = ["exec-test-bins"]
+
+[[bin]]
+name = "exec-test-child"
+path = "src/bin/exec-test-child.rs"
+required-features = ["exec-test-bins"]
+
+[[bin]]
+name = "exec-test-child-cli"
+path = "src/bin/exec-test-child-cli.rs"
+required-features = ["exec-test-bins"]
+
+[[bin]]
+name = "exec-test-parent-cli"
+path = "src/bin/exec-test-parent-cli.rs"
+required-features = ["exec-test-bins"]

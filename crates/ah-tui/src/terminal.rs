@@ -96,6 +96,11 @@ impl TerminalConfig {
 pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = io::stdout();
 
+    // Reset cleanup flag so cleanup can run for this new session.
+    // This is necessary because the cleanup flags are global statics that persist
+    // across multiple TUI invocations within the same process.
+    CLEANUP_DONE.store(false, Ordering::SeqCst);
+
     if config.raw_mode {
         crossterm::terminal::enable_raw_mode()?;
         RAW_MODE_ENABLED.store(true, Ordering::SeqCst);

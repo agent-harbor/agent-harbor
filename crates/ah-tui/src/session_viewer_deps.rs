@@ -47,6 +47,9 @@ pub struct AgentSessionDependencies {
     pub live_activity_rx: Option<tokio::sync::mpsc::UnboundedReceiver<AgentActivityRow>>,
     /// Optional channel to send prompts originating from the UI (task entry) to the runner.
     pub prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Whether to show the task entry card. When false (non-interactive mode), the task
+    /// entry is hidden and only agent activity rows are displayed.
+    pub show_task_entry: bool,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -63,6 +66,7 @@ impl Clone for AgentSessionDependencies {
             activity_entries: self.activity_entries.clone(),
             live_activity_rx: None, // Receivers cannot be cloned, so we set to None
             prompt_tx: None,
+            show_task_entry: self.show_task_entry,
         }
     }
 }
@@ -87,6 +91,7 @@ impl AgentSessionDependencies {
             activity_entries: Vec::new(),
             live_activity_rx: None,
             prompt_tx: None,
+            show_task_entry: true,
         }
     }
 
@@ -112,6 +117,7 @@ impl AgentSessionDependencies {
             activity_entries,
             live_activity_rx: None,
             prompt_tx: None,
+            show_task_entry: true,
         }
     }
 }

@@ -165,6 +165,12 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](./Task-Entry-TUI-PRD.md) for detailed behavior, layout, and interaction rules.
 
 - **Context**: In the Agent Activity TUI, this card is inserted into the timeline.
+- **Submission Behavior**:
+  - When the user submits a prompt (via Enter or the GO button), the following sequence occurs:
+    1. A **User Instructions** card is immediately created in the timeline in an **Unconfirmed** state (optimistic UI).
+    2. The task entry text area is **cleared** to prepare for the next input.
+    3. The action bar buttons (GO, OPTIONS) are replaced with a **STOP** button to allow canceling the agent's execution.
+  - The STOP button remains visible while the agent is processing. Once the agent completes its turn or is stopped, the action bar returns to showing GO and OPTIONS buttons.
 - **Forking**: Moving the card up/down (`keys:move-to-previous-snapshot`/`keys:move-to-next-snapshot`) changes the fork point for the new instructions.
   - **Forking Tooltip**:
     - **Trigger**: Displayed immediately when the mouse hovers over the whitespace between two activity cards.

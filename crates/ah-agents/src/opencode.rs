@@ -76,35 +76,33 @@ pub async fn prepare_session_opencode_home(
         })?;
     }
 
-    // Copy credentials from system home if requested and they don't already exist
+    // Copy credentials from system home if requested.
+    // Always copy fresh credentials to ensure we have the latest tokens (they may have been
+    // refreshed in the user's home). This is safe because we're copying FROM the user's
+    // credentials TO the session directory, not the other way around.
     if copy_credentials {
-        let auth_path = opencode_data_dir.join("auth.json");
-        // Only copy if the destination doesn't exist (don't overwrite credential manager)
-        if !auth_path.exists() {
-            if let Some(system_home) = dirs::home_dir() {
-                if system_home != session_home {
-                    // Copy credentials
-                    let paths = credential_paths();
-                    if let Err(e) =
-                        crate::credentials::copy_files(&paths, &system_home, session_home).await
-                    {
-                        debug!(
-                            "Failed to copy OpenCode credentials (may not exist in system home): {}",
-                            e
-                        );
-                    }
+        if let Some(system_home) = dirs::home_dir() {
+            if system_home != session_home {
+                // Copy credentials
+                let paths = credential_paths();
+                if let Err(e) =
+                    crate::credentials::copy_files(&paths, &system_home, session_home).await
+                {
+                    debug!(
+                        "Failed to copy OpenCode credentials (may not exist in system home): {}",
+                        e
+                    );
+                }
 
-                    // Also copy config files for consistent behavior
-                    let config_paths = config_paths();
-                    if let Err(e) =
-                        crate::credentials::copy_files(&config_paths, &system_home, session_home)
-                            .await
-                    {
-                        debug!(
-                            "Failed to copy OpenCode config (may not exist in system home): {}",
-                            e
-                        );
-                    }
+                // Also copy config files for consistent behavior
+                let config_paths = config_paths();
+                if let Err(e) =
+                    crate::credentials::copy_files(&config_paths, &system_home, session_home).await
+                {
+                    debug!(
+                        "Failed to copy OpenCode config (may not exist in system home): {}",
+                        e
+                    );
                 }
             }
         }

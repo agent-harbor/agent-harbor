@@ -262,10 +262,64 @@ impl CliLoggingArgs {
     }
 }
 
+/// Environment variable to override the log file path.
+///
+/// When set, this overrides the standard path discovery in `get_standard_log_path_for_component()`.
+/// This is critical for maintaining consistent logging across `exec()` boundaries when HOME
+/// is changed for the child process (e.g., ACP agent launch sets a session-specific HOME).
+///
+/// The parent process should set this env var before exec()ing to ensure the child process
+/// logs to the same file.
+pub const AH_LOG_FILE_ENV: &str = "AH_LOG_FILE";
+
+use std::sync::OnceLock;
+
+/// Global storage for the current log file path.
+///
+/// This is set when logging is initialized to a file, allowing the path to be retrieved
+/// later (e.g., to pass to child processes via `AH_LOG_FILE` environment variable).
+static CURRENT_LOG_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Get the current log file path, if logging was initialized to a file.
+///
+/// Returns `Some(path)` if logging was initialized via `init_to_file()` or if
+/// `AH_LOG_FILE` environment variable was set. Returns `None` if logging to stdout/stderr.
+///
+/// This is useful for preserving the log file path across `exec()` boundaries when
+/// the child process may have a different HOME directory.
+pub fn get_current_log_file_path() -> Option<PathBuf> {
+    // First check if we stored the path during init
+    if let Some(path) = CURRENT_LOG_FILE_PATH.get() {
+        return Some(path.clone());
+    }
+    // Fall back to checking the environment variable
+    std::env::var(AH_LOG_FILE_ENV).ok().map(PathBuf::from)
+}
+
 /// Get the standard log file path for a specific component
 ///
 /// Similar to `get_standard_log_path()` but includes the component name in the filename.
+///
+/// ## Environment Variable Override
+///
+/// If `AH_LOG_FILE` environment variable is set, that path is used directly instead of
+/// computing based on the current HOME directory. This is critical for maintaining
+/// consistent logging when a parent process changes HOME for a child process before exec().
+///
+/// ## Example
+/// ```rust
+/// // Parent process can set this before exec to ensure child uses the same log file:
+/// std::env::set_var("AH_LOG_FILE", "/path/to/parent.log");
+/// // ... exec() into child ...
+/// // Child will log to /path/to/parent.log regardless of its HOME setting
+/// ```
 pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBuf {
+    // Check for environment variable override first.
+    // This ensures exec'd processes use the same log file even if HOME was changed.
+    if let Ok(override_path) = std::env::var(AH_LOG_FILE_ENV) {
+        return std::path::PathBuf::from(override_path);
+    }
+
     let base_path = get_standard_log_path();
     let parent = base_path.parent().unwrap_or(std::path::Path::new("/tmp"));
     let filename = format!("{}.log", component);
@@ -290,7 +344,7 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 ///
 /// fn main() -> anyhow::Result<()> {
 ///     let log_path = get_standard_log_path();
-///     init_to_file("my-app", Level::INFO, LogFormat::Plaintext, &log_path)?;
+///     init_to_file("my-app", Level::INFO, LogFormat::Plaintext, &log_path, None)?;
 ///     Ok(())
 /// }
 /// ```
@@ -390,7 +444,7 @@ pub fn init_plaintext(component: &str, default_level: Level) -> anyhow::Result<(
 ///
 /// fn main() -> anyhow::Result<()> {
 ///     let log_path = Path::new("agent-harbor.log");
-///     init_to_file("ah-cli", Level::INFO, LogFormat::Json, log_path)?;
+///     init_to_file("ah-cli", Level::INFO, LogFormat::Json, log_path, None)?;
 ///     tracing::info!("Application started");
 ///     Ok(())
 /// }
@@ -403,6 +457,17 @@ pub fn init_to_file(
     mode: Option<u32>,
 ) -> anyhow::Result<()> {
     use std::fs;
+
+    // Store the log path for later retrieval (e.g., to pass to child processes)
+    // We canonicalize the path to ensure it's absolute and normalized.
+    let canonical_path = if log_path.is_absolute() {
+        log_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(log_path))
+            .unwrap_or_else(|_| log_path.to_path_buf())
+    };
+    let _ = CURRENT_LOG_FILE_PATH.set(canonical_path);
 
     // Create parent directory if it doesn't exist
     if let Some(parent) = log_path.parent() {

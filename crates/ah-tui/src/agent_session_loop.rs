@@ -18,21 +18,27 @@ use crate::view_model::agent_session_model::{AgentSessionMsg, AgentSessionViewMo
 use crate::view_model::task_execution::AgentActivityRow;
 use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
 use ah_core::TaskManager;
+use crossbeam_channel as chan;
+use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant};
+use tokio::time::Instant;
 
-/// Unified loop message used by the Agent Activity loop (input, ticks, scenario playback).
+/// Message type for the async activity scheduler (used in tests).
 #[derive(Debug)]
+#[cfg(test)]
 pub(crate) enum LoopMsg {
-    Input(crossterm::event::Event),
-    Tick,
     Activity(AgentActivityRow),
 }
 
 /// Spawn an async scheduler that emits activity rows at their target timestamps (milliseconds).
+/// This is used by tests. The main TUI loop uses thread-based scheduling instead.
+#[cfg(test)]
 pub(crate) fn spawn_activity_scheduler(
     mut activity: Vec<(u64, AgentActivityRow)>,
     tx: mpsc::UnboundedSender<LoopMsg>,
@@ -81,10 +87,50 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
                 deps.theme.clone(),
                 deps.live_activity_rx,
                 deps.prompt_tx,
+                deps.show_task_entry,
             )
             .await
         }
     }
+}
+
+/// Parameters for running the Agent Activity loop on a separate thread.
+/// This struct is `Send` unlike `AgentSessionDependencies` which contains `Rc`.
+pub struct AgentActivityParams {
+    pub viewer_config: ViewerConfig,
+    pub task_manager: Arc<dyn TaskManager>,
+    pub activity_entries: Vec<(u64, AgentActivityRow)>,
+    pub terminal_config: crate::terminal::TerminalConfig,
+    pub settings: crate::settings::Settings,
+    pub autocomplete: Option<Arc<crate::view_model::autocomplete::AutocompleteDependencies>>,
+    pub theme: Theme,
+    /// Receiver for live activity rows. Uses crossbeam channel for direct integration
+    /// with the blocking select loop - no bridge thread needed.
+    pub live_activity_rx: Option<chan::Receiver<AgentActivityRow>>,
+    pub prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    pub show_task_entry: bool,
+    /// Optional sender to notify when the TUI exits.
+    /// When the TUI quits (ESC pressed), it sends `()` on this channel to signal shutdown.
+    pub shutdown_tx: Option<chan::Sender<()>>,
+}
+
+/// Run the Agent Activity loop. This function is designed to be called from a separate thread.
+/// It creates its own tokio runtime only for the activity scheduler (timed playback).
+/// The main event loop uses blocking crossbeam select for best responsiveness.
+pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Result<()> {
+    run_agent_activity_loop_sync(
+        params.viewer_config,
+        params.task_manager,
+        params.activity_entries,
+        params.terminal_config,
+        params.settings,
+        params.autocomplete,
+        params.theme,
+        params.live_activity_rx,
+        params.prompt_tx,
+        params.show_task_entry,
+        params.shutdown_tx,
+    )
 }
 
 /// Build a fresh Agent Activity view model using the DI-provided viewer settings.
@@ -104,9 +150,13 @@ pub fn build_agent_activity_view_model(
     )
 }
 
-/// Simplified loop for the Agent Activity mock UI.
+/// Simplified loop for the Agent Activity mock UI (synchronous version).
+///
+/// This function uses crossbeam channels and `chan::select_biased!` like the dashboard
+/// to ensure input events are prioritized over ticks and activity updates.
+/// Live activity is received directly via a crossbeam channel - no bridge thread needed.
 #[allow(clippy::too_many_arguments)]
-async fn run_agent_activity_loop(
+fn run_agent_activity_loop_sync(
     viewer_config: ViewerConfig,
     _task_manager: Arc<dyn TaskManager>,
     activity: Vec<(u64, crate::view_model::task_execution::AgentActivityRow)>,
@@ -114,10 +164,10 @@ async fn run_agent_activity_loop(
     settings: crate::settings::Settings,
     autocomplete: Option<Arc<crate::view_model::autocomplete::AutocompleteDependencies>>,
     theme: Theme,
-    mut live_activity_rx: Option<
-        tokio::sync::mpsc::UnboundedReceiver<crate::view_model::task_execution::AgentActivityRow>,
-    >,
+    live_activity_rx: Option<chan::Receiver<crate::view_model::task_execution::AgentActivityRow>>,
     prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    show_task_entry: bool,
+    shutdown_tx: Option<chan::Sender<()>>,
 ) -> anyhow::Result<()> {
     crate::terminal::setup_terminal(terminal_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
@@ -128,104 +178,238 @@ async fn run_agent_activity_loop(
     let mut view_model =
         build_agent_activity_view_model(&viewer_config, settings, autocomplete, theme.clone());
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<LoopMsg>();
+    // Configure task entry visibility based on show_task_entry flag
+    view_model.set_show_task_entry(show_task_entry);
 
-    // Input reader lives on a dedicated thread and forwards raw events.
-    let tx_input = tx.clone();
-    std::thread::spawn(move || {
+    // Use crossbeam channels for the main loop (like the dashboard).
+    let (tx_input, rx_input) = chan::unbounded::<Event>();
+
+    // For activity, we either use the provided live_activity_rx or create our own
+    // channel for scenario playback.
+    let (tx_activity, rx_activity) = if live_activity_rx.is_some() {
+        // When we have a live receiver, create a dummy sender (won't be used for live)
+        // but we still need it for scenario playback
+        chan::unbounded::<AgentActivityRow>()
+    } else {
+        chan::unbounded::<AgentActivityRow>()
+    };
+
+    // Merge the live activity receiver with scenario playback receiver
+    let rx_activity = live_activity_rx.unwrap_or(rx_activity);
+
+    // Input reader lives on a dedicated thread and sends to crossbeam channel.
+    thread::spawn(move || {
         while let Ok(ev) = crossterm::event::read() {
-            if tx_input.send(LoopMsg::Input(ev)).is_err() {
-                break;
-            }
-        }
-    });
-
-    // 60 FPS ticker for animations and steady redraw cadence.
-    let tx_tick = tx.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(16));
-        loop {
-            ticker.tick().await;
-            if tx_tick.send(LoopMsg::Tick).is_err() {
+            if tx_input.send(ev).is_err() {
                 break;
             }
         }
     });
 
     // Scenario playback: schedule activity rows at their timestamps.
-    let tx_activity = tx.clone();
-    spawn_activity_scheduler(activity, tx_activity);
-
-    // Optional live activity stream: forward rows into the loop.
-    if let Some(mut rx_live) = live_activity_rx.take() {
-        let tx_live = tx.clone();
-        tokio::spawn(async move {
-            while let Some(row) = rx_live.recv().await {
-                if tx_live.send(LoopMsg::Activity(row)).is_err() {
-                    break;
+    // This runs on its own thread with its own runtime for async sleep.
+    // Note: When live_activity_rx is provided, scenario playback goes to tx_activity
+    // which is not connected to rx_activity, so scenario entries are effectively ignored.
+    // This is intentional - live mode and scenario playback are mutually exclusive.
+    if !activity.is_empty() {
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("Failed to create scheduler runtime");
+            rt.block_on(async move {
+                let start = Instant::now();
+                let mut activity = activity;
+                activity.sort_by_key(|(t, _)| *t);
+                for (at_ms, row) in activity.into_iter() {
+                    let deadline = start + Duration::from_millis(at_ms);
+                    tokio::time::sleep_until(deadline).await;
+                    if tx_activity.send(row).is_err() {
+                        break;
+                    }
                 }
-            }
+            });
         });
     }
 
     let mut needs_redraw = true;
 
-    while let Some(msg) = rx.recv().await {
-        match msg {
-            LoopMsg::Activity(row) => {
-                view_model.push_row(row);
-                needs_redraw = true;
-            }
-            LoopMsg::Tick => {
-                // Drive animations/elapsed timers even if no input.
-                needs_redraw = true;
-            }
-            LoopMsg::Input(ev) => match ev {
-                crossterm::event::Event::Key(key) => {
-                    if let Some(msg) = view_model.handle_key_with_minor_modes(key) {
-                        match msg {
-                            AgentSessionMsg::QuitRequested => break,
-                            AgentSessionMsg::RedrawRequested => needs_redraw = true,
-                            AgentSessionMsg::TaskEntry(_) => {
-                                if let Some(tx) = prompt_tx.as_ref() {
-                                    let text =
-                                        view_model.task_entry().description.lines().join("\n");
-                                    let text = text.trim();
-                                    if !text.is_empty() {
-                                        let _ = tx.send(text.to_string());
-                                    }
-                                }
-                                needs_redraw = true
-                            }
-                            AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
-                            AgentSessionMsg::ForkAt(_) => needs_redraw = true,
-                        }
-                    }
-                }
-                crossterm::event::Event::Mouse(mouse) => {
-                    if let Some(hit) = hit_registry.hit_test(mouse.column, mouse.row) {
-                        if let Some(msg) = view_model.handle_mouse_action(hit.action) {
-                            match msg {
-                                AgentSessionMsg::QuitRequested => break,
-                                _ => needs_redraw = true,
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-        }
-
+    // Main event loop using blocking crossbeam select (like the dashboard).
+    loop {
+        // Redraw before waiting if needed
         if needs_redraw {
             needs_redraw = false;
             terminal.draw(|f| {
                 render_agent_session(f, &view_model, &theme, Some(&mut hit_registry));
             })?;
         }
+
+        chan::select_biased! {
+            recv(rx_input) -> msg => {
+                let event = match msg {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+
+                match event {
+                    Event::Key(key) => {
+                        // Ignore key up events - we only want to process key down events
+                        // to avoid double processing (key down and key up).
+                        use crossterm::event::KeyEventKind;
+                        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                            continue;
+                        }
+
+                        if let Some(msg) = view_model.handle_key_with_minor_modes(key) {
+                            tracing::debug!(?msg, "agent_session_loop: received message");
+                            match msg {
+                                AgentSessionMsg::QuitRequested => {
+                                    // Signal shutdown to the main async loop before exiting.
+                                    if let Some(ref tx) = shutdown_tx {
+                                        let _ = tx.send(());
+                                    }
+                                    crate::terminal::cleanup_terminal();
+                                    return Ok(());
+                                }
+                                AgentSessionMsg::RedrawRequested => needs_redraw = true,
+                                AgentSessionMsg::TaskEntry(op) => {
+                                    tracing::info!(?op, "agent_session_loop: TaskEntry message");
+                                    if let Some(tx) = prompt_tx.as_ref() {
+                                        let text =
+                                            view_model.task_entry().description.lines().join("\n");
+                                        let text = text.trim();
+                                        tracing::info!(?text, "agent_session_loop: sending prompt");
+                                        if !text.is_empty() {
+                                            // Create an unconfirmed user input row immediately
+                                            // for optimistic UI feedback
+                                            view_model.push_row(AgentActivityRow::UserInput {
+                                                author: "YOU".to_string(),
+                                                content: text.to_string(),
+                                                confirmed: false,
+                                                timestamp: std::time::Instant::now(),
+                                            });
+
+                                            // Clear the task entry after submission
+                                            view_model.task_entry_mut().clear();
+
+                                            // Send the prompt to the ACP client
+                                            match tx.send(text.to_string()) {
+                                                Ok(()) => tracing::info!("agent_session_loop: prompt sent successfully to channel"),
+                                                Err(e) => tracing::error!(?e, "agent_session_loop: failed to send prompt to channel"),
+                                            }
+                                        }
+                                    } else {
+                                        tracing::warn!("agent_session_loop: prompt_tx is None");
+                                    }
+                                    needs_redraw = true
+                                }
+                                AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
+                                AgentSessionMsg::ForkAt(_) => needs_redraw = true,
+                            }
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        if let Some(hit) = hit_registry.hit_test(mouse.column, mouse.row) {
+                            if let Some(msg) = view_model.handle_mouse_action(hit.action) {
+                                match msg {
+                                    AgentSessionMsg::QuitRequested => {
+                                        // Signal shutdown to the main async loop before exiting.
+                                        if let Some(ref tx) = shutdown_tx {
+                                            let _ = tx.send(());
+                                        }
+                                        crate::terminal::cleanup_terminal();
+                                        return Ok(());
+                                    }
+                                    _ => needs_redraw = true,
+                                }
+                            }
+                        }
+                    }
+                    Event::Resize(_width, _height) => {
+                        let _ = terminal.autoresize();
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            recv(rx_activity) -> msg => {
+                match msg {
+                    Ok(row) => {
+                        view_model.push_row(row);
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        // Activity channel closed, but we can continue
+                        // processing input until user quits
+                    }
+                }
+            }
+        }
     }
 
     crate::terminal::cleanup_terminal();
     Ok(())
+}
+
+/// Simplified loop for the Agent Activity mock UI (async version for AgentSessionDependencies).
+///
+/// This version is kept for compatibility with the existing `run_session_viewer` function
+/// which uses `AgentSessionDependencies` containing tokio mpsc channels.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_activity_loop(
+    viewer_config: ViewerConfig,
+    task_manager: Arc<dyn TaskManager>,
+    activity: Vec<(u64, crate::view_model::task_execution::AgentActivityRow)>,
+    terminal_config: crate::terminal::TerminalConfig,
+    settings: crate::settings::Settings,
+    autocomplete: Option<Arc<crate::view_model::autocomplete::AutocompleteDependencies>>,
+    theme: Theme,
+    live_activity_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<crate::view_model::task_execution::AgentActivityRow>,
+    >,
+    prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    show_task_entry: bool,
+) -> anyhow::Result<()> {
+    // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
+    let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
+        let (tx, rx) = chan::unbounded::<AgentActivityRow>();
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create live bridge runtime");
+            rt.block_on(async move {
+                let mut rx = rx_live;
+                while let Some(row) = rx.recv().await {
+                    if tx.send(row).is_err() {
+                        break;
+                    }
+                }
+            });
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
+    // Delegate to the sync version (no shutdown_tx for async version - it's not used)
+    tokio::task::spawn_blocking(move || {
+        run_agent_activity_loop_sync(
+            viewer_config,
+            task_manager,
+            activity,
+            terminal_config,
+            settings,
+            autocomplete,
+            theme,
+            crossbeam_rx,
+            prompt_tx,
+            show_task_entry,
+            None, // No shutdown_tx for async version
+        )
+    })
+    .await?
 }
 
 #[cfg(test)]
