@@ -1,0 +1,608 @@
+#+TITLE: E2E Test FUSE Mode Refactoring Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0 implementation - move test_helper_macos.rs to new agentfs-test-helper crate using git mv
+  :last_updated: 2026-01-13
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Refactor interpose-mode e2e tests to support both interpose and FUSE backends through a unified test framework
+  :related_specs: [[file:AgentFS/AgentFS.md][AgentFS.md]], [[file:AgentFS/AgentFS-FUSE-Adapter.md][AgentFS-FUSE-Adapter.md]], [[file:AgentFS/macOS-FS-Hooks.md][macOS-FS-Hooks.md]], [[file:Repository-Layout.md][Repository-Layout.md]]
+  :END:
+
+  The existing =agentfs-interpose-e2e-tests= crate contains ~50 test commands using raw libc
+  calls that are already filesystem-agnostic. These can be reused for FUSE mode testing.
+  The =fs-snapshots-test-harness= already has =Transport::Interpose= and =Transport::Fuse=
+  variants, but lacks the infrastructure to execute the test helper commands in FUSE mode.
+
+  This refactoring creates a new =crates/agentfs/= crate higher in the dependency graph that:
+  1. Provides a unified =AgentFsMode= trait abstracting over interpose and FUSE transports
+  2. Contains user-facing code for interacting with AgentFS (daemon management, mode selection)
+  3. Is depended upon by both =fs-snapshots-test-harness= and =agentfs-interpose-e2e-tests=
+
+  This architecture separates the transport abstraction (general-purpose) from the test
+  harness (test-specific), enabling reuse beyond just testing scenarios.
+
+** Critical Implementation Principle: File Movement vs Recreation
+
+   *CRITICAL*: When extracting code to new crates, you MUST use =git mv= or =cp= followed
+   by import path fixes, rather than recreating files from scratch. This is essential
+   because:
+
+   1. *Preserves git history* - Reviewers can trace code lineage with =git log --follow=
+   2. *Prevents test regression* - Copy-paste errors are avoided when moving existing, working code
+   3. *Maintains test coverage* - Existing tests continue to compile and run during migration
+   4. *Enables incremental refactoring* - Each commit remains buildable and testable
+
+   The pattern is:
+   #+begin_src bash
+   # Step 1: Copy the file to new location
+   cp crates/agentfs-interpose-e2e-tests/src/mac/test_helper_macos.rs \
+      crates/agentfs-test-helper/src/commands/file_ops.rs
+
+   # Step 2: Edit imports and module paths in the copied file
+   # Step 3: Update users of the old crate to start using the new crate
+   # Step 4: Verify all existing tests still pass
+   #+end_src
+
+   *NEVER* delete the original file until the new crate is fully integrated and all
+   existing tests pass. The migration should be incremental with each commit verified
+   by =just test-rust=.
+
+* Milestones
+
+** M0: Extract Shared Test Helper Library
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create =crates/agentfs-test-helper/= containing filesystem-agnostic test commands
+   extracted from the interpose e2e tests.
+
+*** Deliverables
+    - [ ] Create =crates/agentfs-test-helper/Cargo.toml= with minimal dependencies
+    - [ ] Move test commands from =test_helper_macos.rs= using =cp= then edit
+    - [ ] Organize commands into modules: =file_ops.rs=, =dir_ops.rs=, =attr_ops.rs=, =special.rs=.
+          Use command-line tools to split the files and then edit them, instead of creating new files from scratch.
+    - [ ] Create =CommandResult= type for JSON-serializable test output
+    - [ ] Update =agentfs-interpose-e2e-tests= to depend on new crate
+    - [ ] Ensure all existing interpose tests continue to pass
+
+*** Verification
+    - test_name: test_agentfs_provider_matrix_interpose_runs_successfully
+      description: Existing provider matrix test for interpose mode must continue passing
+      status: pending
+
+    - test_name: just test-rust
+      description: Full test suite passes after extraction (no test regression)
+      status: pending
+
+*** Implementation Details
+    The extraction must be done incrementally:
+
+    1. Create new crate structure with =cargo new --lib crates/agentfs-test-helper=
+    2. Copy (not move) =test_helper_macos.rs= contents to new modules
+    3. Replace platform-specific code with =#[cfg()]= guards
+    4. Add =agentfs-test-helper= as dependency to =agentfs-interpose-e2e-tests=
+    5. Update imports in original crate to use re-exports from new crate
+    6. Run =just test-rust= after each step to catch regressions early
+
+*** Key Source Files
+    - crates/agentfs-interpose-e2e-tests/src/mac/test_helper_macos.rs - Source file to extract from
+    - crates/agentfs-interpose-e2e-tests/src/bin/test_helper.rs - Binary entry point (keep as-is)
+    - crates/agentfs-interpose-e2e-tests/src/lib.rs - Library with SSZ encoding (keep interpose-specific parts)
+
+*** Outstanding Tasks
+
+** M1: Create agentfs Crate with Mode Abstraction
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create =crates/agentfs/= - a new high-level crate that provides a unified interface
+   for interacting with AgentFS, abstracting over different transport backends.
+
+*** Deliverables
+    - [ ] Create =crates/agentfs/Cargo.toml= depending on =agentfs-core=, =agentfs-proto=
+    - [ ] Create =crates/agentfs/src/mode.rs= with =AgentFsMode= trait
+    - [ ] Define =Capability= enum for capability detection (ioctl, mmap, xattr, etc.)
+    - [ ] Create =CommandOutput= struct for parsed command results
+    - [ ] Create =crates/agentfs/src/modes/mod.rs= with stub implementations
+    - [ ] Move =Transport= enum from =fs-snapshots-test-harness/src/agentfs.rs= to new crate
+    - [ ] Update =fs-snapshots-test-harness= to depend on and re-export from =agentfs=
+
+*** Verification
+    - test_name: test_agentfs_mode_trait_compiles
+      description: AgentFsMode trait and stub implementations compile without errors
+      status: pending
+
+    - test_name: test_agentfs_capability_enum
+      description: Capability enum covers all required capabilities
+      status: pending
+
+    - test_name: just test-rust
+      description: Full test suite passes after Transport enum migration
+      status: pending
+
+*** Implementation Details
+    The =AgentFsMode= trait defines the contract for transport backends:
+
+    #+begin_src rust
+    /// Trait abstracting over different AgentFS transport backends.
+    /// This is a general-purpose abstraction, not test-specific.
+    pub trait AgentFsMode: Send + Sync {
+        /// Human-readable name for logging/diagnostics
+        fn name(&self) -> &'static str;
+
+        /// Setup the AgentFS environment and return the working directory.
+        ///
+        /// For InterposeMode: starts agentfs-daemon, creates socket, returns temp dir
+        /// For FuseMode: mounts filesystem via daemon, returns mount point
+        async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError>;
+
+        /// Execute a command in this mode's context.
+        ///
+        /// For InterposeMode: runs command with DYLD_INSERT_LIBRARIES injection
+        /// For FuseMode: runs command normally (filesystem is already mounted)
+        async fn execute_command(
+            &self,
+            command: &str,
+            args: &[&str],
+            working_dir: &Path,
+        ) -> Result<CommandOutput, AgentFsError>;
+
+        /// Cleanup after use.
+        ///
+        /// For InterposeMode: stops daemon, removes socket
+        /// For FuseMode: unmounts filesystem, cleans up mount point
+        async fn teardown(&self) -> Result<(), AgentFsError>;
+
+        /// Whether this mode supports a specific capability
+        fn supports(&self, capability: Capability) -> bool;
+    }
+
+    /// Result of setup(), contains working directory and mode-specific handles
+    pub struct SetupResult {
+        /// Directory where test files should be created/accessed
+        pub working_dir: PathBuf,
+        /// For InterposeMode: environment variables to set when running commands
+        pub env_vars: HashMap<String, String>,
+    }
+    #+end_src
+
+**** ModeConfig Type
+
+    =ModeConfig= provides configuration for mode setup:
+
+    #+begin_src rust
+    /// Configuration for AgentFsMode::setup()
+    pub struct ModeConfig {
+        /// Backstore configuration (InMemory, HostFs, RamDisk)
+        pub backstore: BackstoreSpec,
+
+        /// Base directory for test files (optional, will create temp dir if None)
+        /// For InterposeMode: this becomes the "lower dir" (read-only base)
+        /// For FuseMode: files are created under the mount point
+        pub base_dir: Option<PathBuf>,
+
+        /// Timeout for setup operations (daemon start, mount ready)
+        pub timeout: Duration,
+
+        /// Optional label for logging/debugging
+        pub label: Option<String>,
+
+        /// FUSE-specific: run standalone (spawn agentfs-fuse-host) vs daemon mode
+        /// Default: true (standalone) - no sudo required, better for test iteration
+        pub fuse_standalone: bool,
+
+        /// FUSE-specific: path to daemon socket (only used when fuse_standalone=false)
+        pub daemon_socket: Option<PathBuf>,
+    }
+
+    impl Default for ModeConfig {
+        fn default() -> Self {
+            Self {
+                backstore: BackstoreSpec::InMemory,
+                base_dir: None,
+                timeout: Duration::from_secs(30),
+                label: None,
+                fuse_standalone: true,  // Default to standalone for easy test iteration
+                daemon_socket: None,
+            }
+        }
+    }
+    #+end_src
+
+**** InterposeMode::setup() Behavior
+
+    1. Create temporary directory for socket and working files
+    2. Find =agentfs-daemon= binary path
+    3. Start daemon process with backstore config:
+       - =--backstore-mode InMemory|HostFs=
+       - =--lower-dir <base_dir>= (read-only layer)
+       - =--backstore-root <temp_dir/backstore>= (for HostFs mode)
+       - =<socket_path>=
+    4. Wait for socket to exist and accept connections (with timeout)
+    5. Return =SetupResult= with:
+       - =working_dir=: the base_dir (or temp dir if not specified)
+       - =env_vars=: DYLD_INSERT_LIBRARIES, AGENTFS_INTERPOSE_SOCKET, AGENTFS_INTERPOSE_ALLOWLIST
+
+**** FuseMode::setup() Behavior
+
+    FuseMode supports two sub-modes controlled by =FuseModeConfig::standalone=:
+
+***** Standalone Mode (standalone=true, DEFAULT for tests)
+
+    Spawns =agentfs-fuse-host= as a child process. *No sudo required* on macOS
+    with macFUSE because macFUSE allows non-root users to mount FUSE filesystems.
+
+    1. Create unique mount point: =/tmp/agentfs-test-<uuid>=
+    2. Spawn =agentfs-fuse-host= as child process with:
+       - =<mount_point>=
+       - =--auto-unmount= (cleanup on exit)
+       - =--config <temp_config.json>= (with backstore settings)
+    3. Wait for control file =.agentfs/control= to be accessible (with timeout)
+    4. Store child process handle for teardown
+    5. Return =SetupResult= with:
+       - =working_dir=: the mount point
+       - =env_vars=: empty (no injection needed)
+
+    Teardown: Send SIGTERM to child, wait for graceful exit, force kill if timeout.
+
+    *Advantages*:
+    - No sudo required for running tests
+    - Each test gets isolated FUSE host process
+    - Simplified test iteration during development
+    - Child process automatically cleaned up on test crash (auto_unmount)
+
+***** Daemon Mode (standalone=false)
+
+    Connects to already-running =ah-fs-snapshots-daemon= (requires sudo for daemon).
+    Useful for testing daemon-managed mounts in production-like scenarios.
+
+    1. Create unique mount point: =/tmp/agentfs-<uuid>=
+    2. Connect to =ah-fs-snapshots-daemon= via socket
+    3. Send =AgentfsFuseMountRequest= with:
+       - mount_point, uid, gid
+       - backstore config
+       - allow_other=true, auto_unmount=true
+    4. Wait for control file =.agentfs/control= to be accessible (with timeout)
+    5. Return =SetupResult= with:
+       - =working_dir=: the mount point
+       - =env_vars=: empty (no injection needed)
+
+    Teardown: Send unmount request to daemon.
+
+    Crate structure:
+    #+begin_example
+    crates/agentfs/
+    ├── Cargo.toml
+    └── src/
+        ├── lib.rs           # Re-exports, Transport enum
+        ├── mode.rs          # AgentFsMode trait
+        ├── capability.rs    # Capability enum
+        ├── error.rs         # AgentFsError type
+        ├── output.rs        # CommandOutput struct
+        └── modes/
+            ├── mod.rs       # Module declarations
+            ├── interpose.rs # InterposeMode (stub, completed in M2)
+            └── fuse.rs      # FuseMode (stub, completed in M3)
+    #+end_example
+
+*** Key Source Files
+    - tests/fs-snapshots-test-harness/src/agentfs.rs - Source for Transport enum migration
+    - crates/agentfs-core/src/lib.rs - Core types to depend on
+    - crates/agentfs-proto/src/lib.rs - Protocol types to depend on
+
+*** Outstanding Tasks
+
+** M2: Implement InterposeMode
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Complete =InterposeMode= implementation in =crates/agentfs/= that wraps existing
+   interpose test infrastructure.
+
+*** Deliverables
+    - [ ] Complete =crates/agentfs/src/modes/interpose.rs= implementation
+    - [ ] Implement =setup()= to launch daemon and configure environment
+    - [ ] Implement =execute_command()= with DYLD_INSERT_LIBRARIES injection
+    - [ ] Implement =teardown()= for daemon cleanup
+    - [ ] Implement capability detection (all capabilities supported for interpose)
+    - [ ] Add =agentfs= as dependency to =agentfs-interpose-e2e-tests=
+    - [ ] Migrate existing interpose test runner to use =InterposeMode=
+
+*** Verification
+    - test_name: test_agentfs_provider_matrix_interpose_runs_successfully
+      description: Provider matrix test passes using InterposeMode implementation
+      status: pending
+
+    - test_name: test_interpose_mode_executes_basic_open
+      description: InterposeMode can execute basic-open test command
+      status: pending
+
+    - test_name: test_interpose_mode_all_capabilities_supported
+      description: InterposeMode reports all capabilities as supported
+      status: pending
+
+*** Implementation Details
+    InterposeMode wraps the existing test execution logic from
+    =agentfs-interpose-e2e-tests/src/lib.rs= but exposes it through the =AgentFsMode= trait.
+    This is a refactoring of existing code, not new functionality.
+
+    The implementation should:
+    1. Copy relevant code from =agentfs-interpose-e2e-tests/src/lib.rs= to new location
+    2. Adapt it to implement =AgentFsMode= trait
+    3. Keep original code in =agentfs-interpose-e2e-tests= as a thin wrapper initially
+    4. Gradually migrate callers to use =agentfs::modes::InterposeMode= directly
+
+*** Key Source Files
+    - crates/agentfs-interpose-e2e-tests/src/lib.rs - Source for interpose setup logic
+    - crates/agentfs/src/modes/interpose.rs - Destination for InterposeMode
+    - crates/agentfs-interpose-shim/ - Shim library for DYLD injection
+
+*** Outstanding Tasks
+
+** M3: Implement FuseMode
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Complete =FuseMode= implementation in =crates/agentfs/= that executes commands
+   against FUSE-mounted filesystem.
+
+*** Deliverables
+    - [ ] Complete =crates/agentfs/src/modes/fuse.rs= implementation
+    - [ ] Move =FuseHarness= from =fs-snapshots-test-harness/src/agentfs.rs= to =crates/agentfs/=
+    - [ ] Implement =setup()= using migrated =FuseHarness::ensure_mounted()=
+    - [ ] Implement =execute_command()= running test helper as regular process (no injection)
+    - [ ] Implement =teardown()= with robust unmount (force-unmount fallback)
+    - [ ] Implement macFUSE vs FUSE-T detection for ioctl capability
+    - [ ] Add unique mount point per test to prevent leaks
+    - [ ] Update =fs-snapshots-test-harness= to use =agentfs::modes::FuseMode=
+
+*** Verification
+    - test_name: test_fuse_mode_executes_basic_open
+      description: FuseMode can execute basic-open test command on FUSE mount
+      status: pending
+
+    - test_name: test_fuse_mode_detects_macfuse_ioctl_support
+      description: FuseMode correctly detects macFUSE ioctl capability
+      status: pending
+
+    - test_name: test_fuse_mode_teardown_force_unmount
+      description: FuseMode teardown handles stuck mounts gracefully
+      status: pending
+
+    - test_name: just test-rust
+      description: Full test suite passes after FuseHarness migration
+      status: pending
+
+*** Implementation Details
+    FuseMode setup:
+    1. Create unique temporary mount point: =/tmp/agentfs-test-<uuid>=
+    2. Use =FuseHarness::ensure_mounted()= (now in =crates/agentfs/=)
+    3. Wait for control file to be accessible (already implemented in harness)
+
+    FuseMode command execution:
+    1. Run test helper binary as regular process (no DYLD injection)
+    2. Pass mount point as working directory
+    3. Capture JSON output for =CommandOutput=
+
+    Capability detection:
+    #+begin_src rust
+    fn is_macfuse() -> bool {
+        // Check for /Library/Filesystems/macfuse.fs
+        Path::new("/Library/Filesystems/macfuse.fs").exists()
+    }
+
+    fn supports(&self, cap: Capability) -> bool {
+        match cap {
+            Capability::Ioctl => self.is_macfuse(), // FUSE-T doesn't support ioctl
+            _ => true,
+        }
+    }
+    #+end_src
+
+    Migration pattern for FuseHarness:
+    1. Copy =fs-snapshots-test-harness/src/agentfs.rs= to =crates/agentfs/src/fuse_harness.rs=
+    2. Adapt imports and module paths
+    3. Update =fs-snapshots-test-harness= to re-export from =agentfs=
+    4. Verify tests pass after each step
+
+*** Key Source Files
+    - tests/fs-snapshots-test-harness/src/agentfs.rs - Source for FuseHarness migration
+    - crates/agentfs/src/modes/fuse.rs - Destination for FuseMode
+    - crates/agentfs-fuse-host/src/adapter.rs - FUSE adapter (for understanding ioctl support)
+
+*** Outstanding Tasks
+
+** M4: Expand Provider Matrix Tests and Rename Crate
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update provider matrix tests to exercise both transport modes and rename the e2e
+   crate to reflect its expanded scope.
+
+*** Deliverables
+    - [ ] Rename =crates/agentfs-interpose-e2e-tests= → =crates/agentfs-e2e-tests=
+          Use =git mv= to preserve history, then update all references:
+          - Cargo.toml (package name, dependencies in other crates)
+          - Import paths in test files
+          - Justfile targets
+          - CI workflow files
+    - [ ] Update =provider_core_behavior_agentfs.rs= to use =agentfs::AgentFsMode= trait
+    - [ ] Add FUSE variants to test matrix: =fuse_inmemory=, =fuse_hostfs=, =fuse_ramdisk=
+    - [ ] Add capability-based test skipping for unsupported operations
+    - [ ] Update =scenarios.rs= to accept =dyn AgentFsMode= parameter
+    - [ ] Ensure Justfile targets support AGENTFS_TRANSPORT environment variable
+    - [ ] Add =just test-agentfs-fuse= target for FUSE-specific tests
+
+*** Verification
+    - test_name: cargo build -p agentfs-e2e-tests
+      description: Renamed crate builds successfully with all references updated
+      status: pending
+
+    - test_name: test_agentfs_provider_matrix_fuse_inmemory_runs_successfully
+      description: Provider matrix test passes on FUSE with InMemory backstore
+      status: pending
+
+    - test_name: test_agentfs_provider_matrix_fuse_ramdisk_runs_successfully
+      description: Provider matrix test passes on FUSE with RamDisk backstore
+      status: pending
+
+    - test_name: just test-agentfs-fuse
+      description: Justfile target runs FUSE-specific tests
+      status: pending
+
+*** Implementation Details
+    The provider matrix expansion follows this pattern:
+
+    #+begin_src rust
+    use agentfs::{Transport, BackstoreSpec, AgentFsMode};
+    use agentfs::modes::{InterposeMode, FuseMode};
+
+    #[test_case(Transport::Interpose, BackstoreSpec::InMemory; "interpose_inmemory")]
+    #[test_case(Transport::Interpose, BackstoreSpec::RamDisk { size_mb: 512 }; "interpose_ramdisk")]
+    #[test_case(Transport::Fuse, BackstoreSpec::InMemory; "fuse_inmemory")]
+    #[test_case(Transport::Fuse, BackstoreSpec::RamDisk { size_mb: 512 }; "fuse_ramdisk")]
+    async fn provider_matrix_test(transport: Transport, backstore: BackstoreSpec) {
+        let mode: Box<dyn AgentFsMode> = match transport {
+            Transport::Interpose => Box::new(InterposeMode::new(backstore)),
+            Transport::Fuse => Box::new(FuseMode::new(backstore)),
+        };
+        run_test_scenarios(mode.as_ref()).await;
+    }
+    #+end_src
+
+    Scenario adaptation with capability checks:
+    #+begin_src rust
+    use agentfs::Capability;
+
+    async fn run_ioctl_test(mode: &dyn AgentFsMode, dir: &Path) -> TestResult {
+        if !mode.supports(Capability::Ioctl) {
+            return TestResult::Skipped("ioctl not supported in this mode");
+        }
+        mode.execute_command("kqueue-doorbell-test", &[], dir).await
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs - Main test file to update
+    - tests/fs-snapshots-test-harness/src/scenarios.rs - Scenario definitions to adapt
+    - crates/agentfs/src/lib.rs - Source of AgentFsMode, Transport, etc.
+    - Justfile - Add test-agentfs-fuse target
+
+*** Outstanding Tasks
+
+** M5: Update Documentation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update project documentation to reflect the new architecture with =agentfs= crate.
+
+*** Deliverables
+    - [ ] Update =specs/Public/Repository-Layout.md= with new crates:
+          - =agentfs= - High-level AgentFS client with mode abstraction
+          - =agentfs-test-helper= - Filesystem-agnostic test commands
+    - [ ] Create =crates/agentfs/README.md= with usage examples for =AgentFsMode=
+    - [ ] Create =crates/agentfs-test-helper/README.md= with command documentation
+    - [ ] Update =crates/agentfs-interpose-e2e-tests/README.md= explaining relationship to new crates
+    - [ ] Update =tests/fs-snapshots-test-harness/README.md= explaining it now uses =agentfs= crate
+    - [ ] Add inline documentation to =AgentFsMode= trait and all implementations
+    - [ ] Update =CLAUDE.md= with FUSE testing instructions
+
+*** Verification
+    - test_name: just lint-specs
+      description: Spec documentation passes linting (markdown, links, spelling)
+      status: pending
+
+    - test_name: cargo doc --no-deps -p agentfs
+      description: agentfs crate documentation builds without warnings
+      status: pending
+
+    - test_name: cargo doc --no-deps -p agentfs-test-helper
+      description: agentfs-test-helper crate documentation builds without warnings
+      status: pending
+
+*** Implementation Details
+    Repository-Layout.md updates:
+    - Add =agentfs= to crate listing under AgentFS section:
+      =agentfs= — High-level AgentFS client library with transport abstraction (interpose/FUSE)
+    - Add =agentfs-test-helper= to crate listing:
+      =agentfs-test-helper= — Filesystem-agnostic test commands using raw libc
+    - Update description of =agentfs-interpose-e2e-tests= to note it now uses =agentfs= crate
+
+    README structure for agentfs crate:
+    #+begin_example
+    # agentfs
+
+    High-level AgentFS client library with transport abstraction.
+
+    ## Overview
+    This crate provides a unified interface for interacting with AgentFS,
+    abstracting over different transport backends:
+    - **Interpose mode**: DYLD_INSERT_LIBRARIES injection on macOS
+    - **FUSE mode**: User-space filesystem on Linux and macOS (macFUSE)
+
+    ## Usage
+    ```rust
+    use agentfs::{AgentFsMode, Transport, BackstoreSpec};
+    use agentfs::modes::{InterposeMode, FuseMode};
+
+    let mode: Box<dyn AgentFsMode> = match transport {
+        Transport::Interpose => Box::new(InterposeMode::new(config)),
+        Transport::Fuse => Box::new(FuseMode::new(config)),
+    };
+
+    let working_dir = mode.setup(&config).await?;
+    let output = mode.execute_command("ls", &["-la"], &working_dir).await?;
+    mode.teardown().await?;
+    ```
+
+    ## Capabilities
+    Different modes support different capabilities. Use `mode.supports(Capability::X)`
+    to check before using capability-specific features.
+    #+end_example
+
+*** Key Source Files
+    - specs/Public/Repository-Layout.md - Main repository layout documentation
+    - CLAUDE.md - Project-level AI assistant instructions
+    - crates/agentfs/README.md - New crate README
+    - crates/agentfs-test-helper/README.md - New crate README
+
+*** Outstanding Tasks
+
+* References
+
+** AgentFS Specifications (what the tests verify)
+   - [[file:AgentFS/AgentFS.md][AgentFS.md]] - Main AgentFS specification (core filesystem semantics)
+   - [[file:AgentFS/AgentFS-Core.md][AgentFS-Core.md]] - Core library design and VFS architecture
+   - [[file:AgentFS/AgentFS-Snapshots-and-Branching.md][AgentFS-Snapshots-and-Branching.md]] - Snapshot and branch semantics
+   - [[file:AgentFS/AgentFS-FUSE-Adapter.md][AgentFS-FUSE-Adapter.md]] - FUSE adapter specification
+   - [[file:AgentFS/AgentFS-Control-Messages.md][AgentFS-Control-Messages.md]] - Control plane protocol
+   - [[file:AgentFS/AgentFS-Permissions.md][AgentFS-Permissions.md]] - Permission model and enforcement
+   - [[file:AgentFS/macOS-FS-Hooks.md][macOS-FS-Hooks.md]] - macOS interpose/DYLD injection approach
+
+** Related Status Files
+   - [[file:AgentFS/AgentFS.status.md][AgentFS.status.md]] - Overall AgentFS implementation status
+   - [[file:AgentFS/FUSE.status.md][FUSE.status.md]] - FUSE adapter implementation status
+
+** Testing Architecture
+   - [[file:Testing-Architecture.md][Testing-Architecture.md]] - Project-wide testing strategy
+   - [[file:AgentFS/AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]] - AgentFS core testing approach
+
+** Repository Structure
+   - [[file:Repository-Layout.md][Repository-Layout.md]] - Crate organization and naming
+
+** Current Implementation (to be refactored)
+   - [[file:../../crates/agentfs-interpose-e2e-tests/src/mac/test_helper_macos.rs][test_helper_macos.rs]] - Current test helper with ~50 commands
+   - [[file:../../crates/agentfs-interpose-e2e-tests/src/lib.rs][agentfs-interpose-e2e-tests/lib.rs]] - Current interpose test infrastructure
+   - [[file:../../tests/fs-snapshots-test-harness/src/agentfs.rs][fs-snapshots-test-harness/agentfs.rs]] - Existing FuseHarness implementation
+   - [[file:../../crates/agentfs-fuse-host/src/main.rs][agentfs-fuse-host/main.rs]] - FUSE host binary (for standalone mode)
