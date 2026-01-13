@@ -16,4 +16,13 @@ pub struct TaskConfig {
     /// Path to task template file
     #[serde(rename = "task-template")]
     pub task_template: Option<String>,
+    /// Output format for agent execution (text, basic-text, json, stream-json)
+    #[serde(rename = "output-format")]
+    pub output_format: Option<String>,
+    /// Output flavor for agent execution (native, ah)
+    #[serde(rename = "output-flavor")]
+    pub output_flavor: Option<String>,
+    /// Record agent session output (default: false)
+    #[serde(rename = "record-output")]
+    pub record_output: Option<bool>,
 }

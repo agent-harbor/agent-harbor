@@ -386,7 +386,7 @@ fn test_apply_changes_updates_agent_settings_fields() {
     state.agent.sandbox_profile = "remote".to_string();
     state.agent.working_copy_mode = "scratch".to_string();
     state.agent.fs_snapshots_provider = "zfs".to_string();
-    state.agent.tui_style = "basic".to_string();
+    // Note: tui_style was discontinued and removed from the dialog
     state.agent.output_format = "json".to_string();
     state.agent.output_flavor = "ah".to_string();
     state.agent.allow_network = false;
@@ -411,11 +411,7 @@ fn test_apply_changes_updates_agent_settings_fields() {
         Some("zfs"),
         "agent_fs_snapshots_provider should reflect dialog changes (log: {log_hint})",
     );
-    assert_eq!(
-        updated.agent_tui_style.as_deref(),
-        Some("basic"),
-        "agent_tui_style should reflect dialog changes (log: {log_hint})",
-    );
+    // Note: tui_style was discontinued and is no longer in the dialog
     assert_eq!(
         updated.agent_output_format.as_deref(),
         Some("json"),
@@ -1080,8 +1076,8 @@ fn test_agent_settings_field_count() {
     .expect("write log");
 
     assert_eq!(
-        state.agent.field_count, 10,
-        "Agent settings should have 10 fields (including MCP config path) (log: {log_hint})"
+        state.agent.field_count, 9,
+        "Agent settings should have 9 fields (sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output) (log: {log_hint})"
     );
 }
 
@@ -1357,7 +1353,6 @@ fn test_load_mcp_config_path_from_toml() {
 sandbox-profile = "local"
 working-copy-mode = "auto"
 fs-snapshots-provider = "auto"
-tui-style = "animated"
 output-format = "text"
 output-flavor = "native"
 allow-network = true
@@ -1408,7 +1403,6 @@ fn test_load_mcp_config_path_none_from_toml() {
 sandbox-profile = "local"
 working-copy-mode = "auto"
 fs-snapshots-provider = "auto"
-tui-style = "animated"
 output-format = "text"
 output-flavor = "native"
 allow-network = true
@@ -1464,7 +1458,7 @@ fn test_save_to_scope_persists_agent_settings_section() {
     state.agent.sandbox_profile = "remote".to_string();
     state.agent.working_copy_mode = "scratch".to_string();
     state.agent.fs_snapshots_provider = "zfs".to_string();
-    state.agent.tui_style = "basic".to_string();
+    // Note: tui_style was discontinued and removed from the dialog
     state.agent.output_format = "json".to_string();
     state.agent.output_flavor = "ah".to_string();
     state.agent.allow_network = false;
@@ -1501,10 +1495,7 @@ fn test_save_to_scope_persists_agent_settings_section() {
         contents.contains("fs-snapshots-provider = \"zfs\""),
         "Config should persist fs-snapshots-provider (log: {log_hint})"
     );
-    assert!(
-        contents.contains("tui-style = \"basic\""),
-        "Config should persist tui-style (log: {log_hint})"
-    );
+    // Note: tui_style was discontinued and is no longer persisted
     assert!(
         contents.contains("output-format = \"json\""),
         "Config should persist output-format (log: {log_hint})"
