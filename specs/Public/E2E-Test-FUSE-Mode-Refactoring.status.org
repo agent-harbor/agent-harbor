@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M2 implementation - complete InterposeMode with daemon management
+  :next_steps: Begin M3 implementation - complete FuseMode for FUSE filesystem testing
   :last_updated: 2026-01-13
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -342,33 +342,37 @@
 
 ** M2: Implement InterposeMode
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_date: 2026-01-13
    :END:
 
    Complete =InterposeMode= implementation in =crates/agentfs/= that wraps existing
    interpose test infrastructure.
 
 *** Deliverables
-    - [ ] Complete =crates/agentfs/src/modes/interpose.rs= implementation
-    - [ ] Implement =setup()= to launch daemon and configure environment
-    - [ ] Implement =execute_command()= with DYLD_INSERT_LIBRARIES injection
-    - [ ] Implement =teardown()= for daemon cleanup
-    - [ ] Implement capability detection (all capabilities supported for interpose)
-    - [ ] Add =agentfs= as dependency to =agentfs-interpose-e2e-tests=
-    - [ ] Migrate existing interpose test runner to use =InterposeMode=
+    - [X] Complete =crates/agentfs/src/modes/interpose.rs= implementation
+    - [X] Implement =setup()= to launch daemon and configure environment
+    - [X] Implement =execute_command()= with DYLD_INSERT_LIBRARIES injection
+    - [X] Implement =teardown()= for daemon cleanup
+    - [X] Implement capability detection (all capabilities supported for interpose)
+    - [X] Add =agentfs= as dependency to =agentfs-interpose-e2e-tests=
+    - [ ] Migrate existing interpose test runner to use =InterposeMode= (deferred to M4)
 
 *** Verification
     - test_name: m2_test_agentfs_provider_matrix_interpose
       description: Provider matrix test passes using InterposeMode implementation
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs
 
     - test_name: m2_test_interpose_mode_executes_basic_open
       description: InterposeMode can execute basic-open test command
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs
 
     - test_name: m2_test_interpose_mode_all_capabilities_supported
       description: InterposeMode reports all capabilities as supported
-      status: pending
+      status: passing
+      file: crates/agentfs/src/modes/interpose.rs
 
 *** Implementation Details
     InterposeMode wraps the existing test execution logic from
@@ -385,6 +389,25 @@
     - crates/agentfs-interpose-e2e-tests/src/lib.rs - Source for interpose setup logic
     - crates/agentfs/src/modes/interpose.rs - Destination for InterposeMode
     - crates/agentfs-interpose-shim/ - Shim library for DYLD injection
+
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Implemented full =InterposeMode= in =crates/agentfs/src/modes/interpose.rs=:
+      - =macos_impl= module with macOS-specific implementation
+      - =InterposeState= struct to hold daemon process, socket path, working dir, and env vars
+      - =setup()= - finds daemon/dylib paths, starts daemon, waits for socket, returns SetupResult
+      - =execute_command()= - runs commands with DYLD_INSERT_LIBRARIES injection
+      - =teardown()= - gracefully stops daemon with timeout-based force kill fallback
+      - Non-macOS stub that returns InvalidConfig error
+
+    - Added helper functions exported for reuse:
+      - =find_daemon_path()= - locates agentfs-daemon binary
+      - =find_dylib_path()= - locates interpose shim dylib
+
+    - Added =agentfs= dependency to =agentfs-interpose-e2e-tests=
+    - Provider matrix test (=agentfs_provider_matrix_runs_successfully=) passes
+    - All unit tests pass, clippy clean
 
 *** Outstanding Tasks
 

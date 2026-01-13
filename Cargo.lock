@@ -96,6 +96,7 @@ dependencies = [
  "agentfs-proto",
  "anyhow",
  "async-trait",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -310,6 +311,7 @@ dependencies = [
 name = "agentfs-interpose-e2e-tests"
 version = "0.1.0"
 dependencies = [
+ "agentfs",
  "agentfs-core",
  "agentfs-daemon",
  "agentfs-proto",
