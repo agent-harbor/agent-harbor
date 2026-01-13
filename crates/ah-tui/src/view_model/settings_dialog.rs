@@ -1472,8 +1472,10 @@ impl SettingsDialogState {
                 }
                 true
             }
-            KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                // Toggle agent enabled/disabled
+            KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                // Toggle agent enabled/disabled (Space only). Enter is reserved
+                // for applying/saving the dialog at the dashboard level and
+                // should not implicitly change the selection here.
                 self.toggle_selected_agent();
                 true
             }

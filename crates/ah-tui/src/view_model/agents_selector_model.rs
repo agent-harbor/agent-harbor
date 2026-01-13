@@ -2661,6 +2661,7 @@ impl ViewModel {
             &available_repositories,
             &available_branches,
             &available_models,
+            &settings.default_agents,
             &Some(initial_draft_task.clone()),
             settings.activity_rows(),
             true,
@@ -6515,6 +6516,22 @@ impl ViewModel {
             if let Some(dialog) = self.settings_dialog.as_mut() {
                 dialog.general.word_wrap = self.word_wrap_enabled;
                 dialog.general.high_contrast = self.tui_config.high_contrast.unwrap_or(false);
+
+                // Populate the Active Agents tab with the currently available models so
+                // the Settings dialog reflects the same agent/model combinations that
+                // are offered in the main dashboard. The enabled set is already
+                // initialized from Settings::default_agents by SettingsDialogState::new.
+                dialog.active_agents.available_agents = self.available_models.clone();
+
+                // Clamp the selected index to the available agents list to avoid
+                // out-of-bounds access when the number of models changes between
+                // openings of the Settings dialog.
+                if !dialog.active_agents.available_agents.is_empty()
+                    && dialog.active_agents.selected_agent
+                        >= dialog.active_agents.available_agents.len()
+                {
+                    dialog.active_agents.selected_agent = 0;
+                }
             }
         }
 
@@ -6523,6 +6540,7 @@ impl ViewModel {
             &self.available_repositories,
             &self.available_branches,
             &self.available_models,
+            &self.settings.default_agents,
             &self.get_focused_draft_card().map(|card| DraftTask {
                 id: card.id.clone(),
                 description: card.description.lines().join("\n"),
@@ -7601,6 +7619,7 @@ fn create_modal_view_model(
     available_repositories: &[String],
     available_branches: &[String],
     available_models: &[AgentChoice],
+    default_agents: &Option<Vec<AgentChoice>>,
     current_draft: &Option<DraftTask>,
     activity_lines_count: usize,
     word_wrap_enabled: bool,
@@ -7637,11 +7656,42 @@ fn create_modal_view_model(
             })
         }
         ModalState::ModelSearch => {
-            // Create model options from available models, with counts from current draft
-            let model_options: Vec<AgentSelectionViewModel> = available_models
-                .iter()
-                .enumerate()
-                .map(|(idx, model_info)| {
+            // Determine which models should be presented based on Settings::default_agents.
+            // If the user has chosen a subset of agents in the Settings dialog, restrict
+            // the selection list to that subset so the modal reflects their active agents.
+            // If no defaults are configured or none match the current catalog, fall back
+            // to showing all available models.
+            let model_indices: Vec<usize> = if let Some(defaults) = default_agents {
+                let mut indices = Vec::new();
+                for default in defaults {
+                    if let Some((idx, _)) =
+                        available_models.iter().enumerate().find(|(_, model_info)| {
+                            model_info.agent.software == default.agent.software
+                                && model_info.agent.version == default.agent.version
+                                && model_info.model == default.model
+                        })
+                    {
+                        if !indices.contains(&idx) {
+                            indices.push(idx);
+                        }
+                    }
+                }
+
+                if indices.is_empty() {
+                    (0..available_models.len()).collect()
+                } else {
+                    indices
+                }
+            } else {
+                (0..available_models.len()).collect()
+            };
+
+            // Create model options from the filtered set of available models, with
+            // counts taken from the current draft task.
+            let model_options: Vec<AgentSelectionViewModel> = model_indices
+                .into_iter()
+                .map(|idx| {
+                    let model_info = &available_models[idx];
                     let count = current_draft
                         .as_ref()
                         .and_then(|draft| {
@@ -7657,6 +7707,8 @@ fn create_modal_view_model(
                         name: model_info.display_name(),
                         count,
                         is_selected: count > 0,
+                        // Keep original_index pointing into the global available_models
+                        // list so subsequent lookups remain stable.
                         original_index: idx,
                     }
                 })

@@ -597,36 +597,41 @@ fn render_active_agents_tab(
         Line::from(""),
     ];
 
-    // Sample agents (will be populated from actual available agents)
-    let sample_agents = [
-        ("Claude Sonnet 3.5", true),
-        ("Claude Haiku 3.5", false),
-        ("Codex GPT-5.1", true),
-        ("Gemini (experimental)", false),
-        ("Goose (experimental)", false),
-    ];
+    let available_agents = &settings_state.active_agents.available_agents;
 
-    for (i, (agent_name, is_enabled)) in sample_agents.iter().enumerate() {
-        let is_selected = i == settings_state.active_agents.selected_agent;
+    if available_agents.is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            "No agents available. Configure agents in your Agent Harbor installation.",
+            Style::default().fg(theme.muted).italic(),
+        )]));
+    } else {
+        for (i, choice) in available_agents.iter().enumerate() {
+            let is_selected = i == settings_state.active_agents.selected_agent;
+            let is_enabled = settings_state.active_agents.enabled_agents.contains(choice);
 
-        let checkbox = if *is_enabled { "[✓]" } else { "[ ]" };
+            let checkbox = if is_enabled { "[✓]" } else { "[ ]" };
 
-        let style = if is_selected {
-            Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
-        } else {
-            Style::default().fg(theme.text)
-        };
+            let style = if is_selected {
+                Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
+            } else {
+                Style::default().fg(theme.text)
+            };
 
-        let checkbox_style = if *is_enabled {
-            Style::default().fg(theme.success)
-        } else {
-            Style::default().fg(theme.muted)
-        };
+            let checkbox_style = if is_enabled {
+                Style::default().fg(theme.success)
+            } else {
+                Style::default().fg(theme.muted)
+            };
 
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {} ", checkbox), checkbox_style),
-            Span::styled(agent_name.to_string(), style),
-        ]));
+            // Prefer the human-friendly display name when available; fall back to
+            // the raw model identifier otherwise.
+            let label = choice.display_name.clone().unwrap_or_else(|| choice.model.clone());
+
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", checkbox), checkbox_style),
+                Span::styled(label, style),
+            ]));
+        }
     }
 
     lines.push(Line::from(""));
