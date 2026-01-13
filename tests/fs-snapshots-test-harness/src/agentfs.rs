@@ -243,13 +243,109 @@ impl FuseHarness {
             }
         }
 
-        let status = self.client.mount_agentfs_fuse(request).with_context(|| {
-            format!(
-                "failed to mount AgentFS FUSE via {}",
-                self.socket_path.display()
-            )
-        })?;
-        Ok(status)
+        match self.client.mount_agentfs_fuse(request) {
+            Ok(status) => {
+                // Wait for the FUSE mount to be fully operational by verifying
+                // the control file is accessible. This addresses race conditions
+                // where the daemon reports success before the mount is usable.
+                let control_path = self.mount_point.join(".agentfs").join("control");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut last_error = None;
+                while std::time::Instant::now() < deadline {
+                    match std::fs::OpenOptions::new().read(true).write(true).open(&control_path) {
+                        Ok(_) => return Ok(status),
+                        Err(e) => {
+                            last_error = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
+                // If we get here, the control file never became accessible
+                Err(anyhow!(
+                    "FUSE mount reported success but control file {} is not accessible: {}",
+                    control_path.display(),
+                    last_error.map_or_else(|| "timeout".to_string(), |e| e.to_string())
+                ))
+            }
+            Err(mount_err) => {
+                // Collect diagnostic information to help debug the failure
+                let diagnostics = self.collect_mount_failure_diagnostics();
+                Err(anyhow!(
+                    "failed to mount AgentFS FUSE via {}\n\
+                     Mount error: {:#}\n\
+                     Diagnostics:\n{}",
+                    self.socket_path.display(),
+                    mount_err,
+                    diagnostics
+                ))
+            }
+        }
+    }
+
+    /// Collect diagnostic information when a mount operation fails.
+    /// This helps identify the root cause by gathering daemon status, socket state, etc.
+    fn collect_mount_failure_diagnostics(&self) -> String {
+        let mut diag = String::new();
+
+        // Check socket existence
+        diag.push_str(&format!("  Socket path: {}\n", self.socket_path.display()));
+        diag.push_str(&format!(
+            "  Socket exists: {}\n",
+            self.client.socket_exists()
+        ));
+
+        // Try to get daemon status
+        match self.client.status_agentfs_fuse() {
+            Ok(status) => {
+                let state = AgentfsFuseState::from_code(status.state);
+                diag.push_str(&format!("  Daemon FUSE state: {:?}\n", state));
+                diag.push_str(&format!("  Daemon PID: {}\n", status.pid));
+                diag.push_str(&format!("  Restart count: {}\n", status.restart_count));
+
+                let mount_point = String::from_utf8_lossy(&status.mount_point);
+                if !mount_point.is_empty() {
+                    diag.push_str(&format!("  Current mount point: {}\n", mount_point));
+                }
+
+                let log_path = String::from_utf8_lossy(&status.log_path);
+                if !log_path.is_empty() {
+                    diag.push_str(&format!("  Daemon log path: {}\n", log_path));
+                }
+
+                let last_error = String::from_utf8_lossy(&status.last_error);
+                if !last_error.is_empty() {
+                    diag.push_str(&format!("  Last daemon error: {}\n", last_error));
+                }
+            }
+            Err(status_err) => {
+                diag.push_str(&format!(
+                    "  Failed to query daemon status: {:#}\n",
+                    status_err
+                ));
+            }
+        }
+
+        // Check mount point state
+        diag.push_str(&format!(
+            "  Mount point path: {}\n",
+            self.mount_point.display()
+        ));
+        diag.push_str(&format!(
+            "  Mount point exists: {}\n",
+            self.mount_point.exists()
+        ));
+        if self.mount_point.exists() {
+            match std::fs::metadata(&self.mount_point) {
+                Ok(meta) => {
+                    diag.push_str(&format!("  Mount point is dir: {}\n", meta.is_dir()));
+                }
+                Err(e) => {
+                    diag.push_str(&format!("  Mount point metadata error: {}\n", e));
+                }
+            }
+        }
+
+        diag
     }
 
     pub fn prepare_repo(&self, label: &str) -> Result<FuseRepoGuard> {

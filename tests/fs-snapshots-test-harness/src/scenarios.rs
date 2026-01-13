@@ -399,7 +399,9 @@ fn agentfs_provider_matrix_fuse() -> Result<()> {
     );
     populate_test_repo(repo.path())?;
 
-    let provider = AgentFsProvider::new();
+    // Use FUSE mode explicitly since we're in the FUSE code path.
+    // AgentFsProvider::new() defaults to Auto which becomes Interpose on macOS.
+    let provider = AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
     let outcome = run_matrix_common(
         "AgentFS",
         &provider,
@@ -413,21 +415,29 @@ fn agentfs_provider_matrix_fuse() -> Result<()> {
         Duration::from_secs_f32(5.0),
         Duration::from_secs_f32(5.0),
     )?;
+    // Use FUSE mode factory for all tests in the FUSE path
+    fn fuse_provider_factory() -> AgentFsProvider {
+        AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse)
+    }
     run_concurrency_test(
         "AgentFS",
         outcome.repo_path.as_path(),
         WorkingCopyMode::CowOverlay,
         3,
-        AgentFsProvider::new,
+        fuse_provider_factory,
     )?;
-    run_error_handling_test("AgentFS", WorkingCopyMode::CowOverlay, AgentFsProvider::new)?;
+    run_error_handling_test(
+        "AgentFS",
+        WorkingCopyMode::CowOverlay,
+        fuse_provider_factory,
+    )?;
     // AgentFS branch reuse is tested via the CLI in test-agentfs-sandbox.sh (T16.3)
     // The AgentFsProvider.prepare_writable_workspace_with_branch is called there
     run_branch_reuse_error_test(
         "AgentFS",
         outcome.repo_path.as_path(),
         WorkingCopyMode::CowOverlay,
-        AgentFsProvider::new,
+        fuse_provider_factory,
     )?;
     Ok(())
 }
