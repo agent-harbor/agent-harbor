@@ -380,6 +380,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 To promote maximum flexibility, crates should avoid providing default configuration values that are highly-specific to agent harbor. Instead, the default agent harbor configuration is provided in the `ah-configuration-types` module, which is referenced only in the `ah-cli` crate. This simplifies the creation of alternative CLI tools and entry points for the functionality of the crates for testing purposes.
 
+**Default values must be defined as constants in a single location.** When a configuration option requires a default value, define it as a named constant (e.g., `pub const DEFAULT_OUTPUT_FORMAT_STR: &str = "text"`) rather than hardcoding the value in multiple places throughout the codebase. This ensures:
+
+- **Consistency**: All code paths use the same default value
+- **Maintainability**: Changing a default requires editing only one location
+- **Discoverability**: Developers can find all defaults by looking at the constants
+- **Type Safety**: Constants can be referenced from accessor methods, `Default` implementations, and fallback logic
+
+For domain-wide defaults (e.g., output format, sandbox settings), define constants in `ah-domain-types`. For subsystem-specific defaults, define them in the appropriate subsystem's configuration module.
+
 ### Subcommand Configuration Patterns
 
 Subcommands that accept configuration-relevant options follow a structured pattern to automatically integrate with the CLI override system. This enables commands like `ah repo init --vcs git --devenv nix` to properly override configuration values.

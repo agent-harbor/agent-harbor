@@ -11,6 +11,24 @@ use crate::AgentChoice;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+// =============================================================================
+// Default Constants
+// =============================================================================
+// These constants define the default values for agent launch options and sandbox
+// settings. They should be used throughout the codebase to ensure consistency.
+
+/// Default output format string value ("text")
+pub const DEFAULT_OUTPUT_FORMAT_STR: &str = "text";
+
+/// Default output flavor string value ("native")
+pub const DEFAULT_OUTPUT_FLAVOR_STR: &str = "native";
+
+/// Default value for allow_network/allow_egress setting
+pub const DEFAULT_ALLOW_NETWORK: bool = false;
+
+/// Default value for record_output/record_sessions setting
+pub const DEFAULT_RECORD_OUTPUT: bool = false;
+
 /// Task state - shared between REST API and local task management
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -351,6 +369,13 @@ impl std::str::FromStr for OutputFormat {
     }
 }
 
+impl OutputFormat {
+    /// Returns the default output format as a string
+    pub const fn default_str() -> &'static str {
+        DEFAULT_OUTPUT_FORMAT_STR
+    }
+}
+
 /// Output flavor for agent execution
 ///
 /// Controls whether the output uses the agent's native schema or Agent Harbor's
@@ -373,12 +398,13 @@ impl std::str::FromStr for OutputFormat {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFlavor {
-    /// Use the agent's native output format/schema
+    /// Use the agent's native output format/schema (default).
+    /// The agent runs with its native TUI and output schema.
+    #[default]
     Native,
-    /// Normalize output to Agent Harbor's unified schema (default).
+    /// Normalize output to Agent Harbor's unified schema.
     /// When combined with agents that support ACP, this enables the
     /// Agent Activity TUI with structured display of thoughts, tool calls, and file edits.
-    #[default]
     Ah,
 }
 
@@ -403,6 +429,13 @@ impl std::str::FromStr for OutputFlavor {
                 s
             )),
         }
+    }
+}
+
+impl OutputFlavor {
+    /// Returns the default output flavor as a string
+    pub const fn default_str() -> &'static str {
+        DEFAULT_OUTPUT_FLAVOR_STR
     }
 }
 

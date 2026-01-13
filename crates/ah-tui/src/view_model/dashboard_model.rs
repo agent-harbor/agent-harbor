@@ -2575,7 +2575,7 @@ impl ViewModel {
                                 // Launch the task
                                 // Use advanced options from draft card, or defaults if not configured
                                 let advanced_options = card.advanced_options.clone()
-                                    .or_else(|| Some(super::agents_selector_model::AdvancedLaunchOptions::default()));
+                                    .or_else(|| Some(super::agents_selector_model::AdvancedLaunchOptions::from_settings(&self.settings)));
                                 if self.launch_task(
                                     draft_index,
                                     ah_core::SplitMode::None,
@@ -2652,7 +2652,7 @@ impl ViewModel {
                             {
                                 // Use advanced options from draft card, or defaults if not configured
                                 let advanced_options = card.advanced_options.clone()
-                                    .or_else(|| Some(super::agents_selector_model::AdvancedLaunchOptions::default()));
+                                    .or_else(|| Some(super::agents_selector_model::AdvancedLaunchOptions::from_settings(&self.settings)));
                                 if self.launch_task(
                                     draft_index,
                                     ah_core::SplitMode::None,
@@ -2682,7 +2682,11 @@ impl ViewModel {
                 } => {
                     // Use advanced options from draft card, or defaults if not configured
                     let advanced_options = card.advanced_options.clone().or_else(|| {
-                        Some(super::agents_selector_model::AdvancedLaunchOptions::default())
+                        Some(
+                            super::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                                &self.settings,
+                            ),
+                        )
                     });
                     if self.launch_task(
                         draft_index,
@@ -5159,7 +5163,11 @@ impl ViewModel {
                     .first()
                     .and_then(|card| card.advanced_options.clone())
                     .or_else(|| {
-                        Some(super::agents_selector_model::AdvancedLaunchOptions::default())
+                        Some(
+                            super::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                                &self.settings,
+                            ),
+                        )
                     });
                 self.launch_task(
                     0,

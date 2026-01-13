@@ -43,6 +43,14 @@ pub struct TuiConfig {
     pub scroll_behavior: Option<String>,
     /// Mouse interaction preferences
     pub mouse_interaction: Option<bool>,
+    /// Output format for agent execution (text, basic-text, json, stream-json)
+    /// Controls the TUI style and serialization format
+    #[serde(rename = "output-format")]
+    pub output_format: Option<String>,
+    /// Output flavor for agent execution (native, ah)
+    /// Controls whether to use native agent output or Agent Harbor's unified schema
+    #[serde(rename = "output-flavor")]
+    pub output_flavor: Option<String>,
 }
 
 /// Keyboard keymap configuration with all TUI operations

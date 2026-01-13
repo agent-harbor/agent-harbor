@@ -1,7 +1,10 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_domain_types::AgentChoice;
+use ah_domain_types::{
+    AgentChoice, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FLAVOR_STR, DEFAULT_OUTPUT_FORMAT_STR,
+    DEFAULT_RECORD_OUTPUT,
+};
 use ah_mux_core::SplitMode;
 use serde::{Deserialize, Serialize};
 
@@ -1765,6 +1768,7 @@ pub struct Settings {
 
     /// Path to MCP configuration file
     pub mcp_config_path: Option<String>,
+
     /// Default sandbox profile for agent execution
     pub agent_sandbox_profile: Option<String>,
 
@@ -1788,6 +1792,18 @@ pub struct Settings {
 
     /// Whether to record agent sessions by default
     pub agent_record_sessions: Option<bool>,
+
+    /// Output format for agent execution (text, basic-text, json, stream-json)
+    pub output_format: Option<String>,
+
+    /// Output flavor for agent execution (native, ah)
+    pub output_flavor: Option<String>,
+
+    /// Allow network access in sandbox (default: false)
+    pub allow_network: Option<bool>,
+
+    /// Record agent session output (default: false)
+    pub record_output: Option<bool>,
 }
 
 impl Default for Settings {
@@ -1811,6 +1827,12 @@ impl Default for Settings {
             agent_output_flavor: None,
             agent_allow_network: None,
             agent_record_sessions: None,
+            // Output settings default to native flavor with text format
+            output_format: Some(DEFAULT_OUTPUT_FORMAT_STR.to_string()),
+            output_flavor: Some(DEFAULT_OUTPUT_FLAVOR_STR.to_string()),
+            // Sandbox and recording settings default to false for safety
+            allow_network: Some(DEFAULT_ALLOW_NETWORK),
+            record_output: Some(DEFAULT_RECORD_OUTPUT),
         }
     }
 }
@@ -1874,6 +1896,36 @@ impl Settings {
             }
         }
 
+        // Extract output format if configured
+        if let Some(output_format_config) = config.json.get("output-format") {
+            if let Some(output_format) = output_format_config.as_str() {
+                settings.output_format = Some(output_format.to_string());
+            }
+        }
+
+        // Extract output flavor if configured
+        if let Some(output_flavor_config) = config.json.get("output-flavor") {
+            if let Some(output_flavor) = output_flavor_config.as_str() {
+                settings.output_flavor = Some(output_flavor.to_string());
+            }
+        }
+
+        // Extract allow-network from sandbox config if configured
+        if let Some(sandbox_config) = config.json.get("sandbox") {
+            if let Some(allow_network) = sandbox_config.get("allow-network") {
+                if let Some(allow_network) = allow_network.as_bool() {
+                    settings.allow_network = Some(allow_network);
+                }
+            }
+        }
+
+        // Extract record-output if configured
+        if let Some(record_output_config) = config.json.get("record-output") {
+            if let Some(record_output) = record_output_config.as_bool() {
+                settings.record_output = Some(record_output);
+            }
+        }
+
         Ok(settings)
     }
 
@@ -1920,6 +1972,30 @@ impl Settings {
     /// Get the MCP config path
     pub fn mcp_config_path(&self) -> Option<String> {
         self.mcp_config_path.clone()
+    }
+
+    /// Get the output format (defaults to "text")
+    pub fn output_format(&self) -> String {
+        self.output_format
+            .clone()
+            .unwrap_or_else(|| DEFAULT_OUTPUT_FORMAT_STR.to_string())
+    }
+
+    /// Get the output flavor (defaults to "native")
+    pub fn output_flavor(&self) -> String {
+        self.output_flavor
+            .clone()
+            .unwrap_or_else(|| DEFAULT_OUTPUT_FLAVOR_STR.to_string())
+    }
+
+    /// Get the allow_network setting (defaults to false)
+    pub fn allow_network(&self) -> bool {
+        self.allow_network.unwrap_or(DEFAULT_ALLOW_NETWORK)
+    }
+
+    /// Get the record_output setting (defaults to false)
+    pub fn record_output(&self) -> bool {
+        self.record_output.unwrap_or(DEFAULT_RECORD_OUTPUT)
     }
 }
 

@@ -7,7 +7,10 @@
 //! including tabbed interface, configuration management, and keyboard shortcut editing.
 
 use crate::settings::{FontStyle, KeyBinding, KeyboardOperation, SelectionDialogStyle, Settings};
-use ah_domain_types::{AgentChoice, AgentSoftware};
+use ah_domain_types::{
+    AgentChoice, AgentSoftware, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FLAVOR_STR,
+    DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT,
+};
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -239,9 +242,7 @@ pub struct AgentSettingsTabState {
     pub working_copy_mode: String,
     /// FS snapshots provider
     pub fs_snapshots_provider: String,
-    /// TUI style (animated, basic)
-    pub tui_style: String,
-    /// Output format mode (text, json, stream-json)
+    /// Output format mode (text, basic-text, json, stream-json)
     pub output_format: String,
     /// Output flavor (native, ah)
     pub output_flavor: String,
@@ -263,15 +264,15 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 10, // sandbox, working_copy, fs_snapshots, tui_style, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
-            tui_style: "animated".to_string(),
-            output_format: "text".to_string(),
-            output_flavor: "ah".to_string(),
-            allow_network: true,
-            record_sessions: true,
+            // Default to native output flavor (agents run with their native TUI)
+            output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
+            output_flavor: DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
+            allow_network: DEFAULT_ALLOW_NETWORK,
+            record_sessions: DEFAULT_RECORD_OUTPUT,
             mcp_config_path: None,
             mcp_config_path_editing: false,
             mcp_config_path_buffer: String::new(),
@@ -281,6 +282,25 @@ impl Default for AgentSettingsTabState {
 }
 
 impl AgentSettingsTabState {
+    /// Create new state initialized from Settings
+    pub fn from_settings(settings: &crate::Settings) -> Self {
+        Self {
+            selected_field: 0,
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
+            sandbox_profile: "local".to_string(),
+            working_copy_mode: "auto".to_string(),
+            fs_snapshots_provider: "auto".to_string(),
+            output_format: settings.output_format(),
+            output_flavor: settings.output_flavor(),
+            allow_network: settings.allow_network(),
+            record_sessions: settings.record_output(),
+            mcp_config_path: settings.mcp_config_path(),
+            mcp_config_path_editing: false,
+            mcp_config_path_buffer: String::new(),
+            scroll_offset: 0,
+        }
+    }
+
     /// Move to the previous field
     pub fn previous_field(&mut self) {
         if self.selected_field > 0 {
@@ -347,7 +367,7 @@ impl SettingsDialogState {
             scope_selector_focused: false,
             general: GeneralTabState::default(),
             keyboard: KeyboardShortcutsTabState::default(),
-            agent: AgentSettingsTabState::default(),
+            agent: AgentSettingsTabState::from_settings(settings),
             active_agents: ActiveAgentsTabState::default(),
             has_unsaved_changes: false,
             project_root,
@@ -393,9 +413,7 @@ impl SettingsDialogState {
         if let Some(provider) = &settings.agent_fs_snapshots_provider {
             self.agent.fs_snapshots_provider = provider.clone();
         }
-        if let Some(style) = &settings.agent_tui_style {
-            self.agent.tui_style = style.clone();
-        }
+        // Note: tui_style was discontinued and has no effect
         if let Some(format) = &settings.agent_output_format {
             self.agent.output_format = format.clone();
         }
@@ -474,13 +492,6 @@ impl SettingsDialogState {
                 if let Some(fs_snapshots_provider) = agent_table.get("fs-snapshots-provider") {
                     if let Some(s) = fs_snapshots_provider.as_str() {
                         self.agent.fs_snapshots_provider = s.to_string();
-                    }
-                }
-
-                // Load TUI style
-                if let Some(tui_style) = agent_table.get("tui-style") {
-                    if let Some(s) = tui_style.as_str() {
-                        self.agent.tui_style = s.to_string();
                     }
                 }
 
@@ -740,38 +751,32 @@ impl SettingsDialogState {
             },
             SettingsTab::AgentSettings => match self.agent.selected_field {
                 3 => {
-                    // TUI style cycling: animated <-> basic
-                    self.agent.tui_style = match self.agent.tui_style.as_str() {
-                        "animated" => "basic".to_string(),
-                        "basic" => "animated".to_string(),
-                        _ => "animated".to_string(),
-                    };
-                }
-                4 => {
-                    // Output format cycling: text -> json -> stream-json
+                    // Output format cycling: text -> basic-text -> json -> stream-json
                     self.agent.output_format = match self.agent.output_format.as_str() {
-                        "text" if forward => "json".to_string(),
+                        "text" if forward => "basic-text".to_string(),
+                        "basic-text" if forward => "json".to_string(),
                         "json" if forward => "stream-json".to_string(),
                         "stream-json" if forward => "text".to_string(),
                         "text" => "stream-json".to_string(),
-                        "json" => "text".to_string(),
+                        "basic-text" => "text".to_string(),
+                        "json" => "basic-text".to_string(),
                         "stream-json" => "json".to_string(),
-                        _ => "text".to_string(),
+                        _ => DEFAULT_OUTPUT_FORMAT_STR.to_string(),
                     };
                 }
-                5 => {
+                4 => {
                     // Output flavor cycling: native <-> ah
                     self.agent.output_flavor = match self.agent.output_flavor.as_str() {
                         "native" => "ah".to_string(),
                         "ah" => "native".to_string(),
-                        _ => "native".to_string(),
+                        _ => DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
                     };
                 }
-                6 => {
+                5 => {
                     // Allow network toggle
                     self.agent.allow_network = !self.agent.allow_network;
                 }
-                7 => {
+                6 => {
                     // Record sessions toggle
                     self.agent.record_sessions = !self.agent.record_sessions;
                 }
@@ -871,7 +876,8 @@ impl SettingsDialogState {
         new_settings.agent_sandbox_profile = Some(self.agent.sandbox_profile.clone());
         new_settings.agent_working_copy_mode = Some(self.agent.working_copy_mode.clone());
         new_settings.agent_fs_snapshots_provider = Some(self.agent.fs_snapshots_provider.clone());
-        new_settings.agent_tui_style = Some(self.agent.tui_style.clone());
+        // Note: tui_style was discontinued and has no effect
+        new_settings.agent_tui_style = None;
         new_settings.agent_output_format = Some(self.agent.output_format.clone());
         new_settings.agent_output_flavor = Some(self.agent.output_flavor.clone());
         new_settings.agent_allow_network = Some(self.agent.allow_network);
@@ -1042,8 +1048,6 @@ impl SettingsDialogState {
             self.agent.fs_snapshots_provider
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
-        writeln!(&mut toml, "tui-style = \"{}\"", self.agent.tui_style)
-            .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(
             &mut toml,
             "output-format = \"{}\"",

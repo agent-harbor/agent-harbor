@@ -72,8 +72,9 @@ use ah_core::task_manager::SaveDraftResult;
 use ah_core::task_manager::{TaskEvent, TaskLaunchParams, TaskManager};
 use ah_core::{WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_domain_types::{
-    AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, DraftTask, TaskExecution,
-    TaskInfo, TaskState,
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, DEFAULT_ALLOW_NETWORK,
+    DEFAULT_OUTPUT_FLAVOR_STR, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
+    DraftTask, TaskExecution, TaskInfo, TaskState,
 };
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use chrono;
@@ -1418,7 +1419,7 @@ impl ViewModel {
                         let advanced_options = card
                             .advanced_options
                             .clone()
-                            .or_else(|| Some(AdvancedLaunchOptions::default()));
+                            .or_else(|| Some(AdvancedLaunchOptions::from_settings(&self.settings)));
 
                         tracing::info!(
                             "TUI direct go button launch: idx={}, split_mode={:?}, advanced_options={:?} (from config)",
@@ -1870,7 +1871,7 @@ impl ViewModel {
                 .draft_cards
                 .get(draft_index)
                 .and_then(|card| card.advanced_options.clone())
-                .or_else(|| Some(AdvancedLaunchOptions::default()));
+                .or_else(|| Some(AdvancedLaunchOptions::from_settings(&self.settings)));
 
             // Launch the task with the determined split mode, focus, and advanced options from card
             self.launch_task(draft_index, split_mode, focus, None, None, advanced_options);
@@ -2252,15 +2253,16 @@ impl Default for AdvancedLaunchOptions {
             working_copy_mode: "auto".to_string(),
             fs_snapshots: "auto".to_string(),
             devcontainer_path: "".to_string(),
-            allow_egress: false,
+            allow_egress: DEFAULT_ALLOW_NETWORK,
             allow_containers: false,
             allow_vms: false,
             allow_web_search: false,
             interactive_mode: true,
             non_interactive: false,
-            output_format: "text".to_string(),
-            output_flavor: "ah".to_string(),
-            record_output: false,
+            // Default to native output flavor (agents run with their native TUI)
+            output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
+            output_flavor: DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
+            record_output: DEFAULT_RECORD_OUTPUT,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
             environment_variables: vec![],
@@ -2271,6 +2273,19 @@ impl Default for AdvancedLaunchOptions {
             notifications: true,
             labels: vec![],
             fleet: "default".to_string(),
+        }
+    }
+}
+
+impl AdvancedLaunchOptions {
+    /// Create new options initialized from Settings
+    pub fn from_settings(settings: &crate::Settings) -> Self {
+        Self {
+            output_format: settings.output_format(),
+            output_flavor: settings.output_flavor(),
+            allow_egress: settings.allow_network(),
+            record_output: settings.record_output(),
+            ..Self::default()
         }
     }
 }
@@ -2936,10 +2951,10 @@ impl ViewModel {
                             CardFocusElement::GoButton => {
                                 let default_split_mode = self.settings.default_split_mode();
                                 // Use advanced options from draft card, or defaults if not configured
-                                let advanced_options = card
-                                    .advanced_options
-                                    .clone()
-                                    .or_else(|| Some(AdvancedLaunchOptions::default()));
+                                let advanced_options =
+                                    card.advanced_options.clone().or_else(|| {
+                                        Some(AdvancedLaunchOptions::from_settings(&self.settings))
+                                    });
                                 // Launch the task
                                 if self.launch_task(
                                     draft_index,
@@ -3026,10 +3041,10 @@ impl ViewModel {
                             {
                                 let default_split_mode = self.settings.default_split_mode();
                                 // Use advanced options from draft card, or defaults if not configured
-                                let advanced_options = card
-                                    .advanced_options
-                                    .clone()
-                                    .or_else(|| Some(AdvancedLaunchOptions::default()));
+                                let advanced_options =
+                                    card.advanced_options.clone().or_else(|| {
+                                        Some(AdvancedLaunchOptions::from_settings(&self.settings))
+                                    });
                                 if self.launch_task(
                                     draft_index,
                                     default_split_mode,
@@ -3070,7 +3085,7 @@ impl ViewModel {
                     let advanced_options = card
                         .advanced_options
                         .clone()
-                        .or_else(|| Some(AdvancedLaunchOptions::default()));
+                        .or_else(|| Some(AdvancedLaunchOptions::from_settings(&self.settings)));
                     if self.launch_task(
                         draft_index,
                         split_mode,
@@ -4213,10 +4228,10 @@ impl ViewModel {
                                 // Launch the task
                                 let default_split_mode = self.settings.default_split_mode();
                                 // Use advanced options from draft card, or defaults if not configured
-                                let advanced_options = card
-                                    .advanced_options
-                                    .clone()
-                                    .or_else(|| Some(AdvancedLaunchOptions::default()));
+                                let advanced_options =
+                                    card.advanced_options.clone().or_else(|| {
+                                        Some(AdvancedLaunchOptions::from_settings(&self.settings))
+                                    });
                                 self.launch_task(
                                     idx,
                                     default_split_mode,
@@ -6184,7 +6199,7 @@ impl ViewModel {
                     .draft_cards
                     .first()
                     .and_then(|card| card.advanced_options.clone())
-                    .or_else(|| Some(AdvancedLaunchOptions::default()));
+                    .or_else(|| Some(AdvancedLaunchOptions::from_settings(&self.settings)));
                 self.launch_task(0, default_split_mode, false, None, None, advanced_options);
             }
             MouseAction::ActivateAdvancedOptionsModal => {
