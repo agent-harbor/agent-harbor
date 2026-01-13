@@ -1765,6 +1765,29 @@ pub struct Settings {
 
     /// Path to MCP configuration file
     pub mcp_config_path: Option<String>,
+    /// Default sandbox profile for agent execution
+    pub agent_sandbox_profile: Option<String>,
+
+    /// Default working copy mode for agent execution
+    pub agent_working_copy_mode: Option<String>,
+
+    /// Default filesystem snapshots provider for agent execution
+    pub agent_fs_snapshots_provider: Option<String>,
+
+    /// Default TUI style for agent execution (e.g. "animated", "basic")
+    pub agent_tui_style: Option<String>,
+
+    /// Default output format for agent execution (e.g. "text", "json")
+    pub agent_output_format: Option<String>,
+
+    /// Default output flavor for agent execution (e.g. "native", "ah")
+    pub agent_output_flavor: Option<String>,
+
+    /// Whether agents are allowed network access by default
+    pub agent_allow_network: Option<bool>,
+
+    /// Whether to record agent sessions by default
+    pub agent_record_sessions: Option<bool>,
 }
 
 impl Default for Settings {
@@ -1780,6 +1803,14 @@ impl Default for Settings {
             default_split_mode: Some(SplitMode::None), // Default to no splitting
             mouse_enabled: Some(true),
             mcp_config_path: None,
+            agent_sandbox_profile: None,
+            agent_working_copy_mode: None,
+            agent_fs_snapshots_provider: None,
+            agent_tui_style: None,
+            agent_output_format: None,
+            agent_output_flavor: None,
+            agent_allow_network: None,
+            agent_record_sessions: None,
         }
     }
 }
@@ -1810,6 +1841,36 @@ impl Settings {
                 serde_json::from_value::<SplitMode>(default_split_mode_config.clone())
             {
                 settings.default_split_mode = Some(split_mode);
+            }
+        }
+
+        // Extract agent execution defaults from [agent] section if configured
+        if let Some(agent_cfg) = config.json.get("agent") {
+            if let Some(agent_obj) = agent_cfg.as_object() {
+                if let Some(v) = agent_obj.get("sandbox-profile").and_then(|v| v.as_str()) {
+                    settings.agent_sandbox_profile = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("working-copy-mode").and_then(|v| v.as_str()) {
+                    settings.agent_working_copy_mode = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("fs-snapshots-provider").and_then(|v| v.as_str()) {
+                    settings.agent_fs_snapshots_provider = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("tui-style").and_then(|v| v.as_str()) {
+                    settings.agent_tui_style = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("output-format").and_then(|v| v.as_str()) {
+                    settings.agent_output_format = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("output-flavor").and_then(|v| v.as_str()) {
+                    settings.agent_output_flavor = Some(v.to_string());
+                }
+                if let Some(v) = agent_obj.get("allow-network").and_then(|v| v.as_bool()) {
+                    settings.agent_allow_network = Some(v);
+                }
+                if let Some(v) = agent_obj.get("record-sessions").and_then(|v| v.as_bool()) {
+                    settings.agent_record_sessions = Some(v);
+                }
             }
         }
 

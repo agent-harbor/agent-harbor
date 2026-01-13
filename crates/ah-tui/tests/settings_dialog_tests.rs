@@ -12,6 +12,7 @@
 
 mod common;
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_tui::settings::{FontStyle, KeyboardOperation, SelectionDialogStyle, Settings};
 use ah_tui::view_model::settings_dialog::{ConfigurationScope, SettingsDialogState, SettingsTab};
 use ah_tui::view_model::{
@@ -332,6 +333,10 @@ fn test_load_from_settings() {
         settings.selection_dialog_style(),
         "Dialog style should match Settings (log: {log_hint})"
     );
+
+    // Agent settings tab should reflect Settings agent defaults when present
+    // (we rely on Settings::default() having None for these, so dialog keeps
+    // its internal defaults; explicit values are covered in dedicated tests).
 }
 
 #[test]
@@ -365,6 +370,113 @@ fn test_apply_changes_updates_settings() {
         updated.selection_dialog_style(),
         SelectionDialogStyle::Inline,
         "Dialog style should reflect dialog changes (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_apply_changes_updates_agent_settings_fields() {
+    let (mut log, log_path) = common::create_test_log("apply_changes_agent_settings");
+    let log_hint = log_path.display().to_string();
+
+    // Start from default settings and a dialog state
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Mutate agent settings tab to non-default values
+    state.agent.sandbox_profile = "remote".to_string();
+    state.agent.working_copy_mode = "scratch".to_string();
+    state.agent.fs_snapshots_provider = "zfs".to_string();
+    state.agent.tui_style = "basic".to_string();
+    state.agent.output_format = "json".to_string();
+    state.agent.output_flavor = "ah".to_string();
+    state.agent.allow_network = false;
+    state.agent.record_sessions = false;
+
+    writeln!(log, "Applying agent settings changes").expect("write log");
+
+    let updated = state.apply_changes(&settings);
+
+    assert_eq!(
+        updated.agent_sandbox_profile.as_deref(),
+        Some("remote"),
+        "agent_sandbox_profile should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_working_copy_mode.as_deref(),
+        Some("scratch"),
+        "agent_working_copy_mode should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_fs_snapshots_provider.as_deref(),
+        Some("zfs"),
+        "agent_fs_snapshots_provider should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_tui_style.as_deref(),
+        Some("basic"),
+        "agent_tui_style should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_output_format.as_deref(),
+        Some("json"),
+        "agent_output_format should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_output_flavor.as_deref(),
+        Some("ah"),
+        "agent_output_flavor should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_allow_network,
+        Some(false),
+        "agent_allow_network should reflect dialog changes (log: {log_hint})",
+    );
+    assert_eq!(
+        updated.agent_record_sessions,
+        Some(false),
+        "agent_record_sessions should reflect dialog changes (log: {log_hint})",
+    );
+}
+
+#[test]
+fn test_apply_changes_updates_default_agents_from_active_agents_tab() {
+    let (mut log, log_path) = common::create_test_log("apply_changes_default_agents");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Configure a single enabled agent in the Active Agents tab state.
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    state.active_tab = SettingsTab::ActiveAgents;
+    state.active_agents.enabled_agents = vec![agent_choice.clone()];
+
+    writeln!(
+        log,
+        "Applying changes with enabled agent: {:?}",
+        agent_choice
+    )
+    .expect("write log");
+
+    let updated = state.apply_changes(&settings);
+
+    let updated_agents = updated.default_agents.unwrap_or_default();
+
+    assert_eq!(
+        updated_agents,
+        vec![agent_choice],
+        "default_agents should reflect enabled agents from Active Agents tab (log: {log_hint})",
     );
 }
 

@@ -382,6 +382,33 @@ impl SettingsDialogState {
 
         // Load agent settings from TOML config
         self.load_agent_settings_from_toml();
+        // Load agent execution defaults into Agent Settings tab when available.
+        // These correspond to the [agent] section written by build_toml_content().
+        if let Some(profile) = &settings.agent_sandbox_profile {
+            self.agent.sandbox_profile = profile.clone();
+        }
+        if let Some(mode) = &settings.agent_working_copy_mode {
+            self.agent.working_copy_mode = mode.clone();
+        }
+        if let Some(provider) = &settings.agent_fs_snapshots_provider {
+            self.agent.fs_snapshots_provider = provider.clone();
+        }
+        if let Some(style) = &settings.agent_tui_style {
+            self.agent.tui_style = style.clone();
+        }
+        if let Some(format) = &settings.agent_output_format {
+            self.agent.output_format = format.clone();
+        }
+        if let Some(flavor) = &settings.agent_output_flavor {
+            self.agent.output_flavor = flavor.clone();
+        }
+        if let Some(allow) = settings.agent_allow_network {
+            self.agent.allow_network = allow;
+        }
+        if let Some(record) = settings.agent_record_sessions {
+            self.agent.record_sessions = record;
+        }
+
         // Initialize keyboard shortcuts tab operation count based on the
         // operations currently exposed in the Settings dialog.
         self.keyboard.operation_count = Self::keyboard_operations_for_tab().len();
@@ -902,6 +929,16 @@ impl SettingsDialogState {
 
         // Apply MCP config path
         new_settings.mcp_config_path = self.agent.mcp_config_path.clone();
+        // Apply agent execution defaults from Agent Settings tab
+        new_settings.agent_sandbox_profile = Some(self.agent.sandbox_profile.clone());
+        new_settings.agent_working_copy_mode = Some(self.agent.working_copy_mode.clone());
+        new_settings.agent_fs_snapshots_provider = Some(self.agent.fs_snapshots_provider.clone());
+        new_settings.agent_tui_style = Some(self.agent.tui_style.clone());
+        new_settings.agent_output_format = Some(self.agent.output_format.clone());
+        new_settings.agent_output_flavor = Some(self.agent.output_flavor.clone());
+        new_settings.agent_allow_network = Some(self.agent.allow_network);
+        new_settings.agent_record_sessions = Some(self.agent.record_sessions);
+
         // Apply keyboard shortcut overrides into the in-memory keymap so that
         // changes made in the Settings dialog take effect immediately for the
         // current TUI session. The on-disk representation is handled by
@@ -953,8 +990,6 @@ impl SettingsDialogState {
 
             new_settings.keymap = Some(keymap);
         }
-
-        // TODO: Apply other settings as Settings struct is expanded
 
         new_settings
     }
