@@ -1163,6 +1163,9 @@ impl InlineAutocomplete {
         }
 
         self.close(needs_redraw);
+        // Suspend autocomplete to prevent immediate re-opening after selection
+        // (similar to ESC key behavior)
+        self.suspended = true;
         changed
     }
 

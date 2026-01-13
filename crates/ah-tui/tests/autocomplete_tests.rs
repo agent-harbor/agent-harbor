@@ -7,7 +7,7 @@
 mod common;
 
 use ah_tui::settings::{KeyboardOperation, Settings};
-use ah_tui::view_model::autocomplete::MenuContext;
+use ah_tui::view_model::autocomplete::{MenuContext, Trigger};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, MouseAction, ViewModel};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -127,24 +127,85 @@ async fn caret_movement_closes_autocomplete_menu() {
 
 #[tokio::test]
 async fn mouse_selection_commits_autocomplete_entry() {
+    // Arrange: Set up the view model with a known set of workflow items
     let mut vm = common::build_view_model();
-    prepare_autocomplete(&mut vm, '/', "test").await;
 
-    // Ensure menu is open and second item exists
-    let state = vm.autocomplete.menu_state().expect("menu should be open");
-    assert!(state.results.len() >= 2);
+    // Set focus to the draft card's description field
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
 
+    // Get mutable reference to the description text area and clear it
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    // Populate cache with three known workflow items - all starting with "test-"
+    // to ensure reliable fuzzy matching for our query
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.workflows = Some(vec![
+            "test-build".to_string(),
+            "test-deploy".to_string(),
+            "test-integration".to_string(),
+        ]);
+        cache_state.refresh_in_progress = false;
+        cache_state.last_update = Some(std::time::Instant::now());
+    }
+
+    // Type the trigger character '/' followed by query "test" to open autocomplete
+    let input_text = "/test";
+    for ch in input_text.chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    // Wait for any async operations to complete
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    // Assert: Verify autocomplete menu is open with expected state
+    let menu_state = vm
+        .autocomplete
+        .menu_state()
+        .expect("autocomplete menu should be open after typing trigger and query");
+
+    assert_eq!(
+        menu_state.context,
+        MenuContext::Trigger(Trigger::Slash),
+        "autocomplete should be in workflow trigger mode"
+    );
+
+    assert!(
+        menu_state.results.len() >= 2,
+        "autocomplete should have at least 2 matching results for 'test'"
+    );
+
+    // Capture the second item (index 1) that will be selected
+    let selected_item = &menu_state.results[1].item;
+    let expected_replacement = selected_item.replacement.clone();
+
+    // Act: Perform mouse action to select the second item (index 1)
     vm.perform_mouse_action(MouseAction::AutocompleteSelect(1));
 
+    // Assert: Verify autocomplete menu closed after selection
     assert!(
         !vm.autocomplete.is_open(),
-        "autocomplete should close after mouse selection is committed"
+        "autocomplete menu should close after mouse selection commits the entry"
     );
-    let card = vm.draft_cards.first().expect("draft card exists");
-    let text = card.description.lines().join("\n");
+
+    // Verify the selected item replaced the typed trigger and query
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let actual_text = card.description.lines().join("\n");
+
+    assert_eq!(
+        actual_text, expected_replacement,
+        "the selected autocomplete item should replace the typed trigger and query"
+    );
+
+    // Verify the replacement is one of our known workflows
     assert!(
-        text.starts_with("/test-"),
-        "selection should insert the chosen item, found: {text}"
+        actual_text == "/test-build"
+            || actual_text == "/test-deploy"
+            || actual_text == "/test-integration",
+        "the replacement should be one of the known workflow commands, found: {actual_text}"
     );
 }
 
@@ -203,4 +264,133 @@ fn workspace_terms_menu_can_be_disabled() {
     );
     let ghost = vm.autocomplete.ghost_state().expect("ghost text should still be available");
     assert_eq!(ghost.completion_extension(), "loWorld");
+}
+
+/// Test that autocomplete triggers immediately after typing a single character after '/'
+#[tokio::test]
+async fn autocomplete_triggers_after_single_character_slash() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '/', "t").await;
+
+    // Verify autocomplete menu opens with single character after slash
+    let state = vm.autocomplete.menu_state().expect("menu should open after single character");
+    assert_eq!(state.context, MenuContext::Trigger(Trigger::Slash));
+    assert!(
+        !state.results.is_empty(),
+        "should have results for single character 't'"
+    );
+
+    // Verify the query is just "t"
+    assert_eq!(vm.autocomplete.get_query(), "t");
+}
+
+/// Test that autocomplete triggers immediately after typing a single character after '@'
+#[tokio::test]
+async fn autocomplete_triggers_after_single_character_at() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '@', "s").await;
+
+    // Verify autocomplete menu opens with single character after at
+    let state = vm.autocomplete.menu_state().expect("menu should open after single character");
+    assert_eq!(state.context, MenuContext::Trigger(Trigger::At));
+    assert!(
+        !state.results.is_empty(),
+        "should have results for single character 's'"
+    );
+
+    // Verify the query is just "s"
+    assert_eq!(vm.autocomplete.get_query(), "s");
+}
+
+/// Test that workspace terms autocomplete triggers immediately after typing a single character
+#[test]
+fn workspace_terms_autocomplete_triggers_after_single_character() {
+    let mut vm = common::build_view_model_with_terms(vec![
+        "testFunction".to_string(),
+        "testVariable".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Type a single character 't'
+    vm.handle_char_input('t');
+
+    // Verify workspace terms menu opens with single character
+    let menu_state = vm
+        .autocomplete
+        .menu_state()
+        .expect("workspace terms menu should open with single character");
+    assert_eq!(menu_state.context, MenuContext::WorkspaceTerms);
+    assert!(
+        !menu_state.results.is_empty(),
+        "should have results for single character 't'"
+    );
+
+    // Verify ghost text appears
+    let ghost = vm
+        .autocomplete
+        .ghost_state()
+        .expect("ghost text should appear for single character");
+    assert!(
+        !ghost.completion_extension().is_empty(),
+        "should have completion extension"
+    );
+}
+
+/// Test that no autocomplete is triggered when there are zero characters typed
+#[test]
+fn workspace_terms_no_autocomplete_for_zero_characters() {
+    let mut vm = common::build_view_model_with_terms(vec![
+        "testFunction".to_string(),
+        "testVariable".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Don't type anything - should not trigger autocomplete
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "should not open menu with no input"
+    );
+    assert!(
+        vm.autocomplete.ghost_state().is_none(),
+        "should not show ghost text with no input"
+    );
+}
+
+/// Test the boundary between immediate and debounced autocomplete behavior
+#[tokio::test]
+async fn single_character_autocomplete_immediate_vs_debounced() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '/', "t").await;
+
+    // Single character should trigger immediately (no debouncing)
+    let state = vm.autocomplete.menu_state().expect("menu should open immediately");
+    assert!(
+        !state.results.is_empty(),
+        "should have immediate results for single character"
+    );
+
+    // Now test that longer queries still work with debouncing
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description.insert_char('e'); // Now "te"
+    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+
+    // "te" should still trigger immediately (since len <= 2)
+    let state = vm.autocomplete.menu_state().expect("menu should still be open for 'te'");
+    assert!(
+        !state.results.is_empty(),
+        "should have results for two characters"
+    );
+
+    // Add more characters to trigger debouncing
+    card.description.insert_char('s'); // Now "tes"
+    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+
+    // "tes" should still work (debouncing applies to queries > 2 chars, but we allow <= 2)
+    let state = vm.autocomplete.menu_state().expect("menu should be open for 'tes'");
+    assert!(
+        !state.results.is_empty(),
+        "should have results for three characters"
+    );
 }
