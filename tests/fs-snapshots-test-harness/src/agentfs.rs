@@ -9,6 +9,13 @@
 // Re-export transport types from the agentfs crate
 pub use agentfs::{ENV_TRANSPORT, Transport, requested_transport};
 
+// Re-export mode types from the agentfs crate for use in tests
+pub use agentfs::modes::{FuseMode, InterposeMode};
+pub use agentfs::{AgentFsError, AgentFsMode, Capability, CommandOutput, ModeConfig, SetupResult};
+// Note: BackstoreSpec is defined locally in this module with additional methods
+// for converting to daemon protocol types. Use agentfs::BackstoreSpec for the
+// crate-level BackstoreSpec type, or the local one for test harness use.
+
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use tracing::info;
 

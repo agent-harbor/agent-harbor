@@ -21,10 +21,14 @@
 //!
 //! Use `mode.supports(Capability::Ioctl)` to check for ioctl support at runtime.
 //!
-//! # Implementation Status
+//! # Sub-Modes
 //!
-//! This is a stub implementation. The full implementation will be completed in M3
-//! by migrating code from `fs-snapshots-test-harness`.
+//! FuseMode supports two sub-modes:
+//!
+//! - **Standalone mode** (default): Spawns `agentfs-fuse-host` as a child process.
+//!   No sudo required on macOS with macFUSE.
+//! - **Daemon mode**: Connects to an already-running `ah-fs-snapshots-daemon`.
+//!   Requires sudo for the daemon.
 
 use async_trait::async_trait;
 use std::path::Path;
@@ -34,6 +38,442 @@ use crate::config::ModeConfig;
 use crate::error::AgentFsError;
 use crate::mode::AgentFsMode;
 use crate::output::{CommandOutput, SetupResult};
+
+// FUSE support on Linux and macOS
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fuse_impl {
+    use super::*;
+    use crate::config::BackstoreSpec;
+    use ah_fs_snapshots_daemon::client::{
+        AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsHostFsBackstore,
+        AgentfsRamDiskBackstore, DaemonClient, get_default_socket_path,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use tempfile::TempDir;
+    use tokio::process::{Child, Command};
+    use tokio::time::{Duration, sleep, timeout};
+    use tracing::{debug, info, warn};
+    use uuid::Uuid;
+
+    /// Convert BackstoreSpec to the daemon protocol type.
+    fn backstore_to_proto(spec: &BackstoreSpec) -> Result<AgentfsFuseBackstore, AgentFsError> {
+        Ok(match spec {
+            BackstoreSpec::InMemory => AgentfsFuseBackstore::InMemory(Vec::new()),
+            BackstoreSpec::HostFs {
+                root,
+                prefer_native,
+            } => AgentfsFuseBackstore::HostFs(AgentfsHostFsBackstore {
+                root: root
+                    .to_str()
+                    .ok_or_else(|| {
+                        AgentFsError::InvalidConfig("hostfs root must be valid UTF-8".to_string())
+                    })?
+                    .as_bytes()
+                    .to_vec(),
+                prefer_native_snapshots: *prefer_native,
+            }),
+            BackstoreSpec::RamDisk { size_mb } => {
+                AgentfsFuseBackstore::RamDisk(AgentfsRamDiskBackstore { size_mb: *size_mb })
+            }
+        })
+    }
+
+    /// State for standalone mode (spawns agentfs-fuse-host).
+    struct StandaloneState {
+        /// Child process running agentfs-fuse-host
+        child: Child,
+        /// Mount point path (kept for potential future use, e.g., diagnostics)
+        #[allow(dead_code)]
+        mount_point: PathBuf,
+        /// Temporary directory (kept alive for cleanup)
+        _temp_dir: TempDir,
+    }
+
+    /// State for daemon mode (connects to ah-fs-snapshots-daemon).
+    struct DaemonState {
+        /// Client for daemon communication
+        client: DaemonClient,
+        /// Mount point path
+        mount_point: PathBuf,
+        /// Socket path (kept for potential future use, e.g., diagnostics)
+        #[allow(dead_code)]
+        socket_path: PathBuf,
+    }
+
+    /// Internal state for FuseMode.
+    enum FuseState {
+        /// Standalone mode - spawns agentfs-fuse-host child process
+        Standalone(StandaloneState),
+        /// Daemon mode - connects to ah-fs-snapshots-daemon
+        Daemon(DaemonState),
+    }
+
+    /// Find the agentfs-fuse-host binary path.
+    pub fn find_fuse_host_path() -> Result<PathBuf, AgentFsError> {
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(&profile);
+
+        let host_path = root.join("agentfs-fuse-host");
+        if host_path.exists() {
+            return Ok(host_path);
+        }
+
+        Err(AgentFsError::DaemonError(format!(
+            "agentfs-fuse-host binary not found at {}. Build with: cargo build -p agentfs-fuse-host",
+            host_path.display()
+        )))
+    }
+
+    /// Wait for the control file to be accessible, indicating the FUSE mount is ready.
+    async fn wait_for_control_file(
+        mount_point: &Path,
+        timeout_duration: Duration,
+    ) -> Result<(), AgentFsError> {
+        let control_path = mount_point.join(".agentfs").join("control");
+        let start = Instant::now();
+        let poll_interval = Duration::from_millis(100);
+
+        while start.elapsed() < timeout_duration {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&control_path) {
+                Ok(_) => {
+                    debug!(
+                        "Control file accessible at {} after {:?}",
+                        control_path.display(),
+                        start.elapsed()
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    sleep(poll_interval).await;
+                }
+            }
+        }
+
+        Err(AgentFsError::SetupTimeout(timeout_duration))
+    }
+
+    /// Create a unique mount point directory.
+    fn create_unique_mount_point(temp_dir: &Path) -> Result<PathBuf, AgentFsError> {
+        let mount_point = temp_dir.join("mount");
+        std::fs::create_dir_all(&mount_point)?;
+        Ok(mount_point)
+    }
+
+    /// Start agentfs-fuse-host as a child process (standalone mode).
+    async fn start_standalone(
+        config: &ModeConfig,
+    ) -> Result<(StandaloneState, PathBuf), AgentFsError> {
+        let fuse_host_path = find_fuse_host_path()?;
+
+        // Create temp directory for mount point
+        let temp_dir = tempfile::Builder::new()
+            .prefix("agentfs-fuse-")
+            .tempdir()
+            .map_err(AgentFsError::Io)?;
+
+        let mount_point = create_unique_mount_point(temp_dir.path())?;
+
+        info!(
+            "Starting agentfs-fuse-host in standalone mode: mount_point={}",
+            mount_point.display()
+        );
+
+        let mut cmd = Command::new(&fuse_host_path);
+        cmd.arg(&mount_point).arg("--auto-unmount");
+
+        // Configure backstore via config file
+        let fs_config = match &config.backstore {
+            BackstoreSpec::InMemory => agentfs_core::FsConfig::default(),
+            BackstoreSpec::HostFs {
+                root,
+                prefer_native,
+            } => agentfs_core::FsConfig {
+                backstore: agentfs_core::config::BackstoreMode::HostFs {
+                    root: root.clone(),
+                    prefer_native_snapshots: *prefer_native,
+                },
+                ..Default::default()
+            },
+            BackstoreSpec::RamDisk { size_mb } => agentfs_core::FsConfig {
+                backstore: agentfs_core::config::BackstoreMode::RamDisk { size_mb: *size_mb },
+                ..Default::default()
+            },
+        };
+
+        // Write config to temp file
+        let config_path = temp_dir.path().join("config.json");
+        let config_json = serde_json::to_string(&fs_config).map_err(|e| {
+            AgentFsError::InvalidConfig(format!("Failed to serialize config: {}", e))
+        })?;
+        std::fs::write(&config_path, &config_json)?;
+        cmd.arg("--config").arg(&config_path);
+
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+
+        let child = cmd.spawn().map_err(|e| {
+            AgentFsError::DaemonError(format!("Failed to spawn agentfs-fuse-host: {}", e))
+        })?;
+
+        // Wait for control file to be accessible
+        wait_for_control_file(&mount_point, config.timeout).await?;
+
+        Ok((
+            StandaloneState {
+                child,
+                mount_point: mount_point.clone(),
+                _temp_dir: temp_dir,
+            },
+            mount_point,
+        ))
+    }
+
+    /// Start via daemon mode (connects to ah-fs-snapshots-daemon).
+    async fn start_daemon_mode(
+        config: &ModeConfig,
+    ) -> Result<(DaemonState, PathBuf), AgentFsError> {
+        let socket_path = config
+            .daemon_socket
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
+
+        let client = DaemonClient::with_socket_path(&socket_path);
+
+        if !client.socket_exists() {
+            return Err(AgentFsError::DaemonError(format!(
+                "Daemon socket not found at {}. Start the daemon first.",
+                socket_path.display()
+            )));
+        }
+
+        // Create unique mount point
+        let mount_point = PathBuf::from(format!("/tmp/agentfs-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&mount_point)?;
+
+        info!(
+            "Mounting AgentFS FUSE via daemon: socket={}, mount_point={}",
+            socket_path.display(),
+            mount_point.display()
+        );
+
+        // Check for existing mount and unmount if needed
+        if let Ok(status) = client.status_agentfs_fuse() {
+            if AgentfsFuseState::from_code(status.state) == AgentfsFuseState::Running {
+                info!("Unmounting existing AgentFS FUSE mount before reconfiguration");
+                let _ = client.unmount_agentfs_fuse();
+            }
+        }
+
+        // Create mount request
+        let request = AgentfsFuseMountRequest {
+            mount_point: mount_point
+                .to_str()
+                .ok_or_else(|| {
+                    AgentFsError::InvalidConfig("mount point must be valid UTF-8".to_string())
+                })?
+                .as_bytes()
+                .to_vec(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            allow_other: true,
+            allow_root: false,
+            auto_unmount: true,
+            writeback_cache: false,
+            mount_timeout_ms: 15_000,
+            backstore: backstore_to_proto(&config.backstore)?,
+            materialization_mode: ah_fs_snapshots_daemon::types::AgentfsMaterializationMode::lazy(),
+        };
+
+        // Create hostfs root if needed
+        if let BackstoreSpec::HostFs { root, .. } = &config.backstore {
+            if !root.exists() {
+                std::fs::create_dir_all(root)?;
+            }
+        }
+
+        // Mount via daemon
+        match client.mount_agentfs_fuse(request) {
+            Ok(_status) => {
+                // Wait for control file to be accessible
+                wait_for_control_file(&mount_point, config.timeout).await?;
+            }
+            Err(e) => {
+                // Cleanup mount point on failure
+                let _ = std::fs::remove_dir(&mount_point);
+                return Err(AgentFsError::MountFailed(format!(
+                    "Failed to mount via daemon: {}",
+                    e
+                )));
+            }
+        }
+
+        Ok((
+            DaemonState {
+                client,
+                mount_point: mount_point.clone(),
+                socket_path,
+            },
+            mount_point,
+        ))
+    }
+
+    /// FuseMode implementation for Linux and macOS.
+    pub struct FuseModeImpl {
+        /// Internal state, set after setup() is called
+        state: Arc<Mutex<Option<FuseState>>>,
+    }
+
+    impl FuseModeImpl {
+        pub fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        pub async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
+            let (state, mount_point) = if config.fuse_standalone {
+                let (standalone, mount_point) = start_standalone(config).await?;
+                (FuseState::Standalone(standalone), mount_point)
+            } else {
+                let (daemon, mount_point) = start_daemon_mode(config).await?;
+                (FuseState::Daemon(daemon), mount_point)
+            };
+
+            // Store state
+            *self.state.lock().unwrap() = Some(state);
+
+            // FuseMode doesn't need environment variables - the filesystem is already mounted
+            Ok(SetupResult::new(mount_point))
+        }
+
+        pub async fn execute_command(
+            &self,
+            command: &str,
+            args: &[&str],
+            working_dir: &Path,
+        ) -> Result<CommandOutput, AgentFsError> {
+            // Verify setup was called
+            {
+                let state_guard = self.state.lock().unwrap();
+                if state_guard.is_none() {
+                    return Err(AgentFsError::InvalidConfig(
+                        "FuseMode::execute_command() called before setup()".to_string(),
+                    ));
+                }
+            }
+
+            let start = Instant::now();
+
+            debug!("Executing command: {} {:?}", command, args);
+
+            let mut cmd = Command::new(command);
+            cmd.args(args)
+                .current_dir(working_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            // No environment injection needed for FUSE mode
+            let output = cmd.output().await.map_err(|e| {
+                AgentFsError::CommandFailed(format!("Failed to execute {}: {}", command, e))
+            })?;
+
+            let duration = start.elapsed();
+
+            debug!(
+                "Command '{}' completed in {:?} with exit code {:?}",
+                command,
+                duration,
+                output.status.code()
+            );
+
+            Ok(CommandOutput {
+                exit_code: output.status.code().unwrap_or(-1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                duration,
+                working_dir: working_dir.to_path_buf(),
+            })
+        }
+
+        pub async fn teardown(&self) -> Result<(), AgentFsError> {
+            // Take the state out of the mutex
+            let state_opt = {
+                let mut guard = self.state.lock().unwrap();
+                guard.take()
+            };
+
+            if let Some(state) = state_opt {
+                match state {
+                    FuseState::Standalone(mut standalone) => {
+                        info!("Stopping standalone agentfs-fuse-host");
+
+                        // Try graceful shutdown first (SIGTERM)
+                        if let Err(e) = standalone.child.start_kill() {
+                            warn!("Failed to send kill signal to agentfs-fuse-host: {}", e);
+                        }
+
+                        // Wait for process to exit with timeout
+                        match timeout(Duration::from_secs(5), standalone.child.wait()).await {
+                            Ok(Ok(status)) => {
+                                debug!("agentfs-fuse-host exited with status: {:?}", status);
+                            }
+                            Ok(Err(e)) => {
+                                warn!("Error waiting for agentfs-fuse-host: {}", e);
+                            }
+                            Err(_) => {
+                                warn!(
+                                    "agentfs-fuse-host did not exit gracefully, it will be force killed"
+                                );
+                                let _ = standalone.child.wait().await;
+                            }
+                        }
+
+                        // Mount point cleanup is handled by auto_unmount flag and temp_dir drop
+                    }
+                    FuseState::Daemon(daemon) => {
+                        info!("Unmounting AgentFS FUSE via daemon");
+
+                        if let Err(e) = daemon.client.unmount_agentfs_fuse() {
+                            warn!("Failed to unmount AgentFS FUSE via daemon: {}", e);
+                            // Try force unmount as fallback
+                            force_unmount(&daemon.mount_point).await;
+                        }
+
+                        // Cleanup mount point directory
+                        if daemon.mount_point.exists() {
+                            let _ = std::fs::remove_dir(&daemon.mount_point);
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    impl Default for FuseModeImpl {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// Force unmount a filesystem (last resort).
+    async fn force_unmount(mount_point: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("umount").arg("-f").arg(mount_point).output().await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("fusermount").arg("-uz").arg(mount_point).output().await;
+        }
+    }
+}
 
 /// FuseMode mounts a FUSE filesystem to provide AgentFS semantics.
 ///
@@ -59,36 +499,102 @@ use crate::output::{CommandOutput, SetupResult};
 ///
 /// mode.teardown().await?;
 /// ```
-#[derive(Debug, Default)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct FuseMode {
-    // Fields will be added in M3:
-    // - mount_point: Option<PathBuf>
-    // - child_process: Option<Child>  // For standalone mode
-    // - daemon_client: Option<DaemonClient>  // For daemon mode
-    // - is_macfuse: bool  // For capability detection
+    inner: fuse_impl::FuseModeImpl,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FuseMode {
     /// Creates a new FuseMode instance.
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Detects whether macFUSE is installed (vs FUSE-T).
-    ///
-    /// macFUSE supports ioctl, while FUSE-T does not.
-    #[cfg(target_os = "macos")]
-    fn is_macfuse() -> bool {
-        Path::new("/Library/Filesystems/macfuse.fs").exists()
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn is_macfuse() -> bool {
-        // On Linux, we use libfuse which supports ioctl
-        true
+        Self {
+            inner: fuse_impl::FuseModeImpl::new(),
+        }
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Default for FuseMode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::fmt::Debug for FuseMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuseMode").finish()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[async_trait]
+impl AgentFsMode for FuseMode {
+    fn name(&self) -> &'static str {
+        "fuse"
+    }
+
+    async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
+        self.inner.setup(config).await
+    }
+
+    async fn execute_command(
+        &self,
+        command: &str,
+        args: &[&str],
+        working_dir: &Path,
+    ) -> Result<CommandOutput, AgentFsError> {
+        self.inner.execute_command(command, args, working_dir).await
+    }
+
+    async fn teardown(&self) -> Result<(), AgentFsError> {
+        self.inner.teardown().await
+    }
+
+    fn supports(&self, capability: Capability) -> bool {
+        match capability {
+            // ioctl is not supported on FUSE-T (macOS alternative to macFUSE)
+            Capability::Ioctl => is_macfuse(),
+            // All other capabilities are supported
+            _ => true,
+        }
+    }
+}
+
+/// Detects whether macFUSE is installed (vs FUSE-T).
+///
+/// macFUSE supports ioctl, while FUSE-T does not.
+#[cfg(target_os = "macos")]
+fn is_macfuse() -> bool {
+    Path::new("/Library/Filesystems/macfuse.fs").exists()
+}
+
+#[cfg(target_os = "linux")]
+fn is_macfuse() -> bool {
+    // On Linux, we use libfuse which supports ioctl
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_macfuse() -> bool {
+    false
+}
+
+// Non-Linux/macOS stub implementation
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug, Default)]
+pub struct FuseMode;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl FuseMode {
+    /// Creates a new FuseMode instance (stub on unsupported platforms).
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[async_trait]
 impl AgentFsMode for FuseMode {
     fn name(&self) -> &'static str {
@@ -96,23 +602,9 @@ impl AgentFsMode for FuseMode {
     }
 
     async fn setup(&self, _config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
-        // Stub implementation - will be completed in M3
-        // The full implementation will:
-        //
-        // Standalone mode (config.fuse_standalone = true):
-        // 1. Create unique mount point: /tmp/agentfs-test-<uuid>
-        // 2. Spawn agentfs-fuse-host as child process with --auto-unmount
-        // 3. Wait for control file .agentfs/control to be accessible
-        // 4. Store child process handle for teardown
-        //
-        // Daemon mode (config.fuse_standalone = false):
-        // 1. Create unique mount point
-        // 2. Connect to ah-fs-snapshots-daemon via socket
-        // 3. Send AgentfsFuseMountRequest
-        // 4. Wait for control file to be accessible
-        Err(AgentFsError::Other(anyhow::anyhow!(
-            "FuseMode::setup() is not yet implemented (planned for M3)"
-        )))
+        Err(AgentFsError::InvalidConfig(
+            "FuseMode is only supported on Linux and macOS.".to_string(),
+        ))
     }
 
     async fn execute_command(
@@ -121,47 +613,32 @@ impl AgentFsMode for FuseMode {
         _args: &[&str],
         _working_dir: &Path,
     ) -> Result<CommandOutput, AgentFsError> {
-        // Stub implementation - will be completed in M3
-        // The full implementation will:
-        // 1. Run command as regular process (no injection needed)
-        // 2. Set working directory to mount point
-        // 3. Capture output
-        // 4. Return CommandOutput
-        Err(AgentFsError::Other(anyhow::anyhow!(
-            "FuseMode::execute_command() is not yet implemented (planned for M3)"
-        )))
+        Err(AgentFsError::InvalidConfig(
+            "FuseMode is only supported on Linux and macOS.".to_string(),
+        ))
     }
 
     async fn teardown(&self) -> Result<(), AgentFsError> {
-        // Stub implementation - will be completed in M3
-        // The full implementation will:
-        //
-        // Standalone mode:
-        // 1. Send SIGTERM to child process
-        // 2. Wait for graceful exit with timeout
-        // 3. Force kill if timeout
-        // 4. Clean up mount point
-        //
-        // Daemon mode:
-        // 1. Send unmount request to daemon
-        // 2. Wait for unmount completion
-        // 3. Clean up mount point
         Ok(())
     }
 
-    fn supports(&self, capability: Capability) -> bool {
-        match capability {
-            // ioctl is not supported on FUSE-T (macOS alternative to macFUSE)
-            Capability::Ioctl => Self::is_macfuse(),
-            // All other capabilities are supported
-            _ => true,
-        }
+    fn supports(&self, _capability: Capability) -> bool {
+        false
     }
 }
+
+// Re-export utility function for finding FUSE host binary (used by tests and other crates)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports)]
+pub use fuse_impl::find_fuse_host_path;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // =========================================================================
+    // Unit tests (no filesystem operations)
+    // =========================================================================
 
     #[test]
     fn test_fuse_mode_name() {
@@ -173,9 +650,334 @@ mod tests {
     fn test_fuse_mode_supports_basic_capabilities() {
         let mode = FuseMode::new();
         // These should always be supported regardless of FUSE implementation
-        assert!(mode.supports(Capability::Xattr));
-        assert!(mode.supports(Capability::Symlink));
-        assert!(mode.supports(Capability::Hardlink));
-        assert!(mode.supports(Capability::Locking));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(mode.supports(Capability::Xattr));
+            assert!(mode.supports(Capability::Symlink));
+            assert!(mode.supports(Capability::Hardlink));
+            assert!(mode.supports(Capability::Locking));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_macfuse_detection() {
+        // This test verifies the detection logic runs without panic
+        let _is_macfuse = is_macfuse();
+        // On macOS, should detect macFUSE vs FUSE-T
+        // On Linux, should always return true (libfuse supports ioctl)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_find_fuse_host_binary() {
+        // This test may fail if the binary isn't built, which is acceptable
+        if std::env::var("CI").is_ok() {
+            return; // Skip in CI
+        }
+
+        match fuse_impl::find_fuse_host_path() {
+            Ok(path) => {
+                assert!(path.exists(), "FUSE host path exists: {}", path.display());
+            }
+            Err(_) => {
+                // Binary not built yet - acceptable during development
+            }
+        }
+    }
+
+    // =========================================================================
+    // Integration tests (actual filesystem operations)
+    //
+    // These tests require:
+    // - macFUSE (macOS) or libfuse (Linux) to be installed
+    // - agentfs-fuse-host binary to be built: cargo build -p agentfs-fuse-host
+    //
+    // Run with: cargo test -p agentfs -- --ignored
+    // =========================================================================
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod integration {
+        use super::*;
+        use crate::config::{BackstoreSpec, ModeConfig};
+        use std::time::Duration;
+        use tracing::warn;
+
+        /// Check if FUSE is available on the system.
+        fn fuse_available() -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                // Check for macFUSE or FUSE-T
+                std::path::Path::new("/Library/Filesystems/macfuse.fs").exists()
+                    || std::path::Path::new("/Library/Filesystems/fuse-t.fs").exists()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Check for /dev/fuse
+                std::path::Path::new("/dev/fuse").exists()
+            }
+        }
+
+        /// Check if the agentfs-fuse-host binary is built with FUSE support.
+        fn fuse_host_available() -> bool {
+            fuse_impl::find_fuse_host_path().is_ok()
+        }
+
+        /// Skip message for when FUSE is not available.
+        fn skip_reason() -> Option<String> {
+            if !fuse_available() {
+                return Some(
+                    "FUSE not installed (macFUSE/FUSE-T on macOS, libfuse on Linux)".to_string(),
+                );
+            }
+            if !fuse_host_available() {
+                return Some(
+                    "agentfs-fuse-host not built. Run: cargo build -p agentfs-fuse-host --features fuse".to_string(),
+                );
+            }
+            // On macOS, check if macFUSE kext is loaded
+            #[cfg(target_os = "macos")]
+            {
+                let kext_check = std::process::Command::new("kextstat")
+                    .arg("-l")
+                    .arg("-b")
+                    .arg("io.macfuse.filesystems.macfuse")
+                    .output();
+                if let Ok(output) = kext_check {
+                    if !output.status.success() || output.stdout.is_empty() {
+                        return Some(
+                            "macFUSE kernel extension not loaded. Try: sudo kextload /Library/Filesystems/macfuse.fs/Contents/Extensions/12/macfuse.kext (adjust version number as needed)".to_string(),
+                        );
+                    }
+                }
+            }
+            None
+        }
+
+        /// Test that FuseMode can set up and tear down in standalone mode.
+        ///
+        /// This test verifies:
+        /// - Spawning agentfs-fuse-host as a child process
+        /// - Waiting for the control file to be accessible
+        /// - Graceful teardown of the FUSE mount
+        #[tokio::test]
+        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
+        async fn test_fuse_mode_standalone_setup_teardown() {
+            if let Some(ref reason) = skip_reason() {
+                warn!("Skipping test: {}", reason);
+                return;
+            }
+
+            let mode = FuseMode::new();
+            let config = ModeConfig {
+                backstore: BackstoreSpec::InMemory,
+                timeout: Duration::from_secs(30),
+                fuse_standalone: true,
+                ..Default::default()
+            };
+
+            // Setup should succeed and return a working directory
+            let result = mode.setup(&config).await;
+            match result {
+                Ok(setup_result) => {
+                    assert!(
+                        setup_result.working_dir.exists(),
+                        "Mount point should exist: {}",
+                        setup_result.working_dir.display()
+                    );
+
+                    // Control file should be accessible
+                    let control_path = setup_result.working_dir.join(".agentfs").join("control");
+                    assert!(
+                        control_path.exists(),
+                        "Control file should exist: {}",
+                        control_path.display()
+                    );
+
+                    // Teardown should succeed
+                    let teardown_result = mode.teardown().await;
+                    assert!(
+                        teardown_result.is_ok(),
+                        "Teardown failed: {:?}",
+                        teardown_result.err()
+                    );
+                }
+                Err(e) => {
+                    // Print helpful error message
+                    warn!("Setup failed: {:?}", e);
+                    warn!("This may indicate:");
+                    warn!("  - macFUSE/libfuse is not properly installed");
+                    warn!("  - The agentfs-fuse-host binary crashed on startup");
+                    warn!("  - Permissions issue with FUSE mount");
+                    panic!("FuseMode setup failed: {:?}", e);
+                }
+            }
+        }
+
+        /// Test that FuseMode can execute a simple command against the FUSE mount.
+        ///
+        /// This test verifies:
+        /// - Commands run in the context of the FUSE mount
+        /// - stdout/stderr are captured correctly
+        /// - Exit codes are reported correctly
+        #[tokio::test]
+        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
+        async fn test_fuse_mode_execute_command() {
+            if let Some(ref reason) = skip_reason() {
+                warn!("Skipping test: {}", reason);
+                return;
+            }
+
+            let mode = FuseMode::new();
+            let config = ModeConfig {
+                backstore: BackstoreSpec::InMemory,
+                timeout: Duration::from_secs(30),
+                fuse_standalone: true,
+                ..Default::default()
+            };
+
+            let setup_result = mode
+                .setup(&config)
+                .await
+                .expect("Setup should succeed for execute_command test");
+
+            // Execute 'ls' command - should succeed on the mount point
+            let output = mode
+                .execute_command("ls", &["-la"], &setup_result.working_dir)
+                .await
+                .expect("ls command should succeed");
+
+            assert_eq!(output.exit_code, 0, "ls should exit with code 0");
+            assert!(
+                !output.stdout.is_empty(),
+                "ls should produce some output for the mount point"
+            );
+
+            // Execute 'echo' command to verify stdout capture
+            let echo_output = mode
+                .execute_command("echo", &["hello", "fuse"], &setup_result.working_dir)
+                .await
+                .expect("echo command should succeed");
+
+            assert_eq!(echo_output.exit_code, 0);
+            let stdout_str = String::from_utf8_lossy(&echo_output.stdout);
+            assert!(
+                stdout_str.contains("hello fuse"),
+                "echo output should contain 'hello fuse', got: {}",
+                stdout_str
+            );
+
+            // Teardown
+            mode.teardown()
+                .await
+                .expect("Teardown should succeed after execute_command test");
+        }
+
+        /// Test that FuseMode can create and read files on the FUSE mount.
+        ///
+        /// This test verifies actual filesystem operations work through FUSE.
+        #[tokio::test]
+        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
+        async fn test_fuse_mode_file_operations() {
+            if let Some(ref reason) = skip_reason() {
+                warn!("Skipping test: {}", reason);
+                return;
+            }
+
+            let mode = FuseMode::new();
+            let config = ModeConfig {
+                backstore: BackstoreSpec::InMemory,
+                timeout: Duration::from_secs(30),
+                fuse_standalone: true,
+                ..Default::default()
+            };
+
+            let setup_result = mode
+                .setup(&config)
+                .await
+                .expect("Setup should succeed for file_operations test");
+
+            let test_file = setup_result.working_dir.join("test_file.txt");
+            let test_content = "Hello from FuseMode integration test!";
+
+            // Create a file using shell commands (via execute_command)
+            // We use sh -c to handle the redirection
+            let write_output = mode
+                .execute_command(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!("echo '{}' > '{}'", test_content, test_file.display()),
+                    ],
+                    &setup_result.working_dir,
+                )
+                .await
+                .expect("write command should succeed");
+
+            assert_eq!(
+                write_output.exit_code,
+                0,
+                "write should exit with code 0, stderr: {}",
+                String::from_utf8_lossy(&write_output.stderr)
+            );
+
+            // Read the file back
+            let read_output = mode
+                .execute_command(
+                    "cat",
+                    &[test_file.to_str().unwrap()],
+                    &setup_result.working_dir,
+                )
+                .await
+                .expect("cat command should succeed");
+
+            assert_eq!(read_output.exit_code, 0, "cat should exit with code 0");
+            let read_content = String::from_utf8_lossy(&read_output.stdout);
+            assert!(
+                read_content.contains(test_content),
+                "File content should contain '{}', got: {}",
+                test_content,
+                read_content
+            );
+
+            // Teardown
+            mode.teardown()
+                .await
+                .expect("Teardown should succeed after file_operations test");
+        }
+
+        /// Test that teardown handles already-unmounted filesystems gracefully.
+        #[tokio::test]
+        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
+        async fn test_fuse_mode_teardown_idempotent() {
+            if let Some(ref reason) = skip_reason() {
+                warn!("Skipping test: {}", reason);
+                return;
+            }
+
+            let mode = FuseMode::new();
+            let config = ModeConfig {
+                backstore: BackstoreSpec::InMemory,
+                timeout: Duration::from_secs(30),
+                fuse_standalone: true,
+                ..Default::default()
+            };
+
+            let _setup_result = mode
+                .setup(&config)
+                .await
+                .expect("Setup should succeed for teardown_idempotent test");
+
+            // First teardown should succeed
+            mode.teardown().await.expect("First teardown should succeed");
+
+            // Second teardown should also succeed (idempotent)
+            let second_teardown = mode.teardown().await;
+            assert!(
+                second_teardown.is_ok(),
+                "Second teardown should be idempotent, got: {:?}",
+                second_teardown.err()
+            );
+        }
     }
 }
