@@ -525,70 +525,8 @@ impl SettingsDialogState {
                 }
             }
         }
+    }
 
-        // DISABLED:         // Load general settings from TOML
-        // DISABLED:         if let Some(general_table) = toml_value.get("general") {
-        // DISABLED:             if let Some(general_table) = general_table.as_table() {
-        // DISABLED:                 // Load theme
-        // DISABLED:                 if let Some(theme) = general_table.get("theme") {
-        // DISABLED:                     if let Some(s) = theme.as_str() {
-        // DISABLED:                         self.general.theme = s.to_string();
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load font style
-        // DISABLED:                 if let Some(font_style) = general_table.get("font-style") {
-        // DISABLED:                     if let Some(s) = font_style.as_str() {
-        // DISABLED:                         self.general.font_style = match s {
-        // DISABLED:                             "unicode" => FontStyle::Unicode,
-        // DISABLED:                             "nerd-font" => FontStyle::NerdFont,
-        // DISABLED:                             "ascii" => FontStyle::Ascii,
-        // DISABLED:                             _ => FontStyle::Unicode,
-        // DISABLED:                         };
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load high contrast
-        // DISABLED:                 if let Some(high_contrast) = general_table.get("high-contrast") {
-        // DISABLED:                     if let Some(b) = high_contrast.as_bool() {
-        // DISABLED:                         self.general.high_contrast = b;
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load activity lines
-        // DISABLED:                 if let Some(activity_lines) = general_table.get("activity-lines") {
-        // DISABLED:                     if let Some(n) = activity_lines.as_integer() {
-        // DISABLED:                         self.general.activity_lines = n as u16;
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load card height
-        // DISABLED:                 if let Some(card_height) = general_table.get("card-height") {
-        // DISABLED:                     if let Some(n) = card_height.as_integer() {
-        // DISABLED:                         self.general.card_height = n as u16;
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load dialog style
-        // DISABLED:                 if let Some(dialog_style) = general_table.get("dialog-style") {
-        // DISABLED:                     if let Some(s) = dialog_style.as_str() {
-        // DISABLED:                         self.general.dialog_style = match s {
-        // DISABLED:                             "modal" => SelectionDialogStyle::Modal,
-        // DISABLED:                             "inline" => SelectionDialogStyle::Inline,
-        // DISABLED:                             "default" => SelectionDialogStyle::Default,
-        // DISABLED:                             _ => SelectionDialogStyle::Default,
-        // DISABLED:                         };
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:
-        // DISABLED:                 // Load word wrap
-        // DISABLED:                 if let Some(word_wrap) = general_table.get("word-wrap") {
-        // DISABLED:                     if let Some(b) = word_wrap.as_bool() {
-        // DISABLED:                         self.general.word_wrap = b;
-        // DISABLED:                     }
-        // DISABLED:                 }
-        // DISABLED:             }
-        // DISABLED:         }
     /// Operations currently exposed in the Keyboard Shortcuts tab.
     ///
     /// NOTE: This is intentionally limited to the subset rendered in the

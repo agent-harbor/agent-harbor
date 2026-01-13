@@ -893,9 +893,7 @@ fn test_mcp_config_path_persistence() {
 
     writeln!(log, "Saving settings with MCP config path").expect("write log");
 
-    state
-        .save_to_scope(&settings)
-        .expect("save_to_scope should succeed");
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
 
     let config_path = ConfigurationScope::Project
         .config_path(Some(&project_root))
@@ -983,9 +981,7 @@ fn test_mcp_config_path_omitted_when_none() {
 
     writeln!(log, "Saving settings without MCP config path").expect("write log");
 
-    state
-        .save_to_scope(&settings)
-        .expect("save_to_scope should succeed");
+    state.save_to_scope(&settings).expect("save_to_scope should succeed");
 
     let config_path = ConfigurationScope::Project
         .config_path(Some(&project_root))
@@ -1029,9 +1025,7 @@ fn test_save_to_scope_creates_backup_and_uses_temp_file() {
     // First save writes initial contents
     state.general.theme = "initial-theme".to_string();
     writeln!(log, "Saving initial settings").expect("write log");
-    state
-        .save_to_scope(&settings)
-        .expect("initial save_to_scope should succeed");
+    state.save_to_scope(&settings).expect("initial save_to_scope should succeed");
 
     let initial_contents =
         std::fs::read_to_string(&config_path).expect("should read initial config");
@@ -1047,14 +1041,11 @@ fn test_save_to_scope_creates_backup_and_uses_temp_file() {
     // Second save should create a backup of the first file and replace it atomically
     state.general.theme = "updated-theme".to_string();
     writeln!(log, "Saving updated settings").expect("write log");
-    state
-        .save_to_scope(&settings)
-        .expect("second save_to_scope should succeed");
+    state.save_to_scope(&settings).expect("second save_to_scope should succeed");
 
     let updated_contents =
         std::fs::read_to_string(&config_path).expect("should read updated config");
-    let backup_contents =
-        std::fs::read_to_string(&backup_path).expect("should read backup config");
+    let backup_contents = std::fs::read_to_string(&backup_path).expect("should read backup config");
 
     writeln!(log, "Updated config contents:\n{}", updated_contents).expect("write log");
     writeln!(log, "Backup config contents:\n{}", backup_contents).expect("write log");
