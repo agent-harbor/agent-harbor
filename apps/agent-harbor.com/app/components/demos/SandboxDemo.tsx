@@ -83,9 +83,8 @@ export default function SandboxDemo() {
   return (
     <motion.div
       className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square font-mono text-[15px] flex flex-col leading-relaxed"
-      initial={{ rotate: 1 }}
-      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
-      transition={{ duration: 0.5 }}
+      whileHover={{ borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.3 }}
     >
       <div className="bg-gray-950 px-4 py-3 flex items-center gap-2 border-b border-gray-800">
         <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
