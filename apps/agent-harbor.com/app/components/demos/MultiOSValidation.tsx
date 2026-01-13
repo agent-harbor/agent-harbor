@@ -6,7 +6,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -91,10 +91,7 @@ export default function MultiOSValidation() {
 
       <div className="p-4 flex flex-col h-full overflow-hidden">
         <ValidationHeader />
-        <TaskList
-          tasks={allTasks.filter(task => visibleTaskIds.includes(task.id))}
-          visibleTaskIds={visibleTaskIds}
-        />
+        <TaskList tasks={allTasks} visibleTaskIds={visibleTaskIds} />
       </div>
 
       <div className="mt-auto pt-2 pb-2 px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117]">
@@ -154,28 +151,24 @@ function Badge({
   );
 }
 
-function TaskList({
-  tasks,
-  visibleTaskIds: _visibleTaskIds,
-}: {
-  tasks: Task[];
-  visibleTaskIds: string[];
-}) {
+function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTaskIds: string[] }) {
   return (
     <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-      <AnimatePresence mode="popLayout">
-        {tasks.map((task, index) => (
+      {allTasks.map((task, index) => {
+        const isVisible = visibleTaskIds.includes(task.id);
+        return (
           <motion.div
             key={task.id}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.6, delay: index * 0.1, ease: 'easeInOut' }}
+            animate={{ opacity: isVisible ? 1 : 0 }}
+            transition={{
+              duration: 0.3,
+              delay: isVisible ? index * 0.1 : 0,
+            }}
           >
             <TaskCard task={task} />
           </motion.div>
-        ))}
-      </AnimatePresence>
+        );
+      })}
     </div>
   );
 }

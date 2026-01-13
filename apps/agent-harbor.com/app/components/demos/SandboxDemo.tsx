@@ -6,17 +6,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-
-const lineVariants = {
-  hidden: { opacity: 0 },
-  visible: { opacity: 1 },
-};
-
-const lineTransition = {
-  duration: 0.6,
-  ease: [0.4, 0, 0.2, 1] as const,
-};
+import { motion } from 'motion/react';
 
 export default function SandboxDemo() {
   const [visibleLines, setVisibleLines] = useState(0);
@@ -95,121 +85,71 @@ export default function SandboxDemo() {
 
       <div className="p-4 flex flex-col h-full overflow-hidden bg-[#0d1117] text-gray-300">
         <div className="font-mono text-[15px] space-y-1">
+          {/* Always render all lines to reserve space, control visibility with motion opacity */}
           {/* Line 1: ah prompt */}
-          <AnimatePresence>
-            {typedPrompt.length > 0 && (
-              <motion.p
-                key="prompt"
-                className="flex gap-2"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={lineTransition}
-              >
-                <span className="text-purple-400">➜</span>
-                <span className="text-gray-300">{typedPrompt}</span>
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="flex gap-2"
+            animate={{ opacity: typedPrompt.length > 0 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            <span className="text-purple-400">➜</span>
+            <span className="text-gray-300">{typedPrompt || 'ah'}</span>
+          </motion.p>
 
           {/* Line 2: Starting copy-on-write */}
-          <AnimatePresence>
-            {visibleLines >= 2 && (
-              <motion.p
-                key="line2"
-                className="text-gray-500"
-                variants={lineVariants}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                transition={{ ...lineTransition, delay: 0.1 }}
-              >
-                Starting copy-on-write environment...
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="text-gray-500"
+            animate={{ opacity: visibleLines >= 2 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            Starting copy-on-write environment...
+          </motion.p>
 
           {/* Line 3: Replicating configs */}
-          <AnimatePresence>
-            {visibleLines >= 3 && (
-              <motion.p
-                key="line3"
-                className="text-gray-500"
-                variants={lineVariants}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                transition={{ ...lineTransition, delay: 0.2 }}
-              >
-                Replicating local configs... Done (12ms)
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="text-gray-500"
+            animate={{ opacity: visibleLines >= 3 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            Replicating local configs... Done (12ms)
+          </motion.p>
 
           {/* Line 4: Snapshot created */}
-          <AnimatePresence>
-            {visibleLines >= 4 && (
-              <motion.p
-                key="line4"
-                className="text-gray-500"
-                variants={lineVariants}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                transition={{ ...lineTransition, delay: 0.3 }}
-              >
-                Snapshot 0d8F2A created.
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="text-gray-500"
+            animate={{ opacity: visibleLines >= 4 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            Snapshot 0d8F2A created.
+          </motion.p>
 
           {/* Line 5: Ready for autonomous */}
-          <AnimatePresence>
-            {visibleLines >= 5 && (
-              <motion.p
-                key="line5"
-                className="text-brand"
-                variants={lineVariants}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                transition={{
-                  ...lineTransition,
-                  delay: 0.4,
-                }}
-              >
-                <motion.span
-                  animate={{ opacity: [1, 0.5, 1] }}
-                  transition={{
-                    duration: 1.5,
-                    repeat: Infinity,
-                    ease: 'easeInOut',
-                    repeatDelay: 0.5,
-                  }}
-                >
-                  Ready for autonomous execution.
-                </motion.span>
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="text-brand"
+            animate={{ opacity: visibleLines >= 5 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            <motion.span
+              animate={{ opacity: visibleLines >= 5 ? [1, 0.5, 1] : 1 }}
+              transition={{
+                duration: 1.5,
+                repeat: visibleLines >= 5 ? Infinity : 0,
+                ease: 'easeInOut',
+              }}
+            >
+              Ready for autonomous execution.
+            </motion.span>
+          </motion.p>
 
           {/* Line 6: ah task command prompt */}
-          <AnimatePresence>
-            {visibleLines >= 6 && (
-              <motion.p
-                key="line6"
-                className="flex gap-2 pt-1"
-                variants={lineVariants}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                transition={{ ...lineTransition, delay: 0.5 }}
-              >
-                <span className="text-purple-400">➜</span>
-                <span className="text-gray-300">{typedCommand}</span>
-              </motion.p>
-            )}
-          </AnimatePresence>
+          <motion.p
+            className="flex gap-2 pt-1"
+            animate={{ opacity: visibleLines >= 6 ? 1 : 0 }}
+            transition={{ duration: 0.3 }}
+          >
+            <span className="text-purple-400">➜</span>
+            <span className="text-gray-300">{typedCommand}</span>
+          </motion.p>
 
           <div className="text-gray-400 pl-4 border-l border-gray-800 ml-1"></div>
         </div>

@@ -6,7 +6,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -45,16 +45,6 @@ const allTasks: Task[] = [
     steps: ['Considering edge cases...'],
   },
 ];
-
-const taskVariants = {
-  hidden: { opacity: 0 },
-  visible: { opacity: 1 },
-};
-
-const taskTransition = {
-  duration: 0.6,
-  ease: [0.4, 0, 0.2, 1] as const,
-};
 
 export default function TaskManager() {
   const [inputValue, setInputValue] = useState('');
@@ -232,13 +222,7 @@ function Badge({
   );
 }
 
-function TaskList({
-  tasks,
-  visibleTaskIds: _visibleTaskIds,
-}: {
-  tasks: Task[];
-  visibleTaskIds: string[];
-}) {
+function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTaskIds: string[] }) {
   return (
     <>
       <div className="flex gap-4 text-gray-600 mb-3 text-[10px] items-center border-b border-gray-800/50 pb-2">
@@ -249,20 +233,21 @@ function TaskList({
       </div>
 
       <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-        <AnimatePresence mode="popLayout">
-          {tasks.map((task, index) => (
+        {allTasks.map((task, index) => {
+          const isVisible = visibleTaskIds.includes(task.id);
+          return (
             <motion.div
               key={task.id}
-              variants={taskVariants}
-              initial="hidden"
-              animate="visible"
-              exit="hidden"
-              transition={{ ...taskTransition, delay: index * 0.1 }}
+              animate={{ opacity: isVisible ? 1 : 0 }}
+              transition={{
+                duration: 0.3,
+                delay: isVisible ? index * 0.1 : 0,
+              }}
             >
               <TaskCard task={task} />
             </motion.div>
-          ))}
-        </AnimatePresence>
+          );
+        })}
       </div>
     </>
   );
