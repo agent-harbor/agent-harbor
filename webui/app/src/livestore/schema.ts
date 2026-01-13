@@ -160,19 +160,9 @@ const materializers = State.SQLite.materializers(events, {
     }),
 
   'v1.DraftUpdated': ({ id, updatedAt, ...updates }) =>
-    drafts.update({
-      where: { id },
-      set: {
-        ...updates,
-        updatedAt,
-      },
-    }),
+    drafts.update({ ...updates, updatedAt }).where({ id }),
 
-  'v1.DraftDeleted': ({ id, deletedAt }) =>
-    drafts.update({
-      where: { id },
-      set: { deletedAt },
-    }),
+  'v1.DraftDeleted': ({ id, deletedAt }) => drafts.update({ deletedAt }).where({ id }),
 
   'v1.SessionCreated': ({
     id,
@@ -197,10 +187,7 @@ const materializers = State.SQLite.materializers(events, {
     }),
 
   'v1.SessionStatusChanged': ({ id, status, updatedAt }) =>
-    sessions.update({
-      where: { id },
-      set: { status, updatedAt },
-    }),
+    sessions.update({ status, updatedAt }).where({ id }),
 });
 
 // Create state using the tables and materializers

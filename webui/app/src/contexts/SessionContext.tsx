@@ -3,7 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createContext, useContext, createSignal, Component, JSX, createMemo } from 'solid-js';
+import {
+  createContext,
+  useContext,
+  createSignal,
+  Component,
+  JSX,
+  createMemo,
+  onMount,
+} from 'solid-js';
 
 import { useToast } from './ToastContext';
 import type { Session as ApiSession } from '../lib/api';
@@ -83,18 +91,37 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const { addToast, addToastWithActions } = useToast();
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
-  const [refreshTrigger, setRefreshTrigger] = createSignal(0);
+  const [sessionsFromStore, setSessionsFromStore] = createSignal<Session[]>([]);
 
-  // Query sessions from LiveStore - this is reactive
-  const sessionsFromStore = createMemo<Session[]>(() => {
-    refreshTrigger();
+  // Use a reactive subscription to query sessions from LiveStore
+  onMount(() => {
+    // Initial query
     try {
-      const rows = store.query(allSessionsQuery);
-      return rows.map(rowToSession);
+      const initialRows = store.query(allSessionsQuery);
+      setSessionsFromStore(initialRows.map(rowToSession));
     } catch (err) {
-      console.error('[SessionContext] Failed to query sessions:', err);
-      return [];
+      console.error('[SessionContext] Failed initial sessions query:', err);
     }
+
+    // Set up subscription for reactive updates
+    // Note: We use a polling interval as a workaround since direct subscriptions
+    // have compatibility issues with SolidJS's reactivity system
+    // Using a longer interval to avoid excessive UI updates
+    const pollInterval = setInterval(() => {
+      try {
+        const rows = store.query(allSessionsQuery);
+        // Only update if the data has actually changed
+        const newSessions = rows.map(rowToSession);
+        const currentSessions = sessionsFromStore();
+        if (JSON.stringify(newSessions) !== JSON.stringify(currentSessions)) {
+          setSessionsFromStore(newSessions);
+        }
+      } catch (err) {
+        console.error('[SessionContext] Failed to poll sessions:', err);
+      }
+    }, 2000); // Poll every 2 seconds
+
+    return () => clearInterval(pollInterval);
   });
 
   const sessionsData = createMemo<SessionsResponse>(() => {
@@ -115,7 +142,8 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   const requestSessionsRefresh = () => {
-    setRefreshTrigger(prev => prev + 1);
+    // With subscriptions, the UI updates automatically
+    // This is kept for API compatibility
   };
 
   const stopSession = async (sessionId: string) => {

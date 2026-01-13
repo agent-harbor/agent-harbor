@@ -130,23 +130,41 @@ interface DraftProviderProps {
 export const DraftProvider: Component<DraftProviderProps> = props => {
   const store = useStore();
   const [error, setError] = createSignal<string | null>(null);
-  const [refreshTrigger, setRefreshTrigger] = createSignal(0);
+  const [draftsFromStore, setDraftsFromStore] = createSignal<DraftTask[]>([]);
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
   } = {};
 
-  // Query drafts from LiveStore - this is reactive
-  const draftsFromStore = createMemo<DraftTask[]>(() => {
-    // Trigger re-query when refresh is requested
-    refreshTrigger();
+  // Use a reactive subscription to query drafts from LiveStore
+  onMount(() => {
+    // Initial query
     try {
-      const rows = store.query(activeDraftsQuery);
-      return rows.map(rowToDraftTask);
+      const initialRows = store.query(activeDraftsQuery);
+      setDraftsFromStore(initialRows.map(rowToDraftTask));
     } catch (err) {
-      console.error('[DraftContext] Failed to query drafts:', err);
-      return [];
+      console.error('[DraftContext] Failed initial drafts query:', err);
     }
+
+    // Set up subscription for reactive updates
+    // Note: We use a polling interval as a workaround since direct subscriptions
+    // have compatibility issues with SolidJS's reactivity system
+    // Using a longer interval to avoid excessive UI updates
+    const pollInterval = setInterval(() => {
+      try {
+        const rows = store.query(activeDraftsQuery);
+        // Only update if the data has actually changed
+        const newDrafts = rows.map(rowToDraftTask);
+        const currentDrafts = draftsFromStore();
+        if (JSON.stringify(newDrafts) !== JSON.stringify(currentDrafts)) {
+          setDraftsFromStore(newDrafts);
+        }
+      } catch (err) {
+        console.error('[DraftContext] Failed to poll drafts:', err);
+      }
+    }, 2000); // Poll every 2 seconds
+
+    return () => clearInterval(pollInterval);
   });
 
   // Always have at least one draft (fallback for empty state)
@@ -159,7 +177,8 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   });
 
   const requestDraftsRefresh = () => {
-    setRefreshTrigger(prev => prev + 1);
+    // With subscriptions, the UI updates automatically
+    // This is kept for API compatibility
   };
 
   const createDraft = async (
