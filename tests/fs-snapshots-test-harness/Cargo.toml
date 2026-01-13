@@ -24,6 +24,7 @@ agentfs = ["ah-fs-snapshots/agentfs"]
 ah-fs-snapshots-daemon = { workspace = true }
 ah-repo = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 libc = { workspace = true }
 tempfile = { workspace = true }

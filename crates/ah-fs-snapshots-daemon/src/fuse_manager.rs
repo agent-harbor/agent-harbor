@@ -494,6 +494,9 @@ fn build_fs_config(request: &AgentfsFuseMountRequest) -> Result<FsConfig, FuseEr
     let mut config = FsConfig::default();
     config.cache.writeback_cache = request.writeback_cache;
     config.backstore = backstore_from_request(&request.backstore)?;
+    // Set default ownership to the requesting user so files are accessible
+    config.security.default_uid = request.uid;
+    config.security.default_gid = request.gid;
     Ok(config)
 }
 
@@ -745,19 +748,64 @@ async fn spawn_agentfs_host(
     // itself is running as root. In user-mode (non-root) we must NOT attempt to
     // manipulate supplemental groups because that requires CAP_SETGID and
     // results in EPERM, preventing the host process from spawning.
+    //
+    // On macOS, we skip privilege dropping for FUSE mounts because:
+    // 1. macFUSE requires privileges that are tied to login sessions, not just groups
+    // 2. Even with initgroups(), the subprocess lacks the session-based authorizations
+    // 3. The FUSE host runs with the requesting user's uid/gid in its config, so
+    //    file ownership is still correct within the mounted filesystem
     #[cfg(unix)]
     {
         let current_euid = unsafe { libc::geteuid() };
+
+        // On macOS, skip privilege dropping - FUSE mounting requires session-based
+        // privileges that can't be transferred via setuid/initgroups.
+        #[cfg(target_os = "macos")]
+        {
+            if current_euid == 0 && request.uid != 0 {
+                debug!(
+                    uid = request.uid,
+                    gid = request.gid,
+                    "skipping privilege drop on macOS for FUSE mount (requires session privileges)"
+                );
+            }
+        }
+
+        // On Linux, drop privileges as before
+        #[cfg(not(target_os = "macos"))]
         if current_euid == 0 && request.uid != 0 {
+            // Look up username from uid for initgroups call. We need the username
+            // to properly initialize supplementary groups.
+            let username = lookup_username(request.uid);
+            let username_for_log = username.as_ref().map(|s| s.to_string_lossy().into_owned());
+
+            debug!(
+                uid = request.uid,
+                gid = request.gid,
+                username = ?username_for_log,
+                "looked up username for privilege drop"
+            );
+
             // The unsafe block is required by CommandExt but the operations are
             // limited to setting the uid/gid of the child process.
             unsafe {
                 let uid = request.uid;
                 let gid = request.gid;
                 cmd.pre_exec(move || {
-                    // Set supplementary groups first (must be done before setuid)
-                    if libc::setgroups(0, std::ptr::null()) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                    // Initialize supplementary groups from the system user database.
+                    if let Some(ref name) = username {
+                        let result = libc::initgroups(name.as_ptr(), gid as libc::c_int);
+                        if result != 0 {
+                            // initgroups failed, fall back to clearing groups
+                            if libc::setgroups(0, std::ptr::null()) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                    } else {
+                        // No username found, clear supplementary groups
+                        if libc::setgroups(0, std::ptr::null()) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
                     // Set GID before UID (setuid drops privilege to change gid)
                     if libc::setgid(gid) != 0 {
@@ -780,6 +828,17 @@ async fn spawn_agentfs_host(
                 gid = request.gid,
                 current_euid,
                 "running as non-root; skipping privilege drop for FUSE host process"
+            );
+        }
+
+        // On macOS, also log when running as non-root
+        #[cfg(target_os = "macos")]
+        if current_euid != 0 {
+            debug!(
+                uid = request.uid,
+                gid = request.gid,
+                current_euid,
+                "running as non-root on macOS; no privilege adjustment needed"
             );
         }
     }

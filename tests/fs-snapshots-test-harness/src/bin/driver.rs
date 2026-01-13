@@ -163,11 +163,13 @@ fn run_provider_matrix(provider: String) -> Result<()> {
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 fn run_agentfs_fuse_matrix() -> Result<()> {
+    use tracing::error;
+
     let harness = match FuseHarness::new() {
         Ok(harness) => harness,
         Err(err) => {
-            info!("Skipping AgentFS FUSE matrix: {err}");
-            return Ok(());
+            error!("AgentFS FUSE matrix harness creation failed: {:#}", err);
+            anyhow::bail!("Failed to create AgentFS FUSE harness: {:#}", err);
         }
     };
     let specs = agentfs::parse_backstore_matrix();
@@ -184,7 +186,11 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
         harness.socket_path().to_string_lossy().to_string(),
     );
 
-    for spec in specs {
+    // Track mount failures to report at the end
+    let mut mount_failures: Vec<(String, String, Option<std::path::PathBuf>)> = Vec::new();
+    let mut any_succeeded = false;
+
+    for spec in &specs {
         std::env::set_var("AGENTFS_FUSE_BACKSTORE", spec.label());
         std::env::set_var(
             "AGENTFS_FUSE_MOUNT_POINT",
@@ -195,23 +201,115 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
             harness.repo_root().to_string_lossy().to_string(),
         );
 
-        let status = match harness.ensure_mounted(&spec) {
+        let status = match harness.ensure_mounted(spec) {
             Ok(status) => status,
             Err(err) => {
-                info!(
-                    "Skipping AgentFS backstore {}: failed to mount via daemon: {}",
-                    spec.label(),
-                    err
+                // Write detailed failure info to a log file for later inspection
+                let log_path = write_mount_failure_log(spec.label(), &err);
+                let error_summary = format!("{:#}", err);
+
+                error!(
+                    backstore = spec.label(),
+                    error = %error_summary,
+                    log_file = ?log_path,
+                    "AgentFS FUSE mount failed"
                 );
+
+                // Log the full error details so they're captured in test output
+                info!(
+                    "=== AgentFS FUSE mount failure for backstore '{}' ===\n{:#}\n{}=== End mount failure details ===",
+                    spec.label(),
+                    err,
+                    log_path
+                        .as_ref()
+                        .map(|p| format!("Full failure log written to: {}\n", p.display()))
+                        .unwrap_or_default()
+                );
+
+                mount_failures.push((spec.label().to_string(), error_summary, log_path));
                 continue;
             }
         };
-        log_fuse_status(&spec, &status);
+        log_fuse_status(spec, &status);
 
         scenarios::provider_matrix("agentfs")?;
+        any_succeeded = true;
+    }
+
+    // Report summary of failures
+    if !mount_failures.is_empty() {
+        use tracing::warn;
+
+        let mut summary = String::from("\n=== AgentFS FUSE Mount Failure Summary ===\n");
+        summary.push_str(&format!(
+            "Failed to mount {} of {} backstores:\n",
+            mount_failures.len(),
+            specs.len()
+        ));
+        for (label, error, log_path) in &mount_failures {
+            summary.push_str(&format!(
+                "  - {}: {}\n",
+                label,
+                error.lines().next().unwrap_or("unknown error")
+            ));
+            if let Some(path) = log_path {
+                summary.push_str(&format!("    Log: {}\n", path.display()));
+            }
+        }
+        summary.push_str("===========================================\n");
+
+        warn!("{}", summary);
+
+        // If no backstore succeeded, fail the matrix run
+        if !any_succeeded {
+            anyhow::bail!(
+                "AgentFS FUSE matrix failed: all {} backstores failed to mount. \
+                 Check the log files above for details.",
+                mount_failures.len()
+            );
+        }
     }
 
     Ok(())
+}
+
+/// Write mount failure details to a log file in the target/tests directory.
+/// Returns the path to the log file if successfully written.
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+
+    // Try to create log directory under target/tests
+    let log_dir = std::path::Path::new("target/tests/agentfs-fuse-failures");
+    if std::fs::create_dir_all(log_dir).is_err() {
+        return None;
+    }
+
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let log_filename = format!("mount-failure-{}-{}.log", backstore, timestamp);
+    let log_path = log_dir.join(&log_filename);
+
+    let mut file = match std::fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+
+    let _ = writeln!(file, "AgentFS FUSE Mount Failure Log");
+    let _ = writeln!(file, "==============================");
+    let _ = writeln!(file, "Timestamp: {}", chrono::Utc::now().to_rfc3339());
+    let _ = writeln!(file, "Backstore: {}", backstore);
+    let _ = writeln!(file);
+    let _ = writeln!(file, "Error (with full chain):");
+    let _ = writeln!(file, "{:#}", error);
+    let _ = writeln!(file);
+    let _ = writeln!(file, "Environment Variables:");
+    for (key, value) in std::env::vars() {
+        if key.starts_with("AGENTFS") || key.starts_with("AH_") || key.contains("FUSE") {
+            let _ = writeln!(file, "  {}={}", key, value);
+        }
+    }
+
+    Some(log_path)
 }
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
