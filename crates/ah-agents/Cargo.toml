@@ -65,8 +65,8 @@ path = "../ah-config-types"
 [dependencies.ah-core]
 path = "../ah-core"
 
-[dependencies.ah-recorder]
-path = "../ah-recorder"
+[dependencies.ah-logging]
+path = "../ah-logging"
 
 [dev-dependencies]
 ah-repo = { workspace = true }
@@ -77,8 +77,8 @@ tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
 
-[dependencies.ah-logging]
-path = "../ah-logging"
+[dependencies.ah-recorder]
+path = "../ah-recorder"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
