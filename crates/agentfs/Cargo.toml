@@ -16,12 +16,16 @@ default = []
 [dependencies]
 agentfs-core = { workspace = true }
 agentfs-proto = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "time", "fs", "sync"] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

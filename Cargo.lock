@@ -94,12 +94,16 @@ version = "0.1.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
+ "ah-fs-snapshots-daemon",
  "anyhow",
  "async-trait",
+ "libc",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
