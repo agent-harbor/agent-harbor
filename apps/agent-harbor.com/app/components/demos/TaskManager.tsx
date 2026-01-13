@@ -117,9 +117,8 @@ export default function TaskManager() {
   return (
     <motion.div
       className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square font-mono text-[10px] flex flex-col leading-relaxed"
-      initial={{ rotate: -1 }}
-      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
-      transition={{ duration: 0.5 }}
+      whileHover={{ borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.3 }}
     >
       <div className="flex justify-between items-center p-4 border-b border-gray-800/50">
         <div className="flex items-center gap-2 opacity-70">

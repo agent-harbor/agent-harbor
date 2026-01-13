@@ -40,9 +40,8 @@ export default function AgentDashboard() {
   return (
     <motion.div
       className="bg-gray-900 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-square sm:aspect-video lg:aspect-square relative"
-      initial={{ rotate: -1 }}
-      whileHover={{ rotate: 0, borderColor: 'rgba(0, 255, 247, 0.3)' }}
-      transition={{ duration: 0.5 }}
+      whileHover={{ borderColor: 'rgba(0, 255, 247, 0.3)' }}
+      transition={{ duration: 0.3 }}
     >
       <motion.div
         className="absolute inset-0 bg-brand/5"
