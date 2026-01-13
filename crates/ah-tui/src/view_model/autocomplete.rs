@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use futures::{StreamExt, executor};
-use nucleo_matcher::{Matcher, pattern::Pattern};
+use futures::StreamExt;
+use nucleo_matcher::pattern::Pattern;
 use tui_textarea::TextArea;
 
 use ah_core::{
@@ -126,6 +126,8 @@ struct InlineMenuViewModel {
     results: Vec<ScoredMatch>,
     token: Option<TokenPosition>,
     last_applied_id: u64,
+    last_query_time: Option<Instant>,
+    pending_search: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,11 @@ pub struct InlineAutocomplete {
     // Single Mutex protects entire cache state for thread-safe updates
     pub cache_state: Arc<std::sync::Mutex<CacheState>>,
     ghost: Option<GhostState>,
+    // Cached fuzzy matching objects for performance
+    matcher: nucleo_matcher::Matcher,
+    last_pattern: Option<(String, nucleo_matcher::pattern::Pattern)>,
+    // Incremental search cache
+    last_search_results: Option<(Trigger, Vec<ScoredMatch>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +179,9 @@ impl Clone for InlineAutocomplete {
             suspended: self.suspended,
             cache_state: Arc::clone(&self.cache_state),
             ghost: self.ghost.clone(),
+            matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
+            last_pattern: None,        // Don't clone pattern cache
+            last_search_results: None, // Don't clone search cache
         }
     }
 }
@@ -265,6 +275,9 @@ impl InlineAutocomplete {
                 last_update: None,
             })),
             ghost: None,
+            matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
+            last_pattern: None,
+            last_search_results: None,
         }
     }
 
@@ -294,56 +307,14 @@ impl InlineAutocomplete {
                 last_update: None,
             })),
             ghost: None,
+            matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT),
+            last_pattern: None,
+            last_search_results: None,
         }
     }
 
     pub fn set_show_border(&mut self, value: bool) {
         self.show_border = value;
-    }
-
-    /// Ensure cache is populated (refresh if needed)
-    fn ensure_cache(&mut self) {
-        let (need_files, need_workflows) = {
-            let cache_state = self.cache_state.lock().unwrap();
-            (cache_state.files.is_none(), cache_state.workflows.is_none())
-        };
-
-        if need_files {
-            if let Ok(mut stream) =
-                executor::block_on(self.dependencies.workspace_files.stream_repository_files())
-            {
-                let files = executor::block_on(async {
-                    let mut collected = Vec::new();
-                    while let Some(item) = stream.next().await {
-                        if let Ok(repo_file) = item {
-                            collected.push(repo_file.path);
-                        }
-                        if collected.len() >= MAX_RESULTS {
-                            break;
-                        }
-                    }
-                    collected
-                });
-                let mut cache_state = self.cache_state.lock().unwrap();
-                if cache_state.files.is_none() {
-                    cache_state.files = Some(files);
-                }
-            }
-        }
-
-        if need_workflows {
-            if let Ok(commands) = executor::block_on(
-                self.dependencies.workspace_workflows.enumerate_workflow_commands(),
-            ) {
-                let workflows: Vec<String> = commands.into_iter().map(|c| c.name).collect();
-                let mut cache_state = self.cache_state.lock().unwrap();
-                if cache_state.workflows.is_none() {
-                    cache_state.workflows = Some(workflows);
-                }
-            }
-        }
-
-        self.start_cache_refresh();
     }
 
     /// Start asynchronous cache refresh
@@ -502,6 +473,120 @@ impl InlineAutocomplete {
 
     pub fn has_actionable_suggestion(&self) -> bool {
         self.is_open() || self.ghost.is_some()
+    }
+
+    /// Process any pending debounced operations. Returns true if UI needs redraw.
+    pub fn tick(&mut self) -> bool {
+        let debounced_search_triggered = self.tick_debounced_search();
+        let cache_updated = self.check_cache_updates();
+        debounced_search_triggered || cache_updated
+    }
+
+    /// Try to perform incremental search using cached results
+    fn try_incremental_search(
+        &mut self,
+        trigger: Trigger,
+        needle: &str,
+    ) -> Option<Vec<ScoredMatch>> {
+        let (last_trigger, last_results) = self.last_search_results.as_ref()?;
+
+        // Only incremental search if same trigger and needle is longer
+        if *last_trigger != trigger || needle.len() <= last_results.len().min(3) {
+            return None;
+        }
+
+        // Check if needle starts with any of our cached results' labels
+        let base_candidate = last_results.iter().find(|result| {
+            result.item.label.starts_with(needle) || needle.starts_with(&result.item.label)
+        })?;
+
+        // If needle is an extension of the base candidate, we can refine
+        if needle.starts_with(&base_candidate.item.label) {
+            // Filter results to only include those that start with the needle
+            let filtered_results: Vec<ScoredMatch> = last_results
+                .iter()
+                .filter(|result| result.item.label.starts_with(needle))
+                .cloned()
+                .collect();
+
+            if !filtered_results.is_empty() {
+                return Some(filtered_results);
+            }
+        }
+
+        None
+    }
+
+    fn finalize_search_results(&mut self, previous_selected_id: Option<String>) {
+        // Update selection bounds
+        if let Some(prev_id) = previous_selected_id {
+            if let Some(pos) = self.vm.results.iter().position(|res| res.item.id == prev_id) {
+                self.vm.selected = pos;
+            } else if self.vm.selected >= self.vm.results.len() {
+                self.vm.selected = self.vm.results.len().saturating_sub(1);
+            }
+        } else if self.vm.selected >= self.vm.results.len() {
+            self.vm.selected = self.vm.results.len().saturating_sub(1);
+        }
+        if self.vm.results.is_empty() {
+            self.vm.selected = 0;
+        }
+
+        self.update_menu_ghost();
+    }
+
+    fn show_or_hide_menu(&mut self) {
+        // Show menu if we have results, hide if empty
+        if self.vm.results.is_empty() {
+            self.close(&mut false);
+        } else {
+            self.vm.open = true;
+        }
+    }
+
+    /// Calculate dynamic result limit based on query characteristics
+    fn calculate_dynamic_limit(&self, needle: &str) -> usize {
+        let base_limit = match needle.len() {
+            0..=2 => 10,      // Very few results for short queries
+            3..=5 => 25,      // Moderate results for medium queries
+            _ => MAX_RESULTS, // Full results for longer queries
+        };
+
+        // Further reduce limit if user is typing quickly (has pending debounced search)
+        if self.vm.pending_search {
+            base_limit.min(15)
+        } else {
+            base_limit
+        }
+    }
+
+    /// Check if cache has been updated and refresh search results if needed
+    fn check_cache_updates(&mut self) -> bool {
+        if !self.vm.open || self.vm.query.is_empty() {
+            return false;
+        }
+
+        let cache_changed = {
+            let cache_state = self.cache_state.lock().unwrap();
+            let last_update = cache_state.last_update;
+            let has_pending_refresh = cache_state.refresh_in_progress;
+
+            // Only refresh if we have a recent update and no refresh is in progress
+            last_update.is_some_and(|update_time| {
+                self.vm.last_applied_id == 0 || update_time.elapsed().as_millis() < 100
+            }) && !has_pending_refresh
+        };
+
+        if cache_changed {
+            if let Some(MenuContext::Trigger(trigger)) = self.vm.context {
+                // Re-run search with updated cache
+                let current_query = self.vm.query.clone();
+                self.perform_search_immediate(trigger, current_query);
+                return true;
+            }
+        }
+
+        false
     }
 
     pub fn accept_completion(
@@ -795,7 +880,7 @@ impl InlineAutocomplete {
             return self.set_ghost_state(None);
         };
 
-        if prefix.chars().count() < 2 {
+        if prefix.chars().count() < 1 {
             self.clear_terms_menu();
             return self.set_ghost_state(None);
         }
@@ -845,15 +930,20 @@ impl InlineAutocomplete {
             let same_trigger = current_context == Some(MenuContext::Trigger(trigger));
 
             if same_trigger {
-                // Same trigger – check if query changed and perform search if needed
+                // Same trigger – check if query changed and schedule search if needed
                 let was_open = self.vm.open;
                 self.vm.token = Some(token);
                 let query_changed = self.vm.query != query;
                 self.vm.query = query.clone(); // Update query as cursor moves
 
                 if query_changed {
-                    // Query changed - perform search with new query
-                    self.perform_search(trigger, query);
+                    // Query changed - schedule debounced search
+                    self.vm.last_query_time = Some(Instant::now());
+                    self.vm.pending_search = true;
+                    // For short queries, perform search immediately for responsiveness
+                    if query.len() <= 2 {
+                        self.perform_search_immediate(trigger, query);
+                    }
                 } else {
                     // Same query - just keep menu visible
                     self.vm.open = self.vm.open || !self.vm.results.is_empty();
@@ -864,15 +954,16 @@ impl InlineAutocomplete {
                     *needs_redraw = true;
                 }
             } else {
-                // New trigger context - reset selection and perform search
+                // New trigger context - reset selection and perform immediate search
                 self.vm.selected = 0;
                 self.vm.context = Some(MenuContext::Trigger(trigger));
                 self.vm.token = Some(token);
                 self.vm.query = query.clone();
                 self.vm.open = false;
+                self.vm.pending_search = false;
 
-                // Perform search directly using enumerators
-                self.perform_search(trigger, query);
+                // Perform search immediately for new triggers
+                self.perform_search_immediate(trigger, query);
                 let ghost_changed = self.update_menu_ghost();
                 if ghost_changed {
                     *needs_redraw = true;
@@ -899,38 +990,87 @@ impl InlineAutocomplete {
         }
     }
 
-    fn perform_search(&mut self, trigger: Trigger, needle: String) {
+    /// Check if pending debounced search should be executed
+    pub fn tick_debounced_search(&mut self) -> bool {
+        if !self.vm.pending_search {
+            return false;
+        }
+
+        if let Some(last_time) = self.vm.last_query_time {
+            if last_time.elapsed() >= QUERY_DEBOUNCE {
+                self.vm.pending_search = false;
+                if let Some(MenuContext::Trigger(trigger)) = self.vm.context {
+                    self.perform_search_immediate(trigger, self.vm.query.clone());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn perform_search_immediate(&mut self, trigger: Trigger, needle: String) {
         // Hide menu if query is empty
         if needle.is_empty() {
             self.close(&mut false);
             return;
         }
 
-        // Ensure cache is populated
-        self.ensure_cache();
+        // Start cache loading if needed (non-blocking)
+        self.start_cache_refresh();
 
+        // Try incremental search first
+        if let Some(results) = self.try_incremental_search(trigger, &needle) {
+            self.vm.results = results;
+            self.vm.last_applied_id += 1;
+            self.vm.selected = 0;
+            self.update_menu_ghost();
+            self.show_or_hide_menu();
+            self.last_search_results = Some((trigger, self.vm.results.clone()));
+            return;
+        }
+
+        // Fall back to full search
         let candidates = {
             let cache_state = self.cache_state.lock().unwrap();
             match trigger {
-                Trigger::At => cache_state.files.as_ref().unwrap_or(&vec![]).clone(),
-                Trigger::Slash => cache_state.workflows.as_ref().unwrap_or(&vec![]).clone(),
+                Trigger::At => cache_state.files.as_ref().cloned().unwrap_or_default(),
+                Trigger::Slash => cache_state.workflows.as_ref().cloned().unwrap_or_default(),
             }
         };
 
-        // Perform fuzzy matching
-        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let pattern = Pattern::new(
-            needle.as_str(),
-            nucleo_matcher::pattern::CaseMatching::Ignore,
-            nucleo_matcher::pattern::Normalization::Smart,
-            nucleo_matcher::pattern::AtomKind::Fuzzy,
-        );
+        // Reuse or create fuzzy matching objects
+        let pattern = if let Some((ref cached_needle, ref cached_pattern)) = self.last_pattern {
+            if cached_needle == &needle {
+                // Reuse existing pattern for same needle
+                cached_pattern.clone()
+            } else {
+                // Create new pattern and cache it
+                let new_pattern = Pattern::new(
+                    needle.as_str(),
+                    nucleo_matcher::pattern::CaseMatching::Ignore,
+                    nucleo_matcher::pattern::Normalization::Smart,
+                    nucleo_matcher::pattern::AtomKind::Fuzzy,
+                );
+                self.last_pattern = Some((needle.clone(), new_pattern.clone()));
+                new_pattern
+            }
+        } else {
+            // Create new pattern and cache it
+            let new_pattern = Pattern::new(
+                needle.as_str(),
+                nucleo_matcher::pattern::CaseMatching::Ignore,
+                nucleo_matcher::pattern::Normalization::Smart,
+                nucleo_matcher::pattern::AtomKind::Fuzzy,
+            );
+            self.last_pattern = Some((needle.clone(), new_pattern.clone()));
+            new_pattern
+        };
 
         let mut results: Vec<ScoredMatch> = candidates
             .iter()
             .filter_map(|candidate| {
                 let haystack = nucleo_matcher::Utf32String::from(candidate.as_str());
-                let score = pattern.score(haystack.slice(..), &mut matcher);
+                let score = pattern.score(haystack.slice(..), &mut self.matcher);
                 if score.is_some() {
                     Some(ScoredMatch {
                         item: Item {
@@ -952,8 +1092,9 @@ impl InlineAutocomplete {
         // Sort by score (higher is better)
         results.sort_by(|a, b| b.score.cmp(&a.score));
 
-        // Limit results
-        results.truncate(MAX_RESULTS);
+        // Dynamic result limiting based on query characteristics
+        let dynamic_limit = self.calculate_dynamic_limit(&needle);
+        results.truncate(dynamic_limit);
 
         let previous_selected_id =
             self.vm.results.get(self.vm.selected).map(|item| item.item.id.clone());
@@ -962,28 +1103,9 @@ impl InlineAutocomplete {
         self.vm.results = results;
         self.vm.last_applied_id += 1;
 
-        // Update selection bounds
-        if let Some(prev_id) = previous_selected_id {
-            if let Some(pos) = self.vm.results.iter().position(|res| res.item.id == prev_id) {
-                self.vm.selected = pos;
-            } else if self.vm.selected >= self.vm.results.len() {
-                self.vm.selected = self.vm.results.len().saturating_sub(1);
-            }
-        } else if self.vm.selected >= self.vm.results.len() {
-            self.vm.selected = self.vm.results.len().saturating_sub(1);
-        }
-        if self.vm.results.is_empty() {
-            self.vm.selected = 0;
-        }
-
-        self.update_menu_ghost();
-
-        // Show menu if we have results, hide if empty
-        if self.vm.results.is_empty() {
-            self.close(&mut false);
-        } else {
-            self.vm.open = true;
-        }
+        self.finalize_search_results(previous_selected_id);
+        self.show_or_hide_menu();
+        self.last_search_results = Some((trigger, self.vm.results.clone()));
     }
 
     pub fn menu_state(&self) -> Option<AutocompleteMenuState<'_>> {
