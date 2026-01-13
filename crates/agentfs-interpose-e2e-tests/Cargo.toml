@@ -3,6 +3,7 @@
 
 [package]
 name = "agentfs-interpose-e2e-tests"
+description = "End-to-end tests for AgentFS interpose mode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,29 +15,24 @@ name = "agentfs-interpose-test-helper"
 path = "src/bin/test_helper.rs"
 
 [dependencies]
-libc = "0.2"
-once_cell = "1.19"
-ssz = { package = "ethereum_ssz", version = "0.8" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
-tempfile = "3.8"
+agentfs-core = { workspace = true }
+agentfs-daemon = { workspace = true }
+agentfs-proto = { workspace = true }
+agentfs-test-helper = { workspace = true }
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+libc = { workspace = true }
+once_cell = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
-unicode-normalization = "0.1"
-
-[dependencies.agentfs-core]
-path = "../agentfs-core"
-
-[dependencies.agentfs-daemon]
-path = "../agentfs-daemon"
-
-[dependencies.agentfs-proto]
-path = "../agentfs-proto"
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
-rstest = "0.23"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+rstest = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
-fsevent-sys = "5.1"
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+fsevent-sys = { workspace = true }
