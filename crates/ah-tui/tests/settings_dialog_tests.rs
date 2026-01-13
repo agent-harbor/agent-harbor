@@ -481,6 +481,72 @@ fn test_apply_changes_updates_default_agents_from_active_agents_tab() {
 }
 
 #[test]
+fn test_space_toggles_active_agent_but_enter_does_not() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("active_agents_space_vs_enter");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Provide a single available agent and start with nothing enabled.
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    state.active_tab = SettingsTab::ActiveAgents;
+    state.active_agents.available_agents = vec![agent_choice.clone()];
+    state.active_agents.enabled_agents.clear();
+
+    // Press Space: should toggle the agent on.
+    let space_event = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled_space = state.handle_key_event(&space_event, &settings);
+
+    writeln!(
+        log,
+        "After Space: handled_space={}, enabled_agents={:?}",
+        handled_space, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert!(
+        handled_space,
+        "Space should be handled in Active Agents tab (log: {log_hint})"
+    );
+    assert_eq!(
+        state.active_agents.enabled_agents,
+        vec![agent_choice.clone()],
+        "Space should enable the selected agent (log: {log_hint})"
+    );
+
+    // Press Enter: should NOT change the enabled set.
+    let enter_event = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled_enter = state.handle_key_event(&enter_event, &settings);
+
+    writeln!(
+        log,
+        "After Enter: handled_enter={}, enabled_agents={:?}",
+        handled_enter, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.active_agents.enabled_agents,
+        vec![agent_choice],
+        "Enter should not toggle the selected agent in Active Agents tab (log: {log_hint})"
+    );
+}
+
+#[test]
 fn test_apply_changes_updates_keymap_for_modified_shortcuts() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 

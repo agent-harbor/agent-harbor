@@ -374,6 +374,103 @@ fn test_agent_selection_uses_original_index() {
     }
 }
 
+/// Test that the agent selection modal shows only the models that were
+/// chosen in the Settings dialog (Settings::default_agents), falling back
+/// to all models when no defaults are configured.
+#[test]
+fn test_agent_selection_respects_default_agents() {
+    use ah_tui::view_model::task_entry::CardFocusElement;
+    use ah_tui::view_model::{ModalState, ModalType};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> = Arc::new(
+        DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let task_manager: Arc<dyn TaskManager> = Arc::new(MockRestClient::new());
+    let mock_client = MockRestClient::new();
+    let repositories_enumerator: Arc<dyn RepositoriesEnumerator> = Arc::new(
+        ah_core::RemoteRepositoriesEnumerator::new(mock_client.clone(), "http://test".to_string()),
+    );
+    let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(
+        ah_core::RemoteBranchesEnumerator::new(mock_client, "http://test".to_string()),
+    );
+
+    // Build a catalog and use only the first agent as the default/active agent
+    let catalog_for_defaults = create_test_catalog();
+    let first_agent_choice = catalog_for_defaults.agents[0].to_agent_choice();
+
+    let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = Arc::new(
+        ah_core::agent_catalog::MockAgentsEnumerator::new(create_test_catalog()),
+    );
+
+    let settings = ah_tui::settings::Settings {
+        default_agents: Some(vec![first_agent_choice.clone()]),
+        ..ah_tui::settings::Settings::default()
+    };
+
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        TuiConfig::default(),
+        None,
+        ui_tx,
+    );
+
+    // Manually set available models from the test catalog
+    let catalog = create_test_catalog();
+    vm.available_models = catalog.agents.into_iter().map(|m| m.to_agent_choice()).collect();
+
+    // Sanity check: catalog has 2 agents, but defaults specify only the first
+    assert_eq!(vm.available_models.len(), 2);
+
+    vm.create_draft_task(
+        "Test task with defaults".to_string(),
+        "test-repo".to_string(),
+        "main".to_string(),
+        vec![],
+        CardFocusElement::TaskDescription,
+    );
+
+    // Open the agent selection modal
+    vm.open_modal(ModalState::ModelSearch);
+
+    // Verify that only the default/active agent is presented
+    if let Some(modal) = &vm.active_modal {
+        match &modal.modal_type {
+            ModalType::AgentSelection { options } => {
+                assert_eq!(options.len(), 1, "Modal should only show the default agent");
+
+                let opt = &options[0];
+                let model_at_index = &vm.available_models[opt.original_index];
+                assert_eq!(model_at_index.display_name(), opt.name);
+                assert_eq!(
+                    model_at_index.agent.software,
+                    first_agent_choice.agent.software
+                );
+                assert_eq!(
+                    model_at_index.agent.version,
+                    first_agent_choice.agent.version
+                );
+                assert_eq!(model_at_index.model, first_agent_choice.model);
+            }
+            _ => panic!("Expected AgentSelection modal"),
+        }
+    } else {
+        panic!("Expected an active modal after opening ModelSearch");
+    }
+}
+
 /// Test that multiple selected agents are all launched (not just the first one)
 /// This tests the bug fix where only the first agent would start when multiple agents were selected
 #[test]
