@@ -6,9 +6,12 @@
 // LiveStore schema and events for Agent Harbor WebUI data layer
 // Reference: https://livestore.dev/
 
-import { makeSchema, State, Schema } from '@livestore/livestore';
+import { makeSchema, State, Schema, Events } from '@livestore/livestore';
 
-// SQLite table definitions used by materializers and queries
+// ============================================================================
+// Table Definitions
+// ============================================================================
+
 export const drafts = State.SQLite.table({
   name: 'drafts',
   columns: {
@@ -44,7 +47,7 @@ export const sessions = State.SQLite.table({
 export const sessionEvents = State.SQLite.table({
   name: 'session_events',
   columns: {
-    id: State.SQLite.text({ primaryKey: true }), // `${sessionId}:${ts.getTime()}:${type}:${tool_name ?? ''}`
+    id: State.SQLite.text({ primaryKey: true }),
     sessionId: State.SQLite.text({}),
     type: State.SQLite.text({}),
     payloadJson: State.SQLite.text({}),
@@ -55,13 +58,161 @@ export const sessionEvents = State.SQLite.table({
 // Collected tables
 export const tables = { drafts, sessions, sessionEvents };
 
-// Create state using the tables (no custom materializers for now)
-export const state = State.SQLite.makeState({ tables, materializers: {} });
+// ============================================================================
+// Event Definitions
+// ============================================================================
 
-// Create schema with state (events can be added later)
-export const schema = makeSchema({ state, events: {} });
+export const events = {
+  // Draft events
+  draftCreated: Events.synced({
+    name: 'v1.DraftCreated',
+    schema: Schema.Struct({
+      id: Schema.String,
+      prompt: Schema.String,
+      repoMode: Schema.String,
+      repoUrl: Schema.NullOr(Schema.String),
+      repoBranch: Schema.NullOr(Schema.String),
+      runtimeType: Schema.String,
+      deliveryMode: Schema.String,
+      agentsJson: Schema.String,
+      createdAt: Schema.DateFromNumber,
+      updatedAt: Schema.DateFromNumber,
+    }),
+  }),
 
-// Type exports - Simplified types to avoid complex generics
+  draftUpdated: Events.synced({
+    name: 'v1.DraftUpdated',
+    schema: Schema.Struct({
+      id: Schema.String,
+      prompt: Schema.optional(Schema.String),
+      repoMode: Schema.optional(Schema.String),
+      repoUrl: Schema.optional(Schema.NullOr(Schema.String)),
+      repoBranch: Schema.optional(Schema.NullOr(Schema.String)),
+      runtimeType: Schema.optional(Schema.String),
+      deliveryMode: Schema.optional(Schema.String),
+      agentsJson: Schema.optional(Schema.String),
+      updatedAt: Schema.DateFromNumber,
+    }),
+  }),
+
+  draftDeleted: Events.synced({
+    name: 'v1.DraftDeleted',
+    schema: Schema.Struct({
+      id: Schema.String,
+      deletedAt: Schema.DateFromNumber,
+    }),
+  }),
+
+  // Session events
+  sessionCreated: Events.synced({
+    name: 'v1.SessionCreated',
+    schema: Schema.Struct({
+      id: Schema.String,
+      prompt: Schema.String,
+      repoUrl: Schema.NullOr(Schema.String),
+      repoBranch: Schema.NullOr(Schema.String),
+      agentType: Schema.String,
+      agentVersion: Schema.String,
+      status: Schema.String,
+      createdAt: Schema.DateFromNumber,
+    }),
+  }),
+
+  sessionStatusChanged: Events.synced({
+    name: 'v1.SessionStatusChanged',
+    schema: Schema.Struct({
+      id: Schema.String,
+      status: Schema.String,
+      updatedAt: Schema.DateFromNumber,
+    }),
+  }),
+};
+
+// ============================================================================
+// Materializers - Map events to SQLite mutations
+// ============================================================================
+
+const materializers = State.SQLite.materializers(events, {
+  'v1.DraftCreated': ({
+    id,
+    prompt,
+    repoMode,
+    repoUrl,
+    repoBranch,
+    runtimeType,
+    deliveryMode,
+    agentsJson,
+    createdAt,
+    updatedAt,
+  }) =>
+    drafts.insert({
+      id,
+      prompt,
+      repoMode,
+      repoUrl,
+      repoBranch,
+      runtimeType,
+      deliveryMode,
+      agentsJson,
+      createdAt,
+      updatedAt,
+      deletedAt: null,
+    }),
+
+  'v1.DraftUpdated': ({ id, updatedAt, ...updates }) =>
+    drafts.update({
+      where: { id },
+      set: {
+        ...updates,
+        updatedAt,
+      },
+    }),
+
+  'v1.DraftDeleted': ({ id, deletedAt }) =>
+    drafts.update({
+      where: { id },
+      set: { deletedAt },
+    }),
+
+  'v1.SessionCreated': ({
+    id,
+    prompt,
+    repoUrl,
+    repoBranch,
+    agentType,
+    agentVersion,
+    status,
+    createdAt,
+  }) =>
+    sessions.insert({
+      id,
+      prompt,
+      repoUrl,
+      repoBranch,
+      agentType,
+      agentVersion,
+      status,
+      createdAt,
+      updatedAt: null,
+    }),
+
+  'v1.SessionStatusChanged': ({ id, status, updatedAt }) =>
+    sessions.update({
+      where: { id },
+      set: { status, updatedAt },
+    }),
+});
+
+// Create state using the tables and materializers
+export const state = State.SQLite.makeState({ tables, materializers });
+
+// Create schema with state and events
+export const schema = makeSchema({ state, events });
+
+// ============================================================================
+// Type Exports
+// ============================================================================
+
 export interface DraftRow {
   id: string;
   prompt: string;
@@ -95,3 +246,23 @@ export interface SessionEventRow {
   payloadJson: string;
   ts: Date;
 }
+
+// ============================================================================
+// Helper Queries
+// ============================================================================
+
+/** Query to get all non-deleted drafts, ordered by creation date (newest first) */
+export const activeDraftsQuery = drafts
+  .select()
+  .where({ deletedAt: null })
+  .orderBy('createdAt', 'desc');
+
+/** Query to get all sessions, ordered by creation date (newest first) */
+export const allSessionsQuery = sessions.select().orderBy('createdAt', 'desc');
+
+/** Query to get a single draft by ID */
+export const draftByIdQuery = (id: string) =>
+  drafts.select().where({ id, deletedAt: null }).limit(1);
+
+/** Query to get a single session by ID */
+export const sessionByIdQuery = (id: string) => sessions.select().where({ id }).limit(1);

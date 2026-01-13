@@ -27,6 +27,8 @@ import {
   type DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
+import { useStore } from '../livestore/LiveStoreProvider';
+import { events, activeDraftsQuery, type DraftRow } from '../livestore/schema';
 
 // Draft types matching LiveStore schema
 export interface DraftAgent {
@@ -61,6 +63,35 @@ export interface DraftUpdate {
   runtime?: Partial<DraftTask['runtime']>;
   delivery?: Partial<DraftTask['delivery']>;
 }
+
+/** Convert a LiveStore DraftRow to a DraftTask */
+const rowToDraftTask = (row: DraftRow): DraftTask => {
+  let agents: DraftAgent[] = [];
+  try {
+    agents = JSON.parse(row.agentsJson || '[]');
+  } catch {
+    agents = [];
+  }
+
+  return {
+    id: row.id,
+    prompt: row.prompt,
+    repo: {
+      mode: (row.repoMode as DraftTask['repo']['mode']) || 'git',
+      url: row.repoUrl || undefined,
+      branch: row.repoBranch || undefined,
+    },
+    agents,
+    runtime: {
+      type: (row.runtimeType as DraftTask['runtime']['type']) || 'devcontainer',
+    },
+    delivery: {
+      mode: (row.deliveryMode as DraftTask['delivery']['mode']) || 'pr',
+    },
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+};
 
 const createFallbackDraft = (): DraftTask => ({
   id: 'local-draft-new',
@@ -97,16 +128,30 @@ interface DraftProviderProps {
 }
 
 export const DraftProvider: Component<DraftProviderProps> = props => {
+  const store = useStore();
   const [error, setError] = createSignal<string | null>(null);
-  const [clientDrafts, setClientDrafts] = createSignal<DraftTask[]>([]);
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
   } = {};
 
+  // Query drafts from LiveStore - this is reactive
+  const draftsFromStore = createMemo<DraftTask[]>(() => {
+    // Trigger re-query when refresh is requested
+    refreshTrigger();
+    try {
+      const rows = store.query(activeDraftsQuery);
+      return rows.map(rowToDraftTask);
+    } catch (err) {
+      console.error('[DraftContext] Failed to query drafts:', err);
+      return [];
+    }
+  });
+
+  // Always have at least one draft (fallback for empty state)
   const drafts = createMemo<DraftTask[]>(() => {
-    const items = clientDrafts();
+    const items = draftsFromStore();
     if (items.length === 0) {
       return [createFallbackDraft()];
     }
@@ -117,27 +162,38 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     setRefreshTrigger(prev => prev + 1);
   };
 
-  // Drafts will be managed by LiveStore - this is a simplified version
-  createEffect(() => {
-    refreshTrigger();
-    // Data comes from LiveStore queries in components
-  });
-
   const createDraft = async (
     draft: Omit<DraftTask, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<DraftTask | null> => {
     try {
       setError(null);
-      const now = new Date().toISOString();
+      const now = new Date();
+      const id = `draft-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+      // Commit event to LiveStore
+      store.commit(
+        events.draftCreated({
+          id,
+          prompt: draft.prompt,
+          repoMode: draft.repo.mode,
+          repoUrl: draft.repo.url || null,
+          repoBranch: draft.repo.branch || null,
+          runtimeType: draft.runtime.type,
+          deliveryMode: draft.delivery.mode,
+          agentsJson: JSON.stringify(draft.agents),
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+
       const fullDraft: DraftTask = {
         ...draft,
-        id: `draft-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-        createdAt: now,
-        updatedAt: now,
+        id,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
       };
 
-      console.log('[DraftContext] Draft created:', fullDraft);
-      setClientDrafts(prev => [fullDraft, ...prev]);
+      console.log('[DraftContext] Draft created:', fullDraft.id);
 
       // Dispatch custom event for components to listen to
       if (typeof window !== 'undefined') {
@@ -156,7 +212,21 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const removeDraft = async (id: string): Promise<boolean> => {
     try {
       setError(null);
-      setClientDrafts(prev => prev.filter(draft => draft.id !== id));
+
+      // For fallback draft, just skip
+      if (id === 'local-draft-new') {
+        return true;
+      }
+
+      // Commit delete event to LiveStore (soft delete)
+      store.commit(
+        events.draftDeleted({
+          id,
+          deletedAt: new Date(),
+        }),
+      );
+
+      console.log('[DraftContext] Draft deleted:', id);
       draftCallbacks.onDraftRemoved?.(id);
       return true;
     } catch (err) {
@@ -170,29 +240,56 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const updateDraft = async (id: string, updates: Partial<DraftUpdate>): Promise<boolean> => {
     try {
       setError(null);
-      setClientDrafts(prev =>
-        prev.map(current => {
-          if (current.id !== id) {
-            return current;
-          }
 
-          const nextMode = updates.repo?.mode || current.repo?.mode || 'git';
-          const nextRepo = updates.repo
-            ? {
-                ...current.repo,
-                ...updates.repo,
-                mode: nextMode as DraftTask['repo']['mode'],
-              }
-            : current.repo;
+      // For fallback draft, create it first then update
+      if (id === 'local-draft-new') {
+        const newDraft = await createDraft({
+          prompt: updates.prompt || '',
+          repo: {
+            mode: updates.repo?.mode || 'git',
+            url: updates.repo?.url,
+            branch: updates.repo?.branch,
+          },
+          agents: updates.agents || [],
+          runtime: { type: updates.runtime?.type || 'devcontainer' },
+          delivery: { mode: updates.delivery?.mode || 'pr' },
+        });
+        return newDraft !== null;
+      }
 
-          return {
-            ...current,
-            ...updates,
-            repo: nextRepo,
-            updatedAt: new Date().toISOString(),
-          } as DraftTask;
-        }),
-      );
+      const now = new Date();
+
+      // Build update payload
+      const updatePayload: Record<string, unknown> = {
+        id,
+        updatedAt: now,
+      };
+
+      if (updates.prompt !== undefined) {
+        updatePayload.prompt = updates.prompt;
+      }
+      if (updates.repo?.mode !== undefined) {
+        updatePayload.repoMode = updates.repo.mode;
+      }
+      if (updates.repo?.url !== undefined) {
+        updatePayload.repoUrl = updates.repo.url || null;
+      }
+      if (updates.repo?.branch !== undefined) {
+        updatePayload.repoBranch = updates.repo.branch || null;
+      }
+      if (updates.runtime?.type !== undefined) {
+        updatePayload.runtimeType = updates.runtime.type;
+      }
+      if (updates.delivery?.mode !== undefined) {
+        updatePayload.deliveryMode = updates.delivery.mode;
+      }
+      if (updates.agents !== undefined) {
+        updatePayload.agentsJson = JSON.stringify(updates.agents);
+      }
+
+      // Commit update event to LiveStore
+      store.commit(events.draftUpdated(updatePayload as Parameters<typeof events.draftUpdated>[0]));
+
       return true;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to update draft';
@@ -203,9 +300,32 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const handleDraftTaskCreated = async (draft: DraftTask, taskId: string) => {
+    // Create a session from the draft
+    try {
+      const primaryAgent = draft.agents?.[0];
+
+      store.commit(
+        events.sessionCreated({
+          id: taskId,
+          prompt: draft.prompt,
+          repoUrl: draft.repo.url || null,
+          repoBranch: draft.repo.branch || null,
+          agentType: primaryAgent?.type || 'unknown',
+          agentVersion: primaryAgent?.version || '1.0',
+          status: 'queued',
+          createdAt: new Date(),
+        }),
+      );
+
+      console.log('[DraftContext] Session created:', taskId);
+    } catch (err) {
+      console.error('Failed to create session:', err);
+    }
+
+    // Remove the draft
     const success = await removeDraft(draft.id);
     if (!success) {
-      setClientDrafts(prev => prev.filter(item => item.id !== draft.id));
+      requestDraftsRefresh();
     }
     draftCallbacks.onTaskCreated?.(taskId);
   };
@@ -355,23 +475,37 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         throw new Error('No repository selected');
       }
 
-      // TODO: Implement via LiveStore event
-      console.log('Submit task:', {
+      // Create task/session via LiveStore
+      const taskId = `session-${Date.now()}`;
+      const currentDraft = draft();
+
+      // Update draft with final values before creating task
+      await updateDraft(currentDraft.id, {
         prompt: autoSave.prompt(),
         repo: {
-          mode: 'git' as const,
+          mode: 'git',
           url: repository.url,
           branch: selectedBranch(),
         },
-        agent: {
-          type: primaryAgent.type,
-          version: primaryAgent.version,
-        },
+        agents,
       });
 
-      // Simulate task creation
-      const taskId = `session-${Date.now()}`;
-      await handleDraftTaskCreated(draft(), taskId);
+      // Create the session and remove draft
+      await handleDraftTaskCreated(
+        {
+          ...currentDraft,
+          prompt: autoSave.prompt(),
+          repo: {
+            mode: 'git',
+            url: repository.url,
+            branch: selectedBranch(),
+          },
+          agents,
+        },
+        taskId,
+      );
+
+      console.log('[DraftContext] Task submitted:', taskId);
     } catch (error) {
       console.error('Failed to create task:', error);
     } finally {

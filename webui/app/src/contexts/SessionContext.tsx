@@ -3,18 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import {
-  createContext,
-  useContext,
-  createSignal,
-  Component,
-  JSX,
-  createEffect,
-  createMemo,
-} from 'solid-js';
+import { createContext, useContext, createSignal, Component, JSX, createMemo } from 'solid-js';
 
 import { useToast } from './ToastContext';
 import type { Session as ApiSession } from '../lib/api';
+import { useStore } from '../livestore/LiveStoreProvider';
+import { allSessionsQuery, events, type SessionRow } from '../livestore/schema';
 
 // Re-export the API Session type for consistency
 export type Session = ApiSession;
@@ -29,6 +23,26 @@ export interface SessionsResponse {
     totalPages: number;
   };
 }
+
+/** Convert a LiveStore SessionRow to a Session */
+const rowToSession = (row: SessionRow): Session => ({
+  id: row.id,
+  status: row.status as Session['status'],
+  createdAt: row.createdAt.toISOString(),
+  prompt: row.prompt,
+  repo: {
+    url: row.repoUrl || '',
+    branch: row.repoBranch || 'main',
+  },
+  runtime: {
+    type: 'devcontainer',
+  },
+  agent: {
+    type: row.agentType,
+    version: row.agentVersion,
+  },
+  links: {},
+});
 
 const STATUS_OPTIONS = [
   { value: '', label: 'All Sessions' },
@@ -65,19 +79,28 @@ interface SessionProviderProps {
 }
 
 export const SessionProvider: Component<SessionProviderProps> = props => {
+  const store = useStore();
   const { addToast, addToastWithActions } = useToast();
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
-  const [clientSessions, _setClientSessions] = createSignal<Session[]>([]);
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
 
+  // Query sessions from LiveStore - this is reactive
+  const sessionsFromStore = createMemo<Session[]>(() => {
+    refreshTrigger();
+    try {
+      const rows = store.query(allSessionsQuery);
+      return rows.map(rowToSession);
+    } catch (err) {
+      console.error('[SessionContext] Failed to query sessions:', err);
+      return [];
+    }
+  });
+
   const sessionsData = createMemo<SessionsResponse>(() => {
-    const items = clientSessions();
-    const sortedItems = [...items].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
+    const items = sessionsFromStore();
     return {
-      items: sortedItems,
+      items,
       pagination: { page: 1, perPage: 50, total: items.length, totalPages: 1 },
     };
   });
@@ -95,20 +118,17 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     setRefreshTrigger(prev => prev + 1);
   };
 
-  // In a LiveStore-based setup, sessions come from the store via queries
-  // For now, we start with an empty list and data will be populated via LiveStore events
-  createEffect(() => {
-    refreshTrigger();
-    // Sessions are now managed by LiveStore - this is a placeholder for compatibility
-    // The actual session data will come from LiveStore queries in components
-  });
-
   const stopSession = async (sessionId: string) => {
     try {
-      // TODO: Implement via LiveStore event or API call
-      console.log('Stop session:', sessionId);
+      // Update session status via LiveStore
+      store.commit(
+        events.sessionStatusChanged({
+          id: sessionId,
+          status: 'stopping',
+          updatedAt: new Date(),
+        }),
+      );
       addToast('info', 'Session stop requested');
-      requestSessionsRefresh();
     } catch (error) {
       console.error('Failed to stop session:', error);
       addToast('error', 'Failed to stop session. Please try again.');
@@ -121,9 +141,14 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
         label: 'Cancel Session',
         onClick: async () => {
           try {
-            // TODO: Implement via LiveStore event or API call
-            console.log('Cancel session:', sessionId);
-            requestSessionsRefresh();
+            // Update session status via LiveStore
+            store.commit(
+              events.sessionStatusChanged({
+                id: sessionId,
+                status: 'cancelled',
+                updatedAt: new Date(),
+              }),
+            );
             addToast('success', 'Session cancelled successfully');
           } catch (error) {
             console.error('Failed to cancel session:', error);

@@ -8,7 +8,7 @@ import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { useStore } from '../../../livestore/LiveStoreProvider';
-import { tables } from '../../../livestore/schema';
+import { sessionByIdQuery, type SessionRow } from '../../../livestore/schema';
 import {
   mockModifiedFiles,
   getDiffContentForFile,
@@ -35,8 +35,23 @@ export default function TaskDetailsPage() {
 
     try {
       // Query the sessions table directly from LiveStore
-      const sessions = store.query(tables.sessions.select().where({ id }).limit(1));
-      return sessions[0] || null;
+      const query = sessionByIdQuery(id);
+      const sessions = store.query(query);
+      const session = sessions[0] as SessionRow | undefined;
+
+      if (!session) return null;
+
+      // Convert to display format
+      return {
+        id: session.id,
+        status: session.status,
+        prompt: session.prompt,
+        repoUrl: session.repoUrl,
+        repoBranch: session.repoBranch,
+        agentType: session.agentType,
+        agentVersion: session.agentVersion,
+        createdAt: session.createdAt,
+      };
     } catch (error) {
       console.error('Failed to load task details:', error);
       return null;
@@ -122,13 +137,54 @@ export default function TaskDetailsPage() {
         <div class="flex min-h-screen items-center justify-center bg-gray-50">
           <div class="text-center">
             <h2 class="mb-2 text-xl font-semibold text-gray-900">Task not found</h2>
-            <p class="text-gray-600">The requested task could not be loaded.</p>
+            <p class="mb-4 text-gray-600">The requested task could not be loaded.</p>
+            <button
+              onClick={() => navigate('/')}
+              class="rounded bg-blue-600 px-4 py-2 text-white hover:bg-blue-700"
+            >
+              Back to Dashboard
+            </button>
           </div>
         </div>
       }
     >
       <div class="min-h-screen bg-gray-50" data-testid="task-details">
-        <div class="flex h-[calc(100vh-80px)]">
+        {/* Task header */}
+        <div class="border-b border-gray-200 bg-white px-6 py-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h1 class="text-lg font-semibold text-gray-900">Task: {taskId()}</h1>
+              <p class="mt-1 text-sm text-gray-600">{task()?.prompt || 'No description'}</p>
+            </div>
+            <div class="flex items-center gap-4">
+              <span
+                class="rounded-full px-3 py-1 text-sm font-medium"
+                classList={{
+                  'bg-green-100 text-green-800': task()?.status === 'completed',
+                  'bg-blue-100 text-blue-800': task()?.status === 'running',
+                  'bg-yellow-100 text-yellow-800': task()?.status === 'queued',
+                  'bg-red-100 text-red-800': task()?.status === 'failed',
+                  'bg-gray-100 text-gray-800': ![
+                    'completed',
+                    'running',
+                    'queued',
+                    'failed',
+                  ].includes(task()?.status || ''),
+                }}
+              >
+                {task()?.status || 'Unknown'}
+              </span>
+              <button
+                onClick={() => navigate('/')}
+                class="rounded border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
+              >
+                ← Back
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex h-[calc(100vh-140px)]">
           <div class="flex w-3/10 flex-col border-r border-gray-200 bg-white">
             <ModifiedFiles
               files={filteredModifiedFiles()}
