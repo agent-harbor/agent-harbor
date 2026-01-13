@@ -300,6 +300,7 @@ dependencies = [
  "agentfs-core",
  "agentfs-daemon",
  "agentfs-proto",
+ "agentfs-test-helper",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ethereum_ssz",
@@ -348,6 +349,15 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "agentfs-test-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4448,6 +4458,7 @@ dependencies = [
  "ah-repo",
  "anyhow",
  "assert_cmd",
+ "chrono",
  "clap",
  "libc",
  "regex",
