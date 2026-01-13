@@ -79,8 +79,8 @@ fn renders_interleaved_events_and_user_input() {
             timestamp: std::time::Instant::now(),
         },
     );
-    // Clear input (simulated)
-    // vm.task_entry.set_text(""); // If we had access to clear text
+    // Clear input after submission (using the task_entry_mut accessor)
+    vm.task_entry_mut().clear();
 
     // Verify that we have exactly 2 rows (initial thought + unconfirmed user input)
     assert_eq!(

@@ -282,11 +282,21 @@ impl AgentExecutor for AcpAgent {
             cmd.arg("--prompt").arg(prompt);
         }
         cmd.current_dir(&config.working_dir);
-        cmd.env("HOME", &config.home_dir);
+
+        // IMPORTANT: Do NOT set HOME for `ah tui acp-client` itself.
+        //
+        // HOME modification policy (see specs/Public/Credentials-Management.md):
+        // - `ah tui acp-client` inherits the user's HOME to discover its own config files
+        // - Only the actual ACP agent (e.g., claude-code-acp, codex-acp) should run with
+        //   a session-specific HOME when using custom credentials
+        //
+        // We pass the session home via --session-home argument so acp-client can set
+        // HOME for the actual ACP agent spawn, not for itself.
+        cmd.arg("--session-home").arg(&config.home_dir);
 
         // Set up agent-specific home directories for ACP wrappers.
-        // This matches the pattern used by native agent executors and allows Agent Harbor's
-        // credential manager to populate the session directory with credentials.
+        // These env vars are passed through to `ah tui acp-client` which forwards
+        // them to the actual ACP agent binary.
         let binary_name = launch.binary.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // codex-acp: Set up CODEX_HOME
@@ -342,10 +352,13 @@ impl AgentExecutor for AcpAgent {
             cmd.env("ACP_INITIAL_PROMPT", prompt);
         }
 
-        // Note: ACP agents follow a structured JSON-RPC protocol where the agent always
-        // completes a turn and returns a stopReason. The non_interactive flag controls
-        // client behavior (whether to exit after the first turn), not agent behavior.
-        // The ACP client binary handles this internally based on its own logic.
+        // Pass output configuration to the ACP client.
+        // - non_interactive: Exit after first turn completes; hide task entry when using TUI
+        // - output_format: Controls whether to use TUI (text) or JSON output
+        if config.output_config.non_interactive {
+            cmd.arg("--non-interactive");
+        }
+        cmd.arg("--output-format").arg(config.output_config.output_format.to_string());
 
         // Log output configuration for debugging
         debug!(

@@ -70,6 +70,13 @@ ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 strsim = "0.11"
 
+[features]
+default = []
+# Enable raw ACP JSON-RPC traffic logging to a file.
+# When enabled, set AH_ACP_RAW_LOG to specify the output file path.
+# The file will contain newline-delimited JSON objects with direction and message fields.
+acp-raw-log = []
+
 [dev-dependencies]
 ah-rest-mock-client = { workspace = true }
 ah-test-scenarios = { workspace = true }

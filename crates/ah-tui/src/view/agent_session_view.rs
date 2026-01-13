@@ -877,7 +877,12 @@ pub fn render_agent_session(
         height: area.height,
     };
 
-    let mut instruction_height = vm.task_entry().height.saturating_add(4).max(8);
+    // In non-interactive mode (show_task_entry=false), don't allocate space for the task entry
+    let mut instruction_height = if vm.show_task_entry() {
+        vm.task_entry().height.saturating_add(4).max(8)
+    } else {
+        0
+    };
     let hero_idx = vm.activity().len().saturating_sub(1);
     let hero_row = vm.activity().get(hero_idx);
     let hero_height = hero_row
@@ -890,7 +895,9 @@ pub fn render_agent_session(
     let fixed_heights = header_height + hero_height + footer_height;
     if fixed_heights + instruction_height + min_timeline > inner.height {
         let overflow = fixed_heights + instruction_height + min_timeline - inner.height;
-        instruction_height = instruction_height.saturating_sub(overflow).max(3);
+        instruction_height = instruction_height
+            .saturating_sub(overflow)
+            .max(if vm.show_task_entry() { 3 } else { 0 });
     }
     let timeline_height = inner
         .height
@@ -939,16 +946,39 @@ pub fn render_agent_session(
     let visible_indices: Vec<usize> =
         vm.visible_indices().into_iter().filter(|idx| *idx != hero_idx).collect();
 
-    let mut card_positions: Vec<(usize, Rect)> = Vec::new();
-    let mut y = tl_center.y;
-    for idx in visible_indices.iter() {
+    // Bottom-anchored layout: new cards appear at the bottom (just above hero/task entry),
+    // pushing older cards up. We render from bottom to top.
+    //
+    // First pass: calculate heights and determine which cards fit
+    let mut card_data: Vec<(usize, Card, u16, bool)> = Vec::new();
+    let mut total_height: u16 = 0;
+    for idx in visible_indices.iter().rev() {
         let row = &vm.activity()[*idx];
         let dimmed = vm.fork_index().map(|fork| *idx >= fork).unwrap_or(false) || !vm.auto_follow();
         let data = format_activity_row(row, theme, dimmed);
         let height = card_height(&data);
-        if y + height > tl_center.y + tl_center.height {
+        // Check if this card fits (including 1px gap)
+        let needed = if card_data.is_empty() {
+            height
+        } else {
+            height + 1
+        };
+        if total_height + needed > tl_center.height {
             break;
         }
+        total_height += needed;
+        card_data.push((*idx, data, height, dimmed));
+    }
+
+    // Reverse to get chronological order (oldest first) for rendering top-to-bottom
+    card_data.reverse();
+
+    // Second pass: render cards from top of available space, but positioned so that
+    // the last card is at the bottom of tl_center (anchored to hero card area)
+    let start_y = tl_center.y + tl_center.height.saturating_sub(total_height);
+    let mut y = start_y;
+    let mut card_positions: Vec<(usize, Rect)> = Vec::new();
+    for (idx, data, height, dimmed) in card_data {
         let card_area = Rect {
             x: tl_center.x,
             y,
@@ -962,8 +992,8 @@ pub fn render_agent_session(
             theme,
             false,
             dimmed,
-            vm.selected() == Some(*idx),
-            if vm.selected() == Some(*idx) {
+            vm.selected() == Some(idx),
+            if vm.selected() == Some(idx) {
                 match vm.focus() {
                     FocusArea::Control(ControlFocus::Copy) => Some(ControlFocus::Copy),
                     FocusArea::Control(ControlFocus::Expand) => Some(ControlFocus::Expand),
@@ -974,9 +1004,9 @@ pub fn render_agent_session(
                 None
             },
             hits.as_deref_mut(),
-            Some(*idx),
+            Some(idx),
         );
-        card_positions.push((*idx, card_area));
+        card_positions.push((idx, card_area));
         y = y.saturating_add(height + 1);
     }
 
@@ -1016,23 +1046,45 @@ pub fn render_agent_session(
         card_positions.push((hero_idx, hero_center));
     }
 
-    // Instructions card
-    let [instr_left, instr_center_raw, instr_right] = split_with_spines(layout[3]);
-    render_spine(frame, instr_left, theme);
-    render_spine(frame, instr_right, theme);
-    let instr_center = Rect {
-        x: instr_center_raw.x.saturating_add(1),
-        y: instr_center_raw.y,
-        width: instr_center_raw.width.saturating_sub(2),
-        height: instr_center_raw.height,
-    };
-    let _layout = render_task_entry_card(
-        frame,
-        instr_center,
-        vm,
-        theme,
-        matches!(vm.focus(), FocusArea::Instructions),
-    );
+    // Instructions card (only rendered when show_task_entry is true)
+    if vm.show_task_entry() {
+        let [instr_left, instr_center_raw, instr_right] = split_with_spines(layout[3]);
+        render_spine(frame, instr_left, theme);
+        render_spine(frame, instr_right, theme);
+        let instr_center = Rect {
+            x: instr_center_raw.x.saturating_add(1),
+            y: instr_center_raw.y,
+            width: instr_center_raw.width.saturating_sub(2),
+            height: instr_center_raw.height,
+        };
+        let is_focused = matches!(vm.focus(), FocusArea::Instructions);
+        let card_layout = render_task_entry_card(frame, instr_center, vm, theme, is_focused);
+
+        // Set cursor position when task entry textarea is focused
+        // Ratatui hides the cursor by default each frame, so we need to explicitly position it
+        if is_focused {
+            let task_entry = vm.task_entry();
+            if task_entry.focus_element
+                == crate::view_model::task_entry::CardFocusElement::TaskDescription
+            {
+                let (cursor_row, cursor_col) = task_entry.description.cursor();
+
+                // Calculate absolute screen position within the textarea
+                // Account for any block borders/padding
+                let inner_rect = task_entry
+                    .description
+                    .block()
+                    .map(|block| block.inner(card_layout.textarea))
+                    .unwrap_or(card_layout.textarea);
+
+                let cursor_x = inner_rect.x + cursor_col as u16;
+                let cursor_y = inner_rect.y + cursor_row as u16;
+
+                // Tell Ratatui to show the cursor at this position
+                frame.set_cursor_position((cursor_x, cursor_y));
+            }
+        }
+    }
 
     // Fork tooltip if enabled
     if vm.show_fork_tooltip() {

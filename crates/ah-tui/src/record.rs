@@ -1389,6 +1389,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             activity_entries,
             live_activity_rx: None,
             prompt_tx: None,
+            show_task_entry: true,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

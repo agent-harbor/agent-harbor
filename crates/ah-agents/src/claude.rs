@@ -61,47 +61,47 @@ pub async fn prepare_session_claude_home(
         })?;
     }
 
-    // Copy credentials from system home if requested and they don't already exist
+    // Copy credentials from system home if requested.
+    // Always copy fresh credentials to ensure we have the latest tokens (they may have been
+    // refreshed in the user's home). This is safe because we're copying FROM the user's
+    // credentials TO the session directory, not the other way around.
     if copy_credentials {
-        let credentials_path = claude_dir.join(".credentials.json");
-        // Only copy if the destination doesn't exist (don't overwrite credential manager)
-        if !credentials_path.exists() {
-            #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")]
+        {
+            let credentials_path = claude_dir.join(".credentials.json");
+            // On macOS, retrieve credentials from Keychain
+            if let Ok(output) = Command::new("security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    "Claude Code-credentials",
+                    "-w",
+                ])
+                .output()
+                .await
             {
-                // On macOS, retrieve credentials from Keychain
-                if let Ok(output) = Command::new("security")
-                    .args([
-                        "find-generic-password",
-                        "-s",
-                        "Claude Code-credentials",
-                        "-w",
-                    ])
-                    .output()
-                    .await
-                {
-                    if output.status.success() {
-                        let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        if let Err(e) = fs::write(&credentials_path, &json_str).await {
-                            debug!("Failed to write Claude credentials from Keychain: {}", e);
-                        }
+                if output.status.success() {
+                    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if let Err(e) = fs::write(&credentials_path, &json_str).await {
+                        debug!("Failed to write Claude credentials from Keychain: {}", e);
                     }
                 }
             }
+        }
 
-            #[cfg(not(target_os = "macos"))]
-            {
-                // On Linux/other platforms, copy from file system
-                if let Some(system_home) = dirs::home_dir() {
-                    if system_home != session_home {
-                        let paths = credential_paths();
-                        if let Err(e) =
-                            crate::credentials::copy_files(&paths, &system_home, session_home).await
-                        {
-                            debug!(
-                                "Failed to copy Claude credentials (may not exist in system home): {}",
-                                e
-                            );
-                        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // On Linux/other platforms, copy from file system
+            if let Some(system_home) = dirs::home_dir() {
+                if system_home != session_home {
+                    let paths = credential_paths();
+                    if let Err(e) =
+                        crate::credentials::copy_files(&paths, &system_home, session_home).await
+                    {
+                        debug!(
+                            "Failed to copy Claude credentials (may not exist in system home): {}",
+                            e
+                        );
                     }
                 }
             }

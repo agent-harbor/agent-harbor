@@ -91,6 +91,9 @@ pub struct AgentSessionViewModel {
     search_matches: Vec<usize>,
     search_cursor: Option<usize>,
     output_modal: Option<OutputModal>,
+    /// Whether to show the task entry card. When false (non-interactive mode),
+    /// the task entry is hidden and only agent activity rows are displayed.
+    show_task_entry: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -143,7 +146,8 @@ impl AgentSessionViewModel {
             fork_index: None,
             show_fork_tooltip: false,
             selected: None,
-            focus: FocusArea::Timeline,
+            // Default focus to the task entry (Instructions) so users can immediately type
+            focus: FocusArea::Instructions,
             input_state: InputState::default(),
             settings,
             task_entry,
@@ -153,7 +157,22 @@ impl AgentSessionViewModel {
             search_matches: Vec::new(),
             search_cursor: None,
             output_modal: None,
+            show_task_entry: true, // Default to showing task entry
         }
+    }
+
+    /// Set whether the task entry card should be shown.
+    pub fn set_show_task_entry(&mut self, show: bool) {
+        self.show_task_entry = show;
+        // When hiding task entry, switch focus to timeline if currently on instructions
+        if !show && self.focus == FocusArea::Instructions {
+            self.focus = FocusArea::Timeline;
+        }
+    }
+
+    /// Returns whether the task entry card should be shown.
+    pub fn show_task_entry(&self) -> bool {
+        self.show_task_entry
     }
 
     /// Append a new activity row, respecting auto-follow state.
@@ -332,6 +351,10 @@ impl AgentSessionViewModel {
         &self.task_entry
     }
 
+    pub fn task_entry_mut(&mut self) -> &mut TaskEntryViewModel {
+        &mut self.task_entry
+    }
+
     pub fn handle_mouse_action(
         &mut self,
         action: AgentSessionMouseAction,
@@ -421,10 +444,24 @@ impl AgentSessionViewModel {
         &mut self,
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<AgentSessionMsg> {
+        use ratatui::crossterm::event::KeyCode;
+
         // Resolve via minor modes
         if let Some(operation) = self.resolve_operation(key) {
             return self.handle_operation(operation, key);
         }
+
+        // Handle character input for the task entry textarea when focused on Instructions.
+        // This mirrors the dashboard's handle_char_input() pattern.
+        if self.focus == FocusArea::Instructions {
+            if let KeyCode::Char(_) = key.code {
+                // Forward the key event to the task entry's textarea
+                self.task_entry.description.input(key);
+                self.task_entry.on_content_changed();
+                return Some(AgentSessionMsg::RedrawRequested);
+            }
+        }
+
         None
     }
 

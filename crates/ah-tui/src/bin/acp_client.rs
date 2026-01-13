@@ -7,6 +7,7 @@ use ah_domain_types::AcpLaunchCommand;
 use ah_tui::acp_client::{AcpClientConfig, run_acp_client};
 use anyhow::Context;
 use clap::Parser;
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 struct Args {
@@ -19,9 +20,22 @@ struct Args {
     /// Non-interactive mode: exit after first agent turn completes
     #[arg(long)]
     non_interactive: bool,
+    /// Output format: text (TUI), json (JSON only), stream-json, basic-text
+    #[arg(long, default_value = "text")]
+    output_format: ah_domain_types::OutputFormat,
+    /// Session-specific HOME directory for the ACP agent.
+    ///
+    /// When provided, the actual ACP agent binary (e.g., claude-code-acp, codex-acp)
+    /// will be spawned with HOME set to this directory. This enables credential
+    /// isolation per session.
+    ///
+    /// Note: This does NOT affect `ah tui acp-client` itself - it continues to use
+    /// the user's actual HOME to discover its configuration files.
+    #[arg(long = "session-home")]
+    session_home: Option<PathBuf>,
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let command = AcpLaunchCommand::from_command_string(&args.acp_agent_cmd)
@@ -31,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
         acp_command: command,
         prompt: args.prompt,
         non_interactive: args.non_interactive,
+        output_format: args.output_format,
+        session_home: args.session_home,
     })
     .await
     .context("acp client failed")

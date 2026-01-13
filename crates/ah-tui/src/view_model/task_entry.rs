@@ -194,6 +194,12 @@ impl TaskEntryViewModel {
         self.pending_save_invalidated = self.pending_save_request_id.is_some();
     }
 
+    /// Clear the task entry content, resetting it to an empty state.
+    pub fn clear(&mut self) {
+        self.description = tui_textarea::TextArea::default();
+        self.on_content_changed();
+    }
+
     /// Compute the height of the input textarea area
     pub fn input_height(&self) -> u16 {
         self.description.lines().len().max(MIN_TEXTAREA_VISIBLE_LINES) as u16

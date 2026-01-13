@@ -202,6 +202,24 @@ pub enum TuiSubcommands {
         /// Optional initial prompt to send
         #[arg(long)]
         prompt: Option<String>,
+        /// Non-interactive mode: exit after first agent turn completes.
+        /// When combined with TUI mode (text output), hides the task entry card
+        /// and shows only agent activity rows.
+        #[arg(long)]
+        non_interactive: bool,
+        /// Output format: text (TUI), json (JSON only), stream-json, basic-text
+        #[arg(long, default_value = "text")]
+        output_format: ah_domain_types::OutputFormat,
+        /// Session-specific HOME directory for the ACP agent.
+        ///
+        /// When provided, the actual ACP agent binary (e.g., claude-code-acp, codex-acp)
+        /// will be spawned with HOME set to this directory. This enables credential
+        /// isolation per session.
+        ///
+        /// Note: This does NOT affect `ah tui acp-client` itself - it continues to use
+        /// the user's actual HOME to discover its configuration files.
+        #[arg(long = "session-home")]
+        session_home: Option<std::path::PathBuf>,
     },
 }
 
@@ -327,6 +345,9 @@ impl TuiArgs {
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
                 prompt,
+                non_interactive,
+                output_format,
+                session_home,
             }) => {
                 let acp_command =
                     ah_domain_types::AcpLaunchCommand::from_command_string(&acp_agent_cmd)
@@ -335,7 +356,9 @@ impl TuiArgs {
                 let cfg = ah_tui::acp_client::AcpClientConfig {
                     acp_command,
                     prompt,
-                    non_interactive: false, // TUI subcommand always runs interactively
+                    non_interactive,
+                    output_format,
+                    session_home,
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
