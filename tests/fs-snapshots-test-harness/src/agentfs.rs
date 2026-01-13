@@ -2,52 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! AgentFS harness helpers shared by the driver, tests, and scenarios.
+//!
+//! This module re-exports transport types from the `agentfs` crate and provides
+//! additional test harness functionality for FUSE mode testing.
+
+// Re-export transport types from the agentfs crate
+pub use agentfs::{ENV_TRANSPORT, Transport, requested_transport};
+
+#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+use tracing::info;
 
 // FUSE support is available on both Linux (libfuse) and macOS (macFUSE)
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use anyhow::{Context, Result, anyhow};
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use std::path::{Path, PathBuf};
-use tracing::info;
-
-pub const ENV_TRANSPORT: &str = "AGENTFS_TRANSPORT";
-const DEFAULT_TRANSPORT: &str = "interpose";
-
-/// Requested AgentFS transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    Interpose,
-    Fuse,
-}
-
-pub fn requested_transport() -> Transport {
-    let value = std::env::var(ENV_TRANSPORT)
-        .map(|s| s.to_lowercase())
-        .unwrap_or_else(|_| DEFAULT_TRANSPORT.to_string());
-
-    match value.as_str() {
-        "fuse" => Transport::Fuse,
-        "interpose" => Transport::Interpose,
-        other => {
-            info!(
-                requested = other,
-                "unknown AGENTFS_TRANSPORT value, defaulting to platform"
-            );
-            default_transport_for_platform()
-        }
-    }
-}
-
-fn default_transport_for_platform() -> Transport {
-    #[cfg(target_os = "linux")]
-    {
-        Transport::Fuse
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Transport::Interpose
-    }
-}
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use ah_fs_snapshots_daemon::client::{

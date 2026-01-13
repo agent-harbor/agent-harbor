@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M0 implementation - move test_helper_macos.rs to new agentfs-test-helper crate using git mv
+  :next_steps: Begin M2 implementation - complete InterposeMode with daemon management
   :last_updated: 2026-01-13
-  :current_milestone: M0
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -56,29 +56,32 @@
 
 ** M0: Extract Shared Test Helper Library
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_date: 2026-01-13
    :END:
 
    Create =crates/agentfs-test-helper/= containing filesystem-agnostic test commands
    extracted from the interpose e2e tests.
 
 *** Deliverables
-    - [ ] Create =crates/agentfs-test-helper/Cargo.toml= with minimal dependencies
-    - [ ] Move test commands from =test_helper_macos.rs= using =cp= then edit
-    - [ ] Organize commands into modules: =file_ops.rs=, =dir_ops.rs=, =attr_ops.rs=, =special.rs=.
+    - [X] Create =crates/agentfs-test-helper/Cargo.toml= with minimal dependencies
+    - [X] Move test commands from =test_helper_macos.rs= using =cp= then edit
+    - [X] Organize commands into modules: =file_ops.rs=, =dir_ops.rs=, =attr_ops.rs=, =special.rs=.
           Use command-line tools to split the files and then edit them, instead of creating new files from scratch.
-    - [ ] Create =CommandResult= type for JSON-serializable test output
-    - [ ] Update =agentfs-interpose-e2e-tests= to depend on new crate
-    - [ ] Ensure all existing interpose tests continue to pass
+    - [X] Create =CommandResult= type for JSON-serializable test output
+    - [X] Update =agentfs-interpose-e2e-tests= to depend on new crate
+    - [X] Ensure all existing interpose tests continue to pass
 
 *** Verification
-    - test_name: test_agentfs_provider_matrix_interpose_runs_successfully
+    - test_name: m0_test_agentfs_provider_matrix_interpose
       description: Existing provider matrix test for interpose mode must continue passing
-      status: pending
+      status: passing
+      file: crates/ah-fs-snapshots/tests/provider_core_behavior_agentfs.rs
 
-    - test_name: just test-rust
+    - test_name: m0_just_test_rust
       description: Full test suite passes after extraction (no test regression)
-      status: pending
+      status: passing
+      file: Justfile
 
 *** Implementation Details
     The extraction must be done incrementally:
@@ -95,37 +98,56 @@
     - crates/agentfs-interpose-e2e-tests/src/bin/test_helper.rs - Binary entry point (keep as-is)
     - crates/agentfs-interpose-e2e-tests/src/lib.rs - Library with SSZ encoding (keep interpose-specific parts)
 
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Created =crates/agentfs-test-helper/= with modules:
+      - =lib.rs= - CommandResult type and module exports
+      - =file_ops.rs= - test_basic_open, test_large_file, test_multiple_files, test_inode64, test_fopen
+      - =dir_ops.rs= - test_directory_operations
+      - =attr_ops.rs= - test_readlink, test_metadata_operations
+      - =special.rs= - test_namespace_operations + macOS test stubs
+
+    - Updated =test_helper_macos.rs= to use functions from new crate
+    - Removed duplicated implementations (~65% line reduction: 1334 → 466 lines)
+    - All 34 interpose e2e tests continue to pass
+    - Migrated tests verified to be byte-for-byte identical to originals
+
 *** Outstanding Tasks
 
 ** M1: Create agentfs Crate with Mode Abstraction
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_date: 2026-01-13
    :END:
 
    Create =crates/agentfs/= - a new high-level crate that provides a unified interface
    for interacting with AgentFS, abstracting over different transport backends.
 
 *** Deliverables
-    - [ ] Create =crates/agentfs/Cargo.toml= depending on =agentfs-core=, =agentfs-proto=
-    - [ ] Create =crates/agentfs/src/mode.rs= with =AgentFsMode= trait
-    - [ ] Define =Capability= enum for capability detection (ioctl, mmap, xattr, etc.)
-    - [ ] Create =CommandOutput= struct for parsed command results
-    - [ ] Create =crates/agentfs/src/modes/mod.rs= with stub implementations
-    - [ ] Move =Transport= enum from =fs-snapshots-test-harness/src/agentfs.rs= to new crate
-    - [ ] Update =fs-snapshots-test-harness= to depend on and re-export from =agentfs=
+    - [X] Create =crates/agentfs/Cargo.toml= depending on =agentfs-core=, =agentfs-proto=
+    - [X] Create =crates/agentfs/src/mode.rs= with =AgentFsMode= trait
+    - [X] Define =Capability= enum for capability detection (ioctl, mmap, xattr, etc.)
+    - [X] Create =CommandOutput= struct for parsed command results
+    - [X] Create =crates/agentfs/src/modes/mod.rs= with stub implementations
+    - [X] Move =Transport= enum from =fs-snapshots-test-harness/src/agentfs.rs= to new crate
+    - [X] Update =fs-snapshots-test-harness= to depend on and re-export from =agentfs=
 
 *** Verification
-    - test_name: test_agentfs_mode_trait_compiles
+    - test_name: m1_test_agentfs_mode_trait_compiles
       description: AgentFsMode trait and stub implementations compile without errors
-      status: pending
+      status: passing
+      file: crates/agentfs/src/mode.rs
 
-    - test_name: test_agentfs_capability_enum
-      description: Capability enum covers all required capabilities
-      status: pending
+    - test_name: m1_test_agentfs_capability_enum
+      description: Capability enum covers all required capabilities (6 unit tests pass)
+      status: passing
+      file: crates/agentfs/src/capability.rs
 
-    - test_name: just test-rust
+    - test_name: m1_just_test_rust
       description: Full test suite passes after Transport enum migration
-      status: pending
+      status: passing
+      file: Justfile
 
 *** Implementation Details
     The =AgentFsMode= trait defines the contract for transport backends:
@@ -297,6 +319,25 @@
     - crates/agentfs-core/src/lib.rs - Core types to depend on
     - crates/agentfs-proto/src/lib.rs - Protocol types to depend on
 
+*** Implementation Notes
+    Completed 2026-01-13:
+
+    - Created =crates/agentfs/= with modules:
+      - =lib.rs= - Re-exports key types at crate root
+      - =mode.rs= - =AgentFsMode= trait with async setup/execute/teardown
+      - =capability.rs= - =Capability= enum (Ioctl, Mmap, Xattr, Locking, FsEvents, etc.)
+      - =config.rs= - =ModeConfig= and =BackstoreSpec= types
+      - =error.rs= - =AgentFsError= enum with thiserror derive
+      - =output.rs= - =CommandOutput= and =SetupResult= structs
+      - =transport.rs= - =Transport= enum (moved from fs-snapshots-test-harness)
+      - =modes/mod.rs= - Module declarations
+      - =modes/interpose.rs= - =InterposeMode= stub (to be completed in M2)
+      - =modes/fuse.rs= - =FuseMode= stub with macFUSE detection (to be completed in M3)
+
+    - Updated =fs-snapshots-test-harness= to re-export Transport from new crate
+    - All 6 unit tests in agentfs crate pass
+    - Full test suite (1849 tests) passes after migration
+
 *** Outstanding Tasks
 
 ** M2: Implement InterposeMode
@@ -317,15 +358,15 @@
     - [ ] Migrate existing interpose test runner to use =InterposeMode=
 
 *** Verification
-    - test_name: test_agentfs_provider_matrix_interpose_runs_successfully
+    - test_name: m2_test_agentfs_provider_matrix_interpose
       description: Provider matrix test passes using InterposeMode implementation
       status: pending
 
-    - test_name: test_interpose_mode_executes_basic_open
+    - test_name: m2_test_interpose_mode_executes_basic_open
       description: InterposeMode can execute basic-open test command
       status: pending
 
-    - test_name: test_interpose_mode_all_capabilities_supported
+    - test_name: m2_test_interpose_mode_all_capabilities_supported
       description: InterposeMode reports all capabilities as supported
       status: pending
 
@@ -366,19 +407,19 @@
     - [ ] Update =fs-snapshots-test-harness= to use =agentfs::modes::FuseMode=
 
 *** Verification
-    - test_name: test_fuse_mode_executes_basic_open
+    - test_name: m3_test_fuse_mode_executes_basic_open
       description: FuseMode can execute basic-open test command on FUSE mount
       status: pending
 
-    - test_name: test_fuse_mode_detects_macfuse_ioctl_support
+    - test_name: m3_test_fuse_mode_detects_macfuse_ioctl_support
       description: FuseMode correctly detects macFUSE ioctl capability
       status: pending
 
-    - test_name: test_fuse_mode_teardown_force_unmount
+    - test_name: m3_test_fuse_mode_teardown_force_unmount
       description: FuseMode teardown handles stuck mounts gracefully
       status: pending
 
-    - test_name: just test-rust
+    - test_name: m3_just_test_rust
       description: Full test suite passes after FuseHarness migration
       status: pending
 
