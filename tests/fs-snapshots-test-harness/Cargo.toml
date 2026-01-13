@@ -40,6 +40,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
+[dependencies.agentfs]
+path = "../../crates/agentfs"
+
 [dependencies.agentfs-daemon]
 path = "../../crates/agentfs-daemon"
 

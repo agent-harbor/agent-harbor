@@ -1,0 +1,100 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Transport selection for AgentFS.
+//!
+//! This module provides the `Transport` enum and helper functions for selecting
+//! the appropriate AgentFS transport backend based on environment variables
+//! and platform defaults.
+
+use tracing::info;
+
+/// Environment variable for transport selection.
+pub const ENV_TRANSPORT: &str = "AGENTFS_TRANSPORT";
+
+const DEFAULT_TRANSPORT: &str = "interpose";
+
+/// Requested AgentFS transport backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// Interpose mode - uses DYLD_INSERT_LIBRARIES injection on macOS.
+    ///
+    /// This mode intercepts filesystem syscalls at the library level and
+    /// redirects them to the AgentFS daemon via a Unix socket.
+    Interpose,
+
+    /// FUSE mode - mounts a user-space filesystem.
+    ///
+    /// This mode uses FUSE (Filesystem in Userspace) to provide the AgentFS
+    /// filesystem as a regular mount point. On macOS, requires macFUSE or FUSE-T.
+    Fuse,
+}
+
+impl Transport {
+    /// Returns a human-readable name for this transport.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Transport::Interpose => "interpose",
+            Transport::Fuse => "fuse",
+        }
+    }
+}
+
+/// Returns the requested transport from the environment, falling back to platform default.
+///
+/// Reads the `AGENTFS_TRANSPORT` environment variable and parses it as a transport type.
+/// Valid values are "interpose" or "fuse" (case-insensitive). If the variable is not set
+/// or contains an invalid value, falls back to the platform default:
+///
+/// - Linux: FUSE (interpose not supported)
+/// - macOS: Interpose (native syscall interception)
+pub fn requested_transport() -> Transport {
+    let value = std::env::var(ENV_TRANSPORT)
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|_| DEFAULT_TRANSPORT.to_string());
+
+    match value.as_str() {
+        "fuse" => Transport::Fuse,
+        "interpose" => Transport::Interpose,
+        other => {
+            info!(
+                requested = other,
+                "unknown AGENTFS_TRANSPORT value, defaulting to platform"
+            );
+            default_transport_for_platform()
+        }
+    }
+}
+
+/// Returns the default transport for the current platform.
+///
+/// - Linux: FUSE (interpose not supported due to different library loading mechanism)
+/// - macOS/other: Interpose (uses DYLD_INSERT_LIBRARIES)
+fn default_transport_for_platform() -> Transport {
+    #[cfg(target_os = "linux")]
+    {
+        Transport::Fuse
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Transport::Interpose
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transport_names() {
+        assert_eq!(Transport::Interpose.name(), "interpose");
+        assert_eq!(Transport::Fuse.name(), "fuse");
+    }
+
+    #[test]
+    fn test_transport_equality() {
+        assert_eq!(Transport::Interpose, Transport::Interpose);
+        assert_eq!(Transport::Fuse, Transport::Fuse);
+        assert_ne!(Transport::Interpose, Transport::Fuse);
+    }
+}

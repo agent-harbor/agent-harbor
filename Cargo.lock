@@ -89,6 +89,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs"
+version = "0.1.0"
+dependencies = [
+ "agentfs-core",
+ "agentfs-proto",
+ "anyhow",
+ "async-trait",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agentfs-backstore-macos"
 version = "0.1.0"
 dependencies = [
@@ -4445,6 +4458,7 @@ checksum = "28dd6caf6059519a65843af8fe2a3ae298b14b80179855aeb4adc2c1934ee619"
 name = "fs-snapshots-test-harness"
 version = "0.1.0"
 dependencies = [
+ "agentfs",
  "agentfs-daemon",
  "agentfs-interpose-e2e-tests",
  "agentfs-interpose-shim",
