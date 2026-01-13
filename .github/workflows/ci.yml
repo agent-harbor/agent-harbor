@@ -230,7 +230,7 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
       - uses: actions/checkout@v5
