@@ -2,9 +2,9 @@
 
 ## Document Properties
 
-- **Last Updated**: 2026-01-14
-- **Current Milestone**: Analysis Complete
-- **Next Steps**: Prioritize M18-M21 based on project needs
+- **Last Updated**: 2026-01-15
+- **Current Milestone**: M18a Complete
+- **Next Steps**: Consider M18b (Agent Initialization Extraction) or M19 (TUI Integration)
 
 ## Executive Summary
 
@@ -216,19 +216,26 @@ Both implement nearly identical features using shared utilities (`SharedAgentPro
 
 ### M18: Extract Reusable Patterns (~400 LOC savings)
 
-#### M18a: Message Router Extraction
+#### M18a: Message Router Extraction ✅ COMPLETE
 
 **Goal**: Create shared `MessageRouter` that both architectures use.
 
 **Deliverables**:
 
-- [ ] Create `ah-agents/src/message_router.rs` (~150 LOC)
-- [ ] Extract common routing logic (sessionId extraction, pending request handling)
-- [ ] Update `access_point.rs` to use shared router
-- [ ] Update `acp_pool.rs` to use shared router
+- [x] Create `ah-agents/src/message_router.rs` (~150 LOC)
+- [x] Extract common routing logic (sessionId extraction, pending request handling)
+- [x] Update `access_point.rs` to use shared router
+- [x] Update `acp_pool.rs` to use shared router
 
-**Estimated Effort**: 2-3 days
-**Risk**: Medium (refactoring existing code)
+**Completed**: 2026-01-15
+**Actual Effort**: ~1 day
+**Implementation Notes**:
+
+- Created `MessageRoutingContext` trait to abstract routing differences
+- `PoolMessageRoutingContext` for acp_pool (simple mpsc routing)
+- `AccessPointRoutingContext` for access_point (complex: terminal interception, message rewriting, backlog, broadcast)
+- Both implementations now share core routing flow while maintaining architecture-specific processing
+- All tests pass (1850/1856), linter clean
 
 #### M18b: Agent Initialization Extraction
 

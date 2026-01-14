@@ -13,15 +13,17 @@
 
 #![cfg(unix)]
 
-use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create, parse_acp_message};
+use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::message_rewriter::MessageRewriter;
+use ah_agents::message_router::{MessageRoutingContext, route_message};
 use ah_agents::pending_request::PendingRequestTracker;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use clap::Args;
 use futures_util::{SinkExt, future::try_join};
 
@@ -269,6 +271,202 @@ impl AgentProcessPool {
     }
 }
 
+/// Routing context for Access Point message routing.
+///
+/// This struct implements `MessageRoutingContext` for the access point architecture,
+/// which includes complex logic for terminal interception, message rewriting, session
+/// state tracking, and broadcast channel routing.
+struct AccessPointRoutingContext {
+    /// Reference to the agent process
+    agent_process: Arc<AgentProcess>,
+
+    /// Session registry for looking up sessions
+    session_registry: SessionRegistry,
+
+    /// Agent name and prefix for logging
+    agent_name: Option<String>,
+    agent_prefix: String,
+}
+
+#[async_trait]
+impl MessageRoutingContext for AccessPointRoutingContext {
+    async fn update_activity(&self) {
+        self.agent_process.update_activity().await;
+    }
+
+    async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        self.agent_process.try_complete_pending_request(response_id, line).await
+    }
+
+    async fn take_request_session(&self, request_id: &str) -> Option<String> {
+        self.agent_process.take_request_session(request_id).await
+    }
+
+    async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
+        // Look up session in registry
+        // First try with the sessionId as-is
+        let mut session_entry = self.session_registry.get(session_id).await;
+
+        // If not found, the agent might be using its original sessionId
+        // Search ONLY this agent's sessions for one with matching agent_session_id
+        if session_entry.is_none() {
+            let active_sessions = self.agent_process.active_sessions.read().await;
+            for our_session_id in active_sessions.iter() {
+                if let Some(potential_session) = self.session_registry.get(our_session_id).await {
+                    if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
+                        if *agent_sid == session_id {
+                            session_entry = Some(potential_session);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let session_entry = match session_entry {
+            Some(entry) => entry,
+            None => {
+                anyhow::bail!("Session not found: {}", session_id);
+            }
+        };
+
+        // Parse message for access_point-specific processing
+        let val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+
+        // Track state changes based on message content
+        let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
+        let is_terminal_create_msg = is_terminal_create(&val);
+        let is_permission_request = method.as_deref() == Some("session/request_permission");
+
+        if is_terminal_create_msg {
+            debug!(
+                session_id = %session_id,
+                workspace = ?session_entry.workspace_dir,
+                socket_dir = ?session_entry.session_socket_dir,
+                "Received terminal/create for session"
+            );
+        }
+
+        if is_permission_request {
+            session_entry.set_state(SessionState::WaitingForInput).await;
+        } else if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+            if session_entry.get_state().await == SessionState::WaitingForInput {
+                if let Some(session_update) = update.get("sessionUpdate").and_then(|s| s.as_str()) {
+                    if session_update == "tool_call_update" {
+                        session_entry.set_state(SessionState::Active).await;
+                    }
+                }
+            }
+        }
+
+        // Intercept terminal/create requests using the unified interception layer
+        let mut modified_val = val;
+        let mut terminal_create_rewritten = false;
+        if is_terminal_create_msg {
+            // Get the working directory for this session
+            let working_dir = session_entry
+                .workspace_dir
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/"));
+
+            // Create an AccessPointHandler for this request
+            let mut handler = AccessPointHandler::new();
+
+            // Use the shared terminal interception logic
+            let mut executor = session_entry.terminal_executor.lock().await;
+            if let Some(intercept_result) = intercept_terminal_create_with_handler(
+                &modified_val,
+                &mut executor,
+                session_id,
+                &working_dir,
+                &mut handler,
+            )
+            .await
+            {
+                match intercept_result {
+                    Ok(result) => {
+                        // handler_data contains the rewritten params from AccessPointHandler
+                        if let Some(rewritten_params) = result.handler_data {
+                            // Apply the rewritten params to the message
+                            if let Some(params_obj) =
+                                modified_val.get_mut("params").and_then(|p| p.as_object_mut())
+                            {
+                                if let Some(command) =
+                                    rewritten_params.get("command").and_then(|c| c.as_str())
+                                {
+                                    params_obj.insert("command".to_string(), json!(command));
+                                }
+                                if let Some(args) = rewritten_params.get("args") {
+                                    params_obj.insert("args".to_string(), args.clone());
+                                }
+
+                                debug!(
+                                    session_id = %session_id,
+                                    execution_id = %result.execution_id,
+                                    "Rewrote terminal/create with follower command using unified interception"
+                                );
+                                terminal_create_rewritten = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Terminal interceptor failed, forwarding original terminal/create"
+                        );
+                        // Don't rewrite the terminal/create if interceptor failed
+                        // The original command will be sent to the client
+                    }
+                }
+            }
+        }
+
+        // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
+        let mut broadcast_line = line.clone();
+        let mut needs_serialization = terminal_create_rewritten;
+
+        // Use MessageRewriter to handle agent->client message rewriting
+        // This handles both sessionId rewriting and request ID translation
+        let mut rewriter = session_entry.message_rewriter.lock().await;
+        let rewritten = rewriter.rewrite_agent_message(&mut modified_val);
+        if rewritten {
+            needs_serialization = true;
+        }
+
+        // Serialize modified message if needed
+        if needs_serialization {
+            broadcast_line = serde_json::to_string(&modified_val).unwrap_or(line);
+        }
+
+        // Add to backlog and broadcast
+        session_entry.add_to_backlog(broadcast_line.clone()).await;
+        session_entry
+            .agent_broadcast
+            .send(broadcast_line)
+            .map_err(|e| anyhow::anyhow!("Failed to broadcast message: {}", e))?;
+
+        Ok(())
+    }
+
+    async fn on_unknown_session(&self, session_id: &str, line: &str) {
+        warn!(
+            agent = ?self.agent_name,
+            prefix = %self.agent_prefix,
+            session_id = %session_id,
+            "message for unknown session"
+        );
+        debug!(
+            agent = ?self.agent_name,
+            prefix = %self.agent_prefix,
+            session_id = %session_id,
+            message = %line.chars().take(100).collect::<String>(),
+            "Message for unknown session"
+        );
+    }
+}
+
 /// Spawns a background task that routes agent messages to the appropriate sessions
 ///
 /// This task reads all messages from the shared agent process stdout and demultiplexes
@@ -280,8 +478,16 @@ fn spawn_agent_message_router(
     session_registry: SessionRegistry,
 ) {
     tokio::spawn(async move {
-        let agent_name = &agent_process.agent.agent_name;
-        let agent_prefix = &agent_process.agent.prefix;
+        let agent_name = agent_process.agent.agent_name.clone();
+        let agent_prefix = agent_process.agent.prefix.clone();
+
+        // Create routing context for this agent process
+        let routing_ctx = AccessPointRoutingContext {
+            agent_process: agent_process.clone(),
+            session_registry: session_registry.clone(),
+            agent_name: agent_name.clone(),
+            agent_prefix: agent_prefix.clone(),
+        };
 
         while let Some(line_result) = agent_reader.next().await {
             let line = match line_result {
@@ -292,224 +498,19 @@ fn spawn_agent_message_router(
                 }
             };
 
-            // Update agent activity timestamp
-            agent_process.update_activity().await;
-
-            // Parse message
-            let val: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => {
+            // Route the message using the shared routing logic
+            // The routing context handles all access_point-specific logic (terminal interception,
+            // message rewriting, session state tracking, backlog management, broadcasting)
+            if let Err(err) = route_message(&routing_ctx, &line).await {
+                // Log non-JSON messages at warn level, others at debug
+                // (route_message returns errors for non-JSON, unknown sessions, etc.)
+                if err.to_string().contains("parse message as JSON") {
                     warn!(agent = ?agent_name, prefix = %agent_prefix, "received non-JSON message from agent: {}", line);
-                    continue;
-                }
-            };
-
-            // Check if this is a response to a pending request (has "id" but no "method")
-            // These are responses to requests like session/new before sessionId is established
-            if let Some(response_id) = val.get("id") {
-                if val.get("method").is_none() {
-                    // This is a response, not a request/notification
-                    debug!(
-                        agent = ?agent_name,
-                        prefix = %agent_prefix,
-                        response_id = ?response_id,
-                        "checking pending request for response"
-                    );
-                    if agent_process.try_complete_pending_request(response_id, line.clone()).await {
-                        // Successfully routed to pending request handler (with ID translation)
-                        debug!(
-                            agent = ?agent_name,
-                            prefix = %agent_prefix,
-                            response_id = ?response_id,
-                            "successfully routed to pending request"
-                        );
-                        continue;
-                    }
-                    // Otherwise fall through to sessionId-based routing
-                    debug!(
-                        agent = ?agent_name,
-                        prefix = %agent_prefix,
-                        response_id = ?response_id,
-                        "pending request not found, trying sessionId routing"
-                    );
-                }
-            }
-
-            // Extract sessionId from message using shared parsing utility
-            // This checks both params.sessionId and result.sessionId
-            let session_id_from_message = extract_session_id(&val);
-
-            // If no sessionId in message, try to look up by request ID (for responses)
-            let session_id: String = if let Some(sid) = session_id_from_message {
-                sid
-            } else if let Some(response_id) = val.get("id").and_then(|id| id.as_str()) {
-                // This is a response without sessionId - look up session by request ID
-                if let Some(sid) = agent_process.take_request_session(response_id).await {
-                    debug!(
-                        agent = ?agent_name,
-                        prefix = %agent_prefix,
-                        request_id = %response_id,
-                        session_id = %sid,
-                        "routed response by request ID"
-                    );
-                    sid
                 } else {
-                    debug!(agent = ?agent_name, prefix = %agent_prefix, "message without sessionId and unknown request ID: {}", line);
-                    continue;
-                }
-            } else {
-                debug!(agent = ?agent_name, prefix = %agent_prefix, "message without sessionId: {}", line);
-                continue;
-            };
-
-            // Look up session in registry
-            // First try with the sessionId as-is
-            let mut session_entry = session_registry.get(&session_id).await;
-
-            // If not found, the agent might be using its original sessionId
-            // Search ONLY this agent's sessions for one with matching agent_session_id
-            if session_entry.is_none() {
-                let active_sessions = agent_process.active_sessions.read().await;
-                for our_session_id in active_sessions.iter() {
-                    if let Some(potential_session) = session_registry.get(our_session_id).await {
-                        if let Some(ref agent_sid) = potential_session.get_agent_session_id().await
-                        {
-                            if *agent_sid == session_id {
-                                session_entry = Some(potential_session);
-                                break;
-                            }
-                        }
-                    }
+                    // Most routing errors are already logged by the routing context
+                    debug!(agent = ?agent_name, prefix = %agent_prefix, error = %err, "routing error");
                 }
             }
-
-            let session_entry = match session_entry {
-                Some(entry) => entry,
-                None => {
-                    warn!(
-                        agent = ?agent_name,
-                        prefix = %agent_prefix,
-                        session_id = %session_id,
-                        "message for unknown session"
-                    );
-                    continue;
-                }
-            };
-
-            // Track state changes based on message content
-            let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
-            // Use shared parsing utility for terminal/create detection
-            let is_terminal_create_msg = is_terminal_create(&val);
-            let is_permission_request = method.as_deref() == Some("session/request_permission");
-
-            if is_terminal_create_msg {
-                debug!(
-                    session_id = %session_id,
-                    workspace = ?session_entry.workspace_dir,
-                    socket_dir = ?session_entry.session_socket_dir,
-                    "Received terminal/create for session"
-                );
-            }
-
-            if is_permission_request {
-                session_entry.set_state(SessionState::WaitingForInput).await;
-            } else if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                if session_entry.get_state().await == SessionState::WaitingForInput {
-                    if let Some(session_update) =
-                        update.get("sessionUpdate").and_then(|s| s.as_str())
-                    {
-                        if session_update == "tool_call_update" {
-                            session_entry.set_state(SessionState::Active).await;
-                        }
-                    }
-                }
-            }
-
-            // Intercept terminal/create requests using the unified interception layer
-            let mut val = val; // Make mutable for potential rewriting
-            let mut terminal_create_rewritten = false;
-            if is_terminal_create_msg {
-                // Get the working directory for this session
-                let working_dir = session_entry
-                    .workspace_dir
-                    .clone()
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| PathBuf::from("/"));
-
-                // Create an AccessPointHandler for this request
-                let mut handler = AccessPointHandler::new();
-
-                // Use the shared terminal interception logic
-                let mut executor = session_entry.terminal_executor.lock().await;
-                if let Some(intercept_result) = intercept_terminal_create_with_handler(
-                    &val,
-                    &mut executor,
-                    &session_id,
-                    &working_dir,
-                    &mut handler,
-                )
-                .await
-                {
-                    match intercept_result {
-                        Ok(result) => {
-                            // handler_data contains the rewritten params from AccessPointHandler
-                            if let Some(rewritten_params) = result.handler_data {
-                                // Apply the rewritten params to the message
-                                if let Some(params_obj) =
-                                    val.get_mut("params").and_then(|p| p.as_object_mut())
-                                {
-                                    if let Some(command) =
-                                        rewritten_params.get("command").and_then(|c| c.as_str())
-                                    {
-                                        params_obj.insert("command".to_string(), json!(command));
-                                    }
-                                    if let Some(args) = rewritten_params.get("args") {
-                                        params_obj.insert("args".to_string(), args.clone());
-                                    }
-
-                                    debug!(
-                                        session_id = %session_id,
-                                        execution_id = %result.execution_id,
-                                        "Rewrote terminal/create with follower command using unified interception"
-                                    );
-                                    terminal_create_rewritten = true;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Terminal interceptor failed, forwarding original terminal/create"
-                            );
-                            // Don't rewrite the terminal/create if interceptor failed
-                            // The original command will be sent to the client
-                        }
-                    }
-                }
-            }
-
-            // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
-            let mut broadcast_line = line.clone();
-            let mut modified_val = val.clone();
-            let mut needs_serialization = terminal_create_rewritten;
-
-            // Use MessageRewriter to handle agent->client message rewriting
-            // This handles both sessionId rewriting and request ID translation
-            let mut rewriter = session_entry.message_rewriter.lock().await;
-            let rewritten = rewriter.rewrite_agent_message(&mut modified_val);
-            if rewritten {
-                needs_serialization = true;
-            }
-
-            // Serialize modified message if needed
-            if needs_serialization {
-                broadcast_line = serde_json::to_string(&modified_val).unwrap_or(line.clone());
-            }
-
-            // Add to backlog and broadcast
-            session_entry.add_to_backlog(broadcast_line.clone()).await;
-            let _ = session_entry.agent_broadcast.send(broadcast_line);
         }
 
         // Agent stdout closed - process has exited

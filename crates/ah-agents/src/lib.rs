@@ -60,6 +60,7 @@ pub mod credential_acquisition;
 pub mod credentials;
 pub mod mcp_config;
 pub mod message_rewriter;
+pub mod message_router;
 pub mod oauth_key_exchange;
 pub mod pending_request;
 pub mod session;
