@@ -42,8 +42,6 @@ export const TaskFeed = (props: TaskFeedProps) => {
       onTaskCreated: taskId => {
         props.onDraftTaskCreated?.(taskId);
         requestSessionsRefresh();
-        // Navigate to the task details page
-        navigate(`/tasks/${taskId}`);
       },
       onDraftRemoved: draftId => {
         props.onDraftTaskRemoved?.(draftId);

@@ -319,10 +319,10 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   };
 
   const handleDraftTaskCreated = async (draft: DraftTask, taskId: string) => {
-    // Create a session from the draft
     try {
       const primaryAgent = draft.agents?.[0];
 
+      // Create a session from the draft
       store.commit(
         events.sessionCreated({
           id: taskId,
@@ -337,16 +337,22 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
       );
 
       console.log('[DraftContext] Session created:', taskId);
-    } catch (err) {
-      console.error('Failed to create session:', err);
-    }
 
-    // Remove the draft
-    const success = await removeDraft(draft.id);
-    if (!success) {
-      requestDraftsRefresh();
+      // Remove the draft after successful session creation
+      const success = await removeDraft(draft.id);
+      if (!success) {
+        console.error('[DraftContext] Failed to remove draft after session creation:', draft.id);
+        requestDraftsRefresh();
+      } else {
+        console.log('[DraftContext] Draft removed after session creation:', draft.id);
+      }
+
+      draftCallbacks.onTaskCreated?.(taskId);
+    } catch (err) {
+      console.error('[DraftContext] Failed to create session or remove draft:', err);
+      // Don't remove draft if session creation fails
+      throw err;
     }
-    draftCallbacks.onTaskCreated?.(taskId);
   };
 
   const registerDraftCallbacks: DraftContextValue['registerDraftCallbacks'] = callbacks => {
