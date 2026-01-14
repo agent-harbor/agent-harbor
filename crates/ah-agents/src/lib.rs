@@ -64,6 +64,7 @@ pub mod oauth_key_exchange;
 pub mod session;
 pub mod task_manager_sink;
 pub mod terminal_executor;
+pub mod terminal_interceptor;
 pub mod traits;
 
 // Shared utilities
@@ -121,6 +122,11 @@ pub mod test_support;
 // Re-export acquisition helpers
 pub use credential_acquisition::{
     AcquisitionOptions, AcquisitionResult, CredentialAcquirer, run_acquisition,
+};
+
+// Re-export terminal interceptor types
+pub use terminal_interceptor::{
+    TerminalInterceptError, TerminalInterceptResult, intercept_terminal_create,
 };
 
 // Convenience constructors for each agent

@@ -9,6 +9,12 @@
 //! stay in sync. All translators attach the original event payload in `_meta`
 //! to preserve fidelity for downstream consumers.
 
+pub mod parsing;
+pub mod translation;
+
+pub use parsing::{AcpMessage, AcpParseError, extract_session_id, is_terminal_create, parse_acp_message};
+pub use translation::acp_message_to_task_events;
+
 use agent_client_protocol::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallId,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,

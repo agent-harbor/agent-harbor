@@ -1,0 +1,403 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! ACP message to TaskEvent translation layer.
+
+use agent_client_protocol::{ContentBlock, SessionUpdate, ToolCallStatus};
+use ah_core::task_manager::TaskEvent;
+use ah_domain_types::task::{LogLevel, TaskState, ToolStatus};
+use chrono::Utc;
+
+use crate::parsing::AcpMessage;
+
+pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
+    match msg {
+        AcpMessage::SessionUpdate(notification) => translate_session_update(&notification.update),
+        AcpMessage::TerminalCreate { .. }
+        | AcpMessage::TerminalOutput { .. }
+        | AcpMessage::TerminalRelease { .. }
+        | AcpMessage::TerminalKill { .. }
+        | AcpMessage::TerminalWaitForExit { .. } => vec![],
+        AcpMessage::RequestPermission { .. } => vec![TaskEvent::Status {
+            status: TaskState::Paused,
+            ts: Utc::now(),
+        }],
+        AcpMessage::ReadTextFile { .. } | AcpMessage::WriteTextFile { .. } => vec![],
+        AcpMessage::InitializeResponse { .. }
+        | AcpMessage::NewSessionResponse { .. }
+        | AcpMessage::PromptResponse { .. }
+        | AcpMessage::ErrorResponse { .. } => vec![],
+        AcpMessage::ExtNotification { method, params } => vec![TaskEvent::RawAcpMessage {
+            raw_json: serde_json::to_string(params).unwrap_or_default(),
+            method: Some(format!("_{}", method)),
+            session_id: None,
+            ts: Utc::now(),
+        }],
+        AcpMessage::ExtRequest { method, params, .. } => vec![TaskEvent::RawAcpMessage {
+            raw_json: serde_json::to_string(params).unwrap_or_default(),
+            method: Some(format!("_{}", method)),
+            session_id: None,
+            ts: Utc::now(),
+        }],
+        AcpMessage::Unknown { raw } => vec![TaskEvent::RawAcpMessage {
+            raw_json: raw.to_string(),
+            method: raw.get("method").and_then(|m| m.as_str()).map(String::from),
+            session_id: crate::parsing::extract_session_id(raw),
+            ts: Utc::now(),
+        }],
+    }
+}
+
+fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
+    match update {
+        SessionUpdate::AgentThoughtChunk { content } => {
+            if let ContentBlock::Text(text_content) = content {
+                vec![TaskEvent::Thought {
+                    thought: text_content.text.clone(),
+                    reasoning: None,
+                    ts: Utc::now(),
+                }]
+            } else {
+                vec![]
+            }
+        }
+        SessionUpdate::AgentMessageChunk { content } => {
+            if let ContentBlock::Text(text_content) = content {
+                vec![TaskEvent::Log {
+                    level: LogLevel::Info,
+                    message: text_content.text.clone(),
+                    tool_execution_id: None,
+                    ts: Utc::now(),
+                }]
+            } else {
+                vec![]
+            }
+        }
+        SessionUpdate::UserMessageChunk { .. } => vec![],
+        SessionUpdate::ToolCall(call) => vec![TaskEvent::ToolUse {
+            tool_name: call.title.clone(),
+            tool_args: call
+                .raw_input
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null)
+                .clone(),
+            tool_execution_id: call.id.0.to_string(),
+            status: map_tool_status(&call.status),
+            ts: Utc::now(),
+        }],
+        SessionUpdate::ToolCallUpdate(update) => {
+            let tool_name = update.fields.title.clone().unwrap_or_default();
+            let status = update
+                .fields
+                .status
+                .as_ref()
+                .map(map_tool_status)
+                .unwrap_or(ToolStatus::Started);
+            let tool_output = update
+                .fields
+                .raw_output
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+
+            vec![TaskEvent::ToolResult {
+                tool_name,
+                tool_output,
+                tool_execution_id: update.id.0.to_string(),
+                status,
+                ts: Utc::now(),
+            }]
+        }
+        SessionUpdate::Plan(plan) => {
+            let plan_text = format!("Plan: {}", serde_json::to_string(plan).unwrap_or_default());
+            vec![TaskEvent::Log {
+                level: LogLevel::Info,
+                message: plan_text,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            }]
+        }
+        SessionUpdate::AvailableCommandsUpdate { .. } => vec![],
+        SessionUpdate::CurrentModeUpdate { .. } => vec![],
+    }
+}
+
+fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
+    match status {
+        ToolCallStatus::Pending => ToolStatus::Started,
+        ToolCallStatus::InProgress => ToolStatus::Started,
+        ToolCallStatus::Completed => ToolStatus::Completed,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::{
+        SessionId, SessionNotification, TextContent, ToolCall, ToolCallId,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn test_translate_thought_chunk() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::Text(TextContent {
+                    text: "Analyzing the problem...".to_string(),
+                    annotations: None,
+                    meta: None,
+                }),
+            },
+            meta: None,
+        };
+
+        let msg = AcpMessage::SessionUpdate(notification);
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::Thought { thought, reasoning, .. } => {
+                assert_eq!(thought, "Analyzing the problem...");
+                assert_eq!(reasoning, &None);
+            }
+            _ => panic!("Expected Thought event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_message_chunk() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::Text(TextContent {
+                    text: "Processing your request...".to_string(),
+                    annotations: None,
+                    meta: None,
+                }),
+            },
+            meta: None,
+        };
+
+        let msg = AcpMessage::SessionUpdate(notification);
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::Log { level, message, .. } => {
+                assert_eq!(level, &LogLevel::Info);
+                assert_eq!(message, "Processing your request...");
+            }
+            _ => panic!("Expected Log event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_tool_call() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::ToolCall(ToolCall {
+                id: ToolCallId("tool-1".into()),
+                title: "bash".to_string(),
+                kind: ToolKind::Execute,
+                status: ToolCallStatus::InProgress,
+                content: vec![],
+                locations: vec![],
+                raw_input: Some(json!({"command": "ls -la"})),
+                raw_output: None,
+                meta: None,
+            }),
+            meta: None,
+        };
+
+        let msg = AcpMessage::SessionUpdate(notification);
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::ToolUse {
+                tool_name,
+                tool_args,
+                tool_execution_id,
+                status,
+                ..
+            } => {
+                assert_eq!(tool_name, "bash");
+                assert_eq!(tool_args, &json!({"command": "ls -la"}));
+                assert_eq!(tool_execution_id, "tool-1");
+                assert_eq!(status, &ToolStatus::Started);
+            }
+            _ => panic!("Expected ToolUse event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_tool_call_update_completed() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                id: ToolCallId("tool-1".into()),
+                fields: ToolCallUpdateFields {
+                    status: Some(ToolCallStatus::Completed),
+                    content: None,
+                    locations: None,
+                    raw_input: None,
+                    raw_output: Some(json!("total 42\ndrwxr-xr-x 5 user group")),
+                    title: Some("bash".to_string()),
+                    kind: None,
+                },
+                meta: None,
+            }),
+            meta: None,
+        };
+
+        let msg = AcpMessage::SessionUpdate(notification);
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::ToolResult {
+                tool_name,
+                tool_output,
+                tool_execution_id,
+                status,
+                ..
+            } => {
+                assert_eq!(tool_name, "bash");
+                assert!(tool_output.contains("total 42"));
+                assert_eq!(tool_execution_id, "tool-1");
+                assert_eq!(status, &ToolStatus::Completed);
+            }
+            _ => panic!("Expected ToolResult event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_tool_call_update_failed() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                id: ToolCallId("tool-2".into()),
+                fields: ToolCallUpdateFields {
+                    status: Some(ToolCallStatus::Failed),
+                    content: None,
+                    locations: None,
+                    raw_input: None,
+                    raw_output: Some(json!("Error: command not found")),
+                    title: Some("invalid_cmd".to_string()),
+                    kind: None,
+                },
+                meta: None,
+            }),
+            meta: None,
+        };
+
+        let msg = AcpMessage::SessionUpdate(notification);
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::ToolResult { status, .. } => {
+                assert_eq!(status, &ToolStatus::Failed);
+            }
+            _ => panic!("Expected ToolResult event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_permission_request() {
+        use agent_client_protocol::{
+            PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionRequest,
+        };
+
+        let msg = AcpMessage::RequestPermission {
+            id: json!(1),
+            request: RequestPermissionRequest {
+                session_id: SessionId("sess-123".into()),
+                tool_call: ToolCallUpdate {
+                    id: ToolCallId("tool-1".into()),
+                    fields: ToolCallUpdateFields {
+                        status: None,
+                        content: None,
+                        locations: None,
+                        raw_input: None,
+                        raw_output: None,
+                        title: Some("dangerous_operation".to_string()),
+                        kind: None,
+                    },
+                    meta: None,
+                },
+                options: vec![PermissionOption {
+                    id: PermissionOptionId("allow".into()),
+                    name: "Allow".to_string(),
+                    kind: PermissionOptionKind::AllowOnce,
+                    meta: None,
+                }],
+                meta: None,
+            },
+        };
+
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::Status { status, .. } => {
+                assert_eq!(status, &TaskState::Paused);
+            }
+            _ => panic!("Expected Status event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_unknown_preserves_raw() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "custom/unknown",
+            "params": {
+                "sessionId": "sess-123",
+                "customData": "test"
+            }
+        });
+
+        let msg = AcpMessage::Unknown { raw: raw.clone() };
+        let events = acp_message_to_task_events(&msg);
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TaskEvent::RawAcpMessage {
+                raw_json,
+                method,
+                session_id,
+                ..
+            } => {
+                assert!(raw_json.contains("custom/unknown"));
+                assert_eq!(method, &Some("custom/unknown".to_string()));
+                assert_eq!(session_id, &Some("sess-123".to_string()));
+            }
+            _ => panic!("Expected RawAcpMessage event, got {:?}", events[0]),
+        }
+    }
+
+    #[test]
+    fn test_translate_terminal_create_empty() {
+        use agent_client_protocol::CreateTerminalRequest;
+
+        let msg = AcpMessage::TerminalCreate {
+            id: json!(1),
+            request: CreateTerminalRequest {
+                session_id: SessionId("sess-123".into()),
+                command: "ls".to_string(),
+                args: vec![],
+                env: vec![],
+                cwd: None,
+                output_byte_limit: None,
+                meta: None,
+            },
+        };
+
+        let events = acp_message_to_task_events(&msg);
+        assert_eq!(events.len(), 0);
+    }
+}
