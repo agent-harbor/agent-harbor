@@ -52,8 +52,8 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
+use crate::message_router::{MessageRoutingContext, route_message};
 use crate::shared_process::SharedAgentProcess;
-use ah_acp_bridge::parsing::extract_session_id;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
@@ -102,6 +102,67 @@ pub struct AcpAgentPool {
     /// Currently not enforced, but reserved for future implementation.
     #[allow(dead_code)]
     idle_timeout: Duration,
+}
+
+/// Routing context for ACP Agent Pool message routing.
+///
+/// This struct implements `MessageRoutingContext` for the ACP pool architecture,
+/// which uses mpsc channels to route messages to individual sessions.
+struct PoolMessageRoutingContext {
+    /// Reference to the shared agent process
+    agent_process: Arc<SharedAgentProcess>,
+
+    /// Map of session IDs to their message channels
+    session_channels: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+
+    /// Command key for logging purposes
+    command_key: String,
+}
+
+#[async_trait::async_trait]
+impl MessageRoutingContext for PoolMessageRoutingContext {
+    async fn update_activity(&self) {
+        self.agent_process.update_activity().await;
+    }
+
+    async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        self.agent_process.try_complete_pending_request(response_id, line).await
+    }
+
+    async fn take_request_session(&self, request_id: &str) -> Option<String> {
+        self.agent_process.take_request_session(request_id).await
+    }
+
+    async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
+        let channels = self.session_channels.lock().await;
+        if let Some(tx) = channels.get(session_id) {
+            tx.send(line)
+                .await
+                .with_context(|| format!("Failed to route message to session {}", session_id))?;
+            debug!(
+                command_key = %self.command_key,
+                session_id = %session_id,
+                "Routed message to session"
+            );
+            Ok(())
+        } else {
+            anyhow::bail!("No channel found for session ID: {}", session_id);
+        }
+    }
+
+    async fn on_unknown_session(&self, session_id: &str, line: &str) {
+        warn!(
+            command_key = %self.command_key,
+            session_id = %session_id,
+            "No channel found for session ID"
+        );
+        debug!(
+            command_key = %self.command_key,
+            session_id = %session_id,
+            message = %line.chars().take(100).collect::<String>(),
+            "Message for unknown session"
+        );
+    }
 }
 
 impl AcpAgentPool {
@@ -262,6 +323,13 @@ impl AcpAgentPool {
         tokio::spawn(async move {
             let command_key = agent_process.command_key().to_string();
 
+            // Create routing context for this agent process
+            let routing_ctx = PoolMessageRoutingContext {
+                agent_process: agent_process.clone(),
+                session_channels: session_channels.clone(),
+                command_key: command_key.clone(),
+            };
+
             while let Some(line_result) = stdout_reader.next().await {
                 let line = match line_result {
                     Ok(line) => line,
@@ -275,94 +343,12 @@ impl AcpAgentPool {
                     }
                 };
 
-                // Update activity timestamp
-                agent_process.update_activity().await;
-
-                // Parse message to extract sessionId
-                let val: Value = match serde_json::from_str(&line) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        warn!(
-                            command_key = %command_key,
-                            "Received non-JSON message from agent: {}", line
-                        );
-                        continue;
-                    }
-                };
-
-                // Check if this is a response to a pending request (has "id" but no "method")
-                if let Some(response_id) = val.get("id") {
-                    if val.get("method").is_none() {
-                        // This is a response - try to route to pending request handler
-                        if agent_process
-                            .try_complete_pending_request(response_id, line.clone())
-                            .await
-                        {
-                            // Successfully routed to pending request handler
-                            continue;
-                        }
-
-                        // Not a pending request, try to look up session by request ID
-                        if let Some(request_id_str) = response_id.as_str() {
-                            if let Some(session_id) =
-                                agent_process.take_request_session(request_id_str).await
-                            {
-                                // Route to this session
-                                let channels = session_channels.lock().await;
-                                if let Some(tx) = channels.get(&session_id) {
-                                    if let Err(err) = tx.send(line.clone()).await {
-                                        warn!(
-                                            command_key = %command_key,
-                                            session_id = %session_id,
-                                            error = %err,
-                                            "Failed to route response to session"
-                                        );
-                                    } else {
-                                        debug!(
-                                            command_key = %command_key,
-                                            session_id = %session_id,
-                                            "Routed response to session via request ID"
-                                        );
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Extract sessionId from the message
-                if let Some(session_id) = extract_session_id(&val) {
-                    // Route message to the appropriate session channel
-                    let channels = session_channels.lock().await;
-                    if let Some(tx) = channels.get(&session_id) {
-                        if let Err(err) = tx.send(line.clone()).await {
-                            warn!(
-                                command_key = %command_key,
-                                session_id = %session_id,
-                                error = %err,
-                                "Failed to route message to session"
-                            );
-                        } else {
-                            debug!(
-                                command_key = %command_key,
-                                session_id = %session_id,
-                                "Routed message to session via sessionId"
-                            );
-                        }
-                    } else {
-                        warn!(
-                            command_key = %command_key,
-                            session_id = %session_id,
-                            "No channel found for session ID"
-                        );
-                    }
-                } else {
-                    // No sessionId found in message
-                    debug!(
+                // Route the message using the shared routing logic
+                if let Err(err) = route_message(&routing_ctx, &line).await {
+                    warn!(
                         command_key = %command_key,
-                        "Message without sessionId: {}",
-                        line.chars().take(100).collect::<String>()
+                        error = %err,
+                        "Error routing message"
                     );
                 }
             }
