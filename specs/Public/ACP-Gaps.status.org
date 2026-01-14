@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: All milestones complete. Future work: activate M4 process sharing in AcpAgentSession
   :last_updated: 2026-01-14
-  :current_milestone: ALL COMPLETE (M0-M11 implemented)
+  :current_milestone: ALL COMPLETE (M0-M12 implemented)
   :END:
 
 * Introduction
@@ -300,6 +300,30 @@
     - Each handler can be tested in isolation
     - Removed ~70 lines of duplication from access_point.rs
 
+** M12: Pending Request Tracker Consolidation
+   :PROPERTIES:
+   :status: completed
+   :commit: e5a9263b
+   :END:
+
+   *Summary*: Extracted pending request tracking logic from ~access_point.rs~ and ~acp_pool.rs~
+   into a shared ~PendingRequestTracker~ module.
+
+*** Deliverables
+    - [x] Create ~ah-agents/src/pending_request.rs~ with ~PendingRequestTracker~ struct
+    - [x] Implement ~register_pending_request()~ for UUID-based request ID translation
+    - [x] Implement ~try_complete_pending_request()~ for response routing
+    - [x] Implement ~register_request_session()~ / ~take_request_session()~ for session mapping
+    - [x] Update ~access_point.rs~ to use shared tracker
+    - [x] Update ~acp_pool.rs~ to use shared tracker
+    - [x] Remove duplicate HashMap-based tracking code from both files
+
+*** Benefits
+    - Single source of truth for request ID translation and tracking
+    - Consistent UUID generation and collision prevention
+    - Eliminates ~110 lines of duplicated logic
+    - Easier to maintain and extend request tracking behavior
+
 * Code Duplication Summary
 
   | Location | Type | Lines | Status |
@@ -308,8 +332,9 @@
   | access_point.rs:451-547 | Terminal interception | ~97 | ✓ Fixed by M11 |
   | access_point.rs:52-62 | SessionState enum | ~10 | ✓ Fixed by M9 |
   | acp_session.rs:785-802 | Event translation | ~17 | ✓ Fixed by M8 |
+  | access_point.rs + acp_pool.rs | Pending request tracking | ~110 | ✓ Fixed by M12 |
 
-  *Total duplicated lines eliminated*: ~231 LOC (via M7, M8, M9, M11)
+  *Total duplicated lines eliminated*: ~341 LOC (via M7, M8, M9, M11, M12)
 
 * References
   - [[file:Session-Events.md][Session-Events.md]] - Main architecture document for unified event model
@@ -317,4 +342,5 @@
   - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - TUI requirements
   - crates/ah-agents/README.md - ah-agents crate documentation
   - crates/ah-acp-bridge/src/lib.rs - Event translation utilities
+  - crates/ah-agents/src/pending_request.rs - Shared pending request tracking module
   - crates/ah-recorder/src/passthrough_recorder.rs - PassthroughRecorder documentation
