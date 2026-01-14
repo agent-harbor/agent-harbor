@@ -6,6 +6,7 @@
 //! This module provides the core functionality for spawning agent processes.
 //! It is used by both REST server and local task managers for basic agent execution.
 
+use ah_domain_types::WorkingCopyMode;
 use ah_local_db::Database;
 use anyhow::Result;
 use chrono::{Datelike, Utc};
@@ -14,15 +15,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
-
-/// Working copy mode for agent execution
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkingCopyMode {
-    /// Use snapshots for efficient workspace management
-    Snapshots,
-    /// Work directly in place without snapshots
-    InPlace,
-}
 
 /// Configuration for agent execution
 #[derive(Debug, Clone)]
@@ -163,11 +155,19 @@ impl AgentExecutor {
 
         // Add working copy mode
         match working_copy_mode {
-            WorkingCopyMode::Snapshots => {
+            WorkingCopyMode::Auto => {
                 agent_args.push("--working-copy".to_string());
                 // Use "auto" to let the agent CLI select the best available snapshot provider
                 // (AgentFS, ZFS, Btrfs, or Git worktree as fallback)
                 agent_args.push("auto".to_string());
+            }
+            WorkingCopyMode::CowOverlay => {
+                agent_args.push("--working-copy".to_string());
+                agent_args.push("cow-overlay".to_string());
+            }
+            WorkingCopyMode::Worktree => {
+                agent_args.push("--working-copy".to_string());
+                agent_args.push("worktree".to_string());
             }
             WorkingCopyMode::InPlace => {
                 agent_args.push("--working-copy".to_string());

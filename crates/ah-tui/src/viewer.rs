@@ -208,7 +208,7 @@ pub(crate) async fn launch_task_from_instruction(
             .starting_point(ah_core::task_manager::StartingPoint::FilesystemSnapshot {
                 snapshot_id: snapshot.anchor_byte.to_string(),
             })
-            .working_copy_mode(ah_core::WorkingCopyMode::Snapshots)
+            .working_copy_mode(ah_core::WorkingCopyMode::Auto)
             .description(instruction)
             .agents(selected_agents.to_vec())
             .agent_type(AgentSoftware::Codex) // Default agent type
