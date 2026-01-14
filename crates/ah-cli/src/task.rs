@@ -3,7 +3,7 @@
 
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
 use ah_agents::mcp_config::load_mcp_config_file;
-use ah_core::agent_executor::WorkingCopyMode;
+use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::task_manager::StartingPoint;
 use ah_core::task_manager_init::create_task_manager_no_recording;
@@ -1073,7 +1073,7 @@ impl TaskCreateArgs {
     fn map_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> WorkingCopyMode {
         match mode {
             ah_fs_snapshots::WorkingCopyMode::InPlace => WorkingCopyMode::InPlace,
-            _ => WorkingCopyMode::Snapshots,
+            _ => WorkingCopyMode::Auto,
         }
     }
 
