@@ -679,10 +679,7 @@ impl AcpAgentSession {
                                 .and_then(|c| c.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            cwd: event_json
-                                .get("cwd")
-                                .and_then(|c| c.as_str())
-                                .map(PathBuf::from),
+                            cwd: event_json.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from),
                             session_socket_path: event_json
                                 .get("session_socket_path")
                                 .and_then(|s| s.as_str())

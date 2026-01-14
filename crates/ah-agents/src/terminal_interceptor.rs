@@ -439,7 +439,6 @@ pub async fn intercept_terminal_create(
         .await
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,9 +512,18 @@ mod tests {
             let data = result.unwrap();
 
             // Verify the structure matches TaskEvent::SandboxCommandStarted
-            assert_eq!(data.get("type").and_then(|t| t.as_str()), Some("SandboxCommandStarted"));
-            assert_eq!(data.get("execution_id").and_then(|e| e.as_str()), Some("exec-456"));
-            assert_eq!(data.get("command").and_then(|c| c.as_str()), Some("echo hello"));
+            assert_eq!(
+                data.get("type").and_then(|t| t.as_str()),
+                Some("SandboxCommandStarted")
+            );
+            assert_eq!(
+                data.get("execution_id").and_then(|e| e.as_str()),
+                Some("exec-456")
+            );
+            assert_eq!(
+                data.get("command").and_then(|c| c.as_str()),
+                Some("echo hello")
+            );
             assert_eq!(data.get("cwd").and_then(|c| c.as_str()), Some("/workspace"));
             assert!(data.get("session_socket_path").is_some());
         });
