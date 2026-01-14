@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. Future work: activate M4 process sharing in AcpAgentSession
+  :next_steps: Future work: Complete access point migration to AcpAgentSession (optional)
   :last_updated: 2026-01-14
-  :current_milestone: ALL COMPLETE (M0-M12 implemented)
+  :current_milestone: M17
   :END:
 
 * Introduction
@@ -43,7 +43,7 @@
   without significant refactoring. The access point's multi-session process sharing also
   requires a different architecture than ~AcpAgentSession~'s 1:1 session-to-process model.
 
-* Completed Milestones (Utilities Created)
+* Milestones
 
 ** M0: Core Component Extraction
    :PROPERTIES:
@@ -165,8 +165,6 @@
     - test_name: test_sandbox_command_completed_to_sse
       file: crates/ah-acp-bridge/tests/translation_tests.rs
       status: passing
-
-* Remaining Work (Integration Milestones)
 
 ** M7: Terminal Interceptor Integration
    :PROPERTIES:
@@ -324,6 +322,92 @@
     - Eliminates ~110 lines of duplicated logic
     - Easier to maintain and extend request tracking behavior
 
+** M13: AcpAgentSession Broadcast Support
+   :PROPERTIES:
+   :status: completed
+   :commit: a0f37770
+   :END:
+
+   *Summary*: Added multi-client broadcast support to ~AcpAgentSession~, enabling it to
+   serve as a unified session implementation for both TUI and access point use cases.
+
+*** Deliverables
+    - [x] Add ~raw_message_broadcast~ channel for raw JSON messages
+    - [x] Add ~message_backlog~ for late-joining clients (bounded FIFO)
+    - [x] Add ~translated_events_cache~ for semantic querying
+    - [x] Add ~subscribe_raw()~, ~get_backlog()~, ~get_translated_events()~ methods
+    - [x] Add ~enable_broadcast_mode()~ for dynamic configuration
+    - [x] Broadcast mode opt-in via config (backlog_size, event_cache_size)
+
+** M14: SharedAgentProcess Extraction
+   :PROPERTIES:
+   :status: completed
+   :commit: a00ad95b
+   :END:
+
+   *Summary*: Extracted shared agent process wrapper to ~ah-agents/src/shared_process.rs~
+   for reuse by both access point and ~AcpAgentPool~.
+
+*** Deliverables
+    - [x] Create ~SharedAgentProcess~ struct with stdin_writer, active_sessions, pending_request_tracker
+    - [x] Implement process lifecycle methods (add_session, remove_session, session_count)
+    - [x] Implement activity tracking for idle timeout support
+    - [x] Delegate to ~PendingRequestTracker~ for request routing
+
+** M15: AcpAgentSession Shared Process Support
+   :PROPERTIES:
+   :status: completed
+   :commit: e777f991
+   :END:
+
+   *Summary*: Added shared process support to ~AcpAgentSession~, enabling process pooling
+   where multiple sessions can share the same agent process.
+
+*** Deliverables
+    - [x] Add ~new_with_shared_process()~ constructor
+    - [x] Add ~is_shared_process()~ helper method
+    - [x] Add ~send_to_agent()~ abstraction for unified message sending
+    - [x] Add ~spawn_shared_output_processor()~ for channel-based message handling
+    - [x] Modify ~start()~ to handle both standalone and shared modes
+    - [x] Modify ~stop()~ to properly unregister from shared process
+
+** M16: AcpAgentPool Message Routing
+   :PROPERTIES:
+   :status: completed
+   :commit: 52091ffd
+   :END:
+
+   *Summary*: Activated ~AcpAgentPool~ to use ~SharedAgentProcess~ with full message routing.
+
+*** Deliverables
+    - [x] Replace ~AcpAgentProcess~ with ~SharedAgentProcess~
+    - [x] Add ~session_channels~ map for per-session message routing
+    - [x] Implement complete message routing in ~spawn_process_message_router()~
+    - [x] Activate ~create_session()~ to use ~get_or_spawn_process()~
+    - [x] Fix stdout handling bug (pass stdout_reader directly after initialize response)
+    - [x] Add ~create_test_config()~ helper using mock-agent for testing
+
+** M17: Pending Request Reverse Lookup
+   :PROPERTIES:
+   :status: completed
+   :commit: 066157a6
+   :END:
+
+   *Summary*: Added reverse lookup to ~PendingRequestTracker~ for agents that respond
+   with original request IDs instead of rewritten UUIDs.
+
+*** Deliverables
+    - [x] Add ~reverse_lookup~ map (original_id → UUID) in ~PendingRequestTracker~
+    - [x] Update ~try_complete_pending_request()~ to check reverse lookup
+    - [x] Add debug logging for pending request routing
+
+*** Note
+    Full ~SessionEntry~ → ~AcpAgentSession~ migration in access_point.rs was analyzed and
+    deferred. Analysis showed ~SessionEntry~ serves specialized access-point multi-client
+    needs (agent descriptor, model prefixing, workspace management) that differ from
+    ~AcpAgentSession~'s use case. The infrastructure built in M13-M16 enables future
+    migration if needed.
+
 * Code Duplication Summary
 
   | Location | Type | Lines | Status |
@@ -343,4 +427,5 @@
   - crates/ah-agents/README.md - ah-agents crate documentation
   - crates/ah-acp-bridge/src/lib.rs - Event translation utilities
   - crates/ah-agents/src/pending_request.rs - Shared pending request tracking module
+  - crates/ah-agents/src/shared_process.rs - Shared agent process wrapper for process pooling
   - crates/ah-recorder/src/passthrough_recorder.rs - PassthroughRecorder documentation
