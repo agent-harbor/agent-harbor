@@ -63,6 +63,7 @@ pub mod message_rewriter;
 pub mod oauth_key_exchange;
 pub mod pending_request;
 pub mod session;
+pub mod shared_process;
 pub mod task_manager_sink;
 pub mod terminal_executor;
 pub mod terminal_interceptor;
