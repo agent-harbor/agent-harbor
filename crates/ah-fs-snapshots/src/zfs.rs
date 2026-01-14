@@ -428,10 +428,40 @@ impl FsSnapshotProvider for ZfsProvider {
                 let exec_path = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
                     _ => {
-                        // Clone not auto-mounted, find where it should be
-                        return Err(ah_fs_snapshots_traits::Error::provider(
-                            "ZFS clone not mounted - manual mounting not yet implemented",
-                        ));
+                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
+                        // This avoids requiring sudo permissions for the agent start command.
+                        let mount_dir = format!("/tmp/ah_zfs_mount_{}", unique_id);
+
+                        tracing::debug!(
+                            clone = %clone_name,
+                            mount_point = %mount_dir,
+                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
+                        );
+
+                        // Use daemon to set mountpoint and mount the clone.
+                        // The daemon handles:
+                        // 1. Creating the mount directory
+                        // 2. Setting the mountpoint property
+                        // 3. Mounting if not already mounted
+                        let result_path = self
+                            .daemon_client
+                            .set_mountpoint_zfs(&clone_name, &mount_dir)
+                            .map_err(|e| {
+                                ah_fs_snapshots_traits::Error::provider(format!(
+                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
+                                    e
+                                ))
+                            })?;
+
+                        // Verify the mount directory exists and is accessible
+                        let mount_path = PathBuf::from(&result_path);
+                        if !mount_path.exists() {
+                            return Err(ah_fs_snapshots_traits::Error::provider(
+                                "Mount directory does not exist after mounting via daemon",
+                            ));
+                        }
+
+                        mount_path
                     }
                 };
 
@@ -519,9 +549,36 @@ impl FsSnapshotProvider for ZfsProvider {
                 let exec_path = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
                     _ => {
-                        return Err(ah_fs_snapshots_traits::Error::provider(
-                            "ZFS clone not mounted - manual mounting not yet implemented",
-                        ));
+                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
+                        // This avoids requiring sudo permissions for the branch command.
+                        let mount_dir = format!("/tmp/ah_zfs_mount_{}", unique_id);
+
+                        tracing::debug!(
+                            clone = %clone_name,
+                            mount_point = %mount_dir,
+                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
+                        );
+
+                        // Use daemon to set mountpoint and mount the clone.
+                        let result_path = self
+                            .daemon_client
+                            .set_mountpoint_zfs(&clone_name, &mount_dir)
+                            .map_err(|e| {
+                                ah_fs_snapshots_traits::Error::provider(format!(
+                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
+                                    e
+                                ))
+                            })?;
+
+                        // Verify the mount directory exists and is accessible
+                        let mount_path = PathBuf::from(&result_path);
+                        if !mount_path.exists() {
+                            return Err(ah_fs_snapshots_traits::Error::provider(
+                                "Mount directory does not exist after mounting via daemon",
+                            ));
+                        }
+
+                        mount_path
                     }
                 };
 
@@ -590,6 +647,19 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot = parts[2];
                 let clone = parts[3];
 
+                // Unmount the clone via daemon (handles checking if mounted)
+                let _ = self.daemon_client.unmount_zfs(clone);
+
+                // Clean up temporary mount directory if it exists
+                if let Some(clone_suffix) = clone.rsplit('-').next() {
+                    if clone_suffix.starts_with("ah_clone_") {
+                        let mount_dir = format!(
+                            "/tmp/ah_zfs_mount_{}",
+                            clone_suffix.strip_prefix("ah_clone_").unwrap_or(clone_suffix)
+                        );
+                        let _ = std::fs::remove_dir_all(&mount_dir);
+                    }
+                }
                 // Destroy clone first, then snapshot via daemon
                 let _ = self.daemon_client.delete_zfs(clone);
                 let _ = self.daemon_client.delete_zfs(snapshot);
@@ -598,6 +668,26 @@ impl FsSnapshotProvider for ZfsProvider {
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
+
+            // Unmount the clone via daemon (handles checking if mounted)
+            let _ = self.daemon_client.unmount_zfs(clone);
+
+            // Clean up temporary mount directory if it exists
+            if let Some(clone_suffix) = clone.rsplit('-').next() {
+                if clone_suffix.starts_with("ah_clone_") || clone_suffix.starts_with("ah_branch_") {
+                    let prefix = if clone_suffix.starts_with("ah_clone_") {
+                        "ah_clone_"
+                    } else {
+                        "ah_branch_"
+                    };
+                    let mount_dir = format!(
+                        "/tmp/ah_zfs_mount_{}",
+                        clone_suffix.strip_prefix(prefix).unwrap_or(clone_suffix)
+                    );
+                    let _ = std::fs::remove_dir_all(&mount_dir);
+                }
+            }
+
             let _ = self.daemon_client.delete_zfs(clone);
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
