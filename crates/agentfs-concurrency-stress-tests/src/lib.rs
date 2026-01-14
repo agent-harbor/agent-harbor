@@ -25,8 +25,10 @@
 //! - [`worker`]: Worker thread/process module for executing filesystem operations
 //! - [`harness`]: Test harness for orchestrating concurrent stress tests
 //! - [`verification`]: Property verification functions for stress tests
+//! - [`isolation`]: Branch isolation testing module for inter-branch tests
 
 pub mod harness;
+pub mod isolation;
 pub mod verification;
 pub mod worker;
 
@@ -36,10 +38,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 // Re-export key types from submodules for convenience
-pub use harness::StressTestHarness;
+pub use harness::{MultiBranchHarness, StressTestHarness};
+pub use isolation::{
+    BranchIsolationTest, IsolationTestConfig,
+    verify_branch_isolation as verify_branch_isolation_fn, verify_independent_progress,
+    verify_no_cross_branch_leaks,
+};
 pub use verification::{
-    verify_all, verify_checksums, verify_directory_consistency, verify_no_lost_updates,
-    verify_write_visibility,
+    verify_all, verify_branch_isolation, verify_checksums, verify_cross_branch_independence,
+    verify_directory_consistency, verify_no_lost_updates, verify_write_visibility,
 };
 pub use worker::{Worker, WorkerConfig};
 

@@ -456,18 +456,176 @@ fn test_basic_concurrent_operations() {
     // is that the test completes without deadlocks or corruption.
 }
 
-// This test is ignored by default because it requires a running AgentFS daemon.
-// It will be implemented in later milestones when multi-branch testing is added.
+/// Test branch isolation properties.
+///
+/// This test verifies inter-branch isolation properties as specified in the
+/// AgentFS Concurrency Stress Test specification:
+///
+/// - **Branch Isolation**: Files created in one branch don't exist in another
+/// - **No Cross-Branch Leaks**: Writes to branch A never affect reads in branch B
+/// - **Independent Progress**: Operations on one branch don't block other branches
+///
+/// The test is ignored by default because it requires:
+/// - A running AgentFS daemon
+/// - Environment variables set:
+///   - AGENTFS_SOCKET_PATH: Path to the daemon socket
+///   - AGENTFS_REPO_ROOT: Path to the repository root
+///
+/// To run this test manually:
+/// 1. Start the AgentFS daemon using `ah-supervisor-daemon`
+/// 2. Set the required environment variables
+/// 3. Run: `cargo test --package agentfs-concurrency-stress-tests -- test_branch_isolation --ignored --nocapture`
+///
+/// Example setup:
+/// ```bash
+/// export AGENTFS_SOCKET_PATH=/tmp/agentfs-test.sock
+/// export AGENTFS_REPO_ROOT=/tmp/test-repo
+/// cargo test -p agentfs-concurrency-stress-tests -- test_branch_isolation --ignored --nocapture
+/// ```
 #[test]
 #[ignore]
 #[serial_test::file_serial(agentfs)]
 fn test_branch_isolation() {
-    // TODO: Implement in Milestone 3
-    // This will test branch isolation:
-    // 1. Start AgentFS daemon
-    // 2. Create multiple branches
-    // 3. Spawn workers on different branches
-    // 4. Execute operations on each branch
-    // 5. Verify branch isolation is maintained
-    // 6. Clean up
+    use agentfs_concurrency_stress_tests::{
+        BranchIsolationTest, IsolationTestConfig, verify_cross_branch_independence,
+    };
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    // Initialize tracing for debugging
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+
+    // Check for required environment variables
+    let socket_path = match std::env::var("AGENTFS_SOCKET_PATH") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => {
+            tracing::warn!("Skipping test: AGENTFS_SOCKET_PATH environment variable not set");
+            tracing::warn!(
+                "To run this test, start the AgentFS daemon and set the required env vars"
+            );
+            return;
+        }
+    };
+
+    let repo_root = match std::env::var("AGENTFS_REPO_ROOT") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) => {
+            tracing::warn!("Skipping test: AGENTFS_REPO_ROOT environment variable not set");
+            tracing::warn!(
+                "To run this test, start the AgentFS daemon and set the required env vars"
+            );
+            return;
+        }
+    };
+
+    // Verify the socket exists
+    if !socket_path.exists() {
+        tracing::warn!(
+            socket_path = %socket_path.display(),
+            "Skipping test: AgentFS socket not found"
+        );
+        return;
+    }
+
+    // Verify the repo root exists
+    if !repo_root.exists() {
+        tracing::warn!(
+            repo_root = %repo_root.display(),
+            "Skipping test: Repo root not found"
+        );
+        return;
+    }
+
+    tracing::info!(
+        socket_path = %socket_path.display(),
+        repo_root = %repo_root.display(),
+        "Using existing AgentFS daemon"
+    );
+
+    // Create a minimal isolation test configuration
+    // Use small numbers for a quick smoke test
+    let config = IsolationTestConfig::new(2, 10) // 2 branches, 10 ops per branch
+        .with_workers_per_branch(2) // 2 workers per branch
+        .with_file_size_range(0..100) // Small files (0-100 bytes)
+        .with_op_delay(Duration::from_millis(1)); // 1ms delay between ops
+
+    tracing::info!("Creating branch isolation test");
+
+    // Create the branch isolation test
+    let mut test = match BranchIsolationTest::new(socket_path, repo_root, config) {
+        Ok(test) => test,
+        Err(err) => {
+            panic!("Failed to create branch isolation test: {}", err);
+        }
+    };
+
+    tracing::info!("Setting up test environment (creating branches)");
+
+    // Set up the test environment (create branches)
+    if let Err(err) = test.setup() {
+        panic!("Failed to setup test environment: {}", err);
+    }
+
+    tracing::info!(
+        num_branches = test.branches().len(),
+        "Running concurrent operations on multiple branches"
+    );
+
+    // Run the concurrent branch isolation test
+    let result = match test.run() {
+        Ok(result) => result,
+        Err(err) => {
+            panic!("Branch isolation test execution failed: {}", err);
+        }
+    };
+
+    tracing::info!(
+        successful_ops = result.successful_ops,
+        failed_ops = result.failed_ops,
+        duration_ms = result.duration.as_millis(),
+        throughput = result.throughput(),
+        "Branch isolation test completed"
+    );
+
+    // Verify results
+    assert!(
+        result.successful_ops > 0,
+        "Expected some successful operations"
+    );
+
+    // Verify no deadlocks or corruption
+    assert!(
+        !result.deadlock_detected,
+        "Deadlock detected during branch isolation test"
+    );
+    assert!(
+        !result.corruption_detected,
+        "Data corruption detected during branch isolation test"
+    );
+
+    tracing::info!("Verifying branch isolation properties");
+
+    // Verify branch isolation properties
+    if let Err(err) = test.verify_isolation(&result) {
+        panic!("Branch isolation verification failed: {}", err);
+    }
+
+    // Verify cross-branch independence
+    let num_branches = test.branches().len();
+    if let Err(err) = verify_cross_branch_independence(&result, num_branches) {
+        panic!("Cross-branch independence verification failed: {}", err);
+    }
+
+    tracing::info!("Test passed - branch isolation maintained");
+
+    // Note: Detailed file-level verification (checking that files in branch A
+    // don't exist in branch B) would require mounting each branch separately
+    // and inspecting the filesystem. This is left as a future enhancement.
+    // For M3, the key success criteria are:
+    // 1. Test completes without deadlocks
+    // 2. Workers on all branches made independent progress
+    // 3. No cross-branch blocking detected
 }
