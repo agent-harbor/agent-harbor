@@ -161,7 +161,7 @@ mod tests {
             // Create a git repository using the test helpers
             let repo = create_git_repo(None).await.unwrap();
 
-            // Test provider selection - should select Git provider for git repos
+            // Test provider selection - should select the best available provider
             let provider_result = provider_for(&repo.path);
             assert!(
                 provider_result.is_ok(),
@@ -171,14 +171,32 @@ mod tests {
             let provider = provider_result.unwrap();
             let capabilities = provider.detect_capabilities(&repo.path);
 
-            // Should have selected Git provider (highest score for git repos)
-            assert_eq!(
-                capabilities.kind,
-                ah_fs_snapshots_traits::SnapshotProviderKind::Git
-            );
+            // Should have selected the provider with highest score (ZFS if available, otherwise Git)
+            #[cfg(feature = "zfs")]
+            if capabilities.kind == ah_fs_snapshots_traits::SnapshotProviderKind::Zfs {
+                // ZFS is available and selected
+                assert_eq!(
+                    capabilities.kind,
+                    ah_fs_snapshots_traits::SnapshotProviderKind::Zfs
+                );
+            } else {
+                // Fall back to Git
+                assert_eq!(
+                    capabilities.kind,
+                    ah_fs_snapshots_traits::SnapshotProviderKind::Git
+                );
+            }
+            #[cfg(not(feature = "zfs"))]
+            {
+                assert_eq!(
+                    capabilities.kind,
+                    ah_fs_snapshots_traits::SnapshotProviderKind::Git
+                );
+            }
+
             assert!(
                 capabilities.score > 0,
-                "Git provider should have positive score for git repos"
+                "Selected provider should have positive score"
             );
         }
 

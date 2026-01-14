@@ -3,7 +3,8 @@
 
 //! JSON formatter for structured output
 
-use crate::health::types::{AgentHealthStatus, TerminalEnvironmentInfo};
+use super::HealthFormatter;
+use crate::health::types::{AgentHealthStatus, FsSnapshotHealthStatus, TerminalEnvironmentInfo};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 
@@ -17,6 +18,7 @@ impl JsonFormatter {
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
+        fs_snapshot: Option<&FsSnapshotHealthStatus>,
         with_credentials: bool,
     ) -> JsonValue {
         let mut report = serde_json::Map::new();
@@ -25,6 +27,14 @@ impl JsonFormatter {
         for agent in agents {
             let agent_key = agent.name.to_lowercase().replace(" ", "_");
             report.insert(agent_key, self.format_agent_json(agent, with_credentials));
+        }
+
+        // Add FS snapshot status if available
+        if let Some(fs_status) = fs_snapshot {
+            report.insert(
+                "fs_snapshot".to_string(),
+                self.format_fs_snapshot_json(fs_status),
+            );
         }
 
         // Also include terminal environment info (not specified in spec but useful)
@@ -137,5 +147,90 @@ impl JsonFormatter {
 
         agent_json["details"] = JsonValue::Object(details);
         agent_json
+    }
+
+    /// Format FS snapshot status as JSON
+    fn format_fs_snapshot_json(&self, status: &FsSnapshotHealthStatus) -> JsonValue {
+        let mut fs_json = serde_json::json!({
+            "path": status.path,
+            "provider": status.provider,
+            "healthy": status.healthy,
+        });
+
+        if let Some(mount_point) = &status.mount_point {
+            fs_json["mount_point"] = JsonValue::String(mount_point.clone());
+        }
+
+        if let Some(fs_type) = &status.filesystem_type {
+            fs_json["filesystem_type"] = JsonValue::String(fs_type.clone());
+        }
+
+        // Add capabilities
+        fs_json["capabilities"] = serde_json::json!({
+            "score": status.score,
+            "supports_cow_overlay": status.supports_cow_overlay,
+        });
+
+        // Add provider_data if not empty
+        if !status.provider_data.is_empty() {
+            let provider_data_json: serde_json::Map<String, JsonValue> = status
+                .provider_data
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect();
+            fs_json["provider_data"] = JsonValue::Object(provider_data_json);
+        }
+
+        // Add detection notes if any
+        if !status.detection_notes.is_empty() {
+            fs_json["detection_notes"] = JsonValue::Array(
+                status
+                    .detection_notes
+                    .iter()
+                    .map(|note| JsonValue::String(note.clone()))
+                    .collect(),
+            );
+        }
+
+        // Add error if present
+        if let Some(error) = &status.error {
+            fs_json["error"] = JsonValue::String(error.clone());
+        }
+
+        fs_json
+    }
+}
+
+impl HealthFormatter for JsonFormatter {
+    fn format_agent_status(&self, status: &AgentHealthStatus, with_credentials: bool) -> String {
+        serde_json::to_string_pretty(&self.format_agent_json(status, with_credentials))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn format_agents_summary(
+        &self,
+        agents: &[AgentHealthStatus],
+        with_credentials: bool,
+    ) -> String {
+        let agents_json: Vec<JsonValue> =
+            agents.iter().map(|a| self.format_agent_json(a, with_credentials)).collect();
+        serde_json::to_string_pretty(&agents_json).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    fn format_terminal_info(
+        &self,
+        environments: &[TerminalEnvironmentInfo],
+        multiplexers: &HashMap<String, String>,
+    ) -> String {
+        let json = serde_json::json!({
+            "environments": environments,
+            "multiplexers": multiplexers,
+        });
+        serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String {
+        serde_json::to_string_pretty(&self.format_fs_snapshot_json(status))
+            .unwrap_or_else(|_| "{}".to_string())
     }
 }

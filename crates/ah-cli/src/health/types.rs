@@ -36,6 +36,102 @@ impl TerminalEnvironmentInfo {
     }
 }
 
+/// FS Snapshot provider health status
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsSnapshotHealthStatus {
+    /// Path that was analyzed
+    pub path: String,
+    /// Selected provider name (e.g., "Zfs", "Btrfs", "Git")
+    pub provider: String,
+    /// Mount point if detected
+    pub mount_point: Option<String>,
+    /// Filesystem type if detected
+    pub filesystem_type: Option<String>,
+    /// Provider capability score (0-100)
+    pub score: u8,
+    /// Whether the provider supports CoW overlay
+    pub supports_cow_overlay: bool,
+    /// Detection notes from the provider
+    pub detection_notes: Vec<String>,
+    /// Provider-specific metadata
+    pub provider_data: HashMap<String, String>,
+    /// Whether detection was successful
+    pub healthy: bool,
+    /// Error message if detection failed
+    pub error: Option<String>,
+}
+
+impl FsSnapshotHealthStatus {
+    /// Create a new healthy FS snapshot status
+    pub fn new(path: String, provider: String) -> Self {
+        Self {
+            path,
+            provider,
+            mount_point: None,
+            filesystem_type: None,
+            score: 0,
+            supports_cow_overlay: false,
+            detection_notes: Vec::new(),
+            provider_data: HashMap::new(),
+            healthy: true,
+            error: None,
+        }
+    }
+
+    /// Create an error status
+    pub fn with_error(path: String, error: String) -> Self {
+        Self {
+            path,
+            provider: "none".to_string(),
+            mount_point: None,
+            filesystem_type: None,
+            score: 0,
+            supports_cow_overlay: false,
+            detection_notes: Vec::new(),
+            provider_data: HashMap::new(),
+            healthy: false,
+            error: Some(error),
+        }
+    }
+
+    /// Set the mount point
+    pub fn with_mount_point(mut self, mount_point: Option<String>) -> Self {
+        self.mount_point = mount_point;
+        self
+    }
+
+    /// Set the filesystem type
+    pub fn with_filesystem_type(mut self, filesystem_type: Option<String>) -> Self {
+        self.filesystem_type = filesystem_type;
+        self
+    }
+
+    /// Set capability information
+    pub fn with_capabilities(mut self, score: u8, supports_cow_overlay: bool) -> Self {
+        self.score = score;
+        self.supports_cow_overlay = supports_cow_overlay;
+        self
+    }
+
+    /// Set detection notes
+    pub fn with_notes(mut self, notes: Vec<String>) -> Self {
+        self.detection_notes = notes;
+        self
+    }
+
+    /// Get health status level
+    #[allow(dead_code)]
+    pub fn status_level(&self) -> HealthStatusLevel {
+        if !self.healthy || self.error.is_some() {
+            HealthStatusLevel::Error
+        } else if self.score == 0 {
+            HealthStatusLevel::Warning
+        } else {
+            HealthStatusLevel::Ok
+        }
+    }
+}
+
 /// Comprehensive health status for an agent
 #[derive(Debug, Clone)]
 pub struct AgentHealthStatus {

@@ -122,6 +122,9 @@ ah-fs-snapshots-btrfs = { workspace = true }
 ah-fs-snapshots-git = { workspace = true }
 ah-fs-snapshots-zfs = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.features]
+default = ["git", "agentfs", "zfs", "btrfs"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 ah-macos-launcher = { workspace = true }

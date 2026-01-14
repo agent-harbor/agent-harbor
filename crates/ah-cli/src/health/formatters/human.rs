@@ -5,7 +5,7 @@
 
 use super::HealthFormatter;
 use super::guidance::{get_kitty_configuration_guidance, get_zellij_version_guidance};
-use crate::health::types::{AgentHealthStatus, TerminalEnvironmentInfo};
+use crate::health::types::{AgentHealthStatus, FsSnapshotHealthStatus, TerminalEnvironmentInfo};
 use std::collections::HashMap;
 
 /// Human-readable formatter for console output
@@ -18,6 +18,7 @@ impl HumanReadableFormatter {
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
+        fs_snapshot: Option<&FsSnapshotHealthStatus>,
         with_credentials: bool,
     ) -> String {
         let mut output = String::new();
@@ -27,6 +28,11 @@ impl HumanReadableFormatter {
 
         output.push_str(&self.format_terminal_info(environments, multiplexers));
         output.push_str(&self.format_agents_summary(agents, with_credentials));
+
+        // Add FS snapshot status if available
+        if let Some(fs_status) = fs_snapshot {
+            output.push_str(&self.format_fs_snapshot_status(fs_status));
+        }
 
         output
     }
@@ -184,6 +190,72 @@ impl HealthFormatter for HumanReadableFormatter {
         if let Some(version) = zellij_version_for_guidance {
             output.push('\n');
             output.push_str(&get_zellij_version_guidance(Some(&version)));
+        }
+
+        output.push('\n');
+        output
+    }
+
+    fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String {
+        let mut output = String::new();
+
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("📁 Filesystem Snapshot Provider\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        // Path being analyzed
+        output.push_str(&format!("Path: {}\n", status.path));
+
+        // Check for errors first
+        if let Some(error) = &status.error {
+            output.push_str(&format!("❌ Detection failed: {}\n", error));
+            output.push('\n');
+            return output;
+        }
+
+        // Provider status
+        let status_emoji = if status.healthy && status.score > 0 {
+            "✅"
+        } else if status.healthy {
+            "⚠️"
+        } else {
+            "❌"
+        };
+        output.push_str(&format!(
+            "{} Provider: {} (score: {})\n",
+            status_emoji, status.provider, status.score
+        ));
+
+        // Filesystem type and mount point
+        if let Some(fs_type) = &status.filesystem_type {
+            output.push_str(&format!("  Filesystem type: {}\n", fs_type));
+        }
+        if let Some(mount_point) = &status.mount_point {
+            output.push_str(&format!("  Mount point: {}\n", mount_point));
+        }
+
+        // CoW overlay support
+        let cow_emoji = if status.supports_cow_overlay {
+            "✅"
+        } else {
+            "❌"
+        };
+        output.push_str(&format!(
+            "  {} CoW overlay support: {}\n",
+            cow_emoji,
+            if status.supports_cow_overlay {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+
+        // Detection notes
+        if !status.detection_notes.is_empty() {
+            output.push_str("  Notes:\n");
+            for note in &status.detection_notes {
+                output.push_str(&format!("    - {}\n", note));
+            }
         }
 
         output.push('\n');
