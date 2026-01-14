@@ -271,7 +271,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2.0", features = ["json"] }
-url = "2.5"
+url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
 validator = { version = "0.20", features = ["derive"] }
 
@@ -289,6 +289,7 @@ unicode-width = "=0.2.0"
 agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
   "unstable",
 ] }
+fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-harbor" }
 tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
   "search",
 ] }
@@ -301,6 +302,8 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 # vt100 = { path = "./vendor/vt100" }
 # [patch."https://github.com/blocksense-network/acp-rust-sdk"]
 # agent-client-protocol = { path = "./vendor/acp-rust-sdk" }
+# [patch."https://github.com/blocksense-network/fuser"]
+# fuser = { path = "./vendor/fuser" }
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
