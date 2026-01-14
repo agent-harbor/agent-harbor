@@ -189,11 +189,11 @@ pub fn test_namespace_operations(args: &[String]) {
 // =============================================================================
 //
 // The following functions are stubs for macOS-specific tests that require
-// the full agentfs-interpose-e2e-tests crate. They are provided here for
+// the full agentfs-e2e-tests crate. They are provided here for
 // API completeness and to document the available test commands.
 //
-// To run the actual macOS-specific tests, use the agentfs-interpose-test-helper
-// binary from the agentfs-interpose-e2e-tests crate.
+// To run the actual macOS-specific tests, use the agentfs-e2e-test-helper
+// binary from the agentfs-e2e-tests crate.
 
 macro_rules! macos_test_stub {
     ($name:ident, $desc:expr) => {
@@ -201,7 +201,7 @@ macro_rules! macos_test_stub {
         #[allow(unused_variables)]
         pub fn $name(args: &[String]) {
             println!(
-                "{} requires agentfs-interpose-e2e-tests crate (macOS only)",
+                "{} requires agentfs-e2e-tests crate (macOS only)",
                 stringify!($name)
             );
         }
@@ -311,7 +311,5 @@ macos_test_stub!(test_getattrlist_operations, "Test getattrlist operations.");
 
 /// Test Unicode CFString extraction (macOS only).
 pub fn test_unicode_cfstring_extraction() {
-    println!(
-        "test_unicode_cfstring_extraction requires agentfs-interpose-e2e-tests crate (macOS only)"
-    );
+    println!("test_unicode_cfstring_extraction requires agentfs-e2e-tests crate (macOS only)");
 }

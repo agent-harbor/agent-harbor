@@ -98,11 +98,14 @@ dependencies = [
  "anyhow",
  "async-trait",
  "libc",
+ "rstest",
  "serde_json",
+ "serial_test",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -166,7 +169,7 @@ dependencies = [
  "agentfs-backstore-macos",
  "agentfs-client",
  "agentfs-core",
- "agentfs-interpose-e2e-tests",
+ "agentfs-e2e-tests",
  "agentfs-proto",
  "ah-logging",
  "anyhow",
@@ -193,7 +196,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs-core",
  "agentfs-daemon",
- "agentfs-interpose-e2e-tests",
+ "agentfs-e2e-tests",
  "agentfs-proto",
  "anyhow",
  "ethereum_ssz",
@@ -205,6 +208,29 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "agentfs-e2e-tests"
+version = "0.1.0"
+dependencies = [
+ "agentfs",
+ "agentfs-core",
+ "agentfs-daemon",
+ "agentfs-proto",
+ "agentfs-test-helper",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "ethereum_ssz",
+ "ethereum_ssz_derive",
+ "fsevent-sys",
+ "libc",
+ "once_cell",
+ "rstest",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -309,29 +335,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
-]
-
-[[package]]
-name = "agentfs-interpose-e2e-tests"
-version = "0.1.0"
-dependencies = [
- "agentfs",
- "agentfs-core",
- "agentfs-daemon",
- "agentfs-proto",
- "agentfs-test-helper",
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "ethereum_ssz",
- "ethereum_ssz_derive",
- "fsevent-sys",
- "libc",
- "once_cell",
- "rstest",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -841,7 +844,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs-client",
  "agentfs-daemon",
- "agentfs-interpose-e2e-tests",
+ "agentfs-e2e-tests",
  "agentfs-proto",
  "ah-core",
  "ah-fs-snapshots-daemon",
@@ -4466,7 +4469,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs",
  "agentfs-daemon",
- "agentfs-interpose-e2e-tests",
+ "agentfs-e2e-tests",
  "agentfs-interpose-shim",
  "ah-fs-snapshots",
  "ah-fs-snapshots-btrfs",
@@ -4537,13 +4540,12 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 [[package]]
 name = "fuser"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb29a3ae32279fe3e79a958fe01899f5fb23eadccee919cf88e145b54ed9367"
 dependencies = [
+ "bitflags 2.10.0",
  "libc",
  "log",
  "memchr",
- "nix 0.29.0",
+ "nix 0.30.1",
  "page_size",
  "pkg-config",
  "smallvec",

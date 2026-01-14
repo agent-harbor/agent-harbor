@@ -313,7 +313,7 @@ pub fn find_helper_binary() -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let direct = root.join("agentfs-interpose-test-helper");
+    let direct = root.join("agentfs-e2e-test-helper");
     assert!(
         direct.exists(),
         "Test helper binary not found at {}. Make sure to run the appropriate justfile target to build test dependencies.",
@@ -496,20 +496,14 @@ mod tests {
         });
 
         let helper = find_helper_binary();
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         let output = Command::new(&helper)
             .env("DYLD_INSERT_LIBRARIES", find_dylib_path())
             .env("AGENTFS_INTERPOSE_SOCKET", &socket_path)
-            .env(
-                "AGENTFS_INTERPOSE_ALLOWLIST",
-                "agentfs-interpose-test-helper",
-            )
+            .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
             .env("AGENTFS_INTERPOSE_LOG", "1")
             .output()
             .expect("failed to launch helper");
@@ -1172,10 +1166,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1248,10 +1239,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1320,10 +1308,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1400,10 +1385,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1467,10 +1449,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1546,10 +1525,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1623,10 +1599,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1694,10 +1667,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -1775,10 +1745,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process with concurrent thread operations
@@ -1851,10 +1818,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute performance test
@@ -1965,10 +1929,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute overlay semantics test
@@ -2035,10 +1996,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute process isolation test
@@ -2113,10 +2071,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute cross-process FD sharing test
@@ -2189,10 +2144,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute memory leak prevention test
@@ -2255,10 +2207,7 @@ mod tests {
 
         // Set environment variables to enable interposition
         set_env_var("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap());
-        set_env_var(
-            "AGENTFS_INTERPOSE_ALLOWLIST",
-            "agentfs-interpose-test-helper",
-        );
+        set_env_var("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper");
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         // Execute test process
@@ -2583,10 +2532,7 @@ mod tests {
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
                 .env("AGENTFS_INTERPOSE_ENABLED", "1")
-                .env(
-                    "AGENTFS_INTERPOSE_ALLOWLIST",
-                    "agentfs-interpose-test-helper",
-                )
+                .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
                 .spawn()
                 .expect("Failed to start test helper");
 
@@ -3114,10 +3060,7 @@ mod tests {
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
                 .env("AGENTFS_INTERPOSE_ENABLED", "1")
-                .env(
-                    "AGENTFS_INTERPOSE_ALLOWLIST",
-                    "agentfs-interpose-test-helper",
-                )
+                .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
                 .spawn()
                 .expect("Failed to start test helper");
 
@@ -3292,10 +3235,7 @@ mod tests {
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
                 .env("AGENTFS_INTERPOSE_ENABLED", "1")
-                .env(
-                    "AGENTFS_INTERPOSE_ALLOWLIST",
-                    "agentfs-interpose-test-helper",
-                )
+                .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
                 .spawn()
                 .expect("Failed to start test helper");
 
@@ -3472,10 +3412,7 @@ mod tests {
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
                 .env("AGENTFS_INTERPOSE_ENABLED", "1")
-                .env(
-                    "AGENTFS_INTERPOSE_ALLOWLIST",
-                    "agentfs-interpose-test-helper",
-                )
+                .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
                 .spawn()
                 .expect("Failed to start test helper");
 
@@ -3614,13 +3551,13 @@ mod tests {
             .join("target")
             .join(&profile);
 
-        let helper_path = root.join("agentfs-interpose-test-helper");
+        let helper_path = root.join("agentfs-e2e-test-helper");
         if helper_path.exists() {
             return helper_path;
         }
 
         // Fallback: look in deps directory
-        let helper_path = root.join("deps").join("agentfs-interpose-test-helper");
+        let helper_path = root.join("deps").join("agentfs-e2e-test-helper");
         if helper_path.exists() {
             return helper_path;
         }

@@ -47,10 +47,18 @@ pub struct ModeConfig {
     /// Backstore configuration (InMemory, HostFs, RamDisk).
     pub backstore: BackstoreSpec,
 
-    /// Base directory for test files (optional, will create temp dir if None).
+    /// Base directory for the overlay lower layer (optional).
     ///
-    /// - For InterposeMode: this becomes the "lower dir" (read-only base)
-    /// - For FuseMode: files are created under the mount point
+    /// When provided, both modes operate as overlay filesystems:
+    /// - The `base_dir` becomes the **lower layer** (read-only base filesystem)
+    /// - The `backstore` becomes the **upper layer** (where new/modified files are written)
+    ///
+    /// Files from the lower layer are visible and can be read. On first write,
+    /// the file is copied to the upper layer (copy-up semantics).
+    ///
+    /// If `base_dir` is None, both modes operate without overlay:
+    /// - InterposeMode: uses a new temp directory as the working directory
+    /// - FuseMode: provides an empty filesystem starting point
     pub base_dir: Option<PathBuf>,
 
     /// Timeout for setup operations (daemon start, mount ready).

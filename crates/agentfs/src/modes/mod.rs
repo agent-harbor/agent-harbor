@@ -23,3 +23,7 @@ pub use interpose::InterposeMode;
 // Re-export utility functions for macOS interpose mode
 #[cfg(target_os = "macos")]
 pub use interpose::{find_daemon_path, find_dylib_path};
+
+// Re-export FUSE host path finder for tests
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fuse::find_fuse_host_path;
