@@ -20,7 +20,7 @@ use uuid;
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::{AgentOutputConfig, AgentSoftware, OutputFlavor, OutputFormat};
+use ah_domain_types::{AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat};
 use ah_fs_snapshots::WorkingCopyMode;
 
 /// Agent start command arguments
@@ -47,13 +47,13 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub non_interactive: bool,
 
-    /// Output flavor: native or ah (default)
+    /// Agent UI style: native (default) or ah
     ///
-    /// - native: Use the agent's native output schema
-    /// - ah: Normalize output to Agent Harbor's unified schema. When combined
-    ///   with agents that support ACP, this enables the Agent Activity TUI.
-    #[arg(long, default_value = "ah")]
-    pub output_flavor: OutputFlavor,
+    /// - native: Use the agent's native TUI and output schema
+    /// - ah: Use Agent Harbor's unified TUI and schema. Aliases: "agent-harbor"
+    ///   When combined with agents that support ACP, this enables the Agent Activity TUI.
+    #[arg(long, value_name = "native|ah", default_value = "native")]
+    pub agent_ui_style: AgentUiStyle,
 
     /// Strict output specification mode
     ///
@@ -599,10 +599,10 @@ impl AgentStartArgs {
             config = config.acp_stdio_command(launch);
         }
 
-        // Configure output settings (format, flavor, and non-interactive mode)
+        // Configure output settings (format, UI style, and non-interactive mode)
         let output_config = AgentOutputConfig {
             output_format: self.output_format,
-            output_flavor: self.output_flavor,
+            agent_ui_style: self.agent_ui_style,
             non_interactive: self.non_interactive,
         };
         config = config.output_config(output_config);
@@ -899,7 +899,7 @@ mod tests {
             agent: AgentType::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
-            output_flavor: OutputFlavor::Native,
+            agent_ui_style: AgentUiStyle::Native,
             strict_output_spec: false,
             llm_api: None,
             llm_api_key: None,
@@ -977,7 +977,7 @@ mod tests {
             agent: AgentType::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
-            output_flavor: OutputFlavor::Native,
+            agent_ui_style: AgentUiStyle::Native,
             strict_output_spec: false,
             llm_api: None,
             llm_api_key: None,

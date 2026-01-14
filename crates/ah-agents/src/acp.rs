@@ -362,9 +362,9 @@ impl AgentExecutor for AcpAgent {
 
         // Log output configuration for debugging
         debug!(
-            "ACP agent output config: output_format={:?}, output_flavor={:?}, non_interactive={}",
+            "ACP agent output config: output_format={:?}, agent_ui_style={:?}, non_interactive={}",
             config.output_config.output_format,
-            config.output_config.output_flavor,
+            config.output_config.agent_ui_style,
             config.output_config.non_interactive
         );
 

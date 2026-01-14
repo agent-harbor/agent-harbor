@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 /// Default output format string value ("text")
 pub const DEFAULT_OUTPUT_FORMAT_STR: &str = "text";
 
-/// Default output flavor string value ("native")
-pub const DEFAULT_OUTPUT_FLAVOR_STR: &str = "native";
+/// Default agent UI style string value ("native")
+pub const DEFAULT_AGENT_UI_STYLE_STR: &str = "native";
 
 /// Default value for allow_network/allow_egress setting
 pub const DEFAULT_ALLOW_NETWORK: bool = false;
@@ -376,82 +376,93 @@ impl OutputFormat {
     }
 }
 
-/// Output flavor for agent execution
+/// Agent UI style for agent execution
 ///
-/// Controls whether the output uses the agent's native schema or Agent Harbor's
-/// normalized schema:
-/// - `native`: Use the agent's native output format/schema (default)
-/// - `ah`: Normalize output to Agent Harbor's unified schema
+/// Controls whether the agent runs with its native TUI or Agent Harbor's
+/// unified TUI:
+/// - `native`: Use the agent's native TUI and output schema (default)
+/// - `ah`: Use Agent Harbor's unified TUI and schema
 ///
-/// When `ah` is selected, Agent Harbor will parse agent output and transform it
-/// into a consistent schema regardless of which agent produced it. This is useful
-/// for:
+/// When `ah` (or "agent-harbor") is selected, Agent Harbor will use ACP to
+/// communicate with the agent and display output in a consistent format
+/// regardless of which agent produced it. This is useful for:
 /// - Comparing output across different agents
 /// - Building tooling that works with any agent
 /// - Recording and replaying sessions with consistent structure
 ///
 /// Example combinations:
-/// - `--output-format=text --output-flavor=ah` for normalized text output
-/// - `--output-format=json --output-flavor=ah` for normalized JSON output
+/// - `--output-format=text --agent-ui-style=ah` for AH TUI with text output
+/// - `--output-format=json --agent-ui-style=ah` for normalized JSON output
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(ValueEnum))]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
-pub enum OutputFlavor {
-    /// Use the agent's native output format/schema (default).
-    /// The agent runs with its native TUI and output schema.
+pub enum AgentUiStyle {
+    /// Use the agent's native TUI and output schema (default).
+    /// The agent runs with its native interface.
     #[default]
     Native,
-    /// Normalize output to Agent Harbor's unified schema.
+    /// Use Agent Harbor's unified TUI and schema.
     /// When combined with agents that support ACP, this enables the
     /// Agent Activity TUI with structured display of thoughts, tool calls, and file edits.
+    /// Aliases: "agent-harbor", "agent harbor" (case insensitive)
+    #[cfg_attr(feature = "clap", clap(name = "ah", alias = "agent-harbor"))]
     Ah,
 }
 
-impl std::fmt::Display for OutputFlavor {
+impl std::fmt::Display for AgentUiStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OutputFlavor::Native => write!(f, "native"),
-            OutputFlavor::Ah => write!(f, "ah"),
+            AgentUiStyle::Native => write!(f, "native"),
+            AgentUiStyle::Ah => write!(f, "ah"),
         }
     }
 }
 
-impl std::str::FromStr for OutputFlavor {
+impl std::str::FromStr for AgentUiStyle {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "native" => Ok(OutputFlavor::Native),
-            "ah" => Ok(OutputFlavor::Ah),
+        match s.to_lowercase().replace(' ', "-").as_str() {
+            "native" => Ok(AgentUiStyle::Native),
+            "ah" | "agent-harbor" => Ok(AgentUiStyle::Ah),
             _ => Err(format!(
-                "Unknown output flavor: {}. Expected 'native' or 'ah'",
+                "Unknown agent UI style: {}. Expected 'native', 'ah', or 'agent-harbor'",
                 s
             )),
         }
     }
 }
 
-impl OutputFlavor {
-    /// Returns the default output flavor as a string
+impl AgentUiStyle {
+    /// Returns the default agent UI style as a string
     pub const fn default_str() -> &'static str {
-        DEFAULT_OUTPUT_FLAVOR_STR
+        DEFAULT_AGENT_UI_STYLE_STR
+    }
+
+    /// Returns a human-readable display name for UI purposes
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            AgentUiStyle::Native => "Native",
+            AgentUiStyle::Ah => "Agent Harbor",
+        }
     }
 }
 
-/// Agent output configuration combining format, flavor, and interaction mode
+/// Agent output configuration combining format, UI style, and interaction mode
 ///
 /// This struct combines the output knobs into a single configuration:
 /// - `output_format`: Controls text vs basic-text vs JSON vs stream-json
-/// - `output_flavor`: Controls native vs Agent Harbor normalized output
+/// - `agent_ui_style`: Controls native vs Agent Harbor unified TUI
 /// - `non_interactive`: Controls whether agent exits after first turn
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AgentOutputConfig {
     /// Output serialization format (also controls TUI style for text formats)
     pub output_format: OutputFormat,
-    /// Output schema flavor (native vs normalized)
-    pub output_flavor: OutputFlavor,
+    /// Agent UI style (native vs Agent Harbor unified TUI)
+    #[serde(alias = "output_flavor")]
+    pub agent_ui_style: AgentUiStyle,
     /// Non-interactive mode: agent exits after first turn completes.
     /// Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
     #[serde(default)]
@@ -477,9 +488,9 @@ impl AgentOutputConfig {
         matches!(self.output_format, OutputFormat::BasicText)
     }
 
-    /// Check if output should be normalized to Agent Harbor schema
-    pub fn requires_normalization(&self) -> bool {
-        self.output_flavor == OutputFlavor::Ah
+    /// Check if Agent Harbor's unified TUI should be used
+    pub fn uses_agent_harbor_ui(&self) -> bool {
+        self.agent_ui_style == AgentUiStyle::Ah
     }
 }
 

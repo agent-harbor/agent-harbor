@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_domain_types::{
-    AgentChoice, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FLAVOR_STR, DEFAULT_OUTPUT_FORMAT_STR,
+    AgentChoice, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR,
     DEFAULT_RECORD_OUTPUT,
 };
 use ah_mux_core::SplitMode;
@@ -1784,9 +1784,6 @@ pub struct Settings {
     /// Default output format for agent execution (e.g. "text", "json")
     pub agent_output_format: Option<String>,
 
-    /// Default output flavor for agent execution (e.g. "native", "ah")
-    pub agent_output_flavor: Option<String>,
-
     /// Whether agents are allowed network access by default
     pub agent_allow_network: Option<bool>,
 
@@ -1796,8 +1793,8 @@ pub struct Settings {
     /// Output format for agent execution (text, basic-text, json, stream-json)
     pub output_format: Option<String>,
 
-    /// Output flavor for agent execution (native, ah)
-    pub output_flavor: Option<String>,
+    /// Agent UI style for agent execution (native, ah)
+    pub agent_ui_style: Option<String>,
 
     /// Allow network access in sandbox (default: false)
     pub allow_network: Option<bool>,
@@ -1824,12 +1821,11 @@ impl Default for Settings {
             agent_fs_snapshots_provider: None,
             agent_tui_style: None,
             agent_output_format: None,
-            agent_output_flavor: None,
             agent_allow_network: None,
             agent_record_sessions: None,
-            // Output settings default to native flavor with text format
+            // Output settings default to native UI style with text format
             output_format: Some(DEFAULT_OUTPUT_FORMAT_STR.to_string()),
-            output_flavor: Some(DEFAULT_OUTPUT_FLAVOR_STR.to_string()),
+            agent_ui_style: Some(DEFAULT_AGENT_UI_STYLE_STR.to_string()),
             // Sandbox and recording settings default to false for safety
             allow_network: Some(DEFAULT_ALLOW_NETWORK),
             record_output: Some(DEFAULT_RECORD_OUTPUT),
@@ -1884,9 +1880,6 @@ impl Settings {
                 if let Some(v) = agent_obj.get("output-format").and_then(|v| v.as_str()) {
                     settings.agent_output_format = Some(v.to_string());
                 }
-                if let Some(v) = agent_obj.get("output-flavor").and_then(|v| v.as_str()) {
-                    settings.agent_output_flavor = Some(v.to_string());
-                }
                 if let Some(v) = agent_obj.get("allow-network").and_then(|v| v.as_bool()) {
                     settings.agent_allow_network = Some(v);
                 }
@@ -1903,10 +1896,12 @@ impl Settings {
             }
         }
 
-        // Extract output flavor if configured
-        if let Some(output_flavor_config) = config.json.get("output-flavor") {
-            if let Some(output_flavor) = output_flavor_config.as_str() {
-                settings.output_flavor = Some(output_flavor.to_string());
+        // Extract agent UI style if configured (with backward compatibility alias)
+        if let Some(ui_style_config) =
+            config.json.get("agent-ui-style").or_else(|| config.json.get("output-flavor"))
+        {
+            if let Some(ui_style) = ui_style_config.as_str() {
+                settings.agent_ui_style = Some(ui_style.to_string());
             }
         }
 
@@ -1981,11 +1976,11 @@ impl Settings {
             .unwrap_or_else(|| DEFAULT_OUTPUT_FORMAT_STR.to_string())
     }
 
-    /// Get the output flavor (defaults to "native")
-    pub fn output_flavor(&self) -> String {
-        self.output_flavor
+    /// Get the agent UI style (defaults to "native")
+    pub fn agent_ui_style(&self) -> String {
+        self.agent_ui_style
             .clone()
-            .unwrap_or_else(|| DEFAULT_OUTPUT_FLAVOR_STR.to_string())
+            .unwrap_or_else(|| DEFAULT_AGENT_UI_STYLE_STR.to_string())
     }
 
     /// Get the allow_network setting (defaults to false)

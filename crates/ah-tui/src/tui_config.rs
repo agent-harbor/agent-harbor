@@ -47,10 +47,10 @@ pub struct TuiConfig {
     /// Controls the TUI style and serialization format
     #[serde(rename = "output-format")]
     pub output_format: Option<String>,
-    /// Output flavor for agent execution (native, ah)
+    /// Agent UI style for agent execution (native, ah)
     /// Controls whether to use native agent output or Agent Harbor's unified schema
-    #[serde(rename = "output-flavor")]
-    pub output_flavor: Option<String>,
+    #[serde(rename = "agent-ui-style", alias = "output-flavor")]
+    pub agent_ui_style: Option<String>,
 }
 
 /// Keyboard keymap configuration with all TUI operations

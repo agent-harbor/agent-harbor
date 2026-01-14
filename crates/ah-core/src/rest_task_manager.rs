@@ -297,11 +297,11 @@ where
                     ah_rest_api_contract::OutputFormatConfig::StreamJson
                 }
             },
-            flavor: match output_config.output_flavor {
-                ah_domain_types::OutputFlavor::Native => {
+            flavor: match output_config.agent_ui_style {
+                ah_domain_types::AgentUiStyle::Native => {
                     ah_rest_api_contract::OutputFlavorConfig::Native
                 }
-                ah_domain_types::OutputFlavor::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
+                ah_domain_types::AgentUiStyle::Ah => ah_rest_api_contract::OutputFlavorConfig::Ah,
             },
             non_interactive: output_config.non_interactive,
         };

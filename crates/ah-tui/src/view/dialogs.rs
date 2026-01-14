@@ -457,9 +457,13 @@ fn render_agent_settings_tab(
             "text, basic-text, json, or stream-json",
         ),
         (
-            "Output Flavor",
-            settings_state.agent.output_flavor.as_str(),
-            "native: agent schema, ah: normalized schema",
+            "Agent UI Style",
+            match settings_state.agent.agent_ui_style.as_str() {
+                "ah" => "Agent Harbor",
+                "native" => "Native",
+                other => other,
+            },
+            "Native: agent TUI, Agent Harbor: unified TUI",
         ),
         (
             "Network Permissions",

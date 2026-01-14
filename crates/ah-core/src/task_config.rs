@@ -19,9 +19,9 @@ pub struct TaskConfig {
     /// Output format for agent execution (text, basic-text, json, stream-json)
     #[serde(rename = "output-format")]
     pub output_format: Option<String>,
-    /// Output flavor for agent execution (native, ah)
-    #[serde(rename = "output-flavor")]
-    pub output_flavor: Option<String>,
+    /// Agent UI style for agent execution (native, ah/agent-harbor)
+    #[serde(rename = "agent-ui-style", alias = "output-flavor")]
+    pub agent_ui_style: Option<String>,
     /// Record agent session output (default: false)
     #[serde(rename = "record-output")]
     pub record_output: Option<bool>,

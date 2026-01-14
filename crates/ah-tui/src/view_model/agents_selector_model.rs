@@ -72,8 +72,8 @@ use ah_core::task_manager::SaveDraftResult;
 use ah_core::task_manager::{TaskEvent, TaskLaunchParams, TaskManager};
 use ah_core::{WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_domain_types::{
-    AgentChoice, AgentSoftware, AgentSoftwareBuild, DEFAULT_ALLOW_NETWORK,
-    DEFAULT_OUTPUT_FLAVOR_STR, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, DEFAULT_AGENT_UI_STYLE_STR,
+    DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
     DraftTask, TaskExecution, TaskInfo, TaskState,
 };
 use ah_workflows::WorkspaceWorkflowsEnumerator;
@@ -1520,7 +1520,7 @@ impl ViewModel {
                 // Convert string options to AgentOutputConfig
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
-                    output_flavor: options.output_flavor.parse().unwrap_or_default(),
+                    agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
                     non_interactive: options.non_interactive,
                 };
 
@@ -2229,8 +2229,8 @@ pub struct AdvancedLaunchOptions {
     pub non_interactive: bool,
     /// Output format: "text", "basic-text", "json", or "stream-json"
     pub output_format: String,
-    /// Output flavor: "native" or "ah"
-    pub output_flavor: String,
+    /// Agent UI style: "native" or "ah"
+    pub agent_ui_style: String,
     pub record_output: bool,
     pub timeout: String,
     pub llm_provider: String,
@@ -2259,9 +2259,9 @@ impl Default for AdvancedLaunchOptions {
             allow_web_search: false,
             interactive_mode: true,
             non_interactive: false,
-            // Default to native output flavor (agents run with their native TUI)
+            // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
-            output_flavor: DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
+            agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
             record_output: DEFAULT_RECORD_OUTPUT,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
@@ -2282,7 +2282,7 @@ impl AdvancedLaunchOptions {
     pub fn from_settings(settings: &crate::Settings) -> Self {
         Self {
             output_format: settings.output_format(),
-            output_flavor: settings.output_flavor(),
+            agent_ui_style: settings.agent_ui_style(),
             allow_egress: settings.allow_network(),
             record_output: settings.record_output(),
             ..Self::default()
@@ -3216,6 +3216,15 @@ impl ViewModel {
                                         11 => {
                                             view_model.config.output_format = selected_value.clone()
                                         }
+                                        12 => {
+                                            // Convert display name to internal value
+                                            view_model.config.agent_ui_style =
+                                                match selected_value.as_str() {
+                                                    "Native" => "native".to_string(),
+                                                    "Agent Harbor" => "ah".to_string(),
+                                                    _ => selected_value.clone(),
+                                                }
+                                        }
                                         17 => {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
@@ -3250,7 +3259,8 @@ impl ViewModel {
                                         view_model.config.interactive_mode =
                                             !view_model.config.interactive_mode
                                     }
-                                    12 => {
+                                    // Index 12 is "Agent UI Style" - handled below as enum popup
+                                    13 => {
                                         view_model.config.record_output =
                                             !view_model.config.record_output
                                     }
@@ -3314,6 +3324,18 @@ impl ViewModel {
                                             options: vec![
                                                 "text".to_string(),
                                                 "text-normalized".to_string(),
+                                            ],
+                                            selected_index: 0,
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    12 => {
+                                        // Agent UI Style enum popup (display names)
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "Native".to_string(),
+                                                "Agent Harbor".to_string(),
                                             ],
                                             selected_index: 0,
                                             option_index: view_model.selected_option_index,

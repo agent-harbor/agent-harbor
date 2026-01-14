@@ -298,6 +298,17 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         indent: 1,
     });
     options.push(RenderableOption {
+        label: "Agent UI Style",
+        // Display "Agent Harbor" for "ah" value, "Native" for "native"
+        value: match config.agent_ui_style.as_str() {
+            "ah" => "Agent Harbor".to_string(),
+            "native" => "Native".to_string(),
+            other => other.to_string(),
+        },
+        is_header: false,
+        indent: 1,
+    });
+    options.push(RenderableOption {
         label: "Record Session",
         value: bool_to_yes_no(config.record_output),
         is_header: false,
