@@ -6,7 +6,7 @@ Defines how the AH CLI selects a filesystem snapshot provider for a repository/w
 
 ### Scope
 
-Applies to commands that need to determine the snapshot provider for a path (e.g., `ah agent fs status`, `ah agent fs init-session`, sandbox preparation, and time‑travel operations).
+Applies to commands that need to determine the snapshot provider for a path (e.g., `ah health`, `ah agent fs status`, sandbox preparation, and time‑travel operations).
 
 ### Inputs
 
@@ -55,4 +55,4 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 ### References
 
 - See implementation in `crates/ah-fs-snapshots/` and provider crates (`ah-fs-snapshots-zfs`, `ah-fs-snapshots-btrfs`).
-- See CLI behavior in `ah agent fs status` and `ah agent fs init-session` sections of [CLI.md](CLI.md).
+- See CLI behavior in `ah health` and `ah agent fs status` sections of [CLI.md](CLI.md).
