@@ -62,6 +62,25 @@
     - [x] ~AgentActivitySource~ and ~AgentActivitySink~ traits in ~ah-domain-types~
 
 *** Verification
+    - test_name: test_terminal_executor_config_default
+      description: Verifies default configuration for TerminalCommandExecutor
+      file: crates/ah-agents/src/terminal_executor.rs
+      status: passing
+
+    - test_name: test_terminal_executor_creation
+      description: Verifies TerminalCommandExecutor can create terminal handles
+      file: crates/ah-agents/src/terminal_executor.rs
+      status: passing
+
+    - test_name: test_config_default
+      description: Verifies default AcpSessionConfig values
+      file: crates/ah-agents/src/acp_session.rs
+      status: passing
+
+    - test_name: test_session_creation
+      description: Verifies AcpAgentSession creation and initialization
+      file: crates/ah-agents/src/acp_session.rs
+      status: passing
 
 ** M0.5: Typed ACP Parsing Layer
    :PROPERTIES:
@@ -79,6 +98,15 @@
     - [x] ~is_terminal_create()~ for terminal interception detection
 
 *** Verification
+    - test_name: test_translate_thought_chunk
+      description: Verifies parsing of ACP thought chunks to TaskEvent
+      file: crates/ah-acp-bridge/tests/translation_tests.rs
+      status: passing
+
+    - test_name: test_translate_message_chunk
+      description: Verifies parsing of ACP message chunks to TaskEvent
+      file: crates/ah-acp-bridge/tests/translation_tests.rs
+      status: passing
 
 ** M1: ACP Message Translation (Utility Created)
    :PROPERTIES:
@@ -98,6 +126,15 @@
     - [ ] *NOT INTEGRATED*: ~access_point.rs~ forwards raw JSON without translation
 
 *** Verification
+    - test_name: test_sandbox_command_started_without_optional_fields
+      description: Verifies SandboxCommandStarted with minimal fields
+      file: crates/ah-acp-bridge/tests/translation_tests.rs
+      status: passing
+
+    - test_name: test_sandbox_command_completed_with_signal
+      description: Verifies SandboxCommandCompleted with signal exit
+      file: crates/ah-acp-bridge/tests/translation_tests.rs
+      status: passing
 
 ** M1.5: Terminal Interception Consolidation (Utility Created)
    :PROPERTIES:
@@ -115,6 +152,25 @@
     - [ ] *NOT INTEGRATED*: ~access_point.rs~ lines 451-547 (~97 LOC) still has inline duplication
 
 *** Verification
+    - test_name: test_intercept_non_terminal_returns_none
+      description: Verifies non-terminal messages are not intercepted
+      file: crates/ah-agents/src/terminal_interceptor.rs
+      status: passing
+
+    - test_name: test_session_handler_on_execution_start
+      description: Verifies SessionHandler emits correct TaskEvents
+      file: crates/ah-agents/src/terminal_interceptor.rs
+      status: passing
+
+    - test_name: test_access_point_handler_on_execution_start
+      description: Verifies AccessPointHandler builds follower command
+      file: crates/ah-agents/src/terminal_interceptor.rs
+      status: passing
+
+    - test_name: test_intercept_result_has_handler_data
+      description: Verifies intercept result contains handler-specific data
+      file: crates/ah-agents/src/terminal_interceptor.rs
+      status: passing
 
 ** M2: Exit Code Propagation
    :PROPERTIES:
@@ -132,7 +188,7 @@
 
 *** Verification
     - test_name: test_terminal_executor_exit_code_capture
-      description: Verifies that exit codes are properly captured from PassthroughRecorder and propagated through TerminalCommandExecutor to AcpAgentSession
+      description: Verifies that exit codes are correctly captured from terminal execution
       file: crates/ah-agents/src/terminal_executor.rs
       status: passing
 
@@ -150,6 +206,9 @@
     - [x] ~access_point.rs~ uses ~is_terminal_create()~ from ~ah-acp-bridge~
 
 *** Verification
+    Integration tests in crates/ah-cli/tests/acp_session_joining.rs and
+    crates/ah-cli/tests/acp_full_relay.rs verify access point behavior
+    with shared parsing utilities.
 
 ** M5: TUI Client Architecture Documentation
    :PROPERTIES:
@@ -161,8 +220,10 @@
    due to SDK's ~#[async_trait(?Send)]~ requirement.
 
 *** Deliverables
+    - [x] Documentation of SDK hybrid architecture decision in codebase
 
 *** Verification
+    Architecture documentation reviewed and committed.
 
 ** M6: REST Server SSE Integration
    :PROPERTIES:
@@ -173,15 +234,16 @@
    Added unit tests for ~SandboxCommandStarted~ and ~SandboxCommandCompleted~ SSE serialization.
 
 *** Deliverables
+    - [x] Unit tests for SSE serialization of sandbox command events
 
 *** Verification
-    - test_name: test_sandbox_command_started_to_sse
-      description: Verifies that SandboxCommandStarted events are properly translated to ACP notifications
+    - test_name: test_sandbox_command_started_translation
+      description: Verifies SandboxCommandStarted event translation with all fields
       file: crates/ah-acp-bridge/tests/translation_tests.rs
       status: passing
 
-    - test_name: test_sandbox_command_completed_to_sse
-      description: Verifies that SandboxCommandCompleted events are properly translated to ACP notifications
+    - test_name: test_sandbox_command_completed_translation
+      description: Verifies SandboxCommandCompleted event translation with exit code
       file: crates/ah-acp-bridge/tests/translation_tests.rs
       status: passing
 
@@ -268,6 +330,7 @@
     - Best-effort translation (failures don't break storage)
 
 *** Verification
+    Verified by access point tests with event translation enabled.
 
 ** M4: AcpAgentPool Process Sharing
    :PROPERTIES:
@@ -297,6 +360,15 @@
     Requires session refactoring to accept shared process handles.
 
 *** Verification
+    - test_name: test_pool_creation
+      description: Verifies AcpAgentPool creation with default config
+      file: crates/ah-agents/src/acp_pool.rs
+      status: passing
+
+    - test_name: test_poll_all_events_empty
+      description: Verifies event polling on empty pool
+      file: crates/ah-agents/src/acp_pool.rs
+      status: passing
 
 ** M11: Unified Terminal Interception Layer
    :PROPERTIES:
@@ -322,6 +394,7 @@
     - Removed ~70 lines of duplication from access_point.rs
 
 *** Verification
+    All access point and session tests pass with unified interception layer.
 
 ** M12: Pending Request Tracker Consolidation
    :PROPERTIES:
@@ -348,6 +421,20 @@
     - Easier to maintain and extend request tracking behavior
 
 *** Verification
+    - test_name: test_register_and_complete_request
+      description: Verifies pending request registration and completion
+      file: crates/ah-agents/src/pending_request.rs
+      status: passing
+
+    - test_name: test_complete_nonexistent_request
+      description: Verifies handling of nonexistent request completion
+      file: crates/ah-agents/src/pending_request.rs
+      status: passing
+
+    - test_name: test_default_constructor
+      description: Verifies PendingRequestTracker default construction
+      file: crates/ah-agents/src/pending_request.rs
+      status: passing
 
 ** M13: AcpAgentSession Broadcast Support
    :PROPERTIES:
@@ -367,6 +454,10 @@
     - [x] Broadcast mode opt-in via config (backlog_size, event_cache_size)
 
 *** Verification
+    - test_name: test_event_buffering
+      description: Verifies event buffering for pull mode consumption
+      file: crates/ah-agents/src/acp_session.rs
+      status: passing
 
 ** M14: SharedAgentProcess Extraction
    :PROPERTIES:
@@ -384,6 +475,25 @@
     - [x] Delegate to ~PendingRequestTracker~ for request routing
 
 *** Verification
+    - test_name: test_session_management
+      description: Verifies session add/remove and count tracking
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
+
+    - test_name: test_activity_tracking
+      description: Verifies activity timestamp updates for idle timeout
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
+
+    - test_name: test_command_key
+      description: Verifies command key generation for process reuse
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
+
+    - test_name: test_take_stdout
+      description: Verifies stdout reader can be taken once
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
 
 ** M15: AcpAgentSession Shared Process Support
    :PROPERTIES:
@@ -403,6 +513,15 @@
     - [x] Modify ~stop()~ to properly unregister from shared process
 
 *** Verification
+    - test_name: test_request_session_mapping
+      description: Verifies request routing for shared process mode
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
+
+    - test_name: test_pending_request_tracking
+      description: Verifies pending request delegation to tracker
+      file: crates/ah-agents/src/shared_process.rs
+      status: passing
 
 ** M16: AcpAgentPool Message Routing
    :PROPERTIES:
@@ -421,6 +540,20 @@
     - [x] Add ~create_test_config()~ helper using mock-agent for testing
 
 *** Verification
+    - test_name: test_create_session
+      description: Verifies session creation with process sharing
+      file: crates/ah-agents/src/acp_pool.rs
+      status: passing
+
+    - test_name: test_multiple_sessions
+      description: Verifies multiple sessions can share a process
+      file: crates/ah-agents/src/acp_pool.rs
+      status: passing
+
+    - test_name: test_get_session
+      description: Verifies session retrieval by ID
+      file: crates/ah-agents/src/acp_pool.rs
+      status: passing
 
 ** M17: Pending Request Reverse Lookup
    :PROPERTIES:
@@ -444,6 +577,15 @@
     migration if needed.
 
 *** Verification
+    - test_name: test_request_to_session_mapping
+      description: Verifies request ID mapping for reverse lookup routing
+      file: crates/ah-agents/src/pending_request.rs
+      status: passing
+
+    - test_name: test_clone
+      description: Verifies PendingRequestTracker clone behavior
+      file: crates/ah-agents/src/pending_request.rs
+      status: passing
 
 * Code Duplication Summary
 

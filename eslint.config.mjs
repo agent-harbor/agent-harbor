@@ -64,7 +64,7 @@ export default defineConfig(
       'import-x/resolver-next': [
         createTypeScriptImportResolver({
           alwaysTryTypes: true,
-          project: ['docs/*/tsconfig*.json', 'webui/**/tsconfig*.json'],
+          project: ['docs/*/tsconfig*.json', 'webui/**/tsconfig*.json', 'apps/**/tsconfig*.json'],
         }),
       ],
     },
