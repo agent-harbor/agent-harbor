@@ -11,6 +11,8 @@ use crate::tui::FsSnapshotsType;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use anyhow::Context;
 use clap::{Args, Subcommand};
+use serde_json;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 /// Workspace management commands
@@ -40,6 +42,10 @@ pub struct WorkspacePrepareArgs {
     /// Working directory to prepare workspace from
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+
+    /// Output result as JSON for scripting
+    #[arg(long)]
+    pub json: bool,
 }
 
 impl WorkspaceArgs {
@@ -52,12 +58,34 @@ impl WorkspaceArgs {
 
 impl WorkspacePrepareArgs {
     pub async fn run(self) -> anyhow::Result<()> {
+        tracing::info!(
+            "Starting workspace preparation (mode: {:?}, provider: {:?})",
+            self.working_copy,
+            self.fs_snapshots
+        );
+
         // Handle in-place mode - just output the current directory
         if self.working_copy == WorkingCopyMode::InPlace {
             let cwd = self
                 .cwd
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            tracing::info!("{}", cwd.display());
+
+            tracing::info!("Using in-place workspace mode at: {}", cwd.display());
+
+            if self.json {
+                let result = serde_json::json!({
+                    "exec_path": cwd,
+                    "working_copy": "in_place",
+                    "provider": "none",
+                    "cleanup_token": null
+                });
+                writeln!(io::stdout(), "{}", result)?;
+            } else {
+                writeln!(io::stdout(), "Prepared workspace at: {}", cwd.display())?;
+                writeln!(io::stdout(), "Working copy mode: in_place")?;
+                writeln!(io::stdout(), "Provider: none")?;
+                writeln!(io::stdout(), "Cleanup token: (none)")?;
+            }
             return Ok(());
         }
 
@@ -67,15 +95,22 @@ impl WorkspacePrepareArgs {
             std::env::current_dir().context("Failed to get current directory")?
         };
 
+        tracing::debug!(
+            "Preparing workspace from repository path: {}",
+            repo_path.display()
+        );
+
         // Select the snapshot provider based on fs_snapshots setting
         let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
             FsSnapshotsType::Git => {
                 #[cfg(feature = "git")]
                 {
+                    tracing::debug!("Selected Git provider");
                     Box::new(ah_fs_snapshots::GitProvider::new())
                 }
                 #[cfg(not(feature = "git"))]
                 {
+                    tracing::error!("Git provider not available - feature not enabled");
                     anyhow::bail!(
                         "Git provider not available. Please enable the git feature or use auto"
                     );
@@ -84,10 +119,12 @@ impl WorkspacePrepareArgs {
             FsSnapshotsType::Zfs => {
                 #[cfg(feature = "zfs")]
                 {
+                    tracing::debug!("Selected ZFS provider");
                     Box::new(ah_fs_snapshots::ZfsProvider::new())
                 }
                 #[cfg(not(feature = "zfs"))]
                 {
+                    tracing::error!("ZFS provider not available - feature not enabled");
                     anyhow::bail!(
                         "ZFS provider not available. Please enable the zfs feature or use auto"
                     );
@@ -96,10 +133,12 @@ impl WorkspacePrepareArgs {
             FsSnapshotsType::Btrfs => {
                 #[cfg(feature = "btrfs")]
                 {
+                    tracing::debug!("Selected Btrfs provider");
                     Box::new(ah_fs_snapshots::BtrfsProvider::new())
                 }
                 #[cfg(not(feature = "btrfs"))]
                 {
+                    tracing::error!("Btrfs provider not available - feature not enabled");
                     anyhow::bail!(
                         "Btrfs provider not available. Please enable the btrfs feature or use auto"
                     );
@@ -108,37 +147,88 @@ impl WorkspacePrepareArgs {
             FsSnapshotsType::Agentfs => {
                 #[cfg(all(target_os = "linux", feature = "agentfs"))]
                 {
+                    tracing::debug!("Selected AgentFS provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
                 }
                 #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
                 {
+                    tracing::error!(
+                        "AgentFS provider not available - requires Linux with agentfs feature"
+                    );
                     anyhow::bail!(
                         "AgentFS is only available on Linux with the agentfs feature enabled"
                     );
                 }
             }
-            FsSnapshotsType::Auto => ah_fs_snapshots::provider_for(&repo_path).context(
-                "No filesystem snapshot provider available. Please ensure git is installed",
-            )?,
+            FsSnapshotsType::Auto => {
+                tracing::debug!("Auto-detecting filesystem snapshot provider");
+                match ah_fs_snapshots::provider_for(&repo_path) {
+                    Ok(provider) => {
+                        tracing::info!("Auto-selected provider: {:?}", provider.kind());
+                        provider
+                    }
+                    Err(e) => {
+                        tracing::error!("No filesystem snapshot provider available: {}", e);
+                        return Err(e.into());
+                    }
+                }
+            }
             FsSnapshotsType::Disable => {
+                tracing::error!("Filesystem snapshots are disabled");
                 anyhow::bail!("Filesystem snapshots are disabled");
             }
         };
 
         // Prepare the isolated workspace
-        let workspace = provider
-            .prepare_writable_workspace(&repo_path, self.working_copy)
-            .context("Failed to prepare isolated workspace")?;
-
-        // Output the workspace path to stdout (for task manager to capture)
-        tracing::info!("{}", workspace.exec_path.display());
-
-        // Log details to stderr (won't interfere with stdout capture)
-        tracing::error!(
-            "Prepared isolated workspace (mode: {:?}, provider: {:?})",
-            workspace.working_copy,
-            workspace.provider
+        tracing::debug!(
+            "Preparing writable workspace with working copy mode: {:?}",
+            self.working_copy
         );
+        let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy) {
+            Ok(workspace) => {
+                tracing::info!(
+                    "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                    workspace.exec_path.display(),
+                    workspace.working_copy,
+                    workspace.provider
+                );
+                workspace
+            }
+            Err(e) => {
+                tracing::error!("Failed to prepare isolated workspace: {}", e);
+                return Err(e.into());
+            }
+        };
+
+        if self.json {
+            let result = serde_json::json!({
+                "exec_path": workspace.exec_path,
+                "working_copy": format!("{:?}", workspace.working_copy).to_lowercase(),
+                "provider": format!("{:?}", workspace.provider).to_lowercase(),
+                "cleanup_token": workspace.cleanup_token
+            });
+            writeln!(io::stdout(), "{}", result)?;
+        } else {
+            // Output structured information for human consumption
+            writeln!(
+                io::stdout(),
+                "Prepared workspace at: {}",
+                workspace.exec_path.display()
+            )?;
+            writeln!(
+                io::stdout(),
+                "Working copy mode: {}",
+                format!("{:?}", workspace.working_copy).to_lowercase()
+            )?;
+            writeln!(
+                io::stdout(),
+                "Provider: {}",
+                format!("{:?}", workspace.provider).to_lowercase()
+            )?;
+            writeln!(io::stdout(), "Cleanup token: {}", workspace.cleanup_token)?;
+        }
+
+        // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
     }
