@@ -70,6 +70,7 @@ pub mod task_manager_sink;
 pub mod terminal_executor;
 pub mod terminal_interceptor;
 pub mod traits;
+pub mod tui_session;
 
 // Shared utilities
 pub mod snapshot;
@@ -108,6 +109,7 @@ pub use traits::{
 pub use acp_pool::AcpAgentPool;
 pub use acp_session::{AcpAgentSession, AcpSessionConfig};
 pub use task_manager_sink::TaskManagerSink;
+pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
 // Re-export common types
 pub use common::AgentStatus;
