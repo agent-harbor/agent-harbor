@@ -1,0 +1,243 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Common agent initialization logic
+//!
+//! This module provides shared initialization functionality for ACP agents,
+//! handling the common pattern of spawning a subprocess, setting up stdin/stdout
+//! framing, sending the initialize request, and reading the initialize response.
+//!
+//! # Usage
+//!
+//! ```rust,ignore
+//! use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
+//! use ah_domain_types::AcpLaunchCommand;
+//!
+//! let command = AcpLaunchCommand::from_command_string("mock-agent")?;
+//! let config = AgentInitConfig::new()
+//!     .protocol_version(1)
+//!     .client_capabilities(json!({
+//!         "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+//!         "mcpCapabilities": {"http": false, "sse": false},
+//!         "loadSession": false
+//!     }));
+//!
+//! let result = spawn_and_initialize(&command, &config).await?;
+//! // Use result.stdin_writer, result.stdout_reader, result.child
+//! ```
+
+use anyhow::{Context, Result};
+use futures::StreamExt;
+use serde_json::Value;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+use tracing::debug;
+
+use ah_domain_types::AcpLaunchCommand;
+
+/// Configuration for agent initialization.
+///
+/// This struct holds the parameters needed for the ACP initialize request.
+/// Use the builder pattern to configure the initialization:
+///
+/// ```rust,ignore
+/// let config = AgentInitConfig::new()
+///     .protocol_version(1)
+///     .client_capabilities(json!({"loadSession": false}));
+/// ```
+#[derive(Debug, Clone)]
+pub struct AgentInitConfig {
+    /// Protocol version to use (typically 1)
+    pub protocol_version: u32,
+
+    /// Client capabilities object (JSON)
+    /// This should contain fields like:
+    /// - `promptCapabilities`: capabilities for prompt handling
+    /// - `mcpCapabilities`: MCP protocol capabilities
+    /// - `loadSession`: whether session loading is supported
+    pub client_capabilities: Value,
+
+    /// Optional request ID for the initialize request (defaults to 99999)
+    /// Some callers may want to use a specific ID for tracking purposes
+    pub request_id: Option<i64>,
+}
+
+impl AgentInitConfig {
+    /// Create a new configuration with default values.
+    ///
+    /// Default configuration:
+    /// - Protocol version: 1
+    /// - Client capabilities: basic ACP capabilities (no image/audio/embeddedContext)
+    /// - Request ID: 99999
+    pub fn new() -> Self {
+        Self {
+            protocol_version: 1,
+            client_capabilities: serde_json::json!({
+                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+                "mcpCapabilities": {"http": false, "sse": false},
+                "loadSession": false
+            }),
+            request_id: None,
+        }
+    }
+
+    /// Set the protocol version.
+    pub fn protocol_version(mut self, version: u32) -> Self {
+        self.protocol_version = version;
+        self
+    }
+
+    /// Set the client capabilities object.
+    pub fn client_capabilities(mut self, capabilities: Value) -> Self {
+        self.client_capabilities = capabilities;
+        self
+    }
+
+    /// Set a custom request ID for the initialize request.
+    pub fn request_id(mut self, id: i64) -> Self {
+        self.request_id = Some(id);
+        self
+    }
+}
+
+impl Default for AgentInitConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Result of agent initialization.
+///
+/// This struct contains everything needed to continue interacting with the
+/// spawned agent process after initialization completes.
+pub struct AgentInitResult {
+    /// Framed stdin writer for sending JSON-RPC messages to the agent
+    pub stdin_writer: FramedWrite<ChildStdin, LinesCodec>,
+
+    /// Framed stdout reader for receiving JSON-RPC messages from the agent
+    pub stdout_reader: FramedRead<ChildStdout, LinesCodec>,
+
+    /// The agent subprocess handle
+    pub child: Child,
+
+    /// The parsed initialize response (as JSON)
+    /// This contains the agent's capabilities and protocol version
+    pub init_response: Value,
+}
+
+/// Spawn an agent process and perform the ACP initialize handshake.
+///
+/// This function handles the common initialization pattern:
+/// 1. Spawn the agent subprocess with piped stdin/stdout
+/// 2. Create framed readers/writers for line-based JSON-RPC communication
+/// 3. Send the initialize request with the provided configuration
+/// 4. Read and parse the initialize response
+/// 5. Return the stdin/stdout handles, subprocess, and response
+///
+/// # Arguments
+///
+/// * `command` - The agent launch command (binary + args)
+/// * `config` - Configuration for the initialize request
+///
+/// # Returns
+///
+/// An `AgentInitResult` containing:
+/// - `stdin_writer`: for sending messages to the agent
+/// - `stdout_reader`: for receiving messages from the agent
+/// - `child`: the agent subprocess handle
+/// - `init_response`: the parsed initialize response
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The agent subprocess fails to spawn
+/// - Stdin/stdout cannot be obtained
+/// - The initialize request fails to send
+/// - The initialize response is not received or cannot be parsed
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let command = AcpLaunchCommand::from_command_string("mock-agent")?;
+/// let config = AgentInitConfig::new();
+/// let result = spawn_and_initialize(&command, &config).await?;
+///
+/// // Now use result.stdin_writer to send messages
+/// // and result.stdout_reader to receive responses
+/// ```
+pub async fn spawn_and_initialize(
+    command: &AcpLaunchCommand,
+    config: &AgentInitConfig,
+) -> Result<AgentInitResult> {
+    // Spawn the agent subprocess with piped stdin/stdout
+    let mut child = Command::new(&command.binary)
+        .args(&command.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Failed to spawn agent process: {}",
+                command.to_command_string()
+            )
+        })?;
+
+    // Extract stdin/stdout from the child process
+    let stdin = child.stdin.take().context("Failed to get agent stdin")?;
+    let stdout = child.stdout.take().context("Failed to get agent stdout")?;
+
+    // Create framed readers/writers for line-based JSON-RPC communication
+    let mut stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+    let mut stdout_reader = FramedRead::new(stdout, LinesCodec::new());
+
+    debug!(
+        command = %command.to_command_string(),
+        protocol_version = config.protocol_version,
+        "Spawning agent subprocess for initialization"
+    );
+
+    // Build the initialize request
+    let request_id = config.request_id.unwrap_or(99999);
+    let init_request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": config.protocol_version,
+            "clientCapabilities": config.client_capabilities,
+        }
+    });
+
+    // Send initialize request
+    use futures::SinkExt;
+    stdin_writer
+        .send(init_request.to_string())
+        .await
+        .context("Failed to send initialize request to agent")?;
+
+    // Read initialize response
+    let init_response_line = stdout_reader
+        .next()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Agent process closed before sending initialize response"))?
+        .context("Failed to read initialize response from agent")?;
+
+    // Parse the response as JSON
+    let init_response: Value = serde_json::from_str(&init_response_line)
+        .context("Failed to parse initialize response as JSON")?;
+
+    debug!(
+        command = %command.to_command_string(),
+        response_preview = %init_response_line.chars().take(100).collect::<String>(),
+        "Agent initialized successfully"
+    );
+
+    Ok(AgentInitResult {
+        stdin_writer,
+        stdout_reader,
+        child,
+        init_response,
+    })
+}
