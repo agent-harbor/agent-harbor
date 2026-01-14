@@ -329,6 +329,86 @@ impl StressTestHarness {
     pub fn working_directory(&self) -> &Path {
         &self.working_directory
     }
+
+    /// Get the test configuration
+    pub fn config(&self) -> &StressTestConfig {
+        &self.config
+    }
+}
+
+/// Multi-branch test harness for orchestrating tests across multiple branches.
+///
+/// This is a specialized harness for testing branch isolation and multi-branch
+/// concurrency scenarios. It extends the basic StressTestHarness with additional
+/// functionality for managing workers across multiple branches.
+pub struct MultiBranchHarness {
+    /// Underlying stress test harness
+    harness: StressTestHarness,
+
+    /// Mapping of branch index to branch ID
+    branch_mapping: Vec<(usize, String)>,
+}
+
+impl MultiBranchHarness {
+    /// Create a new multi-branch harness from an existing stress test harness.
+    ///
+    /// The harness must already have branches created (via `setup()`).
+    pub fn from_harness(harness: StressTestHarness) -> Result<Self> {
+        let branches = harness.branches();
+        if branches.is_empty() {
+            return Err(anyhow!("Harness has no branches. Call setup() first."));
+        }
+
+        let branch_mapping = branches
+            .iter()
+            .enumerate()
+            .map(|(idx, branch)| (idx, branch.id.clone()))
+            .collect();
+
+        Ok(Self {
+            harness,
+            branch_mapping,
+        })
+    }
+
+    /// Get the branch ID for a given branch index.
+    pub fn get_branch_id(&self, branch_idx: usize) -> Option<&str> {
+        self.branch_mapping.get(branch_idx).map(|(_, id)| id.as_str())
+    }
+
+    /// Get the number of branches.
+    pub fn num_branches(&self) -> usize {
+        self.branch_mapping.len()
+    }
+
+    /// Assign workers to branches in a round-robin fashion.
+    ///
+    /// Returns a vector of (worker_id, branch_idx, branch_id) tuples.
+    pub fn assign_workers_to_branches(&self, num_workers: usize) -> Vec<(usize, usize, String)> {
+        let mut assignments = Vec::new();
+
+        for worker_id in 0..num_workers {
+            let branch_idx = worker_id % self.num_branches();
+            let branch_id = self
+                .get_branch_id(branch_idx)
+                .expect("Branch index should be valid")
+                .to_string();
+
+            assignments.push((worker_id, branch_idx, branch_id));
+        }
+
+        assignments
+    }
+
+    /// Get reference to the underlying harness.
+    pub fn harness(&self) -> &StressTestHarness {
+        &self.harness
+    }
+
+    /// Get mutable reference to the underlying harness.
+    pub fn harness_mut(&mut self) -> &mut StressTestHarness {
+        &mut self.harness
+    }
 }
 
 impl Drop for StressTestHarness {
