@@ -9,7 +9,7 @@
 //! # Architecture
 //!
 //! The pool maintains two layers:
-//! - **Process Layer**: `AcpAgentProcess` instances represent agent subprocesses
+//! - **Process Layer**: `SharedAgentProcess` instances represent agent subprocesses
 //! - **Session Layer**: `AcpAgentSession` instances represent individual sessions
 //!
 //! Multiple sessions can share a single agent process, with multiplexing based
@@ -52,162 +52,20 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
-use crate::pending_request::PendingRequestTracker;
+use crate::shared_process::SharedAgentProcess;
+use ah_acp_bridge::parsing::extract_session_id;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, Notify, RwLock};
-use tokio::time::{Duration, Instant};
+use tokio::process::{ChildStdout, Command};
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::time::Duration;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
-
-/// A shared ACP agent process that can handle multiple sessions.
-///
-/// This represents a single agent subprocess (e.g., opencode, goose) that
-/// manages multiple concurrent sessions through session ID multiplexing.
-///
-/// # Design
-///
-/// - The process is identified by its agent command (binary + args)
-/// - Stdin/stdout are shared among all sessions using this process
-/// - Session routing is handled via sessionId in ACP messages
-/// - Process lifecycle includes idle timeout when no sessions are active
-///
-/// # Status
-///
-/// This abstraction is fully implemented but not yet activated. Full integration
-/// requires refactoring `AcpAgentSession` to use shared processes instead of
-/// spawning its own subprocess.
-#[allow(dead_code)]
-struct AcpAgentProcess {
-    /// Agent launch command (used as process identifier)
-    agent_command: AcpLaunchCommand,
-
-    /// Agent subprocess handle
-    process: Arc<Mutex<Child>>,
-
-    /// Writer to agent stdin (shared among all sessions)
-    stdin_writer: Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>>,
-
-    /// Set of active session IDs handled by this process
-    active_sessions: Arc<RwLock<HashSet<String>>>,
-
-    /// Last activity timestamp (updated on any message send/receive)
-    last_activity: Arc<Mutex<Instant>>,
-
-    /// Pending request tracker for routing responses before sessionId is established
-    /// Handles request ID rewriting and session routing
-    pending_request_tracker: PendingRequestTracker,
-}
-
-#[allow(dead_code)]
-impl AcpAgentProcess {
-    /// Create a new agent process wrapper.
-    ///
-    /// This doesn't spawn the subprocess yet - that happens in `spawn()`.
-    fn new(
-        agent_command: AcpLaunchCommand,
-        process: Child,
-        stdin_writer: FramedWrite<ChildStdin, LinesCodec>,
-    ) -> Self {
-        Self {
-            agent_command,
-            process: Arc::new(Mutex::new(process)),
-            stdin_writer: Arc::new(Mutex::new(stdin_writer)),
-            active_sessions: Arc::new(RwLock::new(HashSet::new())),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
-            pending_request_tracker: PendingRequestTracker::new(),
-        }
-    }
-
-    /// Register a pending request that expects a response.
-    ///
-    /// Returns a unique internal request ID (UUID) to use for this request.
-    async fn register_pending_request(
-        &self,
-        original_request_id: Value,
-        tx: tokio::sync::oneshot::Sender<String>,
-    ) -> String {
-        self.pending_request_tracker
-            .register_pending_request(original_request_id, tx)
-            .await
-    }
-
-    /// Try to complete a pending request with a response.
-    ///
-    /// If found, restores the original request ID in the response and sends it.
-    /// Returns true if a pending request was found and completed.
-    async fn try_complete_pending_request(
-        &self,
-        internal_id: &Value,
-        response_line: String,
-    ) -> bool {
-        self.pending_request_tracker
-            .try_complete_pending_request(internal_id, response_line)
-            .await
-    }
-
-    /// Register a request ID to session ID mapping for response routing.
-    async fn register_request_session(&self, request_id: String, session_id: String) {
-        self.pending_request_tracker
-            .register_request_session(request_id, session_id)
-            .await
-    }
-
-    /// Look up and remove a session ID by request ID.
-    async fn take_request_session(&self, request_id: &str) -> Option<String> {
-        self.pending_request_tracker.take_request_session(request_id).await
-    }
-
-    /// Add a session to this process.
-    async fn add_session(&self, session_id: String) {
-        let mut sessions = self.active_sessions.write().await;
-        sessions.insert(session_id);
-    }
-
-    /// Remove a session from this process.
-    async fn remove_session(&self, session_id: &str) {
-        let mut sessions = self.active_sessions.write().await;
-        sessions.remove(session_id);
-    }
-
-    /// Get the number of active sessions.
-    async fn session_count(&self) -> usize {
-        self.active_sessions.read().await.len()
-    }
-
-    /// Update the last activity timestamp.
-    async fn update_activity(&self) {
-        *self.last_activity.lock().await = Instant::now();
-    }
-
-    /// Send a message to the agent process.
-    async fn send_message(&self, message: String) -> Result<()> {
-        let mut writer = self.stdin_writer.lock().await;
-        writer.send(message).await.context("send message to agent process")?;
-        self.update_activity().await;
-        Ok(())
-    }
-
-    /// Get a clone of the stdin writer for direct access.
-    fn stdin_writer_clone(&self) -> Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>> {
-        self.stdin_writer.clone()
-    }
-
-    /// Get the command key for this process (used for process pool lookups).
-    fn command_key(&self) -> String {
-        format!(
-            "{} {}",
-            self.agent_command.binary.display(),
-            self.agent_command.args.join(" ")
-        )
-    }
-}
 
 /// Pool of ACP agent processes that can handle multiple sessions.
 ///
@@ -226,7 +84,13 @@ pub struct AcpAgentPool {
     /// Map of agent command key to shared process
     ///
     /// The key is formatted as "binary args..." for lookup.
-    processes: HashMap<String, Arc<AcpAgentProcess>>,
+    processes: HashMap<String, Arc<SharedAgentProcess>>,
+
+    /// Map of session ID to message channel sender
+    ///
+    /// This is used by the message router to forward messages to sessions.
+    /// Wrapped in Arc<Mutex<>> to share with router tasks.
+    session_channels: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
 
     /// Notifier for wait_for_events across all sessions
     ///
@@ -255,6 +119,7 @@ impl AcpAgentPool {
         Self {
             sessions: HashMap::new(),
             processes: HashMap::new(),
+            session_channels: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
             idle_timeout,
         }
@@ -277,15 +142,10 @@ impl AcpAgentPool {
     /// # Errors
     ///
     /// Returns an error if spawning a new process fails.
-    ///
-    /// # Status
-    ///
-    /// Prepared for future use. Uncomment in `create_session()` to activate.
-    #[allow(dead_code)]
     async fn get_or_spawn_process(
         &mut self,
         agent_command: &AcpLaunchCommand,
-    ) -> Result<Arc<AcpAgentProcess>> {
+    ) -> Result<Arc<SharedAgentProcess>> {
         let command_key = format!(
             "{} {}",
             agent_command.binary.display(),
@@ -355,16 +215,23 @@ impl AcpAgentPool {
             anyhow::bail!("Agent process closed before sending initialize response");
         }
 
-        // Create the process wrapper
-        let agent_process = Arc::new(AcpAgentProcess::new(
-            agent_command.clone(),
+        // Create the shared process wrapper
+        // Note: We don't pass stdout to SharedAgentProcess because we've already
+        // consumed it for reading the initialize response. The router will use
+        // the stdout_reader we created above.
+        let agent_process = Arc::new(SharedAgentProcess::new(
             child,
-            stdin_writer_tmp,
+            stdin_writer_tmp.into_inner(),
+            command_key.clone(),
         ));
 
         // Spawn message router task for this agent process
-        // This will be implemented separately to handle multiplexed message routing
-        self.spawn_process_message_router(agent_process.clone(), stdout_reader);
+        // We pass stdout_reader directly since we've already consumed the initialize response
+        Self::spawn_process_message_router(
+            agent_process.clone(),
+            stdout_reader,
+            self.session_channels.clone(),
+        );
 
         // Store in the process pool
         self.processes.insert(command_key.clone(), agent_process.clone());
@@ -380,19 +247,20 @@ impl AcpAgentPool {
     /// Spawn a background task that routes messages from a shared agent process.
     ///
     /// This task reads all messages from the agent's stdout and routes them
-    /// to the appropriate sessions based on sessionId.
+    /// to the appropriate sessions based on sessionId extracted from the message.
     ///
-    /// # Status
+    /// # Arguments
     ///
-    /// Prepared for future use. Called by `get_or_spawn_process()`.
-    #[allow(dead_code)]
+    /// * `agent_process` - The shared agent process
+    /// * `stdout_reader` - The stdout reader from the agent process
+    /// * `session_channels` - Shared map of session IDs to their message channels
     fn spawn_process_message_router(
-        &self,
-        agent_process: Arc<AcpAgentProcess>,
+        agent_process: Arc<SharedAgentProcess>,
         mut stdout_reader: FramedRead<ChildStdout, LinesCodec>,
+        session_channels: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     ) {
         tokio::spawn(async move {
-            let command_key = agent_process.command_key();
+            let command_key = agent_process.command_key().to_string();
 
             while let Some(line_result) = stdout_reader.next().await {
                 let line = match line_result {
@@ -410,7 +278,7 @@ impl AcpAgentPool {
                 // Update activity timestamp
                 agent_process.update_activity().await;
 
-                // Parse message to check for pending request completion
+                // Parse message to extract sessionId
                 let val: Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
                     Err(_) => {
@@ -430,19 +298,73 @@ impl AcpAgentPool {
                             .try_complete_pending_request(response_id, line.clone())
                             .await
                         {
-                            // Successfully routed
+                            // Successfully routed to pending request handler
                             continue;
+                        }
+
+                        // Not a pending request, try to look up session by request ID
+                        if let Some(request_id_str) = response_id.as_str() {
+                            if let Some(session_id) =
+                                agent_process.take_request_session(request_id_str).await
+                            {
+                                // Route to this session
+                                let channels = session_channels.lock().await;
+                                if let Some(tx) = channels.get(&session_id) {
+                                    if let Err(err) = tx.send(line.clone()).await {
+                                        warn!(
+                                            command_key = %command_key,
+                                            session_id = %session_id,
+                                            error = %err,
+                                            "Failed to route response to session"
+                                        );
+                                    } else {
+                                        debug!(
+                                            command_key = %command_key,
+                                            session_id = %session_id,
+                                            "Routed response to session via request ID"
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
 
-                // For now, session routing happens in AcpAgentSession
-                // The message router just handles pending requests during handshake
-                debug!(
-                    command_key = %command_key,
-                    "Message from agent (will be routed by session): {}",
-                    line.chars().take(100).collect::<String>()
-                );
+                // Extract sessionId from the message
+                if let Some(session_id) = extract_session_id(&val) {
+                    // Route message to the appropriate session channel
+                    let channels = session_channels.lock().await;
+                    if let Some(tx) = channels.get(&session_id) {
+                        if let Err(err) = tx.send(line.clone()).await {
+                            warn!(
+                                command_key = %command_key,
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to route message to session"
+                            );
+                        } else {
+                            debug!(
+                                command_key = %command_key,
+                                session_id = %session_id,
+                                "Routed message to session via sessionId"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            command_key = %command_key,
+                            session_id = %session_id,
+                            "No channel found for session ID"
+                        );
+                    }
+                } else {
+                    // No sessionId found in message
+                    debug!(
+                        command_key = %command_key,
+                        "Message without sessionId: {}",
+                        line.chars().take(100).collect::<String>()
+                    );
+                }
             }
 
             info!(
@@ -454,14 +376,11 @@ impl AcpAgentPool {
 
     /// Create a new session, potentially reusing an existing agent process.
     ///
-    /// # Process Sharing Status
-    ///
-    /// The infrastructure for process sharing is implemented but not yet fully
-    /// activated. Currently, each session still spawns its own agent process
-    /// via `AcpAgentSession::start()`. Full process sharing requires refactoring
-    /// `AcpAgentSession` to accept and use a shared process handle.
-    ///
-    /// The process pool tracking is in place and ready for future integration.
+    /// This method implements the full process sharing strategy. It:
+    /// 1. Gets or spawns a shared agent process for the agent command
+    /// 2. Creates a message channel for routing messages to the session
+    /// 3. Creates the session using the shared process
+    /// 4. Registers the session with the process and routing infrastructure
     ///
     /// # Arguments
     ///
@@ -484,18 +403,26 @@ impl AcpAgentPool {
             "Creating new ACP agent session in pool"
         );
 
-        // NOTE: Process sharing is prepared but not yet activated.
-        // For full activation, uncomment the following and modify AcpAgentSession
-        // to use the shared process instead of spawning its own.
-        //
-        // // Get or spawn the agent process for this command
-        // let agent_process = self.get_or_spawn_process(&config.agent_command).await?;
-        // // Register this session with the process
-        // agent_process.add_session(session_id.clone()).await;
+        // Get or spawn the agent process for this command
+        let agent_process = self.get_or_spawn_process(&config.agent_command).await?;
 
-        // Create the session (currently spawns its own process in start())
-        let session = AcpAgentSession::new(session_id.clone(), config)
-            .context("Failed to create ACP agent session")?;
+        // Register this session with the process
+        agent_process.add_session(session_id.clone()).await;
+
+        // Create a channel for routing messages to this session
+        // Use a bounded channel with reasonable capacity (100 messages)
+        let (tx, rx) = mpsc::channel::<String>(100);
+
+        // Register the channel in the session_channels map
+        {
+            let mut channels = self.session_channels.lock().await;
+            channels.insert(session_id.clone(), tx);
+        }
+
+        // Create the session using the shared process
+        let session =
+            AcpAgentSession::new_with_shared_process(session_id.clone(), config, agent_process, rx)
+                .context("Failed to create ACP agent session with shared process")?;
 
         // Store in the pool
         self.sessions.insert(session_id.clone(), session);
@@ -503,7 +430,7 @@ impl AcpAgentPool {
         info!(
             session_id = %session_id,
             session_count = self.sessions.len(),
-            "Created new session in pool"
+            "Created new session in pool with shared process"
         );
 
         Ok(session_id)
@@ -544,7 +471,8 @@ impl AcpAgentPool {
     /// # Behavior
     ///
     /// If the session is running, it will be stopped gracefully before removal.
-    /// The session is also removed from its associated agent process.
+    /// The session is also removed from its associated agent process and the
+    /// session channel map.
     /// If the session doesn't exist, this is a no-op.
     pub async fn remove_session(&mut self, session_id: &str) {
         if let Some(mut session) = self.sessions.remove(session_id) {
@@ -565,6 +493,12 @@ impl AcpAgentPool {
             // Find which process has this session
             for process in self.processes.values() {
                 process.remove_session(session_id).await;
+            }
+
+            // Remove session channel from routing map
+            {
+                let mut channels = self.session_channels.lock().await;
+                channels.remove(session_id);
             }
 
             info!(
@@ -728,6 +662,57 @@ impl Default for AcpAgentPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// Helper function to create a test configuration using the mock-agent binary.
+    ///
+    /// This configuration uses the mock-agent binary with a minimal scenario
+    /// to enable testing of pool management logic without requiring a full
+    /// agent implementation.
+    fn create_test_config() -> AcpSessionConfig {
+        // Find the workspace root by looking for Cargo.toml
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+        let manifest_path = PathBuf::from(&manifest_dir);
+        let workspace_root = manifest_path
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("Failed to find workspace root")
+            .to_path_buf();
+
+        // Path to the mock-agent binary (built by cargo)
+        let mock_agent_binary = workspace_root.join("target").join("debug").join("mock-agent");
+
+        // Path to a minimal test scenario
+        let scenario_path = workspace_root
+            .join("tests")
+            .join("scenarios")
+            .join("session")
+            .join("prompt_turn_basic.yaml");
+
+        // Create a temporary directory for session sockets
+        let temp_dir = std::env::temp_dir().join(format!("ah-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
+
+        AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: mock_agent_binary,
+                args: vec![
+                    "--scenario".to_string(),
+                    scenario_path.display().to_string(),
+                ],
+            },
+            workspace_dir: Some(temp_dir.clone()),
+            session_socket_dir: temp_dir,
+            sandbox_config: None,
+            initial_prompt: None,
+            protocol_version: 1,
+            pty_cols: 120,
+            pty_rows: 40,
+            session_socket_grace_period_ms: 5000,
+            backlog_size: 0,
+            event_cache_size: 0,
+        }
+    }
 
     #[test]
     fn test_pool_creation() {
@@ -746,23 +731,30 @@ mod tests {
     #[tokio::test]
     async fn test_create_session() {
         let mut pool = AcpAgentPool::new();
-        let config = AcpSessionConfig::default();
+        let config = create_test_config();
 
         let session_id = pool.create_session(config).await;
-        assert!(session_id.is_ok());
+        assert!(
+            session_id.is_ok(),
+            "Failed to create session: {:?}",
+            session_id.err()
+        );
 
         let session_id = session_id.unwrap();
         assert!(!pool.is_empty());
         assert_eq!(pool.len(), 1);
         assert!(pool.session_ids().contains(&session_id));
+
+        // Clean up
+        pool.remove_session(&session_id).await;
     }
 
     #[tokio::test]
     async fn test_get_session() {
         let mut pool = AcpAgentPool::new();
-        let config = AcpSessionConfig::default();
+        let config = create_test_config();
 
-        let session_id = pool.create_session(config).await.unwrap();
+        let session_id = pool.create_session(config).await.expect("Failed to create session");
 
         // Test immutable get
         let session = pool.get_session(&session_id);
@@ -775,14 +767,17 @@ mod tests {
         // Test non-existent session
         let session = pool.get_session("non-existent");
         assert!(session.is_none());
+
+        // Clean up
+        pool.remove_session(&session_id).await;
     }
 
     #[tokio::test]
     async fn test_remove_session() {
         let mut pool = AcpAgentPool::new();
-        let config = AcpSessionConfig::default();
+        let config = create_test_config();
 
-        let session_id = pool.create_session(config).await.unwrap();
+        let session_id = pool.create_session(config).await.expect("Failed to create session");
         assert_eq!(pool.len(), 1);
 
         pool.remove_session(&session_id).await;
@@ -797,11 +792,11 @@ mod tests {
     async fn test_multiple_sessions() {
         let mut pool = AcpAgentPool::new();
 
-        let config1 = AcpSessionConfig::default();
-        let config2 = AcpSessionConfig::default();
+        let config1 = create_test_config();
+        let config2 = create_test_config();
 
-        let sid1 = pool.create_session(config1).await.unwrap();
-        let sid2 = pool.create_session(config2).await.unwrap();
+        let sid1 = pool.create_session(config1).await.expect("Failed to create first session");
+        let sid2 = pool.create_session(config2).await.expect("Failed to create second session");
 
         assert_eq!(pool.len(), 2);
         assert_ne!(sid1, sid2);
@@ -813,6 +808,9 @@ mod tests {
         pool.remove_session(&sid1).await;
         assert_eq!(pool.len(), 1);
         assert!(pool.session_ids().contains(&sid2));
+
+        // Clean up
+        pool.remove_session(&sid2).await;
     }
 
     #[tokio::test]
