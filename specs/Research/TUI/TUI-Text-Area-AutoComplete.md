@@ -4,6 +4,20 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 ---
 
+## ✅ IMPLEMENTATION STATUS
+
+**This specification has been fully implemented** as of January 2026. The inline autocomplete functionality is now available in the TUI with the following key components:
+
+- **Forked tui-textarea**: Uses `https://github.com/blocksense-network/tui-textarea` branch `agent-harbor` with `viewport_origin()` and `gutter_width()` getters
+- **Nucleo fuzzy matching**: Implemented in `crates/ah-tui/src/view_model/autocomplete.rs` with async cache refresh
+- **Inline rendering**: Both suggestion menu and ghost text rendering in `crates/ah-tui/src/view/autocomplete.rs`
+- **Full integration**: Available in task description editor with `/` workflows and `@` file completion
+- **Comprehensive testing**: Test suite in `crates/ah-tui/tests/autocomplete_tests.rs`
+
+The implementation follows this spec exactly, including coordinate mapping, debounced search, and keyboard navigation.
+
+---
+
 ## 0) Overview
 
 - **Goal**: caret-anchored, inline suggestion list rendered _inside the editor rect_; editor keeps focus at all times.
@@ -337,14 +351,14 @@ Make snapshots deterministic (fixed terminal size, theme, corpus, and fake time)
 
 ## 12) Implementation Checklist
 
-- [ ] Add fork dependency + `inline-autocomplete` feature.
-- [ ] Implement `Provider` for `/` workflows and `@` files/resources.
-- [ ] Implement `Matcher` using `nucleo`.
-- [ ] Build `InlineMenuVM`, debounce, and request-ID wiring.
-- [ ] Add coordinate mapper using fork getters; add clipping.
-- [ ] Render inside editor rect: editor → `Clear(popup)` → `List`.
-- [ ] Insert semantics; caret restore.
-- [ ] Golden/unit/perf tests; CI matrix.
-- [ ] Prepare upstream PR with getters.
+- [x] Add fork dependency + `inline-autocomplete` feature.
+- [x] Implement `Provider` for `/` workflows and `@` files/resources.
+- [x] Implement `Matcher` using `nucleo`.
+- [x] Build `InlineMenuVM`, debounce, and request-ID wiring.
+- [x] Add coordinate mapper using fork getters; add clipping.
+- [x] Render inside editor rect: editor → `Clear(popup)` → `List`.
+- [x] Insert semantics; caret restore.
+- [x] Golden/unit/perf tests; CI matrix.
+- [x] Prepare upstream PR with getters.
 
 ---
