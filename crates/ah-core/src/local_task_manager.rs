@@ -15,7 +15,9 @@ use crate::task_manager::{
     SaveDraftResult, TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
 };
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
-use ah_domain_types::{AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus};
+use ah_domain_types::{
+    AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
+};
 use ah_local_db::models::DraftRecord;
 use ah_mux_core::Multiplexer;
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig};
@@ -454,7 +456,7 @@ where
                 }
             };
 
-            // Construct the workspace prepare command
+            // Construct the workspace prepare command with --json flag for machine-readable output
             let working_copy_arg = match params.working_copy_mode() {
                 crate::WorkingCopyMode::Auto => "auto",
                 crate::WorkingCopyMode::CowOverlay => "cow-overlay",
@@ -467,6 +469,7 @@ where
                 "agent".to_string(),
                 "workspace".to_string(),
                 "prepare".to_string(),
+                "--json".to_string(),
                 "--working-copy".to_string(),
                 working_copy_arg.to_string(),
                 "--cwd".to_string(),
@@ -478,6 +481,8 @@ where
                 cmd_args.push("--fs-snapshots".to_string());
                 cmd_args.push(fs_snapshots.to_string());
             }
+
+            tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
 
             // Execute the workspace prepare command and capture output
             let output =
@@ -497,15 +502,36 @@ where
                 };
             }
 
-            // Parse the output to get the workspace path
-            let workspace_path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let workspace_path = std::path::PathBuf::from(workspace_path_str);
+            // Parse the JSON output to extract the workspace path
+            let stdout = match String::from_utf8(output.stdout.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!("Failed to parse workspace prepare output as UTF-8: {}", e),
+                    };
+                }
+            };
+
+            let workspace_output: WorkspacePrepareOutput = match serde_json::from_str(&stdout) {
+                Ok(output) => output,
+                Err(e) => {
+                    return TaskLaunchResult::Failure {
+                        error: format!(
+                            "Failed to parse workspace prepare JSON output: {}. Output was: {}",
+                            e,
+                            stdout.trim()
+                        ),
+                    };
+                }
+            };
 
             tracing::info!(
-                "Prepared isolated workspace at: {}",
-                workspace_path.display()
+                "Prepared isolated workspace at: {} (mode: {}, provider: {})",
+                workspace_output.exec_path.display(),
+                workspace_output.working_copy,
+                workspace_output.provider
             );
-            workspace_path
+            workspace_output.exec_path
         } else {
             tracing::info!("Using in-place mode, no workspace isolation");
             starting_dir.clone()

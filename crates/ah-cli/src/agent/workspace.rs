@@ -8,10 +8,10 @@
 //! all processes (agent, lazygit, editors) run in the same isolated workspace.
 
 use crate::tui::FsSnapshotsType;
+use ah_domain_types::WorkspacePrepareOutput;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use serde_json;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -73,13 +73,13 @@ impl WorkspacePrepareArgs {
             tracing::info!("Using in-place workspace mode at: {}", cwd.display());
 
             if self.json {
-                let result = serde_json::json!({
-                    "exec_path": cwd,
-                    "working_copy": "in_place",
-                    "provider": "none",
-                    "cleanup_token": null
-                });
-                writeln!(io::stdout(), "{}", result)?;
+                let result = WorkspacePrepareOutput {
+                    exec_path: cwd.clone(),
+                    working_copy: "in_place".to_string(),
+                    provider: "none".to_string(),
+                    cleanup_token: None,
+                };
+                writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
             } else {
                 writeln!(io::stdout(), "Prepared workspace at: {}", cwd.display())?;
                 writeln!(io::stdout(), "Working copy mode: in_place")?;
@@ -201,13 +201,13 @@ impl WorkspacePrepareArgs {
         };
 
         if self.json {
-            let result = serde_json::json!({
-                "exec_path": workspace.exec_path,
-                "working_copy": format!("{:?}", workspace.working_copy).to_lowercase(),
-                "provider": format!("{:?}", workspace.provider).to_lowercase(),
-                "cleanup_token": workspace.cleanup_token
-            });
-            writeln!(io::stdout(), "{}", result)?;
+            let result = WorkspacePrepareOutput {
+                exec_path: workspace.exec_path.clone(),
+                working_copy: format!("{:?}", workspace.working_copy).to_lowercase(),
+                provider: format!("{:?}", workspace.provider).to_lowercase(),
+                cleanup_token: Some(workspace.cleanup_token.clone()),
+            };
+            writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
         } else {
             // Output structured information for human consumption
             writeln!(
