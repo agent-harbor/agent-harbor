@@ -563,77 +563,40 @@ impl FsSnapshotProvider for ZfsProvider {
                 let clone_mount_path = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
                     _ => {
-                        // Clone has legacy mountpoint - need to set mountpoint and mount it manually
-                        // Create a temporary mount point in /tmp
+                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
+                        // This avoids requiring sudo permissions for the agent start command.
                         let mount_dir = format!("/tmp/ah_zfs_mount_{}", unique_id);
-                        std::fs::create_dir_all(&mount_dir)?;
 
                         tracing::debug!(
                             clone = %clone_name,
                             mount_point = %mount_dir,
-                            "Setting mountpoint and mounting ZFS clone with legacy inheritance"
+                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
                         );
 
-                        // Set the mountpoint property on the clone
-                        // Note: Setting mountpoint may auto-mount the filesystem
-                        let set_result = std::process::Command::new("sudo")
-                            .args([
-                                "zfs",
-                                "set",
-                                &format!("mountpoint={}", mount_dir),
-                                &clone_name,
-                            ])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::inherit())
-                            .status();
-
-                        if !matches!(set_result, Ok(status) if status.success()) {
-                            let _ = std::fs::remove_dir(&mount_dir);
-                            return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Failed to set ZFS mountpoint - check sudo permissions",
-                            ));
-                        }
-
-                        // Check if the clone is already mounted after setting mountpoint
-                        let mount_check = std::process::Command::new("zfs")
-                            .args(["get", "-H", "-o", "value", "mounted", &clone_name])
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .output();
-
-                        let needs_mount = match mount_check {
-                            Ok(output) if output.status.success() => {
-                                let mounted =
-                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
-                                mounted != "yes"
-                            }
-                            _ => true, // If we can't check, try to mount
-                        };
-
-                        // Mount the clone only if it's not already mounted
-                        if needs_mount {
-                            let mount_result = std::process::Command::new("sudo")
-                                .args(["zfs", "mount", &clone_name])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::inherit())
-                                .status();
-
-                            if !matches!(mount_result, Ok(status) if status.success()) {
-                                let _ = std::fs::remove_dir(&mount_dir);
-                                return Err(ah_fs_snapshots_traits::Error::provider(
-                                    "Failed to mount ZFS clone - check sudo permissions",
-                                ));
-                            }
-                        }
+                        // Use daemon to set mountpoint and mount the clone.
+                        // The daemon handles:
+                        // 1. Creating the mount directory
+                        // 2. Setting the mountpoint property
+                        // 3. Mounting if not already mounted
+                        let result_path = self
+                            .daemon_client
+                            .set_mountpoint_zfs(&clone_name, &mount_dir)
+                            .map_err(|e| {
+                                ah_fs_snapshots_traits::Error::provider(format!(
+                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
+                                    e
+                                ))
+                            })?;
 
                         // Verify the mount directory exists and is accessible
-                        if !PathBuf::from(&mount_dir).exists() {
+                        let mount_path = PathBuf::from(&result_path);
+                        if !mount_path.exists() {
                             return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Mount directory does not exist after mounting",
+                                "Mount directory does not exist after mounting via daemon",
                             ));
                         }
 
-                        PathBuf::from(mount_dir)
+                        mount_path
                     }
                 };
 
@@ -734,76 +697,36 @@ impl FsSnapshotProvider for ZfsProvider {
                 let exec_path = match mountpoint {
                     Some(path) if path != "none" && path != "legacy" => PathBuf::from(path),
                     _ => {
-                        // Clone has legacy mountpoint - need to set mountpoint and mount it manually
+                        // Clone has legacy mountpoint - use daemon to set mountpoint and mount it.
+                        // This avoids requiring sudo permissions for the branch command.
                         let mount_dir = format!("/tmp/ah_zfs_mount_{}", unique_id);
-                        std::fs::create_dir_all(&mount_dir)?;
 
                         tracing::debug!(
                             clone = %clone_name,
                             mount_point = %mount_dir,
-                            "Setting mountpoint and mounting ZFS clone with legacy inheritance"
+                            "Setting mountpoint and mounting ZFS clone via daemon (legacy inheritance)"
                         );
 
-                        // Set the mountpoint property on the clone
-                        // Note: Setting mountpoint may auto-mount the filesystem
-                        let set_result = std::process::Command::new("sudo")
-                            .args([
-                                "zfs",
-                                "set",
-                                &format!("mountpoint={}", mount_dir),
-                                &clone_name,
-                            ])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::inherit())
-                            .status();
-
-                        if !matches!(set_result, Ok(status) if status.success()) {
-                            let _ = std::fs::remove_dir(&mount_dir);
-                            return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Failed to set ZFS mountpoint - check sudo permissions",
-                            ));
-                        }
-
-                        // Check if the clone is already mounted after setting mountpoint
-                        let mount_check = std::process::Command::new("zfs")
-                            .args(["get", "-H", "-o", "value", "mounted", &clone_name])
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .output();
-
-                        let needs_mount = match mount_check {
-                            Ok(output) if output.status.success() => {
-                                let mounted =
-                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
-                                mounted != "yes"
-                            }
-                            _ => true, // If we can't check, try to mount
-                        };
-
-                        // Mount the clone only if it's not already mounted
-                        if needs_mount {
-                            let mount_result = std::process::Command::new("sudo")
-                                .args(["zfs", "mount", &clone_name])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::inherit())
-                                .status();
-
-                            if !matches!(mount_result, Ok(status) if status.success()) {
-                                let _ = std::fs::remove_dir(&mount_dir);
-                                return Err(ah_fs_snapshots_traits::Error::provider(
-                                    "Failed to mount ZFS clone - check sudo permissions",
-                                ));
-                            }
-                        }
+                        // Use daemon to set mountpoint and mount the clone.
+                        let result_path = self
+                            .daemon_client
+                            .set_mountpoint_zfs(&clone_name, &mount_dir)
+                            .map_err(|e| {
+                                ah_fs_snapshots_traits::Error::provider(format!(
+                                    "Failed to set mountpoint and mount ZFS clone via daemon: {}",
+                                    e
+                                ))
+                            })?;
 
                         // Verify the mount directory exists and is accessible
-                        if !PathBuf::from(&mount_dir).exists() {
+                        let mount_path = PathBuf::from(&result_path);
+                        if !mount_path.exists() {
                             return Err(ah_fs_snapshots_traits::Error::provider(
-                                "Mount directory does not exist after mounting",
+                                "Mount directory does not exist after mounting via daemon",
                             ));
                         }
 
-                        PathBuf::from(mount_dir)
+                        mount_path
                     }
                 };
 
@@ -872,37 +795,17 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot = parts[2];
                 let clone = parts[3];
 
-                // Check if clone is mounted and unmount if necessary
-                let mount_output = std::process::Command::new("zfs")
-                    .args(["get", "-H", "-o", "value", "mounted", clone])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output();
+                // Unmount the clone via daemon (handles checking if mounted)
+                let _ = self.daemon_client.unmount_zfs(clone);
 
-                if let Ok(output) = mount_output {
-                    if output.status.success() {
-                        let mounted = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        if mounted == "yes" {
-                            // Unmount using sudo
-                            let _ = std::process::Command::new("sudo")
-                                .args(["zfs", "unmount", clone])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-
-                            // Clean up temporary mount directory if it exists
-                            if let Some(clone_suffix) = clone.rsplit('-').next() {
-                                if clone_suffix.starts_with("ah_clone_") {
-                                    let mount_dir = format!(
-                                        "/tmp/ah_zfs_mount_{}",
-                                        clone_suffix
-                                            .strip_prefix("ah_clone_")
-                                            .unwrap_or(clone_suffix)
-                                    );
-                                    let _ = std::fs::remove_dir_all(&mount_dir);
-                                }
-                            }
-                        }
+                // Clean up temporary mount directory if it exists
+                if let Some(clone_suffix) = clone.rsplit('-').next() {
+                    if clone_suffix.starts_with("ah_clone_") {
+                        let mount_dir = format!(
+                            "/tmp/ah_zfs_mount_{}",
+                            clone_suffix.strip_prefix("ah_clone_").unwrap_or(clone_suffix)
+                        );
+                        let _ = std::fs::remove_dir_all(&mount_dir);
                     }
                 }
 
@@ -915,42 +818,22 @@ impl FsSnapshotProvider for ZfsProvider {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
 
-            // Check if clone is mounted and unmount if necessary
-            let mount_output = std::process::Command::new("zfs")
-                .args(["get", "-H", "-o", "value", "mounted", clone])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output();
+            // Unmount the clone via daemon (handles checking if mounted)
+            let _ = self.daemon_client.unmount_zfs(clone);
 
-            if let Ok(output) = mount_output {
-                if output.status.success() {
-                    let mounted = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if mounted == "yes" {
-                        // Unmount using sudo
-                        let _ = std::process::Command::new("sudo")
-                            .args(["zfs", "unmount", clone])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-
-                        // Clean up temporary mount directory if it exists
-                        if let Some(clone_suffix) = clone.rsplit('-').next() {
-                            if clone_suffix.starts_with("ah_clone_")
-                                || clone_suffix.starts_with("ah_branch_")
-                            {
-                                let prefix = if clone_suffix.starts_with("ah_clone_") {
-                                    "ah_clone_"
-                                } else {
-                                    "ah_branch_"
-                                };
-                                let mount_dir = format!(
-                                    "/tmp/ah_zfs_mount_{}",
-                                    clone_suffix.strip_prefix(prefix).unwrap_or(clone_suffix)
-                                );
-                                let _ = std::fs::remove_dir_all(&mount_dir);
-                            }
-                        }
-                    }
+            // Clean up temporary mount directory if it exists
+            if let Some(clone_suffix) = clone.rsplit('-').next() {
+                if clone_suffix.starts_with("ah_clone_") || clone_suffix.starts_with("ah_branch_") {
+                    let prefix = if clone_suffix.starts_with("ah_clone_") {
+                        "ah_clone_"
+                    } else {
+                        "ah_branch_"
+                    };
+                    let mount_dir = format!(
+                        "/tmp/ah_zfs_mount_{}",
+                        clone_suffix.strip_prefix(prefix).unwrap_or(clone_suffix)
+                    );
+                    let _ = std::fs::remove_dir_all(&mount_dir);
                 }
             }
 
