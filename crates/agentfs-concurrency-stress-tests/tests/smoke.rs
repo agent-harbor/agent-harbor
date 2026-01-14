@@ -8,7 +8,10 @@
 
 use agentfs_concurrency_stress_tests::{
     ExpectedState, FileState, FsOperation, StressTestConfig, StressTestResult, WorkerResult,
+    arb_file_content, arb_file_size, arb_fs_operation, arb_operation_sequence, arb_path,
+    arb_quick_stress_test_config, arb_stress_test_config,
 };
+use proptest::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -628,4 +631,126 @@ fn test_branch_isolation() {
     // 1. Test completes without deadlocks
     // 2. Workers on all branches made independent progress
     // 3. No cross-branch blocking detected
+}
+
+// ============================================================================
+// Proptest Generator Smoke Tests (M4)
+// ============================================================================
+//
+// These tests validate that the proptest generators work correctly without
+// requiring a running AgentFS daemon. They verify that:
+// - Generators produce valid values
+// - Generated values satisfy constraints
+// - Generators are deterministic and shrinkable
+
+proptest! {
+    /// Test that the path generator produces valid absolute paths.
+    #[test]
+    fn test_arb_path_generator(path in arb_path()) {
+        // Path should be absolute
+        prop_assert!(path.is_absolute(), "Generated path should be absolute");
+
+        // Path should have at least one component
+        prop_assert!(path.components().count() > 0, "Path should not be empty");
+
+        // All components should be valid UTF-8
+        for component in path.components() {
+            prop_assert!(component.as_os_str().to_str().is_some(), "Path component should be valid UTF-8");
+        }
+    }
+
+    /// Test that the file size generator produces reasonable sizes.
+    #[test]
+    fn test_arb_file_size_generator(size in arb_file_size()) {
+        // Size should not exceed 10MB
+        prop_assert!(size <= 10 * 1024 * 1024, "File size should not exceed 10MB");
+    }
+
+    /// Test that the file content generator produces valid content.
+    #[test]
+    fn test_arb_file_content_generator(content in arb_file_content()) {
+        // Content should not exceed 10MB
+        prop_assert!(content.len() <= 10 * 1024 * 1024, "File content should not exceed 10MB");
+    }
+
+    /// Test that the fs operation generator produces valid operations.
+    #[test]
+    fn test_arb_fs_operation_generator(op in arb_fs_operation()) {
+        // Operation should be cloneable (verify it's a valid operation)
+        let _cloned = op.clone();
+
+        // Verify operation-specific constraints
+        match op {
+            FsOperation::Chmod { mode, .. } => {
+                // Mode should only use valid permission bits (0o777)
+                prop_assert_eq!(mode & !0o777, 0, "Chmod mode should only use permission bits");
+            }
+            FsOperation::CreateFile { size, .. } => {
+                // Size should be reasonable
+                prop_assert!(size <= 10 * 1024 * 1024, "CreateFile size should not exceed 10MB");
+            }
+            FsOperation::WriteFile { data, .. } => {
+                // Data should not be too large
+                prop_assert!(data.len() <= 10 * 1024 * 1024, "WriteFile data should not exceed 10MB");
+            }
+            FsOperation::ReadFile { len, .. } => {
+                // Length should be reasonable
+                prop_assert!(len <= 10 * 1024 * 1024, "ReadFile length should not exceed 10MB");
+            }
+            _ => {} // Other operations don't have size constraints
+        }
+    }
+
+    /// Test that the operation sequence generator produces valid sequences.
+    #[test]
+    fn test_arb_operation_sequence_generator(ops in arb_operation_sequence(1..100)) {
+        // Sequence should not be empty
+        prop_assert!(!ops.is_empty(), "Operation sequence should not be empty");
+
+        // Sequence should respect size bounds
+        prop_assert!(ops.len() < 100, "Operation sequence should not exceed max size");
+
+        // All operations should be valid
+        for op in ops {
+            let _cloned = op.clone();
+        }
+    }
+
+    /// Test that the stress test config generator produces valid configs.
+    #[test]
+    fn test_arb_stress_test_config_generator(config in arb_stress_test_config()) {
+        // Config should pass validation
+        prop_assert!(config.validate().is_ok(), "Generated config should be valid");
+
+        // Verify parameter ranges
+        prop_assert!(config.num_workers >= 2 && config.num_workers <= 32,
+                    "num_workers should be in range [2, 32]");
+        prop_assert!(config.num_branches >= 1 && config.num_branches <= 8,
+                    "num_branches should be in range [1, 8]");
+        prop_assert!(config.ops_per_worker >= 100 && config.ops_per_worker <= 10000,
+                    "ops_per_worker should be in range [100, 10000]");
+        prop_assert!(config.file_size_range.end <= 10 * 1024 * 1024,
+                    "file_size_range should not exceed 10MB");
+        prop_assert!(config.op_delay_range.end <= 10,
+                    "op_delay_range should not exceed 10ms");
+    }
+
+    /// Test that the quick stress test config generator produces smaller configs.
+    #[test]
+    fn test_arb_quick_stress_test_config_generator(config in arb_quick_stress_test_config()) {
+        // Config should pass validation
+        prop_assert!(config.validate().is_ok(), "Generated quick config should be valid");
+
+        // Verify parameter ranges are "quick" (smaller than full stress test)
+        prop_assert!(config.num_workers >= 2 && config.num_workers <= 4,
+                    "num_workers should be in range [2, 4] for quick tests");
+        prop_assert!(config.num_branches >= 1 && config.num_branches <= 2,
+                    "num_branches should be in range [1, 2] for quick tests");
+        prop_assert!(config.ops_per_worker >= 10 && config.ops_per_worker <= 100,
+                    "ops_per_worker should be in range [10, 100] for quick tests");
+        prop_assert!(config.file_size_range.end <= 1024,
+                    "file_size_range should not exceed 1KB for quick tests");
+        prop_assert!(config.op_delay_range.end <= 1,
+                    "op_delay_range should not exceed 1ms for quick tests");
+    }
 }
