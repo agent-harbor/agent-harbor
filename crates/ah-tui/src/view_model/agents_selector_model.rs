@@ -1571,7 +1571,9 @@ impl ViewModel {
             let working_copy_mode = if let Some(options) = &advanced_options {
                 match options.working_copy_mode.as_str() {
                     "in-place" => ah_core::WorkingCopyMode::InPlace,
-                    _ => ah_core::WorkingCopyMode::Auto, // Auto/worktree/cow-overlay all use Auto
+                    "cow-overlay" => ah_core::WorkingCopyMode::CowOverlay,
+                    "worktree" => ah_core::WorkingCopyMode::Worktree,
+                    _ => ah_core::WorkingCopyMode::Auto, // Default to auto for unknown values
                 }
             } else {
                 working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Auto) // Safe default
