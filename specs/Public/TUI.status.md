@@ -339,7 +339,7 @@ The TUI implementation provides these core capabilities:
   - ✅ Field value cycling implementation - cycle_current_field() handles 7+ field types (FontStyle, booleans, DialogStyle, agent toggles)
   - ✅ TOML persistence code - save_to_scope() and build_toml_content() fully implemented
   - ✅ **Save integration** - Enter in the Settings modal applies dialog state back into `Settings`, persists it via save_to_scope(), closes the modal, restores focus to the draft task description, and logs errors without exiting on failure. Ctrl+S applies changes without closing, keeping dialog/runtime flags in sync.
-  - ✅ **apply_changes() for implemented fields** - Now maps general tab options (activity lines, font style, dialog style), agent execution defaults (sandbox profile, working copy mode, fs snapshots provider, TUI style, output format/flavor, allow-network, record-sessions), active agents, and keyboard shortcut overrides for operations exposed in the Keyboard Shortcuts tab into `Settings`.
+  - ✅ **apply_changes() for implemented fields** - Now maps general tab options (activity lines, font style, dialog style), agent execution defaults (sandbox profile, working copy mode, fs snapshots provider, TUI style, output format/flavor, allow-network, record-sessions), active agents (including hierarchical agent→models selection), and keyboard shortcut overrides for operations exposed in the Keyboard Shortcuts tab into `Settings`.
   - ✅ **Keyboard shortcut editing** - start_shortcut_capture() targets the currently selected operation, capture_key_event() enforces unique bindings across operations, supports add/replace semantics, and writes overrides into both the `[keyboard]` TOML section and the in-memory keymap used at runtime.
   - ⏳ **Testing** - New tests verify that dialog state hydrates from `Settings`, `apply_changes()` updates general options, agent settings, active agents, and keyboard shortcuts, and `save_to_scope()` emits `[general]`, `[agent]`, `[default-agents]`, and `[keyboard]` sections with expected keys; additional coverage is still needed for corrupted configs, full round-trip reload tests, and some mouse-interaction edge cases.
 
@@ -372,10 +372,10 @@ The TUI implementation provides these core capabilities:
     - ✅ Opening settings from launch options modal
     - ✅ End-to-end keyboard flow where Tab/BackTab navigate between tabs and Enter in the Settings modal both saves changes (via apply_changes + save_to_scope) and closes the dialog while updating the ViewModel `Settings`
   - **Implementation Status vs Tests** - Updated:
-    - ✅ **COVERED BY TESTS**: load_from_settings() hydration for general tab and agent settings; apply_changes() updating general fields, agent settings, active agents, and keyboard shortcuts in `Settings`; save_to_scope() + build_toml_content() persisting `[general]`, `[agent]`, `[default-agents]`, and `[keyboard]` options for the Project scope using a temporary project root
+    - ✅ **COVERED BY TESTS**: load_from_settings() hydration for general tab and agent settings; apply_changes() updating general fields, agent settings, active agents (including global and per-agent-group toggles), and keyboard shortcuts in `Settings`; save_to_scope() + build_toml_content() persisting `[general]`, `[agent]`, `[default-agents]`, and `[keyboard]` options for the Project scope using a temporary project root
     - ⚠️ **PARTIALLY COVERED**: cycle_current_field() behavior is exercised indirectly via navigation and toggle tests but still lacks dedicated persistence-focused assertions for every field type
     - ✅ **FULLY COVERED**: MCP config path field with 5 dedicated tests covering persistence, omission when None, whitespace handling, and loading from TOML
-    - ⚠️ **PARTIAL**: apply_changes() now handles general + agent settings, active agents, and the subset of keyboard shortcut mappings surfaced in the dialog, but still omits some PRD-described options (e.g., logging-specific fields)
+    - ⚠️ **PARTIAL**: apply_changes() now handles general + agent settings, active agents (with hierarchical all-agents, per-agent-group, and per-model selection), and the subset of keyboard shortcut mappings surfaced in the dialog, but still omits some PRD-described options (e.g., logging-specific fields)
     - ✅ **INTEGRATED**: Dashboard Settings modal Enter key path now calls apply_changes(), propagates changes into `Settings`, attempts to save via save_to_scope(), and restores focus to the draft description; Ctrl+S applies without closing
     - ✅ **IMPLEMENTED & TESTED**: start_shortcut_capture()/capture_key_event()/delete_selected_shortcut() now implement real keyboard shortcut editing with conflict detection and TOML persistence; unit tests cover capture workflows, conflict moves, and persistence into `[keyboard]`.
   - **Missing / Remaining Tests** ❌ **STILL REQUIRED** (significant surface area outstanding):
@@ -415,7 +415,7 @@ The TUI implementation provides these core capabilities:
   - ✅ Enter in the Settings modal now triggers apply_changes(), calls save_to_scope() (best-effort, with error logging), closes the dialog on success, and restores focus to the draft task description
   - ✅ Dashboard integration path from ViewModel.handle_key_event() covers Ctrl+S (apply without close) and Enter (apply + save + close) while keeping runtime flags (word-wrap, high-contrast) synchronized with dialog state
   - ✅ **MCP config path integration** - Full stack integration from Settings UI → ViewModel → TaskManager.set_mcp_config_path() → AgentExecutor → agent command execution with --mcp-config flag
-  - ⚠️ **apply_changes() still incomplete vs full PRD** - All fields currently modeled on the `Settings` struct (general, agent settings, active agents, and surfaced keyboard shortcuts) are wired through; logging and any additional PRD-only settings will require extending `Settings` and are still TODO
+  - ⚠️ **apply_changes() still incomplete vs full PRD** - All fields currently modeled on the `Settings` struct (general, agent settings, active agents with hierarchical selection, and surfaced keyboard shortcuts) are wired through; logging and any additional PRD-only settings will require extending `Settings` and are still TODO
 
 - **Implementation Details**:
   - **Architecture**: MVVM pattern with `SettingsDialogState` managing all dialog state
@@ -431,7 +431,10 @@ The TUI implementation provides these core capabilities:
     - FontStyle cycling (Unicode/NerdFont/Ascii)
     - Boolean toggles (high_contrast, word_wrap, allow_network, record_sessions)
     - DialogStyle cycling (Modal/Inline/Default)
-    - Agent enable/disable in Active Agents tab
+    - Agent enable/disable in Active Agents tab, including:
+      - Global "All agents and models" row that toggles every available agent/model on or off
+      - Per-agent group headers that toggle all models for a given agent software + version
+      - Individual model rows that toggle a single agent/model combination
   - **Persistence Layer** (IMPLEMENTED and PARTIALLY INTEGRATED):
     - save_to_scope(): Atomic writes, backups (.toml.backup), directory creation, error handling; now invoked from the dashboard ViewModel on Enter in the Settings modal
     - build_toml_content(): Generates `[general]`, `[agent]`, `[default-agents]`, `[keyboard]` sections; tests currently assert the `[general]` block contents
