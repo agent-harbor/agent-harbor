@@ -989,6 +989,11 @@ pub fn render_model_selection_modal_with_hit_regions(
     let input_paragraph = Paragraph::new(input_text);
     frame.render_widget(input_paragraph, input_area);
 
+    // Set cursor position at the end of the input text
+    let cursor_x = input_area.x + modal.input_value.len() as u16;
+    let cursor_y = input_area.y;
+    frame.set_cursor_position((cursor_x, cursor_y));
+
     // Options section
     let options_area = layout[1];
 
@@ -1429,4 +1434,178 @@ fn render_modal_input_line<'a>(
     ));
 
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::HitTestRegistry;
+    use crate::view_model::agents_selector_model::{FilteredOption, ModalType};
+    use crate::view_model::{AgentSelectionViewModel, ModalViewModel};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    /// Test that cursor is present and correctly positioned when Agent Selection modal
+    /// is first opened with empty input. This ensures users see a visible cursor
+    /// immediately upon opening the modal, making it clear where to type.
+    #[test]
+    fn test_agent_selection_modal_cursor_on_open() {
+        // Test that cursor is present when Agent Selection modal is first opened (empty input)
+        let backend = TestBackend::new(80, 25);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        let mut hit_registry = HitTestRegistry::new();
+
+        // Create options for the modal
+        let options = vec![AgentSelectionViewModel {
+            name: "test-model".to_string(),
+            count: 0,
+            is_selected: false,
+            original_index: 0,
+        }];
+
+        // Create modal with empty input
+        let modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: String::new(),
+            filtered_options: vec![FilteredOption::Option {
+                text: "test-model".to_string(),
+                selected: false,
+                original_index: Some(0),
+            }],
+            selected_index: 0,
+            modal_type: ModalType::AgentSelection {
+                options: options.clone(),
+            },
+        };
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_model_selection_modal_with_hit_regions(
+                    frame,
+                    &modal,
+                    &options,
+                    area,
+                    &theme,
+                    &mut hit_registry,
+                    false,
+                );
+            })
+            .unwrap();
+
+        // Verify cursor is set
+        let backend = terminal.backend_mut();
+        let cursor_result = backend.get_cursor_position();
+        assert!(
+            cursor_result.is_ok(),
+            "Cursor should be present when modal is opened"
+        );
+
+        if let Ok(cursor_pos) = cursor_result {
+            let cursor_x = cursor_pos.x;
+            let cursor_y = cursor_pos.y;
+            // The cursor should be in the input area
+            // With empty input, it should be at the start of the input field
+            // Input area starts at x offset (approximately centered modal)
+            assert!(
+                (5..75).contains(&cursor_x),
+                "Cursor X position should be within modal bounds, got: {}",
+                cursor_x
+            );
+            assert!(
+                (2..8).contains(&cursor_y),
+                "Cursor Y position should be in the input area, got: {}",
+                cursor_y
+            );
+        }
+    }
+
+    /// Test that cursor is present and correctly positioned after the input text
+    /// when the user types in the Agent Selection modal. This ensures the cursor
+    /// moves with the text input and remains visible at the correct position.
+    #[test]
+    fn test_agent_selection_modal_cursor_with_input() {
+        // Test that cursor is present and positioned correctly when text is entered
+        let backend = TestBackend::new(80, 25);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        let mut hit_registry = HitTestRegistry::new();
+
+        let input_text = "claude";
+
+        // Create options for the modal
+        let options = vec![AgentSelectionViewModel {
+            name: "claude-model".to_string(),
+            count: 0,
+            is_selected: false,
+            original_index: 0,
+        }];
+
+        // Create modal with input text
+        let modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: input_text.to_string(),
+            filtered_options: vec![FilteredOption::Option {
+                text: "claude-model".to_string(),
+                selected: false,
+                original_index: Some(0),
+            }],
+            selected_index: 0,
+            modal_type: ModalType::AgentSelection {
+                options: options.clone(),
+            },
+        };
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_model_selection_modal_with_hit_regions(
+                    frame,
+                    &modal,
+                    &options,
+                    area,
+                    &theme,
+                    &mut hit_registry,
+                    false,
+                );
+            })
+            .unwrap();
+
+        // Verify cursor is set
+        let backend = terminal.backend_mut();
+        let cursor_result = backend.get_cursor_position();
+        assert!(
+            cursor_result.is_ok(),
+            "Cursor should be present when text is entered"
+        );
+
+        if let Ok(cursor_pos) = cursor_result {
+            let cursor_x = cursor_pos.x;
+            let cursor_y = cursor_pos.y;
+            // The cursor should be positioned after the input text
+            // Input area is centered in the modal, and cursor should be offset by input length
+            assert!(
+                (5..75).contains(&cursor_x),
+                "Cursor X position should be within modal bounds, got: {}",
+                cursor_x
+            );
+            assert!(
+                (2..8).contains(&cursor_y),
+                "Cursor Y position should be in the input area, got: {}",
+                cursor_y
+            );
+
+            // The cursor should be offset from the base position by the length of input text
+            // We can't know the exact X coordinate without knowing the modal position,
+            // but we can verify the cursor moved based on input length
+            let expected_min_x = 5 + input_text.len() as u16;
+            assert!(
+                cursor_x >= expected_min_x,
+                "Cursor should be positioned after input text (at least at x={}), got: {}",
+                expected_min_x,
+                cursor_x
+            );
+        }
+    }
 }
