@@ -68,6 +68,9 @@ path = "../ah-core"
 [dependencies.ah-logging]
 path = "../ah-logging"
 
+[dependencies.ah-acp-bridge]
+path = "../ah-acp-bridge"
+
 [dev-dependencies]
 ah-repo = { workspace = true }
 llm-api-proxy = { workspace = true }

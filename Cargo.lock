@@ -405,6 +405,7 @@ name = "ah-agents"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "ah-acp-bridge",
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
