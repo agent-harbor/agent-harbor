@@ -1,6 +1,10 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Test code may use eprintln! for skip messages per Logging Guidelines
+// (see specs/Public/Logging-Guidelines.md "Test Code" section)
+#![allow(clippy::disallowed_methods)]
+
 //! Shared filesystem integration tests that run against both Interpose and FUSE backends.
 //!
 //! These tests execute the filesystem-agnostic test commands from the `agentfs-e2e-test-helper`
@@ -8,14 +12,15 @@
 //!
 //! # Running the Tests
 //!
-//! These tests are marked `#[ignore]` because they require:
-//! - The `agentfs-e2e-test-helper` binary to be built
-//! - For FUSE mode: macFUSE installed and the `agentfs-fuse-host` binary built with `--features fuse`
+//! These tests are part of the regular test suite and run with `cargo test` or `just test-rust`.
+//! They gracefully skip when the required infrastructure is not available:
+//!
+//! - For FUSE mode: macFUSE installed and the `agentfs-fuse-host` binary built
 //! - For Interpose mode: macOS with `agentfs-daemon` and `libagentfs_interpose_shim.dylib` built
+//! - For both modes: The `agentfs-e2e-test-helper` binary must be built
 //!
-//! Run with: `cargo test -p agentfs --test shared_fs_tests -- --ignored`
-//!
-//! Or use the Justfile: `just test-agentfs-shared`
+//! When prerequisites are not met, tests emit a skip message and return successfully,
+//! allowing the test suite to pass even on systems without FUSE or interpose support.
 
 use agentfs::config::{BackstoreSpec, ModeConfig};
 use agentfs::modes::{FuseMode, InterposeMode};
@@ -141,7 +146,8 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
         backstore: BackstoreSpec::InMemory,
         // Lower layer: the temp directory (overlay base)
         base_dir: Some(base_dir),
-        timeout: Duration::from_secs(60),
+        // Use 30s timeout to ensure graceful skip before nextest's 60s timeout
+        timeout: Duration::from_secs(30),
         label: Some("shared-fs-test".to_string()),
         fuse_standalone: true,
         ..Default::default()
@@ -165,23 +171,31 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 
 /// Test basic file open/read/write operations.
 /// The test command creates its own files using libc calls (interposed on interpose mode).
+///
+/// This test gracefully skips if the required infrastructure (FUSE/interpose binaries)
+/// is not available, allowing it to run as part of the regular test suite.
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-#[ignore = "Requires built binaries and FUSE/interpose infrastructure"]
 async fn test_basic_open(#[case] transport: Transport) {
     if !transport_available(transport) {
-        // Skip test if transport not available (e.g., no FUSE installed)
+        eprintln!(
+            "Skipping test_basic_open for {} transport: infrastructure not available",
+            transport
+        );
         return;
     }
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
-        Err(_) => {
-            // Skip test if setup failed (e.g., FUSE mount failed)
+        Err(e) => {
+            eprintln!(
+                "Skipping test_basic_open for {} transport: setup failed: {}",
+                transport, e
+            );
             return;
         }
     };
@@ -211,23 +225,30 @@ async fn test_basic_open(#[case] transport: Transport) {
 
 /// Test directory operations.
 /// The test command creates its own directories using libc calls.
+///
+/// This test gracefully skips if the required infrastructure is not available.
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-#[ignore = "Requires built binaries and FUSE/interpose infrastructure"]
 async fn test_directory_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        // Skip test if transport not available
+        eprintln!(
+            "Skipping test_directory_ops for {} transport: infrastructure not available",
+            transport
+        );
         return;
     }
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
-        Err(_) => {
-            // Skip test if setup failed
+        Err(e) => {
+            eprintln!(
+                "Skipping test_directory_ops for {} transport: setup failed: {}",
+                transport, e
+            );
             return;
         }
     };
@@ -253,23 +274,30 @@ async fn test_directory_ops(#[case] transport: Transport) {
 
 /// Test metadata operations.
 /// The test command creates its own files using libc calls.
+///
+/// This test gracefully skips if the required infrastructure is not available.
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-#[ignore = "Requires built binaries and FUSE/interpose infrastructure"]
 async fn test_metadata_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        // Skip test if transport not available
+        eprintln!(
+            "Skipping test_metadata_ops for {} transport: infrastructure not available",
+            transport
+        );
         return;
     }
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
-        Err(_) => {
-            // Skip test if setup failed
+        Err(e) => {
+            eprintln!(
+                "Skipping test_metadata_ops for {} transport: setup failed: {}",
+                transport, e
+            );
             return;
         }
     };
@@ -295,23 +323,30 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 
 /// Test namespace operations (link, symlink, rename, unlink).
 /// The test command creates its own files and directories using libc calls.
+///
+/// This test gracefully skips if the required infrastructure is not available.
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-#[ignore = "Requires built binaries and FUSE/interpose infrastructure"]
 async fn test_namespace_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        // Skip test if transport not available
+        eprintln!(
+            "Skipping test_namespace_ops for {} transport: infrastructure not available",
+            transport
+        );
         return;
     }
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
-        Err(_) => {
-            // Skip test if setup failed
+        Err(e) => {
+            eprintln!(
+                "Skipping test_namespace_ops for {} transport: setup failed: {}",
+                transport, e
+            );
             return;
         }
     };

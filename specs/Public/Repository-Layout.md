@@ -129,6 +129,8 @@ agent-harbor/
 │  ├─ agentfs-winfsp-host/     # Bin: WinFsp host → `agentfs-core`
 │  ├─ agentfs-ffi/             # C ABI (FFI) for FSKit/Swift bridging
 │  ├─ agentfs-backstore-macos/ # Lib: macOS backstore (APFS snapshots, reflink) → `agentfs-core`
+│  ├─ agentfs/                 # Lib: High-level client with transport abstraction (interpose/FUSE)
+│  ├─ agentfs-e2e-tests/       # Lib/bin: Filesystem-agnostic e2e tests for both transports
 │  ├─ sandbox-core/            # Namespaces/lifecycle/exec
 │  ├─ sandbox-fs/              # Mount planning (RO seal, overlays)
 │  ├─ sandbox-seccomp/         # Dynamic read allow-list (seccomp notify)
@@ -217,7 +219,7 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 
 - CLI/TUI: `ah-cli`, `ah-tui`, `tui-testing`, `ah-core`, `ah-domain-types`, `ah-logging`, `config-core`, `ah-config-types`, `ah-state`, `ah-repo`, `ah-workflows`, `ah-rest-client`, `ah-rest-server`, `ah-scenario-format`, `ah-notify`, `ah-fleet`, `ah-agents`, `ah-agent-claude`, `ah-agent-codex`, `ah-schemas`.
 - GUI (Electron native addons): `ah-gui-webui-manager`. (`ah-gui-core` deprecated)
-- AgentFS: `agentfs-core`, `agentfs-proto`, `agentfs-fuse-host`, `agentfs-winfsp-host`, `agentfs-ffi`.
+- AgentFS: `agentfs` (high-level client with transport abstraction), `agentfs-core`, `agentfs-proto`, `agentfs-client`, `agentfs-fuse-host`, `agentfs-winfsp-host`, `agentfs-ffi`, `agentfs-e2e-tests` (filesystem-agnostic integration tests).
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
 - Command Trace (R9): `ah-command-trace-shim`, `ah-command-trace-proto`, `ah-command-trace-server`, `ah-command-trace-e2e-tests`.
 

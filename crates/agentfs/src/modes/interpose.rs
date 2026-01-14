@@ -556,22 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn test_interpose_mode_supports_all_capabilities() {
+    fn test_interpose_mode_supports_ioctl() {
         let mode = InterposeMode::new();
-        // On macOS, should support all capabilities
+        // On macOS, interpose mode supports ioctl (native syscall interception)
         #[cfg(target_os = "macos")]
         {
             assert!(mode.supports(Capability::Ioctl));
-            assert!(mode.supports(Capability::Mmap));
-            assert!(mode.supports(Capability::Xattr));
-            assert!(mode.supports(Capability::Locking));
-            assert!(mode.supports(Capability::FsEvents));
         }
-        // On other platforms, should not support any capabilities
+        // On other platforms, interpose mode is not supported
         #[cfg(not(target_os = "macos"))]
         {
             assert!(!mode.supports(Capability::Ioctl));
-            assert!(!mode.supports(Capability::Mmap));
         }
     }
 

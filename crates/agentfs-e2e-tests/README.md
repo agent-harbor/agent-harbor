@@ -1,95 +1,125 @@
-# AgentFS Interpose E2E Tests
+# AgentFS E2E Tests
 
-End-to-end integration tests for AgentFS interpose functionality. This crate provides comprehensive testing of the interpose layer that intercepts filesystem operations and forwards them to the AgentFS daemon.
+End-to-end integration tests for AgentFS. This crate provides test commands that exercise
+filesystem operations against both interpose and FUSE transport backends.
 
 ## Architecture
 
-The test suite includes both the interpose shim library and comprehensive test programs:
+This crate was renamed from `agentfs-interpose-e2e-tests` to `agentfs-e2e-tests` to reflect
+its expanded scope supporting multiple transport modes.
 
-- **`lib.rs`**: Test utilities and daemon path resolution
-- **`handshake.rs`**: Handshake protocol (removed - now in agentfs-daemon)
-- **`src/bin/`**: Test programs
-  - `test_helper.rs`: Direct libc call test program
+### Crate Structure
 
-## Daemon Integration
+- **`lib.rs`**: Test utilities, daemon path resolution, and interpose harness
+- **`src/bin/test_helper.rs`**: Test command dispatcher binary (`agentfs-e2e-test-helper`)
+- **`src/mac/test_helper_macos.rs`**: macOS-specific test command implementations
+- **`src/macos/tests.rs`**: macOS-specific test functions (interpose, FSEvents, kqueue)
 
-The test suite uses the production AgentFS daemon (`agentfs-daemon`) for all testing. The daemon must be built before running tests.
+### Related Crates
 
-## Test Coverage
+- **`agentfs`**: High-level transport abstraction (`AgentFsMode` trait)
+- **`agentfs-test-helper`**: Filesystem-agnostic test functions (used by this crate)
+- **`agentfs-daemon`**: AgentFS daemon for interpose mode
+- **`agentfs-fuse-host`**: FUSE host binary for FUSE mode
 
-The test suite covers:
+## Test Commands
 
-- **Basic Operations**: File open, read, write, close
-- **Directory Operations**: Directory reading, creation, removal
-- **Symlinks**: Symlink creation and reading
-- **Metadata**: File attributes, permissions, timestamps
-- **Interpose Mechanics**: Function hooking, request forwarding
-- **Handshake Protocol**: Connection establishment and process registration
-- **Error Handling**: Malformed requests, permission issues, file not found
+The `agentfs-e2e-test-helper` binary provides these test commands:
+
+### Filesystem-Agnostic (work with both transports)
+
+| Command          | Description                                  |
+| ---------------- | -------------------------------------------- |
+| `basic-open`     | Basic file open/read/write/close operations  |
+| `large-file`     | Large file I/O operations                    |
+| `multiple-files` | Multiple file handling                       |
+| `inode64-test`   | 64-bit inode number handling                 |
+| `fopen-test`     | C stdio file open/close operations           |
+| `directory-ops`  | Directory creation, listing, and removal     |
+| `readlink-test`  | Symbolic link reading                        |
+| `metadata-ops`   | File metadata operations (stat, chmod, etc.) |
+| `namespace-ops`  | Link, symlink, rename, and unlink operations |
+
+### macOS-Specific (interpose mode only)
+
+| Command                   | Description                             |
+| ------------------------- | --------------------------------------- |
+| `kqueue-doorbell-test`    | kqueue notification testing             |
+| `kevent-test`             | kevent hook injection testing           |
+| `fsevents-test`           | FSEvents interposition testing          |
+| `test-xattr-roundtrip`    | Extended attributes round-trip          |
+| `test-acl-operations`     | ACL operations                          |
+| `test-file-flags`         | File flags (chflags)                    |
+| `test-copyfile-clonefile` | copyfile/clonefile operations           |
+| `test-getattrlist`        | getattrlist operations                  |
+| `--test-t25-*`            | Directory file descriptor (dirfd) tests |
 
 ## Running Tests
 
-```bash
-# Run all tests
-cargo test
-
-# Run specific test
-cargo test test_file_operations
-
-# Run with verbose output
-cargo test -- --nocapture
-```
-
-## Building Test Dependencies
-
-The test suite requires building the test helper and daemon binaries:
+### Via Justfile (recommended)
 
 ```bash
-# Build test helper
-cargo build --bin test_helper
+# Run interpose transport tests
+just test-rust-single agentfs_provider_matrix_runs_successfully
 
-# Build the production daemon
-cargo build -p agentfs-daemon --bin agentfs-daemon
+# Run FUSE transport tests
+just test-agentfs-fuse
+
+# Run shared tests (both transports)
+just test-agentfs-shared
 ```
 
-## Integration with Production Daemon
+### Direct cargo commands
 
-The test suite exclusively uses the production `agentfs-daemon` binary, providing:
+```bash
+# Build test helper binary
+cargo build -p agentfs-e2e-tests --bin agentfs-e2e-test-helper
 
-- **Real Filesystem Semantics**: Tests against actual AgentFS core implementation
-- **Production Validation**: Ensures compatibility with shipping daemon
-- **Early Issue Detection**: Catches integration issues before deployment
+# Run interpose tests (macOS only)
+cargo test -p agentfs-e2e-tests
 
-## Test Programs
-
-### test_helper
-
-A test program that makes direct libc calls to exercise interpose hooks:
-
-```rust
-// Makes direct syscall without going through std::fs
-libc::open(c_path, flags, mode)
+# Run shared transport tests
+cargo test -p agentfs --test shared_fs_tests -- --ignored
 ```
 
-### Daemon
+### Environment Variables
 
-The test suite uses the production `agentfs-daemon` from the `agentfs-daemon` crate, which provides full AgentFS core functionality for testing.
+- `AGENTFS_TRANSPORT`: Select transport (`interpose` or `fuse`)
+- `AGENTFS_BACKSTORE_MATRIX`: Select backstore (`InMemory`, `HostFs`, `RamDisk`)
+
+## Building Dependencies
+
+```bash
+# Build all required binaries
+cargo build -p agentfs-daemon
+cargo build -p agentfs-fuse-host --features fuse
+cargo build -p agentfs-e2e-tests --bin agentfs-e2e-test-helper
+
+# Or via Justfile
+just build-fuse-test-binaries
+```
+
+## Transport Modes
+
+### Interpose Mode (macOS)
+
+Uses `DYLD_INSERT_LIBRARIES` injection to intercept filesystem syscalls and redirect
+them to the `agentfs-daemon`. This mode requires:
+
+- `agentfs-daemon` binary
+- `libagentfs_interpose_shim.dylib` library
+
+### FUSE Mode (macOS/Linux)
+
+Mounts a user-space filesystem via `agentfs-fuse-host`. This mode requires:
+
+- `agentfs-fuse-host` binary (built with `--features fuse`)
+- macFUSE or FUSE-T on macOS, libfuse on Linux
 
 ## Dependencies
 
-- `agentfs-daemon`: Production daemon library (for handshake types)
+- `agentfs`: Transport abstraction and mode implementations
+- `agentfs-test-helper`: Filesystem-agnostic test functions
+- `agentfs-daemon`: Daemon library (for handshake types)
 - `agentfs-core`: Core filesystem functionality
 - `agentfs-proto`: Protocol definitions
-- `tempfile`: Temporary file management
-- `once_cell`: Lazy static initialization
-- `libc`: Direct system call access
-
-## Future Development
-
-The test suite will expand to cover:
-
-- Advanced interpose features (watcher translation, ACLs)
-- Performance regression testing
-- Multi-process scenarios
-- Error injection and fault tolerance
-- Integration with different filesystem backends

@@ -86,6 +86,19 @@ Set `FS_SNAPSHOTS_HARNESS_DEBUG=1` to enable additional debug output from the ha
 - `tests/smoke.rs`: Basic provider-matrix tests for each supported filesystem
 - `src/scenarios.rs`: Provider-matrix test logic shared across providers
 - `src/lib.rs`: Helper functions for test setup and validation
+- `src/agentfs.rs`: AgentFS transport helpers (re-exports from `agentfs` crate)
+
+## AgentFS Transport Support
+
+The harness supports both AgentFS transport modes via the `agentfs` crate:
+
+- **Interpose mode** (macOS): Uses DYLD_INSERT_LIBRARIES injection
+- **FUSE mode** (macOS/Linux): Uses user-space filesystem mounting
+
+The shared filesystem tests (`shared_fs_tests`) run as part of the regular test
+suite (`just test-rust`). They automatically skip when the required infrastructure
+is not available (e.g., macFUSE not installed, binaries not built), allowing the
+test suite to pass on systems without full transport support.
 
 ## Running Tests
 
