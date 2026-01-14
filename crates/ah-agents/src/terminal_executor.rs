@@ -563,10 +563,10 @@ mod tests {
         let mut executor = TerminalCommandExecutor::new(config);
 
         // Execute a simple command that exits with code 0
-        let (execution_id, _socket_path) =
-            executor.create_terminal("sh", &["-c".to_string(), "exit 0".to_string()], None, &[])
-                .await
-                .expect("Failed to create terminal");
+        let (execution_id, _socket_path) = executor
+            .create_terminal("sh", &["-c".to_string(), "exit 0".to_string()], None, &[])
+            .await
+            .expect("Failed to create terminal");
 
         // Wait for command to complete
         let mut attempts = 0;
@@ -576,7 +576,10 @@ mod tests {
         }
 
         // Verify command has exited
-        assert!(!executor.is_running(&execution_id).await, "Command should have exited");
+        assert!(
+            !executor.is_running(&execution_id).await,
+            "Command should have exited"
+        );
 
         // Get exit status
         let exit_status = executor.get_exit_status(&execution_id).await;
@@ -627,7 +630,10 @@ mod tests {
 
         // Test get_exit_status for non-existent execution
         let non_existent_status = executor.get_exit_status("non-existent-id").await;
-        assert!(non_existent_status.is_none(), "Should return None for non-existent execution");
+        assert!(
+            non_existent_status.is_none(),
+            "Should return None for non-existent execution"
+        );
 
         // Test get_output_stats (currently returns None)
         let output_stats = executor.get_output_stats(&execution_id).await;

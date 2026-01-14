@@ -4,10 +4,10 @@
 //! Typed ACP message parsing layer.
 
 use agent_client_protocol::{
-    CreateTerminalRequest, InitializeResponse, NewSessionResponse, PromptResponse,
-    ReadTextFileRequest, ReleaseTerminalRequest, RequestPermissionRequest, SessionNotification,
-    TerminalOutputRequest, WaitForTerminalExitRequest, WriteTextFileRequest,
-    KillTerminalCommandRequest, Error as AcpError,
+    CreateTerminalRequest, Error as AcpError, InitializeResponse, KillTerminalCommandRequest,
+    NewSessionResponse, PromptResponse, ReadTextFileRequest, ReleaseTerminalRequest,
+    RequestPermissionRequest, SessionNotification, TerminalOutputRequest,
+    WaitForTerminalExitRequest, WriteTextFileRequest,
 };
 use serde_json::Value;
 use std::fmt;
@@ -26,21 +26,66 @@ const FS_WRITE_TEXT_FILE_METHOD: &str = "fs/writeTextFile";
 #[non_exhaustive]
 pub enum AcpMessage {
     SessionUpdate(SessionNotification),
-    TerminalCreate { id: Value, request: CreateTerminalRequest },
-    TerminalOutput { id: Value, request: TerminalOutputRequest },
-    TerminalRelease { id: Value, request: ReleaseTerminalRequest },
-    TerminalKill { id: Value, request: KillTerminalCommandRequest },
-    TerminalWaitForExit { id: Value, request: WaitForTerminalExitRequest },
-    RequestPermission { id: Value, request: RequestPermissionRequest },
-    ReadTextFile { id: Value, request: ReadTextFileRequest },
-    WriteTextFile { id: Value, request: WriteTextFileRequest },
-    InitializeResponse { id: Value, response: InitializeResponse },
-    NewSessionResponse { id: Value, response: NewSessionResponse },
-    PromptResponse { id: Value, response: PromptResponse },
-    ErrorResponse { id: Value, error: AcpError },
-    ExtNotification { method: String, params: Value },
-    ExtRequest { id: Value, method: String, params: Value },
-    Unknown { raw: Value },
+    TerminalCreate {
+        id: Value,
+        request: CreateTerminalRequest,
+    },
+    TerminalOutput {
+        id: Value,
+        request: TerminalOutputRequest,
+    },
+    TerminalRelease {
+        id: Value,
+        request: ReleaseTerminalRequest,
+    },
+    TerminalKill {
+        id: Value,
+        request: KillTerminalCommandRequest,
+    },
+    TerminalWaitForExit {
+        id: Value,
+        request: WaitForTerminalExitRequest,
+    },
+    RequestPermission {
+        id: Value,
+        request: RequestPermissionRequest,
+    },
+    ReadTextFile {
+        id: Value,
+        request: ReadTextFileRequest,
+    },
+    WriteTextFile {
+        id: Value,
+        request: WriteTextFileRequest,
+    },
+    InitializeResponse {
+        id: Value,
+        response: InitializeResponse,
+    },
+    NewSessionResponse {
+        id: Value,
+        response: NewSessionResponse,
+    },
+    PromptResponse {
+        id: Value,
+        response: PromptResponse,
+    },
+    ErrorResponse {
+        id: Value,
+        error: AcpError,
+    },
+    ExtNotification {
+        method: String,
+        params: Value,
+    },
+    ExtRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Unknown {
+        raw: Value,
+    },
 }
 
 impl AcpMessage {
@@ -92,21 +137,41 @@ pub struct AcpParseError {
 }
 
 impl AcpParseError {
-    pub fn new(method: Option<String>, context: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { method, context: context.into(), message: message.into() }
+    pub fn new(
+        method: Option<String>,
+        context: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            method,
+            context: context.into(),
+            message: message.into(),
+        }
     }
 
     pub fn missing_field(method: Option<String>, field: impl Into<String>) -> Self {
         let field = field.into();
-        Self::new(method, format!("missing field: {}", field), format!("Required field '{}' not found", field))
+        Self::new(
+            method,
+            format!("missing field: {}", field),
+            format!("Required field '{}' not found", field),
+        )
     }
 
     pub fn invalid_structure(method: Option<String>, context: impl Into<String>) -> Self {
         let ctx = context.into();
-        Self::new(method, ctx.clone(), format!("Invalid message structure: {}", ctx))
+        Self::new(
+            method,
+            ctx.clone(),
+            format!("Invalid message structure: {}", ctx),
+        )
     }
 
-    pub fn from_serde(method: Option<String>, context: impl Into<String>, err: serde_json::Error) -> Self {
+    pub fn from_serde(
+        method: Option<String>,
+        context: impl Into<String>,
+        err: serde_json::Error,
+    ) -> Self {
         Self::new(method, context, err.to_string())
     }
 }
@@ -114,7 +179,11 @@ impl AcpParseError {
 impl fmt::Display for AcpParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(method) = &self.method {
-            write!(f, "Parse error in method '{}': {}: {}", method, self.context, self.message)
+            write!(
+                f,
+                "Parse error in method '{}': {}: {}",
+                method, self.context, self.message
+            )
         } else {
             write!(f, "Parse error: {}: {}", self.context, self.message)
         }
@@ -139,76 +208,125 @@ fn parse_request_or_notification(json: &Value, method: &str) -> Result<AcpMessag
     let id = json.get("id");
 
     if let Some(custom_method) = method.strip_prefix('_') {
-        let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+        let params_value = params
+            .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
         return if let Some(request_id) = id {
-            Ok(AcpMessage::ExtRequest { id: request_id.clone(), method: custom_method.to_string(), params: params_value.clone() })
+            Ok(AcpMessage::ExtRequest {
+                id: request_id.clone(),
+                method: custom_method.to_string(),
+                params: params_value.clone(),
+            })
         } else {
-            Ok(AcpMessage::ExtNotification { method: custom_method.to_string(), params: params_value.clone() })
+            Ok(AcpMessage::ExtNotification {
+                method: custom_method.to_string(),
+                params: params_value.clone(),
+            })
         };
     }
 
     match method {
         SESSION_UPDATE_METHOD => {
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let notification: SessionNotification = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
             Ok(AcpMessage::SessionUpdate(notification))
         }
         TERMINAL_CREATE_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: CreateTerminalRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::TerminalCreate { id: request_id.clone(), request })
+            Ok(AcpMessage::TerminalCreate {
+                id: request_id.clone(),
+                request,
+            })
         }
         TERMINAL_OUTPUT_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: TerminalOutputRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::TerminalOutput { id: request_id.clone(), request })
+            Ok(AcpMessage::TerminalOutput {
+                id: request_id.clone(),
+                request,
+            })
         }
         TERMINAL_RELEASE_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: ReleaseTerminalRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::TerminalRelease { id: request_id.clone(), request })
+            Ok(AcpMessage::TerminalRelease {
+                id: request_id.clone(),
+                request,
+            })
         }
         TERMINAL_KILL_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: KillTerminalCommandRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::TerminalKill { id: request_id.clone(), request })
+            Ok(AcpMessage::TerminalKill {
+                id: request_id.clone(),
+                request,
+            })
         }
         TERMINAL_WAIT_FOR_EXIT_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: WaitForTerminalExitRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::TerminalWaitForExit { id: request_id.clone(), request })
+            Ok(AcpMessage::TerminalWaitForExit {
+                id: request_id.clone(),
+                request,
+            })
         }
         REQUEST_PERMISSION_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: RequestPermissionRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::RequestPermission { id: request_id.clone(), request })
+            Ok(AcpMessage::RequestPermission {
+                id: request_id.clone(),
+                request,
+            })
         }
         FS_READ_TEXT_FILE_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: ReadTextFileRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::ReadTextFile { id: request_id.clone(), request })
+            Ok(AcpMessage::ReadTextFile {
+                id: request_id.clone(),
+                request,
+            })
         }
         FS_WRITE_TEXT_FILE_METHOD => {
-            let request_id = id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
-            let params_value = params.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
+            let request_id =
+                id.ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "id"))?;
+            let params_value = params
+                .ok_or_else(|| AcpParseError::missing_field(Some(method.to_string()), "params"))?;
             let request: WriteTextFileRequest = serde_json::from_value(params_value.clone())
                 .map_err(|e| AcpParseError::from_serde(Some(method.to_string()), "params", e))?;
-            Ok(AcpMessage::WriteTextFile { id: request_id.clone(), request })
+            Ok(AcpMessage::WriteTextFile {
+                id: request_id.clone(),
+                request,
+            })
         }
         _ => Ok(AcpMessage::Unknown { raw: json.clone() }),
     }
@@ -220,7 +338,10 @@ fn parse_response(json: &Value) -> Result<AcpMessage, AcpParseError> {
     if let Some(error_value) = json.get("error") {
         let error: AcpError = serde_json::from_value(error_value.clone())
             .map_err(|e| AcpParseError::from_serde(None, "error", e))?;
-        return Ok(AcpMessage::ErrorResponse { id: id.clone(), error });
+        return Ok(AcpMessage::ErrorResponse {
+            id: id.clone(),
+            error,
+        });
     }
 
     let result = json.get("result").ok_or_else(|| {
@@ -230,19 +351,28 @@ fn parse_response(json: &Value) -> Result<AcpMessage, AcpParseError> {
     if result.get("protocolVersion").is_some() {
         let response: InitializeResponse = serde_json::from_value(result.clone())
             .map_err(|e| AcpParseError::from_serde(None, "result", e))?;
-        return Ok(AcpMessage::InitializeResponse { id: id.clone(), response });
+        return Ok(AcpMessage::InitializeResponse {
+            id: id.clone(),
+            response,
+        });
     }
 
     if result.get("sessionId").is_some() {
         let response: NewSessionResponse = serde_json::from_value(result.clone())
             .map_err(|e| AcpParseError::from_serde(None, "result", e))?;
-        return Ok(AcpMessage::NewSessionResponse { id: id.clone(), response });
+        return Ok(AcpMessage::NewSessionResponse {
+            id: id.clone(),
+            response,
+        });
     }
 
     if result.get("stopReason").is_some() {
         let response: PromptResponse = serde_json::from_value(result.clone())
             .map_err(|e| AcpParseError::from_serde(None, "result", e))?;
-        return Ok(AcpMessage::PromptResponse { id: id.clone(), response });
+        return Ok(AcpMessage::PromptResponse {
+            id: id.clone(),
+            response,
+        });
     }
 
     Ok(AcpMessage::Unknown { raw: json.clone() })
@@ -252,11 +382,7 @@ pub fn extract_session_id(json: &Value) -> Option<String> {
     json.get("params")
         .and_then(|p| p.get("sessionId"))
         .and_then(|s| s.as_str())
-        .or_else(|| {
-            json.get("result")
-                .and_then(|r| r.get("sessionId"))
-                .and_then(|s| s.as_str())
-        })
+        .or_else(|| json.get("result").and_then(|r| r.get("sessionId")).and_then(|s| s.as_str()))
         .map(String::from)
 }
 
