@@ -186,80 +186,99 @@ impl StressTestHarness {
     /// This generates a mix of different operation types to stress test the daemon.
     /// The operations are designed to be simple enough to execute reliably but
     /// complex enough to expose concurrency issues.
+    ///
+    /// # State Tracking
+    ///
+    /// The generator tracks which files have been created to ensure that read/write/stat
+    /// operations only reference existing files. This prevents false failures from trying
+    /// to access non-existent files.
     pub fn generate_operations(&self, count: usize, worker_id: usize) -> Vec<FsOperation> {
         let mut rng = rand::thread_rng();
         let mut operations = Vec::with_capacity(count);
 
+        // Track created files to ensure read/write/stat operations reference existing files.
+        // This vector stores the paths of files that have been created by CreateFile operations.
+        let mut created_files: Vec<PathBuf> = Vec::new();
+
+        // Track created directories for operations that need a directory
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+        // Counter for unique file names
+        let mut file_counter = 0;
+
         // Generate a mix of operations
         // For M2 (intra-branch tests), we focus on basic CRUD operations
-        for i in 0..count {
-            let op = match rng.gen_range(0..5) {
+        for _ in 0..count {
+            // Determine which operations are valid based on current state
+            // If no files exist yet, we can only create files or directories
+            let max_op = if created_files.is_empty() {
+                // Only CreateFile (0) and Mkdir (3) are valid
+                2
+            } else {
+                5
+            };
+
+            let op = match rng.gen_range(0..max_op) {
                 0 => {
                     // CreateFile - unique per worker to avoid conflicts
-                    let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
-                    let size = rng.gen_range(self.config.file_size_range.clone());
+                    let path =
+                        PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, file_counter));
+                    file_counter += 1;
+                    // Ensure minimum size of 100 bytes so read operations don't fail on empty files
+                    let min_size = 100;
+                    let size = rng.gen_range(self.config.file_size_range.clone()).max(min_size);
+                    // Track this file as created
+                    created_files.push(path.clone());
                     FsOperation::CreateFile { path, size }
                 }
-                1 => {
-                    // WriteFile - write to a file that should exist
-                    // For safety, only write to files this worker created
-                    if i > 0 {
-                        let target = rng.gen_range(0..i);
-                        let path =
-                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
-                        let data_size = rng.gen_range(1..=100);
-                        let data = vec![rng.gen::<u8>(); data_size];
-                        FsOperation::WriteFile {
-                            path,
-                            offset: 0,
-                            data,
-                        }
-                    } else {
-                        // First operation - create a file instead
-                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
-                        let size = rng.gen_range(self.config.file_size_range.clone());
-                        FsOperation::CreateFile { path, size }
+                1 if !created_files.is_empty() => {
+                    // WriteFile - write to a file that exists
+                    let target_idx = rng.gen_range(0..created_files.len());
+                    let path = created_files[target_idx].clone();
+                    let data_size = rng.gen_range(1..=100);
+                    let data = vec![rng.gen::<u8>(); data_size];
+                    FsOperation::WriteFile {
+                        path,
+                        offset: 0,
+                        data,
                     }
                 }
-                2 => {
-                    // ReadFile - read from a file that should exist
-                    if i > 0 {
-                        let target = rng.gen_range(0..i);
-                        let path =
-                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
-                        let len = rng.gen_range(1..=100);
-                        FsOperation::ReadFile {
-                            path,
-                            offset: 0,
-                            len,
-                        }
-                    } else {
-                        // First operation - create a file instead
-                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
-                        let size = rng.gen_range(self.config.file_size_range.clone());
-                        FsOperation::CreateFile { path, size }
+                2 if !created_files.is_empty() => {
+                    // ReadFile - read from a file that exists
+                    let target_idx = rng.gen_range(0..created_files.len());
+                    let path = created_files[target_idx].clone();
+                    // Read a small amount to avoid EOF errors
+                    let len = rng.gen_range(1..=10);
+                    FsOperation::ReadFile {
+                        path,
+                        offset: 0,
+                        len,
                     }
                 }
-                3 => {
-                    // Mkdir - create a directory
-                    let path = PathBuf::from(format!("worker_{}_dir_{}", worker_id, i));
+                3 | 1 => {
+                    // Mkdir - create a directory (also used as fallback when no files exist)
+                    let path =
+                        PathBuf::from(format!("worker_{}_dir_{}", worker_id, created_dirs.len()));
+                    created_dirs.push(path.clone());
                     FsOperation::Mkdir { path }
                 }
-                4 => {
-                    // Stat - get metadata
-                    if i > 0 {
-                        let target = rng.gen_range(0..i);
-                        let path =
-                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
-                        FsOperation::Stat { path }
-                    } else {
-                        // First operation - create a file instead
-                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
-                        let size = rng.gen_range(self.config.file_size_range.clone());
-                        FsOperation::CreateFile { path, size }
-                    }
+                4 if !created_files.is_empty() => {
+                    // Stat - get metadata of a file that exists
+                    let target_idx = rng.gen_range(0..created_files.len());
+                    let path = created_files[target_idx].clone();
+                    FsOperation::Stat { path }
                 }
-                _ => unreachable!(),
+                _ => {
+                    // Fallback: create a new file
+                    let path =
+                        PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, file_counter));
+                    file_counter += 1;
+                    // Ensure minimum size of 100 bytes so read operations don't fail on empty files
+                    let min_size = 100;
+                    let size = rng.gen_range(self.config.file_size_range.clone()).max(min_size);
+                    created_files.push(path.clone());
+                    FsOperation::CreateFile { path, size }
+                }
             };
 
             operations.push(op);
