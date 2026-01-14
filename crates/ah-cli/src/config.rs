@@ -1099,6 +1099,8 @@ editor = "vim"
             json: false,
             quiet: false,
             with_credentials: false,
+            path: None,
+            skip_fs: false,
         };
 
         let cli = Cli {

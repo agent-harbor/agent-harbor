@@ -10,7 +10,7 @@ mod json;
 pub use human::HumanReadableFormatter;
 pub use json::JsonFormatter;
 
-use crate::health::types::{AgentHealthStatus, TerminalEnvironmentInfo};
+use crate::health::types::{AgentHealthStatus, FsSnapshotHealthStatus, TerminalEnvironmentInfo};
 use std::collections::HashMap;
 
 /// Trait for formatting health status in different output formats
@@ -28,4 +28,7 @@ pub trait HealthFormatter {
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
     ) -> String;
+
+    /// Format FS snapshot provider health status
+    fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String;
 }

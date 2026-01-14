@@ -83,6 +83,41 @@ impl ZfsProvider {
 
     /// Get the ZFS dataset for a given path.
     fn get_dataset_for_path(&self, path: &Path) -> Result<String> {
+        // First try using zfs mount to find mounted datasets
+        let mount_output = std::process::Command::new("zfs")
+            .args(["mount"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()?;
+
+        if mount_output.status.success() {
+            let mounted_datasets: Vec<(String, String)> =
+                String::from_utf8_lossy(&mount_output.stdout)
+                    .lines()
+                    .filter_map(|line| {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 2 {
+                            let dataset = parts[0].to_string();
+                            let mount_point = parts[1].to_string();
+                            Some((dataset, mount_point))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+            // Find the dataset with the longest mountpoint that contains the path
+            let best_match = mounted_datasets
+                .into_iter()
+                .filter(|(_, mount)| path.starts_with(Path::new(mount)))
+                .max_by_key(|(_, mount)| mount.len());
+
+            if let Some((dataset, _)) = best_match {
+                return Ok(dataset);
+            }
+        }
+
+        // Fallback to zfs list for datasets that might not be mounted
         let output = std::process::Command::new("zfs")
             .args(["list", "-H", "-o", "name,mountpoint"])
             .stdout(std::process::Stdio::piped())
@@ -101,12 +136,8 @@ impl ZfsProvider {
                 let parts: Vec<&str> = line.split('\t').collect();
                 if parts.len() == 2 {
                     let (name, mount) = (parts[0].to_string(), parts[1].to_string());
-                    // Filter out non-mounted datasets and root
-                    if mount != "none"
-                        && mount != "legacy"
-                        && mount != "/"
-                        && path.starts_with(&mount)
-                    {
+                    // Filter out non-mounted datasets and root, but include legacy mounts
+                    if mount != "none" && mount != "/" && path.starts_with(&mount) {
                         Some((name, mount))
                     } else {
                         None
@@ -600,7 +631,7 @@ mod tests {
     #[test]
     fn test_zfs_capabilities_on_non_zfs_path() {
         let provider = ZfsProvider::new();
-        let capabilities = provider.detect_capabilities(Path::new("/tmp"));
+        let capabilities = provider.detect_capabilities(Path::new("/boot"));
 
         // On a non-ZFS path, should have low score
         assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);

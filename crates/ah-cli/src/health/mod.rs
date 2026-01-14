@@ -6,12 +6,14 @@
 
 mod agents;
 mod formatters;
+mod fs_snapshot;
 mod terminal;
 mod types;
 
 use crate::SubcommandOverrides;
 use clap::Args;
 use formatters::{HumanReadableFormatter, JsonFormatter};
+use std::path::PathBuf;
 use tracing::{info, warn};
 
 /// Arguments for the health command
@@ -40,6 +42,14 @@ pub struct HealthArgs {
         help = "Show credential paths and related info in output (does NOT expose actual tokens/secrets yet; planned for future)"
     )]
     pub(crate) with_credentials: bool,
+
+    /// Path to analyze for filesystem snapshot provider status (default: current working directory)
+    #[arg(long, help = "Path to analyze for filesystem snapshot provider status")]
+    pub(crate) path: Option<PathBuf>,
+
+    /// Skip filesystem snapshot provider detection
+    #[arg(long, help = "Skip filesystem snapshot provider detection")]
+    pub(crate) skip_fs: bool,
 }
 
 impl HealthArgs {
@@ -55,6 +65,15 @@ impl HealthArgs {
         // Collect agent health status
         let agent_statuses = agents::collect_agent_health(self.supported_agents.as_deref()).await;
 
+        // Collect FS snapshot provider status unless skipped
+        let fs_snapshot_status = if self.skip_fs {
+            None
+        } else {
+            let path =
+                self.path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            Some(fs_snapshot::collect_fs_snapshot_health(&path))
+        };
+
         // Check if any agent has authentication issues for exit code
         let has_auth_issues =
             agent_statuses.iter().any(|status| status.available && !status.authenticated);
@@ -69,6 +88,7 @@ impl HealthArgs {
                 &environments,
                 &multiplexers,
                 &agent_statuses,
+                fs_snapshot_status.as_ref(),
                 self.with_credentials,
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -80,6 +100,7 @@ impl HealthArgs {
                     &environments,
                     &multiplexers,
                     &agent_statuses,
+                    fs_snapshot_status.as_ref(),
                     self.with_credentials
                 )
             );
