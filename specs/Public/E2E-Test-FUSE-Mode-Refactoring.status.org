@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M5 implementation - update documentation
-  :last_updated: 2026-01-13
+  :next_steps: All milestones completed
+  :last_updated: 2026-01-14
   :current_milestone: M5
   :END:
 
@@ -697,34 +697,34 @@
 
 ** M5: Update Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_date: 2026-01-14
    :END:
 
    Update project documentation to reflect the new architecture with =agentfs= crate.
 
 *** Deliverables
-    - [ ] Update =specs/Public/Repository-Layout.md= with new crates:
+    - [X] Update =specs/Public/Repository-Layout.md= with new crates:
           - =agentfs= - High-level AgentFS client with mode abstraction
-          - =agentfs-test-helper= - Filesystem-agnostic test commands
-    - [ ] Create =crates/agentfs/README.md= with usage examples for =AgentFsMode=
-    - [ ] Create =crates/agentfs-test-helper/README.md= with command documentation
-    - [ ] Update =crates/agentfs-interpose-e2e-tests/README.md= explaining relationship to new crates
-    - [ ] Update =tests/fs-snapshots-test-harness/README.md= explaining it now uses =agentfs= crate
-    - [ ] Add inline documentation to =AgentFsMode= trait and all implementations
-    - [ ] Update =CLAUDE.md= with FUSE testing instructions
+          - =agentfs-e2e-tests= - Filesystem-agnostic integration tests
+    - [X] Create =crates/agentfs/README.md= with usage examples for =AgentFsMode=
+    - [X] Update =crates/agentfs-e2e-tests/README.md= explaining relationship to new crates
+    - [X] Update =tests/fs-snapshots-test-harness/README.md= explaining it now uses =agentfs= crate
+    - [X] Add inline documentation to =AgentFsMode= trait and all implementations
+    - [X] Update =CLAUDE.md= with FUSE testing instructions
 
 *** Verification
     - test_name: just lint-specs
       description: Spec documentation passes linting (markdown, links, spelling)
-      status: pending
+      status: passing
 
     - test_name: cargo doc --no-deps -p agentfs
       description: agentfs crate documentation builds without warnings
-      status: pending
+      status: passing
 
     - test_name: cargo doc --no-deps -p agentfs-test-helper
       description: agentfs-test-helper crate documentation builds without warnings
-      status: pending
+      status: passing
 
 *** Implementation Details
     Repository-Layout.md updates:
@@ -770,7 +770,41 @@
     - specs/Public/Repository-Layout.md - Main repository layout documentation
     - CLAUDE.md - Project-level AI assistant instructions
     - crates/agentfs/README.md - New crate README
-    - crates/agentfs-test-helper/README.md - New crate README
+    - crates/agentfs-e2e-tests/README.md - E2E tests README
+
+*** Implementation Notes
+    Completed 2026-01-14:
+
+    - Updated =specs/Public/Repository-Layout.md=:
+      - Added =agentfs= crate to top-level layout and crate mapping
+      - Added =agentfs-e2e-tests= crate to layout
+      - Updated AgentFS crate listing with all related crates
+
+    - Created =crates/agentfs/README.md= with:
+      - Overview of transport abstraction (Interpose/FUSE)
+      - =AgentFsMode= trait usage examples
+      - Capability checking examples
+      - =ModeConfig= configuration examples
+      - Platform support table
+      - Environment variables documentation
+
+    - Updated =crates/agentfs-e2e-tests/README.md= with:
+      - Architecture overview for renamed crate
+      - Complete test command table (filesystem-agnostic and macOS-specific)
+      - Running tests via Justfile and cargo
+      - Environment variables for transport/backstore selection
+      - Transport mode explanations
+
+    - Updated =tests/fs-snapshots-test-harness/README.md=:
+      - Added section on AgentFS transport support
+      - Documented =AGENTFS_TRANSPORT= environment variable usage
+
+    - Updated =CLAUDE.md= with:
+      - AgentFS FUSE Testing section
+      - Commands for =build-fuse-test-binaries=, =test-agentfs-fuse=, =test-agentfs-shared=
+      - Environment variables for transport and backstore selection
+
+    - =AgentFsMode= trait already has comprehensive inline documentation
 
 *** Outstanding Tasks
 

@@ -14,6 +14,20 @@ tests firsts, one by one:
 
 ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts.
 
+### AgentFS POSIX Conformance Testing (pjdfstest)
+
+When modifying the AgentFS FUSE implementation, consider running the pjdfstest suite for
+comprehensive POSIX filesystem conformance testing. This third-party test suite requires
+sudo and is not part of the regular `just test-rust` run:
+
+```bash
+# Run the full pjdfstest suite (requires sudo)
+just test-pjdfstest-suite
+```
+
+See `docs/PJDFSTest-Guide.md` for detailed usage instructions including running individual
+test categories and debugging failing tests
+
 ## Managing dependencies
 
 The development environment of this project is managed in a nix flake at the root of the repo.

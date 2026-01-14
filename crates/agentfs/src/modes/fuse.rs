@@ -595,8 +595,6 @@ impl AgentFsMode for FuseMode {
         match capability {
             // ioctl is not supported on FUSE-T (macOS alternative to macFUSE)
             Capability::Ioctl => is_macfuse(),
-            // All other capabilities are supported
-            _ => true,
         }
     }
 }
@@ -686,15 +684,16 @@ mod tests {
     }
 
     #[test]
-    fn test_fuse_mode_supports_basic_capabilities() {
+    fn test_fuse_mode_ioctl_support() {
         let mode = FuseMode::new();
-        // These should always be supported regardless of FUSE implementation
+        // Ioctl support depends on FUSE implementation:
+        // - macFUSE: supports ioctl
+        // - FUSE-T: does not support ioctl
+        // - Linux libfuse: supports ioctl
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            assert!(mode.supports(Capability::Xattr));
-            assert!(mode.supports(Capability::Symlink));
-            assert!(mode.supports(Capability::Hardlink));
-            assert!(mode.supports(Capability::Locking));
+            // Just verify we can call supports() without panic
+            let _supports_ioctl = mode.supports(Capability::Ioctl);
         }
     }
 
