@@ -1535,9 +1535,10 @@ OPTIONS
                                  In ACP mode, Agent Harbor exits when the agent turn ends.
                                  Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
                                  The global --non-interactive flag also enables this.
-  --output-flavor <native|ah>   Output schema flavor (default: ah)
-                                 native: Use agent's native output format/schema
-                                 ah: Normalize output to Agent Harbor's unified schema.
+  --agent-ui-style <native|ah>  Agent UI style (default: native)
+                                 native: Use agent's native TUI and output schema
+                                 ah: Use Agent Harbor's unified TUI and schema.
+                                     Aliases for "ah": "agent-harbor", "agent harbor" (case insensitive)
                                      When combined with agents that support ACP, this
                                      enables the Agent Activity TUI with structured
                                      display of thoughts, tool calls, and file edits.
@@ -1614,10 +1615,10 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
        - `basic-text`: Non-animated line-by-line output, suitable for scripting
        - `json`: Single JSON object emitted at completion
        - `stream-json`: Newline-delimited JSON events streamed in real-time
-     - `--output-flavor`: Controls output schema
-       - `native`: Use agent's native output format/schema
-       - `ah`: Normalize output to Agent Harbor's unified schema (default). When combined
-         with agents that support ACP (via `acp_stdio_launch_command`), this enables the
+     - `--agent-ui-style`: Controls the agent UI style
+       - `native`: Use agent's native TUI and output schema (default)
+       - `ah`: Use Agent Harbor's unified TUI and schema. Aliases: "agent-harbor", "agent harbor".
+         When combined with agents that support ACP (via `acp_stdio_launch_command`), this enables the
          Agent Activity TUI for structured display of thoughts, tool calls, and file edits.
      - `--strict-output-spec`: When set, fail if the agent doesn't support the requested output configuration instead of falling back to a supported format. Different agents have varying levels of output format support - see each agent's integration notes for details.
    - Local agents: Launches directly in the prepared sandbox environment

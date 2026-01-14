@@ -8,7 +8,7 @@
 
 use crate::settings::{FontStyle, KeyBinding, KeyboardOperation, SelectionDialogStyle, Settings};
 use ah_domain_types::{
-    AgentChoice, AgentSoftware, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FLAVOR_STR,
+    AgentChoice, AgentSoftware, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_ALLOW_NETWORK,
     DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT,
 };
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
@@ -244,8 +244,8 @@ pub struct AgentSettingsTabState {
     pub fs_snapshots_provider: String,
     /// Output format mode (text, basic-text, json, stream-json)
     pub output_format: String,
-    /// Output flavor (native, ah)
-    pub output_flavor: String,
+    /// Agent UI style (native, ah)
+    pub agent_ui_style: String,
     /// Network permissions toggle
     pub allow_network: bool,
     /// Record sessions toggle
@@ -264,13 +264,13 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
-            // Default to native output flavor (agents run with their native TUI)
+            // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
-            output_flavor: DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
+            agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
             allow_network: DEFAULT_ALLOW_NETWORK,
             record_sessions: DEFAULT_RECORD_OUTPUT,
             mcp_config_path: None,
@@ -286,12 +286,12 @@ impl AgentSettingsTabState {
     pub fn from_settings(settings: &crate::Settings) -> Self {
         Self {
             selected_field: 0,
-            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output
+            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
             output_format: settings.output_format(),
-            output_flavor: settings.output_flavor(),
+            agent_ui_style: settings.agent_ui_style(),
             allow_network: settings.allow_network(),
             record_sessions: settings.record_output(),
             mcp_config_path: settings.mcp_config_path(),
@@ -417,9 +417,6 @@ impl SettingsDialogState {
         if let Some(format) = &settings.agent_output_format {
             self.agent.output_format = format.clone();
         }
-        if let Some(flavor) = &settings.agent_output_flavor {
-            self.agent.output_flavor = flavor.clone();
-        }
         if let Some(allow) = settings.agent_allow_network {
             self.agent.allow_network = allow;
         }
@@ -502,10 +499,12 @@ impl SettingsDialogState {
                     }
                 }
 
-                // Load output flavor
-                if let Some(output_flavor) = agent_table.get("output-flavor") {
-                    if let Some(s) = output_flavor.as_str() {
-                        self.agent.output_flavor = s.to_string();
+                // Load agent UI style (with backward compatibility for output-flavor)
+                if let Some(ui_style) =
+                    agent_table.get("agent-ui-style").or_else(|| agent_table.get("output-flavor"))
+                {
+                    if let Some(s) = ui_style.as_str() {
+                        self.agent.agent_ui_style = s.to_string();
                     }
                 }
 
@@ -765,11 +764,11 @@ impl SettingsDialogState {
                     };
                 }
                 4 => {
-                    // Output flavor cycling: native <-> ah
-                    self.agent.output_flavor = match self.agent.output_flavor.as_str() {
+                    // Agent UI style cycling: native <-> ah
+                    self.agent.agent_ui_style = match self.agent.agent_ui_style.as_str() {
                         "native" => "ah".to_string(),
                         "ah" => "native".to_string(),
-                        _ => DEFAULT_OUTPUT_FLAVOR_STR.to_string(),
+                        _ => DEFAULT_AGENT_UI_STYLE_STR.to_string(),
                     };
                 }
                 5 => {
@@ -879,7 +878,7 @@ impl SettingsDialogState {
         // Note: tui_style was discontinued and has no effect
         new_settings.agent_tui_style = None;
         new_settings.agent_output_format = Some(self.agent.output_format.clone());
-        new_settings.agent_output_flavor = Some(self.agent.output_flavor.clone());
+        new_settings.agent_ui_style = Some(self.agent.agent_ui_style.clone());
         new_settings.agent_allow_network = Some(self.agent.allow_network);
         new_settings.agent_record_sessions = Some(self.agent.record_sessions);
 
@@ -1056,8 +1055,8 @@ impl SettingsDialogState {
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(
             &mut toml,
-            "output-flavor = \"{}\"",
-            self.agent.output_flavor
+            "agent-ui-style = \"{}\"",
+            self.agent.agent_ui_style
         )
         .map_err(|e| format!("Failed to write TOML: {}", e))?;
         writeln!(&mut toml, "allow-network = {}", self.agent.allow_network)

@@ -307,7 +307,7 @@ mod tests {
                 task_editor_use_vcs_comment_string: Some(true),
                 task_template: Some("/path/to/template".to_string()),
                 output_format: Some("text".to_string()),
-                output_flavor: Some("native".to_string()),
+                agent_ui_style: Some("native".to_string()),
                 record_output: Some(false),
             },
             logging: LoggingConfig {

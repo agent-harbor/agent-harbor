@@ -1212,7 +1212,18 @@ impl ViewModel {
 
             // Determine agent type and model name
             let selected_agent = card.selected_agents.first().unwrap(); // We validated it's not empty
-            let agent_type = if selected_agent.acp_stdio_launch_command.is_some() {
+
+            // Use ACP mode only when:
+            // 1. The agent has an ACP launch command available, AND
+            // 2. The user has selected "ah" agent UI style (not "native")
+            // This allows users to choose between native agent UI and AH's unified UI
+            let use_acp_mode = selected_agent.acp_stdio_launch_command.is_some()
+                && advanced_options
+                    .as_ref()
+                    .map(|o| o.agent_ui_style.as_str() == "ah")
+                    .unwrap_or(false); // Default to native mode when no options specified
+
+            let agent_type = if use_acp_mode {
                 AgentSoftware::Acp
             } else {
                 selected_agent.agent.software.clone()
@@ -1248,7 +1259,7 @@ impl ViewModel {
                 // Convert string options to AgentOutputConfig
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
-                    output_flavor: options.output_flavor.parse().unwrap_or_default(),
+                    agent_ui_style: options.agent_ui_style.parse().unwrap_or_default(),
                     non_interactive: options.non_interactive,
                 };
 

@@ -31,8 +31,8 @@ pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
 pub use task::*;
 
-// Re-export shared enums
+// Re-export shared enums and constants
 pub use task::{
-    AgentOutputConfig, MultiplexerType, OutputFlavor, OutputFormat, TaskState, TaskStatus,
-    ToolStatus,
+    AgentOutputConfig, AgentUiStyle, DEFAULT_AGENT_UI_STYLE_STR, MultiplexerType, OutputFormat,
+    TaskState, TaskStatus, ToolStatus,
 };

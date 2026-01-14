@@ -388,7 +388,7 @@ fn test_apply_changes_updates_agent_settings_fields() {
     state.agent.fs_snapshots_provider = "zfs".to_string();
     // Note: tui_style was discontinued and removed from the dialog
     state.agent.output_format = "json".to_string();
-    state.agent.output_flavor = "ah".to_string();
+    state.agent.agent_ui_style = "ah".to_string();
     state.agent.allow_network = false;
     state.agent.record_sessions = false;
 
@@ -418,9 +418,9 @@ fn test_apply_changes_updates_agent_settings_fields() {
         "agent_output_format should reflect dialog changes (log: {log_hint})",
     );
     assert_eq!(
-        updated.agent_output_flavor.as_deref(),
+        updated.agent_ui_style.as_deref(),
         Some("ah"),
-        "agent_output_flavor should reflect dialog changes (log: {log_hint})",
+        "agent_ui_style should reflect dialog changes (log: {log_hint})",
     );
     assert_eq!(
         updated.agent_allow_network,
@@ -1077,7 +1077,7 @@ fn test_agent_settings_field_count() {
 
     assert_eq!(
         state.agent.field_count, 9,
-        "Agent settings should have 9 fields (sandbox, working_copy, fs_snapshots, output_format, output_flavor, allow_network, record_sessions, mcp_config_path, strict_output) (log: {log_hint})"
+        "Agent settings should have 9 fields (sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output) (log: {log_hint})"
     );
 }
 
@@ -1460,7 +1460,7 @@ fn test_save_to_scope_persists_agent_settings_section() {
     state.agent.fs_snapshots_provider = "zfs".to_string();
     // Note: tui_style was discontinued and removed from the dialog
     state.agent.output_format = "json".to_string();
-    state.agent.output_flavor = "ah".to_string();
+    state.agent.agent_ui_style = "ah".to_string();
     state.agent.allow_network = false;
     state.agent.record_sessions = false;
 
@@ -1501,8 +1501,8 @@ fn test_save_to_scope_persists_agent_settings_section() {
         "Config should persist output-format (log: {log_hint})"
     );
     assert!(
-        contents.contains("output-flavor = \"ah\""),
-        "Config should persist output-flavor (log: {log_hint})"
+        contents.contains("agent-ui-style = \"ah\""),
+        "Config should persist agent-ui-style (log: {log_hint})"
     );
     assert!(
         contents.contains("allow-network = false"),

@@ -1422,3 +1422,493 @@ fn test_enter_in_enum_popup_selects_value() {
     // Success message
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
+
+/// Test that pressing Space on "Agent UI Style" (index 12) opens an enum popup
+/// with "native" and "ah" options, and does NOT toggle a boolean.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_space_on_agent_ui_style_opens_enum_popup() {
+    let (mut log, log_path) = common::create_test_log("launch_options_agent_ui_style_popup");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Navigate to "Agent UI Style" option (index 12)
+    // Option indices in the modal (including headers):
+    // 0: "Sandbox & Environment" header
+    // 1: "Sandbox Profile"
+    // 2: "Working Copy Mode"
+    // 3: "FS Snapshots"
+    // 4: "Devcontainer Path/Tag"
+    // 5: "Allow Egress"
+    // 6: "Allow Containers"
+    // 7: "Allow VMs"
+    // 8: "Allow Web Search"
+    // 9: "Agent Configuration" header
+    // 10: "Interactive Mode"
+    // 11: "Output Format"
+    // 12: "Agent UI Style" <- Target
+    // 13: "Record Session"
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 12; // Agent UI Style
+            view_model.active_column = LaunchOptionsColumn::Options;
+
+            writeln!(
+                log,
+                "Set selected_option_index to 12 (Agent UI Style), current agent_ui_style={}",
+                view_model.config.agent_ui_style
+            )
+            .expect("write log");
+        }
+    }
+
+    // Press Space key to activate the option
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled = vm.handle_key_event(space_key);
+
+    writeln!(
+        log,
+        "Space key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(handled, "Space key should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after Space (log: {log_hint})"
+    );
+
+    // Verify that an enum popup was opened (not a boolean toggle)
+    let popup_info = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model
+                .inline_enum_popup
+                .as_ref()
+                .map(|popup| (popup.options.clone(), popup.option_index))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    assert!(
+        popup_info.is_some(),
+        "Enum popup should be opened for Agent UI Style (log: {log_hint})"
+    );
+
+    let (popup_options, popup_option_index) = popup_info.unwrap();
+    assert_eq!(
+        popup_option_index, 12,
+        "Popup should be associated with option index 12 (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Native".to_string()),
+        "Popup should contain 'Native' option (log: {log_hint})"
+    );
+    assert!(
+        popup_options.contains(&"Agent Harbor".to_string()),
+        "Popup should contain 'Agent Harbor' option (log: {log_hint})"
+    );
+
+    writeln!(log, "✓ Enum popup opened with options: {:?}", popup_options).expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Test that pressing Space on "Record Session" (index 13) toggles the boolean value
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_space_on_record_session_toggles_boolean() {
+    let (mut log, log_path) = common::create_test_log("launch_options_record_session_toggle");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(vm.modal_state, ModalState::LaunchOptions);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Get initial value for record_output
+    let initial_record_output = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.record_output
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    writeln!(
+        log,
+        "Initial record_output value: {}",
+        initial_record_output
+    )
+    .expect("write log");
+
+    // Navigate to "Record Session" option (index 13)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 13; // Record Session
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    writeln!(log, "Navigated to Record Session option (index 13)").expect("write log");
+
+    // Press Space key to toggle the boolean value
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled = vm.handle_key_event(space_key);
+
+    writeln!(
+        log,
+        "Space key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(handled, "Space key should be handled (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after Space (log: {log_hint})"
+    );
+
+    // Verify the boolean value was toggled
+    let new_record_output = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.record_output
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    assert_eq!(
+        new_record_output, !initial_record_output,
+        "record_output should be toggled from {} to {} (log: {log_hint})",
+        initial_record_output, !initial_record_output
+    );
+
+    // Verify no enum popup was opened
+    let popup_is_none = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_none()
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+
+    assert!(
+        popup_is_none,
+        "No enum popup should be opened for boolean toggle (log: {log_hint})"
+    );
+
+    writeln!(
+        log,
+        "✓ Record Session toggled from {} to {}",
+        initial_record_output, new_record_output
+    )
+    .expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Test that selecting a value from the Agent UI Style enum popup correctly updates the config
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_agent_ui_style_enum_selection_updates_config() {
+    let (mut log, log_path) = common::create_test_log("launch_options_agent_ui_style_selection");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Navigate to "Agent UI Style" option (index 12) and open popup
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            view_model.selected_option_index = 12;
+            view_model.active_column = LaunchOptionsColumn::Options;
+        }
+    }
+
+    // Press Space to open popup
+    let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    vm.handle_key_event(space_key);
+
+    writeln!(log, "Opened Agent UI Style enum popup").expect("write log");
+
+    // Navigate to "ah" option (second option, index 1)
+    if let Some(modal) = &mut vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+            if let Some(popup) = &mut view_model.inline_enum_popup {
+                popup.selected_index = 1; // "ah" is at index 1
+            }
+        }
+    }
+
+    writeln!(log, "Selected 'ah' option in popup").expect("write log");
+
+    // Press Enter to confirm selection
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled = vm.handle_key_event(enter_key);
+
+    writeln!(
+        log,
+        "Enter key handled: {}, modal_state: {:?}",
+        handled, vm.modal_state
+    )
+    .expect("write log");
+
+    assert!(
+        handled,
+        "Enter key should be handled in popup (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should still be open after selecting popup value (log: {log_hint})"
+    );
+
+    // Verify the config was updated
+    let updated_ui_style = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.config.agent_ui_style.clone()
+        } else {
+            "unknown".to_string()
+        }
+    } else {
+        "unknown".to_string()
+    };
+
+    assert_eq!(
+        updated_ui_style, "ah",
+        "agent_ui_style should be updated to 'ah' (log: {log_hint})"
+    );
+
+    // Verify popup is closed
+    let popup_closed = if let Some(modal) = &vm.active_modal {
+        if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+            view_model.inline_enum_popup.is_none()
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+
+    assert!(
+        popup_closed,
+        "Enum popup should be closed after selection (log: {log_hint})"
+    );
+
+    writeln!(
+        log,
+        "✓ Agent UI Style updated to '{}' and popup closed",
+        updated_ui_style
+    )
+    .expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+/// Test that all option indices map to the correct config fields.
+/// This is a comprehensive test to catch index mismatches.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_option_index_to_config_field_mapping() {
+    let (mut log, log_path) = common::create_test_log("launch_options_index_mapping");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: Open launch options modal
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+
+    writeln!(log, "Opened launch options modal").expect("write log");
+
+    // Define test cases: (index, field_name, expected_behavior)
+    // Behavior: "toggle" for boolean, "popup" for enum, "skip" for headers/non-editable
+    let test_cases = vec![
+        (0, "Sandbox & Environment header", "skip"),
+        (1, "sandbox_profile", "popup"),
+        (2, "working_copy_mode", "popup"),
+        (3, "fs_snapshots", "popup"),
+        (4, "devcontainer_path", "skip"), // Text field, not toggle/popup
+        (5, "allow_egress", "toggle"),
+        (6, "allow_containers", "toggle"),
+        (7, "allow_vms", "toggle"),
+        (8, "allow_web_search", "toggle"),
+        (9, "Agent Configuration header", "skip"),
+        (10, "interactive_mode", "toggle"),
+        (11, "output_format", "popup"),
+        (12, "agent_ui_style", "popup"),
+        (13, "record_output", "toggle"),
+    ];
+
+    for (index, field_name, expected_behavior) in test_cases {
+        writeln!(
+            log,
+            "\nTesting index {} ({}): expected {}",
+            index, field_name, expected_behavior
+        )
+        .expect("write log");
+
+        // Reset popup state
+        if let Some(modal) = &mut vm.active_modal {
+            if let ah_tui::view_model::ModalType::LaunchOptions { view_model } =
+                &mut modal.modal_type
+            {
+                view_model.inline_enum_popup = None;
+            }
+        }
+
+        // Get initial toggle state for toggle fields
+        let initial_state = if expected_behavior == "toggle" {
+            if let Some(modal) = &vm.active_modal {
+                if let ah_tui::view_model::ModalType::LaunchOptions { view_model } =
+                    &modal.modal_type
+                {
+                    match index {
+                        5 => Some(view_model.config.allow_egress),
+                        6 => Some(view_model.config.allow_containers),
+                        7 => Some(view_model.config.allow_vms),
+                        8 => Some(view_model.config.allow_web_search),
+                        10 => Some(view_model.config.interactive_mode),
+                        13 => Some(view_model.config.record_output),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Navigate to the option
+        if let Some(modal) = &mut vm.active_modal {
+            if let ah_tui::view_model::ModalType::LaunchOptions { view_model } =
+                &mut modal.modal_type
+            {
+                view_model.selected_option_index = index;
+                view_model.active_column = LaunchOptionsColumn::Options;
+            }
+        }
+
+        // Press Space
+        let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+        vm.handle_key_event(space_key);
+
+        // Check the result
+        if let Some(modal) = &vm.active_modal {
+            if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &modal.modal_type {
+                match expected_behavior {
+                    "toggle" => {
+                        // Verify boolean was toggled
+                        let new_state = match index {
+                            5 => view_model.config.allow_egress,
+                            6 => view_model.config.allow_containers,
+                            7 => view_model.config.allow_vms,
+                            8 => view_model.config.allow_web_search,
+                            10 => view_model.config.interactive_mode,
+                            13 => view_model.config.record_output,
+                            _ => false,
+                        };
+                        if let Some(initial) = initial_state {
+                            assert_eq!(
+                                new_state, !initial,
+                                "Index {} ({}) should toggle from {} to {} (log: {log_hint})",
+                                index, field_name, initial, !initial
+                            );
+                            writeln!(log, "  ✓ Toggled from {} to {}", initial, new_state)
+                                .expect("write log");
+                        }
+                        assert!(
+                            view_model.inline_enum_popup.is_none(),
+                            "Index {} ({}) should NOT open popup (log: {log_hint})",
+                            index,
+                            field_name
+                        );
+                    }
+                    "popup" => {
+                        // Verify popup was opened
+                        assert!(
+                            view_model.inline_enum_popup.is_some(),
+                            "Index {} ({}) should open popup (log: {log_hint})",
+                            index,
+                            field_name
+                        );
+                        if let Some(popup) = &view_model.inline_enum_popup {
+                            assert_eq!(
+                                popup.option_index, index,
+                                "Popup option_index should match {} (log: {log_hint})",
+                                index
+                            );
+                            writeln!(log, "  ✓ Popup opened with options: {:?}", popup.options)
+                                .expect("write log");
+                        }
+                    }
+                    "skip" => {
+                        // No action expected - just verify no crash
+                        writeln!(log, "  ✓ Skipped (no action expected)").expect("write log");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    writeln!(log, "\n✓ All option index mappings verified").expect("write log");
+
+    // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}

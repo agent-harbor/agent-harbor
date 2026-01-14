@@ -341,9 +341,9 @@ impl AgentExecutor {
             }
         }
 
-        // Output flavor
-        if output_config.output_flavor == ah_domain_types::OutputFlavor::Ah {
-            agent_args.push("--output-flavor".to_string());
+        // Agent UI style
+        if output_config.agent_ui_style == ah_domain_types::AgentUiStyle::Ah {
+            agent_args.push("--agent-ui-style".to_string());
             agent_args.push("ah".to_string());
         }
 
