@@ -708,12 +708,14 @@ impl AcpAgentSession {
                             let exit_code = exit_status.as_ref().and_then(|s| s.code);
 
                             // Get output stats (currently None until PassthroughRecorder implements tracking)
-                            let stats = executor.get_output_stats(&execution_id).await.unwrap_or(OutputStats {
-                                stdout_bytes: 0,
-                                stderr_bytes: 0,
-                                total_lines: 0,
-                                estimated_tokens: None,
-                            });
+                            let stats = executor.get_output_stats(&execution_id).await.unwrap_or(
+                                OutputStats {
+                                    stdout_bytes: 0,
+                                    stderr_bytes: 0,
+                                    total_lines: 0,
+                                    estimated_tokens: None,
+                                },
+                            );
 
                             // Emit SandboxCommandCompleted event
                             let event = TaskEvent::SandboxCommandCompleted {

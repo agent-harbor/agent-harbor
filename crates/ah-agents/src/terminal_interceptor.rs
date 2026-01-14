@@ -57,7 +57,7 @@
 
 use ah_core::task_manager::TaskEvent;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -175,7 +175,7 @@ pub async fn intercept_terminal_create(
         None => {
             return Some(Err(TerminalInterceptError::InvalidRequest(
                 "Failed to extract terminal/create parameters".to_string(),
-            )))
+            )));
         }
     };
 
@@ -202,7 +202,12 @@ pub async fn intercept_terminal_create(
 
     // Execute via TerminalCommandExecutor
     match executor
-        .create_terminal(&params.command, &params.args, Some(effective_cwd), &params.env)
+        .create_terminal(
+            &params.command,
+            &params.args,
+            Some(effective_cwd),
+            &params.env,
+        )
         .await
     {
         Ok((execution_id, socket_path)) => {
@@ -215,7 +220,8 @@ pub async fn intercept_terminal_create(
             );
 
             // Build the rewritten response with follower command
-            let rewritten_response = build_follower_response(&request_id, &execution_id, &socket_path);
+            let rewritten_response =
+                build_follower_response(&request_id, &execution_id, &socket_path);
 
             // Create TaskEvent for this terminal creation
             let event = TaskEvent::SandboxCommandStarted {
@@ -350,7 +356,10 @@ mod tests {
         let response = build_follower_response(&request_id, execution_id, &socket_path);
 
         // Verify JSON-RPC structure
-        assert_eq!(response.get("jsonrpc").and_then(|v| v.as_str()), Some("2.0"));
+        assert_eq!(
+            response.get("jsonrpc").and_then(|v| v.as_str()),
+            Some("2.0")
+        );
         assert_eq!(response.get("id"), Some(&json!(42)));
 
         // Verify result structure
@@ -361,10 +370,8 @@ mod tests {
         );
 
         // Verify follower command format
-        let command = result
-            .get("command")
-            .and_then(|v| v.as_str())
-            .expect("Missing command field");
+        let command =
+            result.get("command").and_then(|v| v.as_str()).expect("Missing command field");
         assert!(command.starts_with("ah session follow "));
         assert!(command.contains("/tmp/sessions/exec-123.sock"));
     }
@@ -427,7 +434,10 @@ mod tests {
                     assert!(command.contains("echo"));
                     assert!(command.contains("hello"));
                     assert_eq!(cwd, Some(PathBuf::from("/workspace")));
-                    assert_eq!(session_socket_path, Some(intercept_result.socket_path.clone()));
+                    assert_eq!(
+                        session_socket_path,
+                        Some(intercept_result.socket_path.clone())
+                    );
                 }
                 _ => panic!("Expected SandboxCommandStarted event"),
             }
