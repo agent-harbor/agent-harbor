@@ -17,7 +17,7 @@ use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create};
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
 use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
-use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::{AcpLaunchCommand, SessionState};
 use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -47,19 +47,6 @@ use crate::tui::FsSnapshotsType;
 
 /// Type alias for pending request tracking: maps internal UUID to (original_request_id, response channel)
 type PendingRequests = HashMap<String, (serde_json::Value, tokio::sync::oneshot::Sender<String>)>;
-
-/// State of an agent session in its lifecycle
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionState {
-    /// Agent is active and processing requests
-    Active,
-    /// Agent is waiting for user input (e.g., permission request response)
-    WaitingForInput,
-    /// Agent has completed successfully (exit code 0)
-    Completed,
-    /// Agent has failed (non-zero exit code or crash)
-    Failed,
-}
 
 /// A shared agent process that can handle multiple sessions
 ///
@@ -1409,6 +1396,8 @@ async fn join_existing_session(
             "sessionId": target_session_id,
             "agent": session_entry.agent.agent_name,
             "state": match session_state {
+                SessionState::Created => "created",
+                SessionState::Initializing => "initializing",
                 SessionState::Active => "active",
                 SessionState::WaitingForInput => "waiting_for_input",
                 SessionState::Completed => "completed",

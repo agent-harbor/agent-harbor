@@ -59,6 +59,9 @@ which = "6.0"
 workspace = true
 optional = true
 
+[dependencies.ah-acp-bridge]
+path = "../ah-acp-bridge"
+
 [dependencies.ah-config-types]
 path = "../ah-config-types"
 
@@ -67,9 +70,6 @@ path = "../ah-core"
 
 [dependencies.ah-logging]
 path = "../ah-logging"
-
-[dependencies.ah-acp-bridge]
-path = "../ah-acp-bridge"
 
 [dev-dependencies]
 ah-repo = { workspace = true }
