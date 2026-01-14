@@ -9,6 +9,7 @@ members = [
   "crates/agentfs",
   "crates/agentfs-backstore-macos",
   "crates/agentfs-client",
+  "crates/agentfs-concurrency-stress-tests",
   "crates/agentfs-control-cli",
   "crates/agentfs-core",
   "crates/agentfs-daemon",
@@ -135,6 +136,7 @@ agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
 agentfs = { path = "./crates/agentfs" }
 agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
 agentfs-client = { path = "./crates/agentfs-client" }
+agentfs-concurrency-stress-tests = { path = "./crates/agentfs-concurrency-stress-tests" }
 agentfs-control-cli = { path = "./crates/agentfs-control-cli" }
 agentfs-core = { path = "./crates/agentfs-core" }
 agentfs-daemon = { path = "./crates/agentfs-daemon" }
