@@ -668,15 +668,38 @@ impl AcpAgentSession {
         {
             match intercept_result {
                 Ok(result) => {
-                    // Emit the SandboxCommandStarted event from the interceptor
-                    Self::emit_event_static(
-                        result.event,
-                        event_buffer,
-                        sinks,
-                        event_notify,
-                        session_id,
-                    )
-                    .await;
+                    // Parse the handler_data (which contains TaskEvent as JSON from SessionHandler)
+                    // and convert it back to a TaskEvent
+                    if let Some(event_json) = result.handler_data {
+                        // Convert JSON to TaskEvent::SandboxCommandStarted
+                        let event = TaskEvent::SandboxCommandStarted {
+                            execution_id: result.execution_id.clone(),
+                            command: event_json
+                                .get("command")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            cwd: event_json
+                                .get("cwd")
+                                .and_then(|c| c.as_str())
+                                .map(PathBuf::from),
+                            session_socket_path: event_json
+                                .get("session_socket_path")
+                                .and_then(|s| s.as_str())
+                                .map(PathBuf::from),
+                            ts: Utc::now(),
+                        };
+
+                        // Emit the SandboxCommandStarted event
+                        Self::emit_event_static(
+                            event,
+                            event_buffer,
+                            sinks,
+                            event_notify,
+                            session_id,
+                        )
+                        .await;
+                    }
 
                     // Monitor terminal for completion (spawn a task)
                     let execution_id = result.execution_id;
