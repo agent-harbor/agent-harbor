@@ -55,7 +55,7 @@
 //! # }
 //! ```
 
-use ah_core::task_manager::TaskEvent;
+use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -69,18 +69,17 @@ use crate::terminal_executor::TerminalCommandExecutor;
 /// Contains all the information needed to handle the interception:
 /// - The execution ID for tracking
 /// - The socket path for follower attachment
-/// - The rewritten response to send to the agent
-/// - The TaskEvent to emit for event tracking
+/// - Handler-specific data (TaskEvent for session, rewritten params for access_point)
 #[derive(Debug, Clone)]
 pub struct TerminalInterceptResult {
     /// The execution ID assigned to this terminal
     pub execution_id: String,
     /// Path to the session socket for follower attachment
     pub socket_path: PathBuf,
-    /// Modified response JSON with follower command substituted
-    pub rewritten_response: Value,
-    /// TaskEvent to emit for this terminal creation
-    pub event: TaskEvent,
+    /// Handler-specific data returned by on_execution_start
+    /// - For SessionHandler: Contains TaskEvent as JSON
+    /// - For AccessPointHandler: Contains rewritten params
+    pub handler_data: Option<Value>,
 }
 
 /// Errors that can occur during terminal interception.
@@ -107,11 +106,186 @@ impl std::fmt::Display for TerminalInterceptError {
 
 impl std::error::Error for TerminalInterceptError {}
 
-/// Intercept and execute a terminal/create request.
+/// Trait for handling terminal interception events.
+///
+/// Different clients (access_point, acp_session, TUI) need to handle terminal
+/// creation and completion differently. This trait allows each client to customize
+/// the behavior while sharing the core interception logic.
+///
+/// # Implementations
+///
+/// - `SessionHandler`: Emits TaskEvents for AcpAgentSession
+/// - `AccessPointHandler`: Builds follower command responses for access_point
+/// - `TuiHandler`: Delegates to local execution for TUI clients (future)
+#[async_trait]
+pub trait TerminalInterceptionHandler: Send {
+    /// Called when a terminal execution starts successfully.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The session ID for this terminal
+    /// * `execution_id` - The unique execution ID assigned to this terminal
+    /// * `socket_path` - Path to the session socket for follower attachment
+    /// * `command` - The full command string that was executed
+    /// * `cwd` - The working directory where the command is executing
+    ///
+    /// # Returns
+    ///
+    /// An optional value to be used by the caller. The type depends on the handler:
+    /// - `SessionHandler`: Returns `Some(TaskEvent)` to emit
+    /// - `AccessPointHandler`: Returns `Some(Value)` with rewritten response
+    /// - Returns `None` if no action is needed
+    async fn on_execution_start(
+        &mut self,
+        session_id: &str,
+        execution_id: &str,
+        socket_path: &Path,
+        command: &str,
+        cwd: &Path,
+    ) -> Option<Value>;
+
+    /// Called when a terminal execution completes.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The session ID for this terminal
+    /// * `execution_id` - The execution ID that completed
+    /// * `exit_code` - The exit code of the process (if available)
+    /// * `stats` - Output statistics from the terminal execution
+    ///
+    /// # Returns
+    ///
+    /// An optional value to be used by the caller. The type depends on the handler:
+    /// - `SessionHandler`: Returns `Some(TaskEvent)` to emit
+    /// - `AccessPointHandler`: Returns `None` (completion handled internally)
+    async fn on_execution_complete(
+        &mut self,
+        session_id: &str,
+        execution_id: &str,
+        exit_code: Option<i32>,
+        stats: ah_core::task_manager::OutputStats,
+    ) -> Option<Value>;
+}
+
+/// Handler for AcpAgentSession - emits TaskEvents.
+///
+/// This handler is used by `AcpAgentSession` to emit `SandboxCommandStarted`
+/// and `SandboxCommandCompleted` events for terminal executions.
+pub struct SessionHandler;
+
+#[async_trait]
+impl TerminalInterceptionHandler for SessionHandler {
+    async fn on_execution_start(
+        &mut self,
+        _session_id: &str,
+        execution_id: &str,
+        socket_path: &Path,
+        command: &str,
+        cwd: &Path,
+    ) -> Option<Value> {
+        // Build TaskEvent as JSON Value
+        let event = json!({
+            "type": "SandboxCommandStarted",
+            "execution_id": execution_id,
+            "command": command,
+            "cwd": cwd.to_string_lossy(),
+            "session_socket_path": socket_path.to_string_lossy(),
+            "ts": Utc::now().to_rfc3339(),
+        });
+        Some(event)
+    }
+
+    async fn on_execution_complete(
+        &mut self,
+        _session_id: &str,
+        execution_id: &str,
+        exit_code: Option<i32>,
+        stats: ah_core::task_manager::OutputStats,
+    ) -> Option<Value> {
+        // Build TaskEvent as JSON Value
+        let event = json!({
+            "type": "SandboxCommandCompleted",
+            "execution_id": execution_id,
+            "exit_code": exit_code,
+            "signal": null,
+            "stats": {
+                "stdout_bytes": stats.stdout_bytes,
+                "stderr_bytes": stats.stderr_bytes,
+                "total_lines": stats.total_lines,
+                "estimated_tokens": stats.estimated_tokens,
+            },
+            "pipeline_status": null,
+            "ts": Utc::now().to_rfc3339(),
+        });
+        Some(event)
+    }
+}
+
+/// Handler for access_point - builds follower command responses.
+///
+/// This handler is used by `access_point.rs` to rewrite terminal/create requests
+/// to use the follower command mechanism. The response is returned as a JSON-RPC
+/// message that can be sent directly to the client.
+pub struct AccessPointHandler;
+
+impl AccessPointHandler {
+    /// Create a new AccessPointHandler.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for AccessPointHandler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl TerminalInterceptionHandler for AccessPointHandler {
+    async fn on_execution_start(
+        &mut self,
+        session_id: &str,
+        execution_id: &str,
+        socket_path: &Path,
+        command: &str,
+        _cwd: &Path,
+    ) -> Option<Value> {
+        // Build rewritten params with follower command for access_point
+        // This matches the format used in access_point.rs lines 498-511
+        Some(json!({
+            "command": "ah",
+            "args": [
+                "show-sandbox-execution",
+                command,
+                "--id",
+                execution_id,
+                "--session",
+                session_id,
+                "--session-socket",
+                socket_path.to_string_lossy()
+            ]
+        }))
+    }
+
+    async fn on_execution_complete(
+        &mut self,
+        _session_id: &str,
+        _execution_id: &str,
+        _exit_code: Option<i32>,
+        _stats: ah_core::task_manager::OutputStats,
+    ) -> Option<Value> {
+        // Access point doesn't need to handle completion explicitly
+        // (completion is monitored in the background)
+        None
+    }
+}
+
+/// Intercept and execute a terminal/create request with a custom handler.
 ///
 /// This function checks if the given JSON-RPC message is a terminal/create request.
-/// If it is, it executes the command via the terminal executor and returns
-/// a result containing the rewritten response and event to emit.
+/// If it is, it executes the command via the terminal executor and calls the handler
+/// to process the execution start event.
 ///
 /// # Arguments
 ///
@@ -119,6 +293,7 @@ impl std::error::Error for TerminalInterceptError {}
 /// * `executor` - The terminal executor to use for command execution
 /// * `session_id` - The session ID for event tracking
 /// * `working_dir` - The working directory to use for command execution
+/// * `handler` - The handler to process execution events
 ///
 /// # Returns
 ///
@@ -129,7 +304,7 @@ impl std::error::Error for TerminalInterceptError {}
 /// # Example
 ///
 /// ```no_run
-/// # use ah_agents::terminal_interceptor::intercept_terminal_create;
+/// # use ah_agents::terminal_interceptor::{intercept_terminal_create_with_handler, SessionHandler};
 /// # use ah_agents::terminal_executor::TerminalCommandExecutor;
 /// # use serde_json::json;
 /// # use std::path::PathBuf;
@@ -144,7 +319,8 @@ impl std::error::Error for TerminalInterceptError {}
 ///     }
 /// });
 ///
-/// match intercept_terminal_create(&message, &mut executor, "sess-123", &PathBuf::from("/workspace")).await {
+/// let mut handler = SessionHandler;
+/// match intercept_terminal_create_with_handler(&message, &mut executor, "sess-123", &PathBuf::from("/workspace"), &mut handler).await {
 ///     Some(Ok(result)) => {
 ///         println!("Intercepted terminal: {}", result.execution_id);
 ///     }
@@ -158,11 +334,12 @@ impl std::error::Error for TerminalInterceptError {}
 /// # Ok(())
 /// # }
 /// ```
-pub async fn intercept_terminal_create(
+pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandler>(
     message: &Value,
     executor: &mut TerminalCommandExecutor,
     session_id: &str,
     working_dir: &Path,
+    handler: &mut H,
 ) -> Option<Result<TerminalInterceptResult, TerminalInterceptError>> {
     // Check if this is a terminal/create request
     if !MessageRewriter::is_terminal_create(message) {
@@ -178,9 +355,6 @@ pub async fn intercept_terminal_create(
             )));
         }
     };
-
-    // Get the request ID
-    let request_id = message.get("id").cloned().unwrap_or(json!(null));
 
     // Build full command string for display
     let full_command = if params.args.is_empty() {
@@ -219,24 +393,21 @@ pub async fn intercept_terminal_create(
                 "Terminal execution started successfully"
             );
 
-            // Build the rewritten response with follower command
-            let rewritten_response =
-                build_follower_response(&request_id, &execution_id, &socket_path);
-
-            // Create TaskEvent for this terminal creation
-            let event = TaskEvent::SandboxCommandStarted {
-                execution_id: execution_id.clone(),
-                command: full_command,
-                cwd: Some(effective_cwd.to_path_buf()),
-                session_socket_path: Some(socket_path.clone()),
-                ts: Utc::now(),
-            };
+            // Call handler to process execution start
+            let handler_data = handler
+                .on_execution_start(
+                    session_id,
+                    &execution_id,
+                    &socket_path,
+                    &full_command,
+                    effective_cwd,
+                )
+                .await;
 
             Some(Ok(TerminalInterceptResult {
                 execution_id,
                 socket_path,
-                rewritten_response,
-                event,
+                handler_data,
             }))
         }
         Err(e) => {
@@ -251,51 +422,23 @@ pub async fn intercept_terminal_create(
     }
 }
 
-/// Build a JSON-RPC response with the follower command.
+/// Intercept and execute a terminal/create request (legacy API).
 ///
-/// This function constructs a response that replaces the original terminal/create
-/// response with a follower command that attaches to the session socket. This
-/// allows the agent to observe the terminal output through the session socket
-/// mechanism.
+/// This is a backward-compatible wrapper that uses `SessionHandler` internally.
+/// It's kept for compatibility with existing code (like `acp_session.rs`).
 ///
-/// The follower command format is designed to be human-readable and includes
-/// the execution ID for tracking purposes.
-///
-/// # Arguments
-///
-/// * `request_id` - The original request ID from the terminal/create request
-/// * `execution_id` - The unique execution ID assigned to this terminal
-/// * `socket_path` - The path to the session socket for follower attachment
-///
-/// # Returns
-///
-/// A JSON-RPC response with the follower command substituted for the original command.
-///
-/// # Example Response
-///
-/// ```json
-/// {
-///   "jsonrpc": "2.0",
-///   "id": 42,
-///   "result": {
-///     "executionId": "550e8400-e29b-41d4-a716-446655440000",
-///     "command": "ah session follow /tmp/sessions/550e8400-e29b-41d4-a716-446655440000.sock"
-///   }
-/// }
-/// ```
-fn build_follower_response(request_id: &Value, execution_id: &str, socket_path: &Path) -> Value {
-    // The follower command that attaches to the session socket
-    let follower_cmd = format!("ah session follow {}", socket_path.display());
-
-    json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "result": {
-            "executionId": execution_id,
-            "command": follower_cmd,
-        }
-    })
+/// For new code, prefer using `intercept_terminal_create_with_handler` directly.
+pub async fn intercept_terminal_create(
+    message: &Value,
+    executor: &mut TerminalCommandExecutor,
+    session_id: &str,
+    working_dir: &Path,
+) -> Option<Result<TerminalInterceptResult, TerminalInterceptError>> {
+    let mut handler = SessionHandler;
+    intercept_terminal_create_with_handler(message, executor, session_id, working_dir, &mut handler)
+        .await
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -348,36 +491,75 @@ mod tests {
     }
 
     #[test]
-    fn test_build_follower_response_format() {
-        let request_id = json!(42);
-        let execution_id = "exec-123";
-        let socket_path = PathBuf::from("/tmp/sessions/exec-123.sock");
+    fn test_session_handler_on_execution_start() {
+        // Create a SessionHandler
+        let mut handler = SessionHandler;
 
-        let response = build_follower_response(&request_id, execution_id, &socket_path);
+        // Create a tokio runtime for testing
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let result = handler
+                .on_execution_start(
+                    "sess-123",
+                    "exec-456",
+                    &PathBuf::from("/tmp/sessions/exec-456.sock"),
+                    "echo hello",
+                    &PathBuf::from("/workspace"),
+                )
+                .await;
 
-        // Verify JSON-RPC structure
-        assert_eq!(
-            response.get("jsonrpc").and_then(|v| v.as_str()),
-            Some("2.0")
-        );
-        assert_eq!(response.get("id"), Some(&json!(42)));
+            // Verify handler returned JSON data
+            assert!(result.is_some());
+            let data = result.unwrap();
 
-        // Verify result structure
-        let result = response.get("result").expect("Missing result field");
-        assert_eq!(
-            result.get("executionId").and_then(|v| v.as_str()),
-            Some("exec-123")
-        );
-
-        // Verify follower command format
-        let command =
-            result.get("command").and_then(|v| v.as_str()).expect("Missing command field");
-        assert!(command.starts_with("ah session follow "));
-        assert!(command.contains("/tmp/sessions/exec-123.sock"));
+            // Verify the structure matches TaskEvent::SandboxCommandStarted
+            assert_eq!(data.get("type").and_then(|t| t.as_str()), Some("SandboxCommandStarted"));
+            assert_eq!(data.get("execution_id").and_then(|e| e.as_str()), Some("exec-456"));
+            assert_eq!(data.get("command").and_then(|c| c.as_str()), Some("echo hello"));
+            assert_eq!(data.get("cwd").and_then(|c| c.as_str()), Some("/workspace"));
+            assert!(data.get("session_socket_path").is_some());
+        });
     }
 
     #[test]
-    fn test_intercept_result_has_event() {
+    fn test_access_point_handler_on_execution_start() {
+        // Create an AccessPointHandler
+        let mut handler = AccessPointHandler::new();
+
+        // Create a tokio runtime for testing
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let result = handler
+                .on_execution_start(
+                    "sess-123",
+                    "exec-456",
+                    &PathBuf::from("/tmp/sessions/exec-456.sock"),
+                    "echo hello",
+                    &PathBuf::from("/workspace"),
+                )
+                .await;
+
+            // Verify handler returned JSON data
+            assert!(result.is_some());
+            let data = result.unwrap();
+
+            // Verify the structure matches access_point rewritten params
+            assert_eq!(data.get("command").and_then(|c| c.as_str()), Some("ah"));
+            let args = data.get("args").and_then(|a| a.as_array()).expect("Missing args");
+            assert_eq!(args.len(), 8);
+            assert_eq!(args[0].as_str(), Some("show-sandbox-execution"));
+            assert_eq!(args[1].as_str(), Some("echo hello"));
+            assert_eq!(args[2].as_str(), Some("--id"));
+            assert_eq!(args[3].as_str(), Some("exec-456"));
+            assert_eq!(args[4].as_str(), Some("--session"));
+            assert_eq!(args[5].as_str(), Some("sess-123"));
+            assert_eq!(args[6].as_str(), Some("--session-socket"));
+            assert_eq!(args[7].as_str(), Some("/tmp/sessions/exec-456.sock"));
+        });
+    }
+
+    #[test]
+    fn test_intercept_result_has_handler_data() {
         // Create a terminal/create message
         let message = json!({
             "jsonrpc": "2.0",
@@ -421,26 +603,30 @@ mod tests {
 
             let intercept_result = result.unwrap();
 
-            // Verify the event is SandboxCommandStarted
-            match intercept_result.event {
-                TaskEvent::SandboxCommandStarted {
-                    execution_id,
-                    command,
-                    cwd,
-                    session_socket_path,
-                    ..
-                } => {
-                    assert_eq!(execution_id, intercept_result.execution_id);
-                    assert!(command.contains("echo"));
-                    assert!(command.contains("hello"));
-                    assert_eq!(cwd, Some(PathBuf::from("/workspace")));
-                    assert_eq!(
-                        session_socket_path,
-                        Some(intercept_result.socket_path.clone())
-                    );
-                }
-                _ => panic!("Expected SandboxCommandStarted event"),
-            }
+            // Verify handler_data is present (SessionHandler returns TaskEvent as JSON)
+            assert!(intercept_result.handler_data.is_some());
+            let handler_data = intercept_result.handler_data.unwrap();
+
+            // Verify the structure matches TaskEvent::SandboxCommandStarted
+            assert_eq!(
+                handler_data.get("type").and_then(|t| t.as_str()),
+                Some("SandboxCommandStarted")
+            );
+            assert_eq!(
+                handler_data.get("execution_id").and_then(|e| e.as_str()),
+                Some(intercept_result.execution_id.as_str())
+            );
+            let command = handler_data.get("command").and_then(|c| c.as_str()).unwrap();
+            assert!(command.contains("echo"));
+            assert!(command.contains("hello"));
+            assert_eq!(
+                handler_data.get("cwd").and_then(|c| c.as_str()),
+                Some("/workspace")
+            );
+            assert_eq!(
+                handler_data.get("session_socket_path").and_then(|s| s.as_str()),
+                Some(intercept_result.socket_path.to_str().unwrap())
+            );
 
             // Cleanup
             executor.release(&intercept_result.execution_id).await;

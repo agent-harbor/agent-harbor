@@ -17,9 +17,9 @@ use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create, parse_acp_m
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use ah_agents::terminal_interceptor::{intercept_terminal_create_with_handler, AccessPointHandler};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
-use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use futures_util::{SinkExt, future::try_join};
@@ -436,98 +436,64 @@ fn spawn_agent_message_router(
                 }
             }
 
-            // Intercept terminal/create requests: execute command via TerminalCommandExecutor
-            // and rewrite the request to use show-sandbox-execution follower command
+            // Intercept terminal/create requests using the unified interception layer
             let mut val = val; // Make mutable for potential rewriting
             let mut terminal_create_rewritten = false;
             if is_terminal_create_msg {
-                // Use MessageRewriter to extract terminal/create parameters
-                if let Some(terminal_params) = MessageRewriter::extract_terminal_create_params(&val)
+                // Get the working directory for this session
+                let working_dir = session_entry
+                    .workspace_dir
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+
+                // Create an AccessPointHandler for this request
+                let mut handler = AccessPointHandler::new();
+
+                // Use the shared terminal interception logic
+                let mut executor = session_entry.terminal_executor.lock().await;
+                if let Some(intercept_result) = intercept_terminal_create_with_handler(
+                    &val,
+                    &mut executor,
+                    &session_id,
+                    &working_dir,
+                    &mut handler,
+                )
+                .await
                 {
-                    // Build full command string for display
-                    let full_command = if terminal_params.args.is_empty() {
-                        terminal_params.command.clone()
-                    } else {
-                        format!(
-                            "{} {}",
-                            terminal_params.command,
-                            terminal_params.args.join(" ")
-                        )
-                    };
+                    match intercept_result {
+                        Ok(result) => {
+                            // handler_data contains the rewritten params from AccessPointHandler
+                            if let Some(rewritten_params) = result.handler_data {
+                                // Apply the rewritten params to the message
+                                if let Some(params_obj) =
+                                    val.get_mut("params").and_then(|p| p.as_object_mut())
+                                {
+                                    if let Some(command) =
+                                        rewritten_params.get("command").and_then(|c| c.as_str())
+                                    {
+                                        params_obj.insert("command".to_string(), json!(command));
+                                    }
+                                    if let Some(args) = rewritten_params.get("args") {
+                                        params_obj.insert("args".to_string(), args.clone());
+                                    }
 
-                    debug!(
-                        session_id = %session_id,
-                        workspace = ?session_entry.workspace_dir,
-                        command = %full_command,
-                        "Intercepted terminal/create request"
-                    );
-
-                    // Use TerminalCommandExecutor to start the command
-                    let mut executor = session_entry.terminal_executor.lock().await;
-                    match executor
-                        .create_terminal(
-                            &terminal_params.command,
-                            &terminal_params.args,
-                            terminal_params.cwd.as_deref(),
-                            &terminal_params.env,
-                        )
-                        .await
-                    {
-                        Ok((execution_id, socket_path)) => {
-                            debug!(
-                                session_id = %session_id,
-                                execution_id = %execution_id,
-                                socket_path = %socket_path.display(),
-                                command = %full_command,
-                                "Terminal execution started successfully"
-                            );
-
-                            // Rewrite terminal/create params to use follower command
-                            let follower_cmd = follower_command(
-                                &execution_id,
-                                &session_entry.session_id,
-                                &full_command,
-                                Some(&socket_path.to_string_lossy()),
-                            );
-
-                            // Build rewritten params with follower command
-                            if let Some(params_obj) =
-                                val.get_mut("params").and_then(|p| p.as_object_mut())
-                            {
-                                // Set command to "ah" and args to the follower command parts
-                                params_obj.insert("command".to_string(), json!("ah"));
-                                params_obj.insert(
-                                    "args".to_string(),
-                                    json!([
-                                        "show-sandbox-execution",
-                                        full_command,
-                                        "--id",
-                                        execution_id,
-                                        "--session",
-                                        session_entry.session_id,
-                                        "--session-socket",
-                                        socket_path.to_string_lossy()
-                                    ]),
-                                );
-
-                                debug!(
-                                    session_id = %session_entry.session_id,
-                                    execution_id = %execution_id,
-                                    original_command = %full_command,
-                                    follower_command = %follower_cmd,
-                                    "Rewrote terminal/create with follower command"
-                                );
-                                terminal_create_rewritten = true;
+                                    debug!(
+                                        session_id = %session_id,
+                                        execution_id = %result.execution_id,
+                                        "Rewrote terminal/create with follower command using unified interception"
+                                    );
+                                    terminal_create_rewritten = true;
+                                }
                             }
                         }
                         Err(e) => {
                             warn!(
                                 session_id = %session_id,
-                                command = %full_command,
                                 error = %e,
-                                "Terminal executor failed to start, forwarding original terminal/create"
+                                "Terminal interceptor failed, forwarding original terminal/create"
                             );
-                            // Don't rewrite the terminal/create if executor failed
+                            // Don't rewrite the terminal/create if interceptor failed
                             // The original command will be sent to the client
                         }
                     }
