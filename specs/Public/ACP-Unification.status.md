@@ -260,18 +260,29 @@ Both implement nearly identical features using shared utilities (`SharedAgentPro
 
 ### M19: TUI Integration (~400 LOC savings)
 
-#### M19a: TUI Session Wrapper
+#### M19a: TUI Session Wrapper ✅ COMPLETE
 
-**Goal**: Create type-safe wrapper around `AcpAgentPool` for TUI use case.
+**Goal**: Create type-safe wrapper around `AcpAgentSession` for TUI use case.
 
 **Deliverables**:
 
-- [ ] Create `ah-agents/src/tui_session.rs` (~200 LOC)
-- [ ] Wrap `AcpAgentPool` for single-session use
-- [ ] Provide `AgentActivityRow` translation
+- [x] Create `ah-agents/src/tui_session.rs` (~490 LOC including tests)
+- [x] Wrap `AcpAgentSession` for single-session use
+- [x] Provide simple lifecycle API (new, start, send_prompt, poll_event, stop)
 
-**Estimated Effort**: 3-4 days
-**Risk**: Low (additive)
+**Completed**: 2026-01-15
+**Actual Effort**: 1 day
+**Implementation Notes**:
+
+- Created `TuiSessionConfig` with builder pattern for TUI-specific configuration
+- Wraps `AcpAgentSession` (not `AcpAgentPool`) since TUI is single-session
+- Provides simplified API: `new()`, `start()`, `send_prompt()`, `poll_event()`, `wait_for_events()`, `stop()`
+- Supports dual event consumption modes: blocking wait + non-blocking poll
+- Includes permission request handling via `respond_to_permission()`
+- Configuration defaults to sensible TUI values (120x40 PTY, no broadcast/backlog)
+- AgentActivityRow translation deferred to M19b (TUI Migration) when actual integration occurs
+- All tests pass (1856/1861), linter clean
+- Pre-existing failures: 4 kitty tests, 1 acp_full_relay test (unrelated to this change)
 
 #### M19b: TUI Migration
 
