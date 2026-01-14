@@ -195,6 +195,128 @@ pub async fn handle_zfs_delete(target: String) -> Response {
     }
 }
 
+/// Handle setting the mountpoint on a ZFS dataset and mounting it.
+/// This is used to handle legacy mountpoint inheritance where a clone
+/// inherits `mountpoint=legacy` from its parent dataset.
+///
+/// The operation:
+/// 1. Creates the mount directory if it doesn't exist
+/// 2. Sets the mountpoint property on the dataset
+/// 3. Mounts the dataset if it's not already mounted
+/// 4. Returns the mountpoint path on success
+pub async fn handle_zfs_set_mountpoint(dataset: String, mountpoint: String) -> Response {
+    debug!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, "Setting ZFS mountpoint");
+
+    // Validate that the dataset exists
+    if !zfs_dataset_exists(&dataset).await {
+        return Response::error(format!("ZFS dataset {} does not exist", dataset));
+    }
+
+    // Create the mount directory if it doesn't exist
+    if let Err(e) = std::fs::create_dir_all(&mountpoint) {
+        error!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, error = %e, "Failed to create mount directory");
+        return Response::error(format!(
+            "Failed to create mount directory {}: {}",
+            mountpoint, e
+        ));
+    }
+
+    // Set the mountpoint property on the dataset
+    // Note: Setting mountpoint may auto-mount the filesystem
+    let set_mountpoint_arg = format!("mountpoint={}", mountpoint);
+    match run_privileged_command("zfs", &["set", &set_mountpoint_arg, &dataset]).await {
+        Ok(_) => {
+            debug!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, "Mountpoint set successfully");
+        }
+        Err(e) => {
+            error!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, error = %e, "Failed to set ZFS mountpoint");
+            // Try to clean up the directory we created
+            let _ = std::fs::remove_dir(&mountpoint);
+            return Response::error(format!(
+                "Failed to set ZFS mountpoint {} on {}: {}",
+                mountpoint, dataset, e
+            ));
+        }
+    }
+
+    // Check if the dataset is already mounted after setting mountpoint
+    let mounted =
+        match run_privileged_command("zfs", &["get", "-H", "-o", "value", "mounted", &dataset])
+            .await
+        {
+            Ok(output) => {
+                let mounted_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                mounted_str == "yes"
+            }
+            Err(_) => false, // If we can't check, try to mount
+        };
+
+    // Mount the dataset only if it's not already mounted
+    if !mounted {
+        match run_privileged_command("zfs", &["mount", &dataset]).await {
+            Ok(_) => {
+                debug!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, "Dataset mounted successfully");
+            }
+            Err(e) => {
+                error!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, error = %e, "Failed to mount ZFS dataset");
+                return Response::error(format!("Failed to mount ZFS dataset {}: {}", dataset, e));
+            }
+        }
+    }
+
+    // Verify the mount directory exists and is accessible
+    if !std::path::Path::new(&mountpoint).exists() {
+        return Response::error(format!(
+            "Mount directory {} does not exist after mounting",
+            mountpoint
+        ));
+    }
+
+    debug!(operation = "zfs_set_mountpoint", dataset = %dataset, mountpoint = %mountpoint, "ZFS mountpoint set and mounted successfully");
+    Response::success_with_mountpoint(mountpoint)
+}
+
+/// Handle unmounting a ZFS dataset.
+/// This is used during cleanup to unmount clones before destroying them.
+pub async fn handle_zfs_unmount(dataset: String) -> Response {
+    debug!(operation = "zfs_unmount", dataset = %dataset, "Unmounting ZFS dataset");
+
+    // Check if the dataset is mounted
+    let mounted = match run_privileged_command(
+        "zfs",
+        &["get", "-H", "-o", "value", "mounted", &dataset],
+    )
+    .await
+    {
+        Ok(output) => {
+            let mounted_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            mounted_str == "yes"
+        }
+        Err(e) => {
+            // If we can't check, assume not mounted and return success
+            debug!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Could not check if dataset is mounted, assuming not mounted");
+            return Response::success();
+        }
+    };
+
+    if !mounted {
+        debug!(operation = "zfs_unmount", dataset = %dataset, "Dataset is not mounted, nothing to do");
+        return Response::success();
+    }
+
+    // Unmount the dataset
+    match run_privileged_command("zfs", &["unmount", &dataset]).await {
+        Ok(_) => {
+            debug!(operation = "zfs_unmount", dataset = %dataset, "Dataset unmounted successfully");
+            Response::success()
+        }
+        Err(e) => {
+            error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Failed to unmount ZFS dataset");
+            Response::error(format!("Failed to unmount ZFS dataset {}: {}", dataset, e))
+        }
+    }
+}
+
 pub async fn handle_btrfs_clone(source: String, destination: String) -> Response {
     debug!(operation = "btrfs_clone", source = %source, destination = %destination, "Creating Btrfs subvolume snapshot");
 

@@ -28,7 +28,57 @@ mod tests {
         assert_eq!(request, decoded);
     }
 
-    /// Verifies that daemon returns Success response for ping requests.
+    /// Test SSZ encoding roundtrip for SetMountpointZfs request.
+    /// Verifies that the new ZFS mountpoint operation serializes and deserializes correctly.
+    #[test]
+    fn test_ssz_encoding_roundtrip_set_mountpoint_zfs() {
+        let request =
+            Request::set_mountpoint_zfs("testpool/dataset".to_string(), "/mnt/test".to_string());
+        let encoded = request.as_ssz_bytes();
+        let decoded = Request::from_ssz_bytes(&encoded).unwrap();
+        assert_eq!(request, decoded);
+    }
+
+    /// Test SSZ encoding roundtrip for UnmountZfs request.
+    /// Verifies that the new ZFS unmount operation serializes and deserializes correctly.
+    #[test]
+    fn test_ssz_encoding_roundtrip_unmount_zfs() {
+        let request = Request::unmount_zfs("testpool/dataset".to_string());
+        let encoded = request.as_ssz_bytes();
+        let decoded = Request::from_ssz_bytes(&encoded).unwrap();
+        assert_eq!(request, decoded);
+    }
+
+    /// Test that SetMountpointZfs request constructor properly encodes dataset and mountpoint.
+    #[test]
+    fn test_set_mountpoint_zfs_request_creation() {
+        let dataset = "AH_test_zfs/workspace".to_string();
+        let mountpoint = "/home/user/.agent-harbor/snapshots/ws1".to_string();
+        let request = Request::set_mountpoint_zfs(dataset.clone(), mountpoint.clone());
+
+        match request {
+            Request::SetMountpointZfs((ds_bytes, mp_bytes)) => {
+                assert_eq!(ds_bytes, dataset.into_bytes());
+                assert_eq!(mp_bytes, mountpoint.into_bytes());
+            }
+            _ => panic!("Expected SetMountpointZfs request variant"),
+        }
+    }
+
+    /// Test that UnmountZfs request constructor properly encodes the dataset name.
+    #[test]
+    fn test_unmount_zfs_request_creation() {
+        let dataset = "AH_test_zfs/workspace".to_string();
+        let request = Request::unmount_zfs(dataset.clone());
+
+        match request {
+            Request::UnmountZfs(ds_bytes) => {
+                assert_eq!(ds_bytes, dataset.into_bytes());
+            }
+            _ => panic!("Expected UnmountZfs request variant"),
+        }
+    }
+
     #[test]
     fn test_ping_response() {
         let request = Request::ping();
@@ -374,6 +424,9 @@ mod integration_tests {
             Request::snapshot_btrfs("test_source".to_string(), "test_snapshot".to_string()),
             Request::clone_btrfs("test_snapshot".to_string(), "test_clone".to_string()),
             Request::delete_btrfs("test_target".to_string()),
+            // Test new ZFS mountpoint operations
+            Request::set_mountpoint_zfs("test_dataset".to_string(), "/mnt/test".to_string()),
+            Request::unmount_zfs("test_dataset".to_string()),
         ];
 
         for request in requests {
@@ -398,6 +451,84 @@ mod integration_tests {
                 Err(e) => {
                     tracing::error!(?request, error=%e, "Protocol test failed");
                 }
+            }
+        }
+    }
+
+    /// Integration test for ZFS set mountpoint and unmount operations via daemon.
+    /// These operations handle legacy mountpoint cases where ZFS clones inherit
+    /// `mountpoint=legacy` from parent datasets.
+    ///
+    /// Note: This test requires:
+    /// 1. A running daemon: `just start-ah-fs-snapshots-daemon`
+    /// 2. ZFS test dataset: `just create-test-filesystems`
+    #[tokio::test]
+    async fn test_daemon_zfs_mountpoint_operations() {
+        if !daemon_socket_exists() {
+            tracing::warn!("Skipping ZFS mountpoint test - daemon socket not found");
+            return;
+        }
+
+        if !ping_daemon().await {
+            tracing::warn!("Skipping ZFS mountpoint test - daemon not responsive");
+            return;
+        }
+
+        // Test SetMountpointZfs with a non-existent dataset (should fail gracefully)
+        match send_daemon_request(Request::set_mountpoint_zfs(
+            "nonexistent_dataset_for_test".to_string(),
+            "/tmp/nonexistent_mountpoint".to_string(),
+        ))
+        .await
+        {
+            Ok(response) => match response {
+                Response::Error(msg) => {
+                    let error_msg = String::from_utf8_lossy(&msg);
+                    // Expected: operation should fail for non-existent dataset
+                    tracing::info!(
+                        error = %error_msg,
+                        "SetMountpointZfs test passed - non-existent dataset rejected as expected"
+                    );
+                }
+                Response::Success(_) => {
+                    tracing::warn!(
+                        "SetMountpointZfs unexpectedly succeeded for non-existent dataset"
+                    );
+                }
+                _ => {
+                    tracing::warn!(?response, "Unexpected response for SetMountpointZfs");
+                }
+            },
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to send SetMountpointZfs request");
+            }
+        }
+
+        // Test UnmountZfs with a non-existent dataset (should fail gracefully)
+        match send_daemon_request(Request::unmount_zfs(
+            "nonexistent_dataset_for_test".to_string(),
+        ))
+        .await
+        {
+            Ok(response) => match response {
+                Response::Error(msg) => {
+                    let error_msg = String::from_utf8_lossy(&msg);
+                    // Expected: operation should fail for non-existent dataset
+                    tracing::info!(
+                        error = %error_msg,
+                        "UnmountZfs test passed - non-existent dataset rejected as expected"
+                    );
+                }
+                Response::Success(_) => {
+                    // UnmountZfs on non-existent dataset may succeed (graceful handling)
+                    tracing::info!("UnmountZfs returned success for non-existent dataset");
+                }
+                _ => {
+                    tracing::warn!(?response, "Unexpected response for UnmountZfs");
+                }
+            },
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to send UnmountZfs request");
             }
         }
     }

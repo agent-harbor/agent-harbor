@@ -26,6 +26,11 @@ pub enum Request {
     MountAgentfsInterposeWithHints((AgentfsInterposeMountRequest, AgentfsInterposeMountHints)),
     /// macOS-only: launch a sandboxed process via the privileged daemon trampoline.
     LaunchAgentfsSandbox(MacosLaunchRequest),
+    /// Set mountpoint on a ZFS dataset and mount it (for legacy mountpoint handling).
+    /// Tuple: (dataset, mountpoint) - sets the mountpoint property and mounts the dataset.
+    SetMountpointZfs((Vec<u8>, Vec<u8>)),
+    /// Unmount a ZFS dataset.
+    UnmountZfs(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -319,6 +324,17 @@ impl Request {
 
     pub fn status_agentfs_interpose() -> Self {
         Self::StatusAgentfsInterpose(vec![])
+    }
+
+    /// Create a request to set the mountpoint on a ZFS dataset and mount it.
+    /// This handles legacy mountpoint cases where the clone inherits `mountpoint=legacy`.
+    pub fn set_mountpoint_zfs(dataset: String, mountpoint: String) -> Self {
+        Self::SetMountpointZfs((dataset.into_bytes(), mountpoint.into_bytes()))
+    }
+
+    /// Create a request to unmount a ZFS dataset.
+    pub fn unmount_zfs(dataset: String) -> Self {
+        Self::UnmountZfs(dataset.into_bytes())
     }
 }
 
