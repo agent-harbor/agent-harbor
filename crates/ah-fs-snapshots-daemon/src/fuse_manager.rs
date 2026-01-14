@@ -794,7 +794,7 @@ async fn spawn_agentfs_host(
                 cmd.pre_exec(move || {
                     // Initialize supplementary groups from the system user database.
                     if let Some(ref name) = username {
-                        let result = libc::initgroups(name.as_ptr(), gid as libc::c_int);
+                        let result = libc::initgroups(name.as_ptr(), gid as libc::gid_t);
                         if result != 0 {
                             // initgroups failed, fall back to clearing groups
                             if libc::setgroups(0, std::ptr::null()) != 0 {
@@ -854,6 +854,51 @@ async fn spawn_agentfs_host(
     );
 
     cmd.spawn().map_err(|err| FuseError::Spawn(err.to_string()))
+}
+
+/// Look up the username for a given uid from the system password database.
+///
+/// This is used on Linux to call `initgroups()` when dropping privileges,
+/// which requires the username to properly initialize supplementary groups.
+///
+/// Returns `None` if the user cannot be found or an error occurs during lookup.
+#[cfg(target_os = "linux")]
+fn lookup_username(uid: u32) -> Option<CString> {
+    use std::ffi::CStr;
+
+    // Buffer size for getpwuid_r. 1024 is typically enough for most systems,
+    // but we use a larger buffer to be safe. See sysconf(_SC_GETPW_R_SIZE_MAX).
+    let mut buf = vec![0u8; 4096];
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+    // SAFETY: We're calling getpwuid_r with properly sized buffers and checking
+    // the return value. The passwd struct and buffer are valid for the duration
+    // of the call.
+    let ret = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut passwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        )
+    };
+
+    if ret != 0 || result.is_null() {
+        return None;
+    }
+
+    // SAFETY: We've verified result is not null and getpwuid_r succeeded.
+    // The pw_name pointer is valid as long as we don't modify buf.
+    let name_ptr = unsafe { (*result).pw_name };
+    if name_ptr.is_null() {
+        return None;
+    }
+
+    // SAFETY: pw_name is a valid null-terminated C string from the passwd database.
+    let name_cstr = unsafe { CStr::from_ptr(name_ptr) };
+    Some(name_cstr.to_owned())
 }
 
 fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Error> {
