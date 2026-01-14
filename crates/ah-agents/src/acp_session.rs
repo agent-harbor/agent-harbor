@@ -64,6 +64,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::message_rewriter::MessageRewriter;
 use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use crate::terminal_interceptor::intercept_terminal_create;
 
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
@@ -546,6 +547,7 @@ impl AcpAgentSession {
         let event_notify = self.event_notify.clone();
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
+        let workspace_dir = self.config.workspace_dir.clone();
 
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
@@ -568,6 +570,7 @@ impl AcpAgentSession {
                     &state,
                     &message_rewriter,
                     &terminal_executor,
+                    &workspace_dir,
                     &event_buffer,
                     &sinks,
                     &event_notify,
@@ -634,6 +637,7 @@ impl AcpAgentSession {
         state: &Arc<Mutex<SessionState>>,
         message_rewriter: &Arc<Mutex<MessageRewriter>>,
         terminal_executor: &Arc<Mutex<TerminalCommandExecutor>>,
+        workspace_dir: &Option<PathBuf>,
         event_buffer: &Arc<Mutex<VecDeque<TaskEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
@@ -647,114 +651,103 @@ impl AcpAgentSession {
             }
         };
 
-        // Check for terminal/create interception
-        if MessageRewriter::is_terminal_create(&val) {
-            if let Some(params) = MessageRewriter::extract_terminal_create_params(&val) {
-                debug!(
-                    session_id = %session_id,
-                    command = %params.command,
-                    "Intercepting terminal/create request"
-                );
+        // Check for terminal/create interception using the shared module
+        // Use the workspace_dir from session config, or fallback to current directory
+        let working_dir = workspace_dir
+            .as_ref()
+            .cloned()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
 
-                // Execute via TerminalCommandExecutor
-                let mut executor = terminal_executor.lock().await;
-                match executor
-                    .create_terminal(
-                        &params.command,
-                        &params.args,
-                        params.cwd.as_deref(),
-                        &params.env,
+        let mut executor = terminal_executor.lock().await;
+        if let Some(intercept_result) =
+            intercept_terminal_create(&val, &mut executor, session_id, &working_dir).await
+        {
+            match intercept_result {
+                Ok(result) => {
+                    // Emit the SandboxCommandStarted event from the interceptor
+                    Self::emit_event_static(
+                        result.event,
+                        event_buffer,
+                        sinks,
+                        event_notify,
+                        session_id,
                     )
-                    .await
-                {
-                    Ok((execution_id, socket_path)) => {
-                        // Emit SandboxCommandStarted event
-                        let event = TaskEvent::SandboxCommandStarted {
+                    .await;
+
+                    // Monitor terminal for completion (spawn a task)
+                    let execution_id = result.execution_id;
+                    let executor_clone = terminal_executor.clone();
+                    let event_buffer_clone = event_buffer.clone();
+                    let sinks_clone = sinks.clone();
+                    let event_notify_clone = event_notify.clone();
+                    let session_id_clone = session_id.to_string();
+                    tokio::spawn(async move {
+                        // Wait for terminal to exit
+                        loop {
+                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                            let executor = executor_clone.lock().await;
+                            if !executor.is_running(&execution_id).await {
+                                break;
+                            }
+                        }
+
+                        // Get actual exit status and stats from terminal executor
+                        let executor = executor_clone.lock().await;
+                        let exit_status = executor.get_exit_status(&execution_id).await;
+                        let exit_code = exit_status.as_ref().and_then(|s| s.code);
+
+                        // Get output stats (currently None until PassthroughRecorder implements tracking)
+                        let stats =
+                            executor.get_output_stats(&execution_id).await.unwrap_or(OutputStats {
+                                stdout_bytes: 0,
+                                stderr_bytes: 0,
+                                total_lines: 0,
+                                estimated_tokens: None,
+                            });
+
+                        // Emit SandboxCommandCompleted event
+                        let event = TaskEvent::SandboxCommandCompleted {
                             execution_id: execution_id.clone(),
-                            command: format!("{} {}", params.command, params.args.join(" ")),
-                            cwd: params.cwd.clone(),
-                            session_socket_path: Some(socket_path),
+                            exit_code,
+                            signal: None,
+                            stats,
+                            pipeline_status: None,
                             ts: Utc::now(),
                         };
 
                         Self::emit_event_static(
                             event,
-                            event_buffer,
-                            sinks,
-                            event_notify,
-                            session_id,
+                            &event_buffer_clone,
+                            &sinks_clone,
+                            &event_notify_clone,
+                            &session_id_clone,
                         )
                         .await;
 
-                        // Monitor terminal for completion (spawn a task)
-                        let executor_clone = terminal_executor.clone();
-                        let event_buffer_clone = event_buffer.clone();
-                        let sinks_clone = sinks.clone();
-                        let event_notify_clone = event_notify.clone();
-                        let session_id_clone = session_id.to_string();
-                        tokio::spawn(async move {
-                            // Wait for terminal to exit
-                            loop {
-                                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                                let executor = executor_clone.lock().await;
-                                if !executor.is_running(&execution_id).await {
-                                    break;
-                                }
-                            }
-
-                            // Get actual exit status and stats from terminal executor
-                            let executor = executor_clone.lock().await;
-                            let exit_status = executor.get_exit_status(&execution_id).await;
-                            let exit_code = exit_status.as_ref().and_then(|s| s.code);
-
-                            // Get output stats (currently None until PassthroughRecorder implements tracking)
-                            let stats = executor.get_output_stats(&execution_id).await.unwrap_or(
-                                OutputStats {
-                                    stdout_bytes: 0,
-                                    stderr_bytes: 0,
-                                    total_lines: 0,
-                                    estimated_tokens: None,
-                                },
-                            );
-
-                            // Emit SandboxCommandCompleted event
-                            let event = TaskEvent::SandboxCommandCompleted {
-                                execution_id: execution_id.clone(),
-                                exit_code,
-                                signal: None,
-                                stats,
-                                pipeline_status: None,
-                                ts: Utc::now(),
-                            };
-
-                            Self::emit_event_static(
-                                event,
-                                &event_buffer_clone,
-                                &sinks_clone,
-                                &event_notify_clone,
-                                &session_id_clone,
-                            )
-                            .await;
-
-                            // Cleanup
-                            let mut executor = executor_clone.lock().await;
-                            executor.release(&execution_id).await;
-                        });
-                    }
-                    Err(err) => {
-                        error!(
-                            session_id = %session_id,
-                            command = %params.command,
-                            error = %err,
-                            "Failed to execute terminal command"
-                        );
-                    }
+                        // Cleanup
+                        let mut executor = executor_clone.lock().await;
+                        executor.release(&execution_id).await;
+                    });
                 }
-
-                // Don't process this message further (it's been intercepted)
-                return;
+                Err(err) => {
+                    error!(
+                        session_id = %session_id,
+                        error = %err,
+                        "Terminal interceptor failed"
+                    );
+                }
             }
+
+            // Release the lock before returning
+            drop(executor);
+
+            // Don't process this message further (it's been intercepted)
+            return;
         }
+
+        // Release the executor lock if we didn't intercept
+        drop(executor);
 
         // Rewrite message IDs
         let mut rewriter = message_rewriter.lock().await;
