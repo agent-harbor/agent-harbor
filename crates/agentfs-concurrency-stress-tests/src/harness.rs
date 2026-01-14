@@ -1,0 +1,427 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test harness for orchestrating concurrent stress tests.
+//!
+//! The harness manages the AgentFS daemon, creates branches, spawns worker threads,
+//! distributes operations, and collects results for verification.
+
+use crate::{
+    ExpectedState, FsOperation, StressTestConfig, StressTestResult,
+    worker::{Worker, WorkerConfig},
+};
+use agentfs_client::{AgentFsClient, BranchRecord, ClientConfig};
+use anyhow::{Context, Result, anyhow};
+use rand::Rng;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Instant;
+use tracing::{debug, info};
+
+/// Test harness for orchestrating concurrent stress tests.
+///
+/// The harness is responsible for:
+/// - Setting up the test environment (daemon, branches)
+/// - Spawning worker threads
+/// - Distributing operations across workers
+/// - Collecting and aggregating results
+/// - Performing post-test verification
+pub struct StressTestHarness {
+    /// Path to the AgentFS daemon socket
+    socket_path: PathBuf,
+
+    /// Working directory for the test (typically the repo root)
+    working_directory: PathBuf,
+
+    /// Test configuration
+    config: StressTestConfig,
+
+    /// Created branches (for cleanup)
+    branches: Vec<BranchRecord>,
+
+    /// Expected state model (for verification)
+    expected_state: ExpectedState,
+}
+
+impl StressTestHarness {
+    /// Create a new stress test harness.
+    ///
+    /// # Arguments
+    /// * `socket_path` - Path to the AgentFS daemon socket
+    /// * `working_directory` - Working directory for the test (typically repo root)
+    /// * `config` - Test configuration
+    pub fn new(
+        socket_path: PathBuf,
+        working_directory: PathBuf,
+        config: StressTestConfig,
+    ) -> Result<Self> {
+        // Validate configuration
+        config.validate()?;
+
+        Ok(Self {
+            socket_path,
+            working_directory,
+            config,
+            branches: Vec::new(),
+            expected_state: ExpectedState::new(),
+        })
+    }
+
+    /// Set up the test environment by creating branches.
+    ///
+    /// Creates the required number of branches from the initial snapshot.
+    /// For intra-branch tests (num_branches=1), all workers will operate on the same branch.
+    /// For inter-branch tests (num_branches>1), workers will be distributed across branches.
+    pub fn setup(&mut self) -> Result<()> {
+        info!(
+            num_branches = self.config.num_branches,
+            "Setting up test environment"
+        );
+
+        let client_config = ClientConfig::builder("stress-test-harness", env!("CARGO_PKG_VERSION"))
+            .feature("stress-test")
+            .build()
+            .context("failed to build client config")?;
+
+        let mut client = AgentFsClient::connect(&self.socket_path, &client_config)
+            .context("failed to connect to AgentFS daemon")?;
+
+        // First, create a snapshot to use as the base for branches
+        // This ensures we start from a clean state
+        let snapshot = client
+            .snapshot_create(Some("stress-test-base".to_string()))
+            .context("failed to create base snapshot")?;
+
+        debug!(snapshot_id = %snapshot.id, "Created base snapshot");
+
+        // Create the required number of branches
+        for i in 0..self.config.num_branches {
+            let branch_name = format!("stress-test-branch-{}", i);
+            let branch = client
+                .branch_create(&snapshot.id, Some(branch_name.clone()))
+                .with_context(|| format!("failed to create branch {}", branch_name))?;
+
+            debug!(
+                branch_id = %branch.id,
+                branch_name = %branch_name,
+                "Created test branch"
+            );
+
+            // Initialize branch state in expected state model
+            self.expected_state.get_or_create_branch(branch.id.clone());
+
+            self.branches.push(branch);
+        }
+
+        info!(
+            num_branches = self.branches.len(),
+            "Test environment setup complete"
+        );
+
+        Ok(())
+    }
+
+    /// Generate a sequence of operations for stress testing.
+    ///
+    /// This generates a mix of different operation types to stress test the daemon.
+    /// The operations are designed to be simple enough to execute reliably but
+    /// complex enough to expose concurrency issues.
+    pub fn generate_operations(&self, count: usize, worker_id: usize) -> Vec<FsOperation> {
+        let mut rng = rand::thread_rng();
+        let mut operations = Vec::with_capacity(count);
+
+        // Generate a mix of operations
+        // For M2 (intra-branch tests), we focus on basic CRUD operations
+        for i in 0..count {
+            let op = match rng.gen_range(0..5) {
+                0 => {
+                    // CreateFile - unique per worker to avoid conflicts
+                    let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
+                    let size = rng.gen_range(self.config.file_size_range.clone());
+                    FsOperation::CreateFile { path, size }
+                }
+                1 => {
+                    // WriteFile - write to a file that should exist
+                    // For safety, only write to files this worker created
+                    if i > 0 {
+                        let target = rng.gen_range(0..i);
+                        let path =
+                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
+                        let data_size = rng.gen_range(1..=100);
+                        let data = vec![rng.gen::<u8>(); data_size];
+                        FsOperation::WriteFile {
+                            path,
+                            offset: 0,
+                            data,
+                        }
+                    } else {
+                        // First operation - create a file instead
+                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
+                        let size = rng.gen_range(self.config.file_size_range.clone());
+                        FsOperation::CreateFile { path, size }
+                    }
+                }
+                2 => {
+                    // ReadFile - read from a file that should exist
+                    if i > 0 {
+                        let target = rng.gen_range(0..i);
+                        let path =
+                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
+                        let len = rng.gen_range(1..=100);
+                        FsOperation::ReadFile {
+                            path,
+                            offset: 0,
+                            len,
+                        }
+                    } else {
+                        // First operation - create a file instead
+                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
+                        let size = rng.gen_range(self.config.file_size_range.clone());
+                        FsOperation::CreateFile { path, size }
+                    }
+                }
+                3 => {
+                    // Mkdir - create a directory
+                    let path = PathBuf::from(format!("worker_{}_dir_{}", worker_id, i));
+                    FsOperation::Mkdir { path }
+                }
+                4 => {
+                    // Stat - get metadata
+                    if i > 0 {
+                        let target = rng.gen_range(0..i);
+                        let path =
+                            PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, target));
+                        FsOperation::Stat { path }
+                    } else {
+                        // First operation - create a file instead
+                        let path = PathBuf::from(format!("worker_{}_file_{}.txt", worker_id, i));
+                        let size = rng.gen_range(self.config.file_size_range.clone());
+                        FsOperation::CreateFile { path, size }
+                    }
+                }
+                _ => unreachable!(),
+            };
+
+            operations.push(op);
+        }
+
+        operations
+    }
+
+    /// Distribute operations across workers and execute concurrently.
+    ///
+    /// This is the main execution method that spawns worker threads,
+    /// distributes operations, and collects results.
+    pub fn run(&mut self) -> Result<StressTestResult> {
+        if self.branches.is_empty() {
+            return Err(anyhow!("No branches available. Did you call setup()?"));
+        }
+
+        let start = Instant::now();
+        let mut result = StressTestResult::new();
+
+        info!(
+            num_workers = self.config.num_workers,
+            num_branches = self.branches.len(),
+            ops_per_worker = self.config.ops_per_worker,
+            "Starting concurrent stress test"
+        );
+
+        // Spawn worker threads
+        let mut handles = Vec::new();
+
+        for worker_id in 0..self.config.num_workers {
+            // Assign worker to a branch (round-robin distribution)
+            let branch_idx = worker_id % self.branches.len();
+            let branch_id = self.branches[branch_idx].id.clone();
+
+            // Generate operations for this worker
+            let operations = self.generate_operations(self.config.ops_per_worker, worker_id);
+
+            // Create worker config
+            let op_delay = if !self.config.op_delay_range.is_empty() {
+                let delay_ms = rand::thread_rng().gen_range(self.config.op_delay_range.clone());
+                Some(std::time::Duration::from_millis(delay_ms))
+            } else {
+                None
+            };
+
+            let mut worker_config = WorkerConfig::new(
+                worker_id,
+                branch_id,
+                operations,
+                self.working_directory.clone(),
+                self.socket_path.clone(),
+            );
+
+            if let Some(delay) = op_delay {
+                worker_config = worker_config.with_op_delay(delay);
+            }
+
+            // Spawn worker thread
+            let handle = thread::spawn(move || {
+                let worker = Worker::new(worker_config);
+                worker.run()
+            });
+
+            handles.push(handle);
+        }
+
+        // Wait for all workers to complete and collect results
+        for (idx, handle) in handles.into_iter().enumerate() {
+            match handle.join() {
+                Ok(Ok(worker_result)) => {
+                    debug!(
+                        worker_id = worker_result.worker_id,
+                        successful = worker_result.successful_ops,
+                        failed = worker_result.failed_ops,
+                        "Worker completed"
+                    );
+                    result.add_worker_result(worker_result);
+                }
+                Ok(Err(err)) => {
+                    // Worker returned an error
+                    result.record_error(format!("Worker {} error: {}", idx, err));
+                    result.failed_ops += 1;
+                }
+                Err(err) => {
+                    // Thread panicked
+                    result.record_error(format!("Worker {} panicked: {:?}", idx, err));
+                    result.failed_ops += 1;
+                }
+            }
+        }
+
+        result.duration = start.elapsed();
+
+        info!(
+            successful_ops = result.successful_ops,
+            failed_ops = result.failed_ops,
+            duration_ms = result.duration.as_millis(),
+            throughput = result.throughput(),
+            "Stress test completed"
+        );
+
+        Ok(result)
+    }
+
+    /// Get reference to the expected state model
+    pub fn expected_state(&self) -> &ExpectedState {
+        &self.expected_state
+    }
+
+    /// Get mutable reference to the expected state model
+    pub fn expected_state_mut(&mut self) -> &mut ExpectedState {
+        &mut self.expected_state
+    }
+
+    /// Get the created branches
+    pub fn branches(&self) -> &[BranchRecord] {
+        &self.branches
+    }
+
+    /// Get the socket path
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Get the working directory
+    pub fn working_directory(&self) -> &Path {
+        &self.working_directory
+    }
+}
+
+impl Drop for StressTestHarness {
+    fn drop(&mut self) {
+        // Note: We don't explicitly clean up branches here because:
+        // 1. The daemon manages its own lifecycle
+        // 2. Test branches will be cleaned up when the daemon terminates
+        // 3. Attempting cleanup here could interfere with ongoing operations
+        debug!("StressTestHarness dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_harness_creation() {
+        let config = StressTestConfig {
+            num_workers: 4,
+            num_branches: 1,
+            ops_per_worker: 100,
+            file_size_range: 0..1024,
+            op_delay_range: 0..1,
+        };
+
+        let harness = StressTestHarness::new(
+            PathBuf::from("/tmp/test.sock"),
+            PathBuf::from("/test/workspace"),
+            config,
+        );
+
+        assert!(harness.is_ok());
+        let harness = harness.unwrap();
+        assert_eq!(harness.branches.len(), 0); // Not set up yet
+    }
+
+    #[test]
+    fn test_operation_generation() {
+        let config = StressTestConfig {
+            num_workers: 4,
+            num_branches: 1,
+            ops_per_worker: 100,
+            file_size_range: 0..1024,
+            op_delay_range: 0..1,
+        };
+
+        let harness = StressTestHarness::new(
+            PathBuf::from("/tmp/test.sock"),
+            PathBuf::from("/test/workspace"),
+            config,
+        )
+        .unwrap();
+
+        let ops = harness.generate_operations(50, 0);
+        assert_eq!(ops.len(), 50);
+
+        // Verify operations are unique per worker by checking paths
+        for op in &ops {
+            match op {
+                FsOperation::CreateFile { path, .. } => {
+                    assert!(path.to_str().unwrap().contains("worker_0"));
+                }
+                FsOperation::WriteFile { path, .. } => {
+                    assert!(path.to_str().unwrap().contains("worker_0"));
+                }
+                FsOperation::ReadFile { path, .. } => {
+                    assert!(path.to_str().unwrap().contains("worker_0"));
+                }
+                FsOperation::Mkdir { path } => {
+                    assert!(path.to_str().unwrap().contains("worker_0"));
+                }
+                FsOperation::Stat { path } => {
+                    assert!(path.to_str().unwrap().contains("worker_0"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_config() {
+        let config = StressTestConfig {
+            num_workers: 1, // Invalid (must be >= 2)
+            ..StressTestConfig::default()
+        };
+
+        let harness = StressTestHarness::new(
+            PathBuf::from("/tmp/test.sock"),
+            PathBuf::from("/test/workspace"),
+            config,
+        );
+
+        assert!(harness.is_err());
+    }
+}

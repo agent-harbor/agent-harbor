@@ -19,11 +19,29 @@
 //! system operations against the AgentFS daemon. Results are collected and verified
 //! against expected properties (write visibility, read-your-writes, atomic operations,
 //! branch isolation, etc.).
+//!
+//! # Modules
+//!
+//! - [`worker`]: Worker thread/process module for executing filesystem operations
+//! - [`harness`]: Test harness for orchestrating concurrent stress tests
+//! - [`verification`]: Property verification functions for stress tests
+
+pub mod harness;
+pub mod verification;
+pub mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
+
+// Re-export key types from submodules for convenience
+pub use harness::StressTestHarness;
+pub use verification::{
+    verify_all, verify_checksums, verify_directory_consistency, verify_no_lost_updates,
+    verify_write_visibility,
+};
+pub use worker::{Worker, WorkerConfig};
 
 /// File system operations that can be performed during stress testing.
 ///
