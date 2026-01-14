@@ -510,7 +510,7 @@ impl SessionViewerViewModel {
                                             snapshot_id,
                                         },
                                     ),
-                                    Some(ah_core::WorkingCopyMode::Snapshots),
+                                    Some(ah_core::WorkingCopyMode::Auto),
                                 )
                                 } else {
                                     (starting_point, working_copy_mode)
