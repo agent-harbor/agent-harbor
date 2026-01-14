@@ -14,6 +14,7 @@
 #![cfg(unix)]
 
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
+use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create};
 use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_domain_types::AcpLaunchCommand;
@@ -357,17 +358,9 @@ fn spawn_agent_message_router(
                 }
             }
 
-            // Extract sessionId from message (check both params and result)
-            // Notifications/requests have sessionId in params
-            // Responses have sessionId in result
-            let session_id_from_message = val
-                .get("params")
-                .and_then(|p| p.get("sessionId"))
-                .and_then(|s| s.as_str())
-                .or_else(|| {
-                    val.get("result").and_then(|r| r.get("sessionId")).and_then(|s| s.as_str())
-                })
-                .map(|s| s.to_string());
+            // Extract sessionId from message using shared parsing utility
+            // This checks both params.sessionId and result.sessionId
+            let session_id_from_message = extract_session_id(&val);
 
             // If no sessionId in message, try to look up by request ID (for responses)
             let session_id: String = if let Some(sid) = session_id_from_message {
@@ -428,10 +421,11 @@ fn spawn_agent_message_router(
 
             // Track state changes based on message content
             let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
-            let is_terminal_create = method.as_deref() == Some("terminal/create");
+            // Use shared parsing utility for terminal/create detection
+            let is_terminal_create_msg = is_terminal_create(&val);
             let is_permission_request = method.as_deref() == Some("session/request_permission");
 
-            if is_terminal_create {
+            if is_terminal_create_msg {
                 debug!(
                     session_id = %session_id,
                     workspace = ?session_entry.workspace_dir,
@@ -458,7 +452,7 @@ fn spawn_agent_message_router(
             // and rewrite the request to use show-sandbox-execution follower command
             let mut val = val; // Make mutable for potential rewriting
             let mut terminal_create_rewritten = false;
-            if is_terminal_create {
+            if is_terminal_create_msg {
                 // Use MessageRewriter to extract terminal/create parameters
                 if let Some(terminal_params) = MessageRewriter::extract_terminal_create_params(&val)
                 {
