@@ -309,11 +309,29 @@ fn spawn_agent_message_router(
             if let Some(response_id) = val.get("id") {
                 if val.get("method").is_none() {
                     // This is a response, not a request/notification
+                    debug!(
+                        agent = ?agent_name,
+                        prefix = %agent_prefix,
+                        response_id = ?response_id,
+                        "checking pending request for response"
+                    );
                     if agent_process.try_complete_pending_request(response_id, line.clone()).await {
                         // Successfully routed to pending request handler (with ID translation)
+                        debug!(
+                            agent = ?agent_name,
+                            prefix = %agent_prefix,
+                            response_id = ?response_id,
+                            "successfully routed to pending request"
+                        );
                         continue;
                     }
                     // Otherwise fall through to sessionId-based routing
+                    debug!(
+                        agent = ?agent_name,
+                        prefix = %agent_prefix,
+                        response_id = ?response_id,
+                        "pending request not found, trying sessionId routing"
+                    );
                 }
             }
 
