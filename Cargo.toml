@@ -12,13 +12,13 @@ members = [
   "crates/agentfs-control-cli",
   "crates/agentfs-core",
   "crates/agentfs-daemon",
+  "crates/agentfs-e2e-tests",
   "crates/agentfs-ffi",
   "crates/agentfs-fskit-bridge",
   "crates/agentfs-fskit-host",
   "crates/agentfs-fskit-sys",
   "crates/agentfs-fuse-host",
   "crates/agentfs-fuse-stress",
-  "crates/agentfs-interpose-e2e-tests",
   "crates/agentfs-interpose-shim",
   "crates/agentfs-proto",
   "crates/agentfs-test-helper",
@@ -139,13 +139,13 @@ agentfs-control-cli = { path = "./crates/agentfs-control-cli" }
 agentfs-core = { path = "./crates/agentfs-core" }
 agentfs-daemon = { path = "./crates/agentfs-daemon" }
 agentfs-daemon-backstore-integration = { path = "./tests/agentfs-daemon-backstore-integration" }
+agentfs-e2e-tests = { path = "./crates/agentfs-e2e-tests" }
 agentfs-ffi = { path = "./crates/agentfs-ffi" }
 agentfs-fskit-bridge = { path = "./crates/agentfs-fskit-bridge" }
 agentfs-fskit-host = { path = "./crates/agentfs-fskit-host" }
 agentfs-fskit-sys = { path = "./crates/agentfs-fskit-sys" }
 agentfs-fuse-host = { path = "./crates/agentfs-fuse-host" }
 agentfs-fuse-stress = { path = "./crates/agentfs-fuse-stress" }
-agentfs-interpose-e2e-tests = { path = "./crates/agentfs-interpose-e2e-tests" }
 agentfs-interpose-shim = { path = "./crates/agentfs-interpose-shim" }
 agentfs-proto = { path = "./crates/agentfs-proto" }
 agentfs-test-helper = { path = "./crates/agentfs-test-helper" }
@@ -263,6 +263,7 @@ scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+serial_test = "3.2"
 tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.47", features = ["full"] }

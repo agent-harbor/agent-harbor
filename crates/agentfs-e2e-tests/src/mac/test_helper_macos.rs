@@ -3,7 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 
 #[cfg(target_os = "macos")]
-use agentfs_interpose_e2e_tests::macos;
+use agentfs_e2e_tests::macos;
 
 // Use filesystem-agnostic test commands from agentfs-test-helper
 use agentfs_test_helper::{attr_ops, dir_ops, file_ops, special};

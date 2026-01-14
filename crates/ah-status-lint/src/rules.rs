@@ -260,6 +260,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
             "Deliverables",
             "Verification",
             "Implementation Details",
+            "Implementation Notes",
             "Key Source Files",
             "Outstanding Tasks",
         ];
@@ -301,6 +302,36 @@ fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
     }
 }
 
+/// Determine if a test name looks like a shell command rather than a unit test name.
+///
+/// Command-style tests (like `cargo build -p foo` or `just test-agentfs-fuse`) don't require
+/// a `file` property since they're invoked directly. Unit test names (like `test_something`)
+/// require a `file` property to locate the test.
+///
+/// Commands are detected by:
+/// - Containing spaces (e.g., "cargo build -p agentfs")
+/// - Starting with common command prefixes (cargo, just, npm, yarn, make, etc.)
+fn is_command_style_test(test_name: &str) -> bool {
+    // Commands with arguments contain spaces
+    if test_name.contains(' ') {
+        return true;
+    }
+
+    // Common command prefixes (without spaces, like single-word commands)
+    let command_prefixes = [
+        "cargo", "just", "npm", "yarn", "make", "cmake", "gradle", "mvn", "go", "python", "pytest",
+        "node", "deno", "bun", "pnpm",
+    ];
+
+    for prefix in command_prefixes {
+        if test_name == prefix || test_name.starts_with(&format!("{}-", prefix)) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn check_verification_entries(
     file: &StatusFile,
     result: &mut LintResult,
@@ -312,7 +343,8 @@ fn check_verification_entries(
         None => return,
     };
 
-    let mut seen_test_names: HashSet<String> = HashSet::new();
+    // Track unit test names globally (they must be unique across all milestones)
+    let mut seen_unit_test_names: HashSet<String> = HashSet::new();
 
     for milestone in &milestones.subsections {
         let verification = match milestone.subsections.iter().find(|s| s.title == "Verification") {
@@ -320,8 +352,18 @@ fn check_verification_entries(
             None => continue,
         };
 
+        // Track command-style tests per milestone (they can repeat across milestones)
+        let mut seen_commands_this_milestone: HashSet<String> = HashSet::new();
+
         for entry in &verification.verification_entries {
-            check_verification_entry(entry, result, check_tests, repo_root, &mut seen_test_names);
+            check_verification_entry(
+                entry,
+                result,
+                check_tests,
+                repo_root,
+                &mut seen_unit_test_names,
+                &mut seen_commands_this_milestone,
+            );
         }
     }
 }
@@ -331,7 +373,8 @@ fn check_verification_entry(
     result: &mut LintResult,
     check_tests: bool,
     repo_root: Option<&Path>,
-    seen_test_names: &mut HashSet<String>,
+    seen_unit_test_names: &mut HashSet<String>,
+    seen_commands_this_milestone: &mut HashSet<String>,
 ) {
     // Must have test_name
     let test_name = match &entry.test_name {
@@ -345,8 +388,20 @@ fn check_verification_entry(
         }
     };
 
+    let is_command = is_command_style_test(test_name);
+
     // Check for duplicate test names
-    if !seen_test_names.insert(test_name.clone()) {
+    // - Unit test names must be globally unique (they represent actual test functions)
+    // - Command-style tests must be unique within a milestone (same command can verify
+    //   different milestones)
+    if is_command {
+        if !seen_commands_this_milestone.insert(test_name.clone()) {
+            result.error(
+                format!("Duplicate command '{}' within same milestone", test_name),
+                Some(entry.start_line),
+            );
+        }
+    } else if !seen_unit_test_names.insert(test_name.clone()) {
         result.error(
             format!("Duplicate test name: {}", test_name),
             Some(entry.start_line),
@@ -387,11 +442,12 @@ fn check_verification_entry(
         );
     }
 
-    // For passing/failing tests, file is required
-    if (status == "passing" || status == "failing") && entry.file.is_none() {
+    // For passing/failing tests with unit test names, file is required.
+    // Command-style tests don't need a file property since they're invoked directly.
+    if (status == "passing" || status == "failing") && entry.file.is_none() && !is_command {
         result.error(
             format!(
-                "Test '{}' has status '{}' but no 'file' property - file is required for non-pending tests",
+                "Test '{}' has status '{}' but no 'file' property - file is required for unit tests",
                 test_name, status
             ),
             Some(entry.start_line),
@@ -627,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn test_passing_test_requires_file() {
+    fn test_passing_unit_test_requires_file() {
         let content = r#"#+TITLE: Test Status
 
 * Document
@@ -657,7 +713,67 @@ mod tests {
       status: passing
 "#;
         let result = lint_content(content);
-        assert!(result.errors.iter().any(|e| e.message.contains("no 'file' property")));
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("file is required for unit tests"))
+        );
+    }
+
+    #[test]
+    fn test_passing_command_does_not_require_file() {
+        let content = r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2025-12-15
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Test
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+    - test_name: cargo build -p agentfs
+      description: Build the crate
+      status: passing
+    - test_name: just test-agentfs-fuse
+      description: Run FUSE tests
+      status: passing
+"#;
+        let result = lint_content(content);
+        // Commands don't need file property
+        assert!(!result.errors.iter().any(|e| e.message.contains("file is required")));
+    }
+
+    #[test]
+    fn test_command_style_detection() {
+        // Commands with spaces
+        assert!(is_command_style_test("cargo build -p foo"));
+        assert!(is_command_style_test("just test-agentfs-fuse"));
+        assert!(is_command_style_test("npm run test"));
+
+        // Commands without spaces but with known prefixes
+        assert!(is_command_style_test("cargo-fmt"));
+        assert!(is_command_style_test("just-something"));
+
+        // Unit test names (should not be detected as commands)
+        assert!(!is_command_style_test("test_something"));
+        assert!(!is_command_style_test("m0_test_foo_bar"));
+        assert!(!is_command_style_test("my_test_function"));
     }
 
     #[test]

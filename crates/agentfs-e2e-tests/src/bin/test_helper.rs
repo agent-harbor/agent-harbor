@@ -12,6 +12,6 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    tracing::warn!("agentfs-interpose-test-helper is only available on macOS");
+    tracing::warn!("agentfs-e2e-test-helper is only available on macOS");
     std::process::exit(1);
 }

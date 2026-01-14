@@ -33,11 +33,12 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1.0", features = ["rt", "macros"] }
 
-# Linux: Use fuser with abi-7-40 for passthrough support
+# Temporarily using local vendor/fuser for debugging rename truncation issue
+# Original: fuser = { version = "0.16", ... }
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "0.16", optional = true, features = ["abi-7-40"] }
+fuser = { path = "../../vendor/fuser", optional = true, features = [
+  "abi-7-40",
+] }
 
-# macOS: Use fuser with libfuse feature (required for macFUSE)
-# The macfuse-4-compat feature is auto-detected by fuser's build script
 [target.'cfg(target_os = "macos")'.dependencies]
-fuser = { version = "0.16", optional = true, features = ["libfuse"] }
+fuser = { path = "../../vendor/fuser", optional = true, features = ["libfuse"] }

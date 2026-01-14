@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [package]
-name = "agentfs-interpose-e2e-tests"
-description = "End-to-end tests for AgentFS interpose mode"
+name = "agentfs-e2e-tests"
+description = "End-to-end tests for AgentFS (interpose and FUSE modes)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "agentfs-interpose-test-helper"
+name = "agentfs-e2e-test-helper"
 path = "src/bin/test_helper.rs"
 
 [dependencies]

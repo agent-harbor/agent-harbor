@@ -882,6 +882,28 @@ impl AgentFsFuse {
         inode
     }
 
+    /// Record a hard link path without overwriting the inode's canonical path.
+    ///
+    /// This is used for hard links where both the original and new paths should
+    /// remain valid. Unlike `record_path_for_node`, this does NOT update the
+    /// `inodes` map (inode → path), preserving the original path as canonical.
+    ///
+    /// This is critical for macFUSE compatibility: overwriting the inode → path
+    /// mapping after creating a hard link can corrupt macFUSE's vnode cache,
+    /// causing subsequent operations on the original path to fail with truncated
+    /// filenames (see macFUSE issues #409 and #466).
+    fn record_hardlink_path(&mut self, path: Vec<u8>, inode: u64) {
+        self.whiteouts.remove(&path);
+        // Only update paths map, do NOT update inodes map
+        if let Some(old) = self.paths.insert(path, inode) {
+            if self.lower_only_inodes.remove(&old) {
+                self.inodes.remove(&old);
+            }
+        }
+        self.lower_only_inodes.remove(&inode);
+        self.clear_tombstone(inode);
+    }
+
     fn record_lower_inode(&mut self, path: Vec<u8>) -> u64 {
         let inode = self.next_lower_inode;
         self.next_lower_inode = self.next_lower_inode.wrapping_add(1);
@@ -2096,9 +2118,43 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         let path = self.path_from_bytes(&full_path);
+
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/fuse-debug.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "[FUSE lookup] parent={} name={:?} (bytes: {:?}) full_path={:?}",
+                    parent,
+                    name,
+                    name.as_bytes(),
+                    String::from_utf8_lossy(&full_path)
+                );
+            }
+        }
+
         match self.core.getattr(&client_pid, path) {
             Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                 Ok(ino) => {
+                    {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("/tmp/fuse-debug.log")
+                        {
+                            let _ = writeln!(
+                                f,
+                                "[FUSE lookup] SUCCESS: full_path={:?} -> ino={}",
+                                String::from_utf8_lossy(&full_path),
+                                ino
+                            );
+                        }
+                    }
                     let tombstoned = self.inode_is_tombstoned(ino);
                     if tombstoned {
                         debug!(
@@ -2941,6 +2997,24 @@ impl fuser::Filesystem for AgentFsFuse {
         let options = self.fuse_flags_to_options(flags);
         let client_pid = self.get_client_pid(req);
 
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/fuse-debug.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "[FUSE create] parent={} name={:?} (bytes: {:?}) full_path={:?}",
+                    parent,
+                    name,
+                    name.as_bytes(),
+                    String::from_utf8_lossy(&full_path)
+                );
+            }
+        }
+
         if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
             reply.error(match err {
                 FsError::AccessDenied => EACCES,
@@ -3189,6 +3263,31 @@ impl fuser::Filesystem for AgentFsFuse {
         let old_name_bytes = name.as_bytes();
         let new_name_bytes = newname.as_bytes();
 
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/fuse-debug.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "[FUSE rename] parent={} name={:?} (bytes: {:?}) -> newparent={} newname={:?}",
+                    parent,
+                    name,
+                    name.as_bytes(),
+                    newparent,
+                    newname
+                );
+                let _ = writeln!(
+                    f,
+                    "[FUSE rename] old_path={:?} new_path={:?}",
+                    String::from_utf8_lossy(&old_path),
+                    String::from_utf8_lossy(&new_path)
+                );
+            }
+        }
+
         match self.core.rename(&client_pid, old_path_obj, new_path_obj) {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
@@ -3208,7 +3307,23 @@ impl fuser::Filesystem for AgentFsFuse {
                 self.invalidate_entry(newparent, new_name_bytes);
                 reply.ok();
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
+            Err(FsError::NotFound) => {
+                {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/fuse-debug.log")
+                    {
+                        let _ = writeln!(
+                            f,
+                            "[FUSE rename] FAILED with NotFound for old_path={:?}",
+                            String::from_utf8_lossy(&old_path)
+                        );
+                    }
+                }
+                reply.error(ENOENT);
+            }
             Err(FsError::AlreadyExists) => reply.error(EEXIST),
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
@@ -3312,17 +3427,49 @@ impl fuser::Filesystem for AgentFsFuse {
         let new_path_obj = self.path_from_bytes(&new_path);
         let client_pid = self.get_client_pid(req);
 
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/fuse-debug.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "[FUSE link] ino={} old_path_bytes={:?} new_path={:?} newname={:?}",
+                    ino,
+                    String::from_utf8_lossy(old_path_bytes),
+                    String::from_utf8_lossy(&new_path),
+                    newname
+                );
+            }
+        }
+
         match self.core.link(&client_pid, old_path, new_path_obj) {
             Ok(()) => match self.core.getattr(&client_pid, new_path_obj) {
                 Ok(attr) => {
-                    if let Some(node_id) = self.node_id_from_inode(ino) {
-                        self.record_path_for_node(new_path.clone(), node_id);
-                        let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
-                        self.bump_lookup(ino, 1);
-                    } else {
-                        reply.error(EIO);
+                    {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("/tmp/fuse-debug.log")
+                        {
+                            let _ = writeln!(
+                                f,
+                                "[FUSE link] SUCCESS - calling record_hardlink_path({:?}, ino={})",
+                                String::from_utf8_lossy(&new_path),
+                                ino
+                            );
+                        }
                     }
+                    // Use record_hardlink_path instead of record_path_for_node to avoid
+                    // overwriting the inode → path mapping. This is critical for macFUSE
+                    // compatibility: see macFUSE issues #409 and #466.
+                    self.record_hardlink_path(new_path.clone(), ino);
+                    let fuse_attr = self.attr_to_fuse(&attr, ino);
+                    reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                    self.bump_lookup(ino, 1);
                 }
                 Err(_) => reply.error(EIO),
             },

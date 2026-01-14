@@ -34,7 +34,7 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 # Always use just `-p <package>` and let cargo build all targets from each package.
 CARGO_BUILD_SBX_HELPER := "-p sbx-helper"
 CARGO_BUILD_AGENTFS_DAEMON := "-p agentfs-daemon"
-CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "-p agentfs-interpose-e2e-tests"
+CARGO_BUILD_AGENTFS_INTERPOSE_TEST := "-p agentfs-e2e-tests"
 CARGO_BUILD_DEBUGGING_ENFORCEMENT := "-p debugging-enforcement"
 CARGO_BUILD_TUI_TESTING := "-p tui-testing"
 CARGO_BUILD_AGENTFS_INTERPOSE_SHIM := "-p agentfs-interpose-shim"
@@ -447,7 +447,7 @@ build-cgroup-test-binaries:
 build-overlay-test-binaries:
     cargo build {{CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS}}
 
-# Build interpose shim test binaries (agentfs-interpose-test-helper)
+# Build interpose shim test binaries (agentfs-e2e-test-helper)
 build-interpose-test-binaries:
     cargo build \
       {{CARGO_BUILD_AGENTFS_INTERPOSE_TEST}} \
@@ -636,6 +636,21 @@ test-agentfs-user-restart:
 
 # Run all F16 sandbox tests
 test-agentfs-sandbox-all: test-agentfs-sandbox
+
+# Run AgentFS provider tests using FUSE transport (requires macFUSE on macOS)
+# This runs the provider matrix test in FUSE mode instead of interpose mode.
+# Prerequisites: macFUSE installed (macOS), or libfuse (Linux)
+test-agentfs-fuse: build-fuse-test-binaries
+    AGENTFS_TRANSPORT=fuse cargo nextest run -p ah-fs-snapshots provider_core_behavior_agentfs
+
+# Run shared AgentFS integration tests against both Interpose and FUSE backends
+# These tests execute filesystem-agnostic test commands (basic-open, directory-ops, etc.)
+# against both transport modes, ensuring consistent behavior across backends.
+# Prerequisites:
+#   - Interpose mode (macOS): agentfs-daemon and libagentfs_interpose_shim.dylib built
+#   - FUSE mode: macFUSE installed and agentfs-fuse-host built with --features fuse
+test-agentfs-shared: build-interpose-test-binaries build-fuse-test-binaries
+    cargo nextest run -p agentfs --test shared_fs_tests -- --ignored
 
 # Run all FUSE tests (requires sudo)
 # This runs all FUSE harness tests and the full pjdfstest suite
@@ -1177,7 +1192,7 @@ specs/Public/AgentFS/macOS-FS-Hooks.md
 crates/agentfs-core/**
 crates/agentfs-proto/**
 crates/agentfs-interpose-shim/**
-crates/agentfs-interpose-e2e-tests/**
+crates/agentfs-e2e-tests/**
 """, "\n", ",")
 
 # Cloud/Browser automation include patterns as a multiline string

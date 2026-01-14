@@ -15,11 +15,7 @@ default = ["git", "zfs", "btrfs", "agentfs"]
 zfs = []
 btrfs = []
 git = []
-agentfs = [
-  "dep:agentfs-daemon",
-  "dep:agentfs-proto",
-  "dep:agentfs-interpose-e2e-tests",
-]
+agentfs = ["dep:agentfs-daemon", "dep:agentfs-proto", "dep:agentfs-e2e-tests"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -34,7 +30,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 agentfs-daemon = { workspace = true, optional = true }
-agentfs-interpose-e2e-tests = { workspace = true, optional = true }
+agentfs-e2e-tests = { workspace = true, optional = true }
 agentfs-proto = { workspace = true, optional = true }
 ah-fs-snapshots-daemon = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
@@ -61,4 +57,4 @@ serial_test = { version = "3", features = ["file_locks"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentfs-client = { workspace = true }
-agentfs-interpose-e2e-tests = { workspace = true }
+agentfs-e2e-tests = { workspace = true }

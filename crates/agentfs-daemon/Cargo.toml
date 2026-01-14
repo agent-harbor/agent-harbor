@@ -47,7 +47,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 
 [dev-dependencies]
 agentfs-client = { workspace = true }
-agentfs-interpose-e2e-tests = { workspace = true }
+agentfs-e2e-tests = { workspace = true }
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]

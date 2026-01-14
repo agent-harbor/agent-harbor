@@ -86,7 +86,7 @@ pub fn assert_driver_exists() -> Result<PathBuf> {
 /// Ensure the AgentFS interpose shim dylib is present (macOS only).
 #[cfg(target_os = "macos")]
 pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
-    let path = agentfs_interpose_e2e_tests::find_dylib_path();
+    let path = agentfs_e2e_tests::find_dylib_path();
     if !Path::new(&path).exists() {
         anyhow::bail!(
             "AgentFS interpose shim not found at {}. Build the agentfs-interpose-shim crate.",

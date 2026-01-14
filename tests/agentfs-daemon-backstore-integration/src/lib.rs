@@ -16,7 +16,7 @@ use agentfs_daemon::handshake::{
     AllowlistInfo, HandshakeData, HandshakeMessage, ProcessInfo, ShimInfo,
 };
 #[cfg(target_os = "macos")]
-use agentfs_interpose_e2e_tests::{decode_ssz_message, encode_ssz_message};
+use agentfs_e2e_tests::{decode_ssz_message, encode_ssz_message};
 use agentfs_proto::{
     BackstoreStatus, DaemonStateBackstoreRequest, DaemonStateResponse, DaemonStateResponseWrapper,
     Request, Response,
@@ -267,7 +267,7 @@ fn find_dylib_path() -> std::path::PathBuf {
     dylib_path
 }
 
-/// Find the path to the agentfs-interpose-test-helper binary
+/// Find the path to the agentfs-e2e-test-helper binary
 #[cfg(test)]
 #[allow(dead_code)]
 fn find_test_helper_path() -> std::path::PathBuf {
@@ -278,10 +278,10 @@ fn find_test_helper_path() -> std::path::PathBuf {
         .join("target")
         .join(&profile);
 
-    let test_helper_path = root.join("agentfs-interpose-test-helper");
+    let test_helper_path = root.join("agentfs-e2e-test-helper");
     assert!(
         test_helper_path.exists(),
-        "agentfs-interpose-test-helper binary not found at {}. Make sure to build the agentfs-interpose-e2e-tests crate.",
+        "agentfs-e2e-test-helper binary not found at {}. Make sure to build the agentfs-interpose-e2e-tests crate.",
         test_helper_path.display()
     );
 

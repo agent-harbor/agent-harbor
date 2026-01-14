@@ -46,8 +46,8 @@ path = "../../crates/agentfs"
 [dependencies.agentfs-daemon]
 path = "../../crates/agentfs-daemon"
 
-[dependencies.agentfs-interpose-e2e-tests]
-path = "../../crates/agentfs-interpose-e2e-tests"
+[dependencies.agentfs-e2e-tests]
+path = "../../crates/agentfs-e2e-tests"
 
 [dependencies.agentfs-interpose-shim]
 path = "../../crates/agentfs-interpose-shim"

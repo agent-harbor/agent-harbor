@@ -25,3 +25,6 @@
 [submodule "vendor/evals/harbor"]
 	path = vendor/evals/harbor
 	url = https://github.com/laude-institute/harbor.git
+[submodule "vendor/fuser"]
+	path = vendor/fuser
+	url = git@github.com:blocksense-network/fuser.git

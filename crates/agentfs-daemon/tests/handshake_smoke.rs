@@ -6,7 +6,7 @@
 #[cfg(target_os = "macos")]
 mod macos {
     use agentfs_client::{AgentFsClient, ClientConfig};
-    use agentfs_interpose_e2e_tests::find_daemon_path;
+    use agentfs_e2e_tests::find_daemon_path;
     use std::fs;
     use std::io::{self, Write};
     use std::path::Path;

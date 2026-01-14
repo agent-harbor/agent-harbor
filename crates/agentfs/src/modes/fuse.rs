@@ -188,22 +188,61 @@ mod fuse_impl {
         cmd.arg(&mount_point).arg("--auto-unmount");
 
         // Configure backstore via config file
-        let fs_config = match &config.backstore {
-            BackstoreSpec::InMemory => agentfs_core::FsConfig::default(),
+        let backstore = match &config.backstore {
+            BackstoreSpec::InMemory => agentfs_core::config::BackstoreMode::InMemory,
             BackstoreSpec::HostFs {
                 root,
                 prefer_native,
-            } => agentfs_core::FsConfig {
-                backstore: agentfs_core::config::BackstoreMode::HostFs {
-                    root: root.clone(),
-                    prefer_native_snapshots: *prefer_native,
+            } => agentfs_core::config::BackstoreMode::HostFs {
+                root: root.clone(),
+                prefer_native_snapshots: *prefer_native,
+            },
+            BackstoreSpec::RamDisk { size_mb } => {
+                agentfs_core::config::BackstoreMode::RamDisk { size_mb: *size_mb }
+            }
+        };
+
+        // Configure overlay if base_dir is provided.
+        // base_dir serves as the lower layer (read-only base filesystem),
+        // while backstore is the upper layer (where writes go).
+        //
+        // For FUSE mode, we set workspace_roots=["/"] so that all VFS paths
+        // are treated as writable workspace. This is necessary because:
+        // - VFS paths in FUSE mode are like "/" or "/file.txt"
+        // - lower_root is an absolute host path like "/tmp/lower"
+        // - The default path classification would treat all VFS paths as
+        //   "outside workspace" and block writes
+        let overlay = if let Some(ref base_dir) = config.base_dir {
+            agentfs_core::config::OverlayConfig {
+                enabled: true,
+                lower_root: Some(base_dir.clone()),
+                path_policy: agentfs_core::config::PathPolicyConfig {
+                    // Mark the entire VFS root as writable workspace
+                    workspace_roots: vec![PathBuf::from("/")],
+                    ..Default::default()
                 },
                 ..Default::default()
-            },
-            BackstoreSpec::RamDisk { size_mb } => agentfs_core::FsConfig {
-                backstore: agentfs_core::config::BackstoreMode::RamDisk { size_mb: *size_mb },
+            }
+        } else {
+            agentfs_core::config::OverlayConfig::default()
+        };
+
+        // Get current user's uid/gid for proper permission handling.
+        // With default_permissions mount option, the kernel enforces permission
+        // checks based on file ownership. We need files to be owned by the
+        // current user to allow writes.
+        let current_uid = unsafe { libc::geteuid() };
+        let current_gid = unsafe { libc::getegid() };
+
+        let fs_config = agentfs_core::FsConfig {
+            backstore,
+            overlay,
+            security: agentfs_core::config::SecurityPolicy {
+                default_uid: current_uid,
+                default_gid: current_gid,
                 ..Default::default()
             },
+            ..Default::default()
         };
 
         // Write config to temp file
