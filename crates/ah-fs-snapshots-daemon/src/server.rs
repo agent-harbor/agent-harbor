@@ -7,7 +7,7 @@ use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_snapshot, handle_mount_agentfs_fuse,
     handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
     handle_unmount_agentfs_interpose, handle_zfs_clone, handle_zfs_delete,
-    handle_zfs_list_snapshots, handle_zfs_snapshot,
+    handle_zfs_list_snapshots, handle_zfs_set_mountpoint, handle_zfs_snapshot, handle_zfs_unmount,
 };
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
@@ -333,6 +333,15 @@ impl DaemonState {
             Request::DeleteZfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
                 handle_zfs_delete(target_str).await
+            }
+            Request::SetMountpointZfs((dataset, mountpoint)) => {
+                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                let mountpoint_str = String::from_utf8_lossy(&mountpoint).to_string();
+                handle_zfs_set_mountpoint(dataset_str, mountpoint_str).await
+            }
+            Request::UnmountZfs(dataset) => {
+                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                handle_zfs_unmount(dataset_str).await
             }
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
