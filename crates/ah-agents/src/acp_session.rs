@@ -63,6 +63,7 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
 use crate::message_rewriter::MessageRewriter;
+use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use crate::terminal_interceptor::intercept_terminal_create;
 
@@ -133,6 +134,11 @@ struct AgentProcessHandle {
     stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
 }
 
+/// Handle to a shared process stdout receiver (for process pooling mode).
+struct SharedProcessHandle {
+    stdout_receiver: tokio::sync::mpsc::Receiver<String>,
+}
+
 /// An ACP agent session.
 ///
 /// This type manages an ACP-speaking agent subprocess and implements
@@ -168,8 +174,11 @@ pub struct AcpAgentSession {
     /// Attached sinks for push mode
     sinks: SinkList,
 
-    /// Agent subprocess handle (Some when running)
+    /// Agent subprocess handle (Some when running in standalone mode)
     agent_process: Arc<Mutex<Option<AgentProcessHandle>>>,
+
+    /// Shared process stdout receiver (Some when running in shared mode)
+    shared_stdout_receiver: Arc<Mutex<Option<SharedProcessHandle>>>,
 
     /// Notifier for wait_for_events()
     event_notify: Arc<Notify>,
@@ -195,6 +204,11 @@ pub struct AcpAgentSession {
 
     /// Maximum translated events to cache
     max_translated_events: usize,
+
+    /// Shared agent process (when using process pooling)
+    /// When Some, this session shares a process with other sessions
+    /// When None, this session owns its own subprocess (current behavior)
+    shared_process: Option<Arc<SharedAgentProcess>>,
 }
 
 impl AcpAgentSession {
@@ -249,6 +263,7 @@ impl AcpAgentSession {
             event_buffer: Arc::new(Mutex::new(VecDeque::new())),
             sinks: Arc::new(Mutex::new(Vec::new())),
             agent_process: Arc::new(Mutex::new(None)),
+            shared_stdout_receiver: Arc::new(Mutex::new(None)),
             event_notify: Arc::new(Notify::new()),
             ended: Arc::new(Mutex::new(false)),
             agent_session_id: Arc::new(Mutex::new(None)),
@@ -257,7 +272,92 @@ impl AcpAgentSession {
             max_backlog_messages,
             translated_events_cache: Arc::new(Mutex::new(Vec::new())),
             max_translated_events,
+            shared_process: None,
         })
+    }
+
+    /// Create a new AcpAgentSession that uses a shared process.
+    ///
+    /// This constructor is used when the session should share an agent process
+    /// with other sessions (process pooling mode). The shared process handles
+    /// message routing and lifecycle management.
+    ///
+    /// # Arguments
+    /// * `session_id` - Unique identifier for this session
+    /// * `config` - Session configuration
+    /// * `shared_process` - Reference to the shared agent process
+    /// * `stdout_receiver` - Channel to receive routed messages from the shared process
+    ///
+    /// # Returns
+    /// A new AcpAgentSession in shared process mode
+    pub fn new_with_shared_process(
+        session_id: String,
+        config: AcpSessionConfig,
+        shared_process: Arc<SharedAgentProcess>,
+        stdout_receiver: tokio::sync::mpsc::Receiver<String>,
+    ) -> Result<Self> {
+        // Create message rewriter (agent_session_id will be set during handshake)
+        let message_rewriter = MessageRewriter::new(session_id.clone(), None);
+
+        // Create terminal executor
+        let terminal_config = TerminalExecConfig {
+            session_socket_dir: config.session_socket_dir.clone(),
+            sandbox_config: config.sandbox_config.clone(),
+            default_cwd: config.workspace_dir.clone(),
+            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
+            session_socket_grace_period: std::time::Duration::from_millis(
+                config.session_socket_grace_period_ms,
+            ),
+            pty_cols: config.pty_cols,
+            pty_rows: config.pty_rows,
+        };
+        let terminal_executor = TerminalCommandExecutor::new(terminal_config);
+
+        // Initialize broadcast mode based on config
+        let (raw_message_broadcast, max_backlog_messages, max_translated_events) =
+            if config.backlog_size > 0 || config.event_cache_size > 0 {
+                // Create broadcast channel with reasonable capacity (16 messages)
+                // Lagging receivers will miss messages if they fall behind
+                let (tx, _rx) = broadcast::channel(16);
+                (Some(tx), config.backlog_size, config.event_cache_size)
+            } else {
+                (None, 0, 0)
+            };
+
+        // Register this session with the shared process
+        let session_id_clone = session_id.clone();
+        let shared_process_clone = shared_process.clone();
+        tokio::spawn(async move {
+            shared_process_clone.add_session(session_id_clone).await;
+        });
+
+        Ok(Self {
+            session_id,
+            config,
+            state: Arc::new(Mutex::new(SessionState::Created)),
+            message_rewriter: Arc::new(Mutex::new(message_rewriter)),
+            terminal_executor: Arc::new(Mutex::new(terminal_executor)),
+            event_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            sinks: Arc::new(Mutex::new(Vec::new())),
+            agent_process: Arc::new(Mutex::new(None)),
+            shared_stdout_receiver: Arc::new(Mutex::new(Some(SharedProcessHandle {
+                stdout_receiver,
+            }))),
+            event_notify: Arc::new(Notify::new()),
+            ended: Arc::new(Mutex::new(false)),
+            agent_session_id: Arc::new(Mutex::new(None)),
+            raw_message_broadcast,
+            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
+            max_backlog_messages,
+            translated_events_cache: Arc::new(Mutex::new(Vec::new())),
+            max_translated_events,
+            shared_process: Some(shared_process),
+        })
+    }
+
+    /// Check if this session uses a shared process
+    pub fn is_shared_process(&self) -> bool {
+        self.shared_process.is_some()
     }
 
     /// Start the agent subprocess and perform ACP initialization.
@@ -265,11 +365,14 @@ impl AcpAgentSession {
     /// This spawns the agent process, sends the initialize and session/new
     /// requests, and starts processing agent output in the background.
     ///
+    /// For shared process mode, this skips subprocess spawning and initialization,
+    /// and instead starts consuming from the shared process's stdout receiver.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The agent subprocess fails to spawn
-    /// - The ACP initialization handshake fails
+    /// - The agent subprocess fails to spawn (standalone mode)
+    /// - The ACP initialization handshake fails (standalone mode)
     /// - The session/new request fails
     pub async fn start(&mut self) -> Result<()> {
         // Update state to Initializing
@@ -280,7 +383,61 @@ impl AcpAgentSession {
         })
         .await;
 
-        // Spawn agent subprocess
+        // Check if using shared process mode
+        if let Some(ref shared_process) = self.shared_process {
+            // Shared process mode: skip subprocess spawning and initialize
+            debug!(
+                session_id = %self.session_id,
+                "Starting ACP agent session in shared process mode"
+            );
+
+            // Send session/new request via shared process
+            let session_new_request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": self.config.workspace_dir.as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("/"))
+                            .display()
+                            .to_string()),
+                    "mcpServers": [],
+                    "_meta": {
+                        "sessionId": &self.session_id
+                    }
+                }
+            });
+
+            shared_process
+                .send_message(&session_new_request.to_string())
+                .await
+                .context("Failed to send session/new request to shared process")?;
+
+            debug!(
+                session_id = %self.session_id,
+                "Sent session/new request to shared process"
+            );
+
+            // Update state to Active
+            *self.state.lock().await = SessionState::Active;
+
+            // Spawn background task to process routed messages from shared process
+            self.spawn_shared_output_processor().await;
+
+            // Send initial prompt if provided
+            let initial_prompt = self.config.initial_prompt.clone();
+            if let Some(prompt) = initial_prompt {
+                self.send_prompt(&prompt).await?;
+            }
+
+            info!(session_id = %self.session_id, "ACP agent session started in shared mode");
+
+            return Ok(());
+        }
+
+        // Standalone mode: spawn agent subprocess
         let mut child = Command::new(&self.config.agent_command.binary)
             .args(&self.config.agent_command.args)
             .stdin(std::process::Stdio::piped())
@@ -425,6 +582,45 @@ impl AcpAgentSession {
         Ok(())
     }
 
+    /// Send a message to the agent (handles both standalone and shared process modes).
+    ///
+    /// This is an internal helper method that routes messages to either the
+    /// standalone subprocess stdin or the shared process, depending on mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The JSON-RPC message to send
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the agent is not running or if sending fails.
+    async fn send_to_agent(&mut self, message: &str) -> Result<()> {
+        if let Some(ref shared_process) = self.shared_process {
+            // Shared process mode: send via SharedAgentProcess
+            shared_process
+                .send_message(message)
+                .await
+                .context("Failed to send message to shared process")?;
+
+            // Update activity on shared process
+            shared_process.update_activity().await;
+        } else {
+            // Standalone mode: send via subprocess stdin
+            let mut process_guard = self.agent_process.lock().await;
+            let process = process_guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Agent subprocess not running"))?;
+
+            process
+                .stdin_writer
+                .send(message.to_string())
+                .await
+                .context("Failed to send message to agent")?;
+        }
+
+        Ok(())
+    }
+
     /// Send a prompt to the agent.
     ///
     /// # Arguments
@@ -444,16 +640,7 @@ impl AcpAgentSession {
             }
         });
 
-        let mut process_guard = self.agent_process.lock().await;
-        let process = process_guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Agent subprocess not running"))?;
-
-        process
-            .stdin_writer
-            .send(prompt_request.to_string())
-            .await
-            .context("Failed to send prompt to agent")?;
+        self.send_to_agent(&prompt_request.to_string()).await?;
 
         debug!(
             session_id = %self.session_id,
@@ -483,16 +670,7 @@ impl AcpAgentSession {
             }
         });
 
-        let mut process_guard = self.agent_process.lock().await;
-        let process = process_guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Agent subprocess not running"))?;
-
-        process
-            .stdin_writer
-            .send(response.to_string())
-            .await
-            .context("Failed to send permission response to agent")?;
+        self.send_to_agent(&response.to_string()).await?;
 
         debug!(
             session_id = %self.session_id,
@@ -507,6 +685,8 @@ impl AcpAgentSession {
     /// Gracefully stop the session.
     ///
     /// This sends a cancel notification to the agent and waits for it to exit.
+    /// For shared process mode, this removes the session from the shared process
+    /// but does not kill the underlying agent process.
     ///
     /// # Errors
     ///
@@ -523,27 +703,38 @@ impl AcpAgentSession {
             }
         });
 
-        if let Some(ref mut process) = *self.agent_process.lock().await {
-            let _ = process.stdin_writer.send(cancel_notification.to_string()).await;
-        }
+        // Send cancel notification through appropriate channel
+        let _ = self.send_to_agent(&cancel_notification.to_string()).await;
 
-        // Wait for process to exit (with timeout)
-        let timeout_duration = tokio::time::Duration::from_secs(5);
-        let wait_result = tokio::time::timeout(timeout_duration, async {
-            if let Some(mut process) = self.agent_process.lock().await.take() {
-                let _ = process.child.wait().await;
-            }
-        })
-        .await;
-
-        if wait_result.is_err() {
-            warn!(
+        // Handle cleanup based on mode
+        if let Some(ref shared_process) = self.shared_process {
+            // Shared process mode: remove session from shared process
+            let is_last = shared_process.remove_session(&self.session_id).await;
+            debug!(
                 session_id = %self.session_id,
-                "Agent did not exit gracefully, killing"
+                is_last_session = is_last,
+                "Removed session from shared process"
             );
-            if let Some(mut process) = self.agent_process.lock().await.take() {
-                let _ = process.child.kill().await;
-                let _ = process.child.wait().await;
+            // Note: The shared process itself is not killed, only this session is detached
+        } else {
+            // Standalone mode: wait for subprocess to exit
+            let timeout_duration = tokio::time::Duration::from_secs(5);
+            let wait_result = tokio::time::timeout(timeout_duration, async {
+                if let Some(mut process) = self.agent_process.lock().await.take() {
+                    let _ = process.child.wait().await;
+                }
+            })
+            .await;
+
+            if wait_result.is_err() {
+                warn!(
+                    session_id = %self.session_id,
+                    "Agent did not exit gracefully, killing"
+                );
+                if let Some(mut process) = self.agent_process.lock().await.take() {
+                    let _ = process.child.kill().await;
+                    let _ = process.child.wait().await;
+                }
             }
         }
 
@@ -643,6 +834,87 @@ impl AcpAgentSession {
             max_events = max_events,
             "Broadcast mode enabled"
         );
+    }
+
+    /// Spawn a background task to process routed messages from shared process.
+    ///
+    /// This task reads lines from the shared process's message router via
+    /// the stdout_receiver channel, parses ACP messages, intercepts terminal/create
+    /// requests, and emits TaskEvents.
+    async fn spawn_shared_output_processor(&self) {
+        let session_id = self.session_id.clone();
+        let state = self.state.clone();
+        let message_rewriter = self.message_rewriter.clone();
+        let terminal_executor = self.terminal_executor.clone();
+        let event_buffer = self.event_buffer.clone();
+        let sinks = self.sinks.clone();
+        let event_notify = self.event_notify.clone();
+        let ended = self.ended.clone();
+        let workspace_dir = self.config.workspace_dir.clone();
+        let raw_message_broadcast = self.raw_message_broadcast.clone();
+        let message_backlog = self.message_backlog.clone();
+        let max_backlog_messages = self.max_backlog_messages;
+        let translated_events_cache = self.translated_events_cache.clone();
+        let max_translated_events = self.max_translated_events;
+        let shared_stdout_receiver = self.shared_stdout_receiver.clone();
+
+        tokio::spawn(async move {
+            // Take ownership of the receiver
+            let mut receiver = {
+                let mut handle_guard = shared_stdout_receiver.lock().await;
+                if let Some(handle) = handle_guard.take() {
+                    handle.stdout_receiver
+                } else {
+                    error!(
+                        session_id = %session_id,
+                        "Shared stdout receiver already consumed"
+                    );
+                    return;
+                }
+            };
+
+            // Process messages from the receiver
+            while let Some(line) = receiver.recv().await {
+                // Process the line using the same logic as standalone mode
+                Self::process_agent_line_static(
+                    &session_id,
+                    &line,
+                    &state,
+                    &message_rewriter,
+                    &terminal_executor,
+                    &workspace_dir,
+                    &event_buffer,
+                    &sinks,
+                    &event_notify,
+                    &raw_message_broadcast,
+                    &message_backlog,
+                    max_backlog_messages,
+                    &translated_events_cache,
+                    max_translated_events,
+                )
+                .await;
+            }
+
+            // Receiver closed - shared process has stopped routing to this session
+            info!(session_id = %session_id, "Shared process message receiver closed");
+
+            // Update state and notify
+            *state.lock().await = SessionState::Completed;
+            *ended.lock().await = true;
+
+            // Notify sinks
+            let mut sinks_guard = sinks.lock().await;
+            for sink in sinks_guard.iter_mut() {
+                sink.on_session_ended(&session_id, None);
+            }
+
+            event_notify.notify_waiters();
+
+            debug!(
+                session_id = %session_id,
+                "Shared output processor terminated"
+            );
+        });
     }
 
     /// Spawn a background task to process agent output.
@@ -1019,6 +1291,30 @@ impl AcpAgentSession {
                     i += 1;
                 }
             }
+        }
+    }
+}
+
+/// Cleanup implementation for AcpAgentSession.
+///
+/// When the session is dropped, we ensure it's properly removed from any
+/// shared process it might be using. This is important for resource tracking
+/// and idle timeout management in the shared process pool.
+impl Drop for AcpAgentSession {
+    fn drop(&mut self) {
+        if let Some(ref shared_process) = self.shared_process {
+            // Remove session from shared process
+            // We spawn a task because Drop cannot be async
+            let session_id = self.session_id.clone();
+            let shared_process = shared_process.clone();
+            tokio::spawn(async move {
+                let is_last = shared_process.remove_session(&session_id).await;
+                debug!(
+                    session_id = %session_id,
+                    is_last_session = is_last,
+                    "Session dropped, removed from shared process"
+                );
+            });
         }
     }
 }
