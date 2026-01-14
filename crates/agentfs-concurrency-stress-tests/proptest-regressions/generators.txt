@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1da95de298cb202af464c93e0a28c35b20ee5078925361d90f1116e87ba023fa # shrinks to config = StressTestConfig { num_workers: 2, num_branches: 1, ops_per_worker: 10, file_size_range: 0..0, op_delay_range: 0..0 }
+cc bd1b06a8fd8476073253200a8c687ef1e389994be626d07d429a27828a23bee7 # shrinks to config = StressTestConfig { num_workers: 2, num_branches: 1, ops_per_worker: 100, file_size_range: 0..0, op_delay_range: 0..0 }

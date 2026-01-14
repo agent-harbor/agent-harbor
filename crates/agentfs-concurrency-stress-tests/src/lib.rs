@@ -26,9 +26,13 @@
 //! - [`harness`]: Test harness for orchestrating concurrent stress tests
 //! - [`verification`]: Property verification functions for stress tests
 //! - [`isolation`]: Branch isolation testing module for inter-branch tests
+//! - [`generators`]: Proptest arbitrary generators for property-based testing
+//! - [`proptest_tests`]: Property-based test implementations using proptest
 
+pub mod generators;
 pub mod harness;
 pub mod isolation;
+pub mod proptest_tests;
 pub mod verification;
 pub mod worker;
 
@@ -38,6 +42,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 // Re-export key types from submodules for convenience
+pub use generators::{
+    arb_file_content, arb_file_size, arb_filename, arb_fs_operation, arb_operation_sequence,
+    arb_path, arb_quick_stress_test_config, arb_stress_test_config,
+};
 pub use harness::{MultiBranchHarness, StressTestHarness};
 pub use isolation::{
     BranchIsolationTest, IsolationTestConfig,
