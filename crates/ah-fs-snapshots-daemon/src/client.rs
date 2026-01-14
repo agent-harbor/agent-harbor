@@ -234,6 +234,54 @@ impl DaemonClient {
         }
     }
 
+    /// Set the mountpoint on a ZFS dataset and mount it.
+    ///
+    /// This handles the case where a ZFS clone inherits `mountpoint=legacy` from its
+    /// parent dataset. The daemon will:
+    /// 1. Create the mount directory if it doesn't exist
+    /// 2. Set the mountpoint property on the dataset
+    /// 3. Mount the dataset if it's not already mounted
+    ///
+    /// Returns the mountpoint path on success.
+    pub fn set_mountpoint_zfs(
+        &self,
+        dataset: &str,
+        mountpoint: &str,
+    ) -> Result<String, DaemonError> {
+        let response = self.send_request(Request::set_mountpoint_zfs(
+            dataset.to_string(),
+            mountpoint.to_string(),
+        ))?;
+
+        match response {
+            Response::SuccessWithMountpoint(path) => Ok(String::from_utf8_lossy(&path).to_string()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS set_mountpoint".to_string(),
+            )),
+        }
+    }
+
+    /// Unmount a ZFS dataset.
+    ///
+    /// This is used during cleanup to unmount clones before destroying them.
+    /// If the dataset is not mounted, this succeeds silently.
+    pub fn unmount_zfs(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::unmount_zfs(dataset.to_string()))?;
+
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ZFS unmount".to_string(),
+            )),
+        }
+    }
+
     /// Create a Btrfs snapshot.
     pub fn snapshot_btrfs(&self, source: &str, destination: &str) -> Result<(), DaemonError> {
         let response = self.send_request(Request::snapshot_btrfs(
