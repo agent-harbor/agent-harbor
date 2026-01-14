@@ -134,6 +134,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-concurrency-stress-tests"
+version = "0.1.0"
+dependencies = [
+ "agentfs-client",
+ "agentfs-core",
+ "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
+ "anyhow",
+ "proptest",
+ "rand 0.8.5",
+ "serial_test",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "agentfs-control-cli"
 version = "0.1.0"
 dependencies = [
