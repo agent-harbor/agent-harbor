@@ -46,38 +46,15 @@ use crate::{StressTestConfig, StressTestHarness};
 #[cfg(test)]
 use proptest::prelude::*;
 #[cfg(test)]
-use std::path::PathBuf;
-#[cfg(test)]
 use std::time::Duration;
 
 #[cfg(test)]
-/// Get the AgentFS socket path from environment.
+/// Check if the daemon binaries are available for testing.
 ///
-/// Returns `None` if the environment variable is not set, indicating
-/// that the daemon is not available for testing.
-fn get_socket_path() -> Option<PathBuf> {
-    std::env::var("AGENTFS_SOCKET_PATH").ok().map(PathBuf::from)
-}
-
-#[cfg(test)]
-/// Get the AgentFS repository root from environment.
-///
-/// Returns `None` if the environment variable is not set, indicating
-/// that the daemon is not available for testing.
-fn get_repo_root() -> Option<PathBuf> {
-    std::env::var("AGENTFS_REPO_ROOT").ok().map(PathBuf::from)
-}
-
-#[cfg(test)]
-/// Check if the daemon is available for testing.
-///
-/// Returns `true` if both required environment variables are set and
-/// the socket file exists.
-fn daemon_available() -> bool {
-    match (get_socket_path(), get_repo_root()) {
-        (Some(socket), Some(root)) => socket.exists() && root.exists(),
-        _ => false,
-    }
+/// Returns `true` if the required daemon binaries (agentfs-daemon or agentfs-fuse-host)
+/// are built and available.
+fn daemon_binaries_available() -> bool {
+    crate::check_daemon_binaries_available().is_none()
 }
 
 #[cfg(test)]
@@ -113,7 +90,7 @@ proptest! {
     /// - All checksums match expected values
     /// - Files have expected sizes and permissions
     ///
-    /// The test is marked `#[ignore]` and requires a running AgentFS daemon.
+    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
     #[test]
     #[ignore]
     #[serial_test::file_serial(agentfs)]
@@ -121,16 +98,13 @@ proptest! {
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon not available
-        if !daemon_available() {
+        // Skip if daemon binaries not available
+        if !daemon_binaries_available() {
             return Ok(());
         }
 
-        let socket_path = get_socket_path().unwrap();
-        let repo_root = get_repo_root().unwrap();
-
-        // Create and run stress test harness
-        let mut harness = StressTestHarness::new(socket_path, repo_root, config)
+        // Create and run stress test harness with managed daemon
+        let mut harness = StressTestHarness::with_managed_daemon(config, crate::DaemonMode::Auto)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         harness.setup()
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -155,7 +129,7 @@ proptest! {
     /// - Writes to branch A don't affect reads in branch B
     /// - Branches make independent progress
     ///
-    /// The test is marked `#[ignore]` and requires a running AgentFS daemon.
+    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
     #[test]
     #[ignore]
     #[serial_test::file_serial(agentfs)]
@@ -163,13 +137,10 @@ proptest! {
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon not available
-        if !daemon_available() {
+        // Skip if daemon binaries not available
+        if !daemon_binaries_available() {
             return Ok(());
         }
-
-        let socket_path = get_socket_path().unwrap();
-        let repo_root = get_repo_root().unwrap();
 
         // Ensure we have multiple branches for isolation testing
         let mut config = config;
@@ -177,8 +148,8 @@ proptest! {
             config.num_branches = 2;
         }
 
-        // Create and run stress test harness with multiple branches
-        let mut harness = StressTestHarness::new(socket_path, repo_root, config)
+        // Create and run stress test harness with multiple branches and managed daemon
+        let mut harness = StressTestHarness::with_managed_daemon(config, crate::DaemonMode::Auto)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         harness.setup()
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -203,7 +174,7 @@ proptest! {
     /// The timeout is enforced by proptest's built-in timeout mechanism.
     /// If the test hangs, it indicates a potential deadlock.
     ///
-    /// The test is marked `#[ignore]` and requires a running AgentFS daemon.
+    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
     #[test]
     #[ignore]
     #[serial_test::file_serial(agentfs)]
@@ -211,20 +182,17 @@ proptest! {
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon not available
-        if !daemon_available() {
+        // Skip if daemon binaries not available
+        if !daemon_binaries_available() {
             return Ok(());
         }
-
-        let socket_path = get_socket_path().unwrap();
-        let repo_root = get_repo_root().unwrap();
 
         // Set a timeout for the harness run to detect deadlocks
         let start = std::time::Instant::now();
         let timeout = Duration::from_secs(30);
 
-        // Create and run stress test harness
-        let mut harness = StressTestHarness::new(socket_path, repo_root, config)
+        // Create and run stress test harness with managed daemon
+        let mut harness = StressTestHarness::with_managed_daemon(config, crate::DaemonMode::Auto)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         harness.setup()
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -259,13 +227,10 @@ proptest! {
 fn prop_deterministic_replay() {
     use rand::{Rng, SeedableRng};
 
-    // Skip if daemon not available
-    if !daemon_available() {
+    // Skip if daemon binaries not available
+    if !daemon_binaries_available() {
         return;
     }
-
-    let socket_path = get_socket_path().unwrap();
-    let repo_root = get_repo_root().unwrap();
 
     // Create a deterministic RNG with a fixed seed
     let seed = 42u64;
@@ -294,14 +259,14 @@ fn prop_deterministic_replay() {
     assert_eq!(config1.num_branches, config2.num_branches);
     assert_eq!(config1.ops_per_worker, config2.ops_per_worker);
 
-    // Run both tests
-    let mut harness1 = StressTestHarness::new(socket_path.clone(), repo_root.clone(), config1)
+    // Run both tests with managed daemons
+    let mut harness1 = StressTestHarness::with_managed_daemon(config1, crate::DaemonMode::Auto)
         .expect("Failed to create harness1");
     harness1.setup().expect("Failed to setup harness1");
     let result1 = harness1.run().expect("Failed to run harness1");
 
-    let mut harness2 =
-        StressTestHarness::new(socket_path, repo_root, config2).expect("Failed to create harness2");
+    let mut harness2 = StressTestHarness::with_managed_daemon(config2, crate::DaemonMode::Auto)
+        .expect("Failed to create harness2");
     harness2.setup().expect("Failed to setup harness2");
     let result2 = harness2.run().expect("Failed to run harness2");
 
@@ -321,9 +286,7 @@ mod tests {
     #[test]
     fn test_daemon_available_check() {
         // This test just verifies the helper functions don't panic
-        let _socket = get_socket_path();
-        let _root = get_repo_root();
-        let _available = daemon_available();
+        let _available = daemon_binaries_available();
     }
 
     #[test]

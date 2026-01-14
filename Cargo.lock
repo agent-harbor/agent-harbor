@@ -137,10 +137,12 @@ dependencies = [
 name = "agentfs-concurrency-stress-tests"
 version = "0.1.0"
 dependencies = [
+ "agentfs",
  "agentfs-client",
  "agentfs-core",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
+ "ah-fs-snapshots-traits",
  "anyhow",
  "proptest",
  "rand 0.8.5",

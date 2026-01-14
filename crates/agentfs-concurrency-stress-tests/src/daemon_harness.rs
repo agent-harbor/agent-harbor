@@ -1,0 +1,471 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Daemon lifecycle management for stress tests.
+//!
+//! This module provides automatic daemon/FUSE host launching and cleanup for
+//! stress tests, similar to how the e2e tests work. Tests can either:
+//! - Use an existing daemon (via environment variables)
+//! - Auto-launch a temporary daemon (default)
+//!
+//! The harness handles:
+//! - Starting the daemon/FUSE host process
+//! - Waiting for the socket to be ready
+//! - Providing socket path and working directory
+//! - Automatic cleanup on drop
+
+use anyhow::{Context, Result, anyhow};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use tracing::{debug, info, warn};
+
+/// Configuration for the daemon harness.
+#[derive(Debug, Clone)]
+pub struct DaemonHarnessConfig {
+    /// Mode to use (Interpose or Fuse)
+    pub mode: DaemonMode,
+
+    /// Optional socket path to use (if not provided, creates temp socket)
+    pub socket_path: Option<PathBuf>,
+
+    /// Optional working directory (if not provided, creates temp dir)
+    pub working_dir: Option<PathBuf>,
+}
+
+impl Default for DaemonHarnessConfig {
+    fn default() -> Self {
+        Self {
+            mode: DaemonMode::Auto,
+            socket_path: None,
+            working_dir: None,
+        }
+    }
+}
+
+/// Daemon operation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonMode {
+    /// Auto-detect: Use Interpose on macOS, Fuse on Linux
+    Auto,
+    /// Force Interpose mode (macOS only)
+    Interpose,
+    /// Force Fuse mode (requires FUSE installed)
+    Fuse,
+}
+
+/// Result of daemon setup.
+#[derive(Debug, Clone)]
+pub struct DaemonSetupResult {
+    /// Path to the daemon socket
+    pub socket_path: PathBuf,
+
+    /// Working directory for tests
+    pub working_dir: PathBuf,
+}
+
+/// Manages the lifecycle of an AgentFS daemon or FUSE host for testing.
+///
+/// This harness provides automatic daemon management similar to the e2e tests.
+/// It can either connect to an existing daemon (via environment variables) or
+/// spawn a new daemon process.
+///
+/// # Usage
+///
+/// ```ignore
+/// let harness = DaemonHarness::new(DaemonHarnessConfig::default())?;
+/// let setup = harness.start()?;
+///
+/// // Use setup.socket_path and setup.working_dir for tests
+///
+/// // Cleanup happens automatically on drop
+/// ```
+pub struct DaemonHarness {
+    inner: Arc<Mutex<DaemonHarnessInner>>,
+}
+
+struct DaemonHarnessInner {
+    /// Configuration
+    config: DaemonHarnessConfig,
+
+    /// Setup result (if started)
+    setup: Option<DaemonSetupResult>,
+
+    /// Temporary directory (kept alive for cleanup)
+    _temp_dir: Option<TempDir>,
+
+    /// Whether we spawned the daemon (vs using existing)
+    owns_daemon: bool,
+
+    /// Mode-specific state
+    mode_state: Option<ModeState>,
+}
+
+/// Mode-specific daemon state.
+#[allow(dead_code)]
+enum ModeState {
+    /// Interpose mode state (macOS)
+    /// Stores the provider to keep the daemon alive
+    #[cfg(target_os = "macos")]
+    Interpose(ah_fs_snapshots::AgentFsProvider),
+
+    /// FUSE mode state
+    /// Stores the provider to keep the daemon alive
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Fuse {
+        /// FUSE workspace (for control)
+        _workspace: ah_fs_snapshots::AgentFsProvider,
+    },
+}
+
+impl DaemonHarness {
+    /// Create a new daemon harness.
+    pub fn new(config: DaemonHarnessConfig) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(DaemonHarnessInner {
+                config,
+                setup: None,
+                _temp_dir: None,
+                owns_daemon: false,
+                mode_state: None,
+            })),
+        })
+    }
+
+    /// Start the daemon (or connect to existing).
+    ///
+    /// This method:
+    /// 1. Checks for existing daemon via environment variables
+    /// 2. If not found, spawns a new daemon
+    /// 3. Waits for socket to be ready
+    /// 4. Returns socket path and working directory
+    pub fn start(&self) -> Result<DaemonSetupResult> {
+        let mut inner = self.inner.lock().unwrap();
+
+        // Check if already started
+        if inner.setup.is_some() {
+            return Err(anyhow!("Daemon harness already started"));
+        }
+
+        // Check for existing daemon via environment variables
+        if let Some(setup) = Self::try_connect_existing(&inner.config)? {
+            info!(
+                socket = %setup.socket_path.display(),
+                working_dir = %setup.working_dir.display(),
+                "Connected to existing daemon"
+            );
+            inner.setup = Some(setup.clone());
+            inner.owns_daemon = false;
+            return Ok(setup);
+        }
+
+        // No existing daemon - need to launch one
+        let mode = Self::resolve_mode(&inner.config.mode)?;
+        info!(mode = ?mode, "Launching daemon for stress tests");
+
+        match mode {
+            #[cfg(target_os = "macos")]
+            DaemonMode::Interpose => {
+                let setup = Self::launch_interpose_daemon(&mut inner)?;
+                inner.owns_daemon = true;
+                Ok(setup)
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            DaemonMode::Fuse => {
+                let setup = Self::launch_fuse_daemon(&mut inner)?;
+                inner.owns_daemon = true;
+                Ok(setup)
+            }
+            _ => Err(anyhow!("Daemon mode not supported on this platform")),
+        }
+    }
+
+    /// Try to connect to an existing daemon via environment variables.
+    ///
+    /// Checks for:
+    /// - AGENTFS_SOCKET_PATH or AGENTFS_INTERPOSE_SOCKET
+    /// - AGENTFS_REPO_ROOT or AGENTFS_INTERPOSE_REPO_ROOT
+    fn try_connect_existing(config: &DaemonHarnessConfig) -> Result<Option<DaemonSetupResult>> {
+        // Check for socket path
+        let socket_path = config
+            .socket_path
+            .clone()
+            .or_else(|| std::env::var("AGENTFS_SOCKET_PATH").ok().map(PathBuf::from))
+            .or_else(|| std::env::var("AGENTFS_INTERPOSE_SOCKET").ok().map(PathBuf::from));
+
+        // Check for working directory
+        let working_dir = config
+            .working_dir
+            .clone()
+            .or_else(|| std::env::var("AGENTFS_REPO_ROOT").ok().map(PathBuf::from))
+            .or_else(|| std::env::var("AGENTFS_INTERPOSE_REPO_ROOT").ok().map(PathBuf::from));
+
+        match (socket_path, working_dir) {
+            (Some(socket), Some(dir)) if socket.exists() && dir.exists() => {
+                debug!(
+                    socket = %socket.display(),
+                    dir = %dir.display(),
+                    "Found existing daemon via environment"
+                );
+                Ok(Some(DaemonSetupResult {
+                    socket_path: socket,
+                    working_dir: dir,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Resolve the daemon mode to use.
+    fn resolve_mode(mode: &DaemonMode) -> Result<DaemonMode> {
+        match mode {
+            DaemonMode::Auto => {
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(DaemonMode::Interpose)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Ok(DaemonMode::Fuse)
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    Err(anyhow!("Unsupported platform for AgentFS"))
+                }
+            }
+            other => Ok(*other),
+        }
+    }
+
+    /// Launch an Interpose mode daemon (macOS only).
+    #[cfg(target_os = "macos")]
+    fn launch_interpose_daemon(inner: &mut DaemonHarnessInner) -> Result<DaemonSetupResult> {
+        use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider};
+        use ah_fs_snapshots_traits::WorkingCopyMode;
+
+        // Create temp directory for test repo if not provided
+        let working_dir = if let Some(dir) = &inner.config.working_dir {
+            dir.clone()
+        } else {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("agentfs-stress-test-")
+                .tempdir()
+                .context("failed to create temp directory")?;
+
+            let working_dir = temp_dir.path().join("repo");
+            std::fs::create_dir_all(&working_dir)?;
+
+            let working_dir_clone = working_dir.clone();
+            inner._temp_dir = Some(temp_dir);
+            working_dir_clone
+        };
+
+        info!(
+            working_dir = %working_dir.display(),
+            "Launching Interpose daemon"
+        );
+
+        // Enable the experimental AgentFS provider
+        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+
+        // Create AgentFS provider and prepare workspace
+        // This will automatically launch the daemon via ah-fs-snapshots-daemon
+        let provider = AgentFsProvider::new();
+
+        let _workspace = provider
+            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Auto)
+            .context("failed to prepare AgentFS workspace")?;
+
+        // Get socket path from environment (set by prepare_writable_workspace)
+        let socket_path = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+            .map(PathBuf::from)
+            .context("AGENTFS_INTERPOSE_SOCKET not set after workspace preparation")?;
+
+        debug!(
+            socket = %socket_path.display(),
+            working_dir = %working_dir.display(),
+            "Interpose daemon started"
+        );
+
+        let setup = DaemonSetupResult {
+            socket_path,
+            working_dir,
+        };
+
+        inner.setup = Some(setup.clone());
+        inner.mode_state = Some(ModeState::Interpose(provider));
+
+        Ok(setup)
+    }
+
+    /// Launch a FUSE mode daemon.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn launch_fuse_daemon(inner: &mut DaemonHarnessInner) -> Result<DaemonSetupResult> {
+        use ah_fs_snapshots::{AgentFsMode, AgentFsProvider, FsSnapshotProvider};
+        use ah_fs_snapshots_traits::WorkingCopyMode;
+
+        // Create temp directory for test repo if not provided
+        let working_dir = if let Some(dir) = &inner.config.working_dir {
+            dir.clone()
+        } else {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("agentfs-stress-test-")
+                .tempdir()
+                .context("failed to create temp directory")?;
+
+            let working_dir = temp_dir.path().join("repo");
+            std::fs::create_dir_all(&working_dir)?;
+
+            let working_dir_clone = working_dir.clone();
+            inner._temp_dir = Some(temp_dir);
+            working_dir_clone
+        };
+
+        info!(
+            working_dir = %working_dir.display(),
+            "Launching FUSE daemon"
+        );
+
+        // Enable the experimental AgentFS provider
+        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+
+        // Create AgentFS provider with FUSE mode
+        let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
+
+        let workspace = provider
+            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Auto)
+            .context("failed to prepare AgentFS FUSE workspace")?;
+
+        // For FUSE mode, the workspace path is the mount point
+        let mount_point = workspace.exec_path;
+
+        // Socket path is at mount/.agentfs/control
+        let socket_path = mount_point.join(".agentfs").join("control");
+
+        if !socket_path.exists() {
+            return Err(anyhow!(
+                "FUSE control file not found at {}",
+                socket_path.display()
+            ));
+        }
+
+        debug!(
+            socket = %socket_path.display(),
+            mount_point = %mount_point.display(),
+            "FUSE daemon started"
+        );
+
+        let setup = DaemonSetupResult {
+            socket_path,
+            working_dir: mount_point,
+        };
+
+        inner.setup = Some(setup.clone());
+        inner.mode_state = Some(ModeState::Fuse {
+            _workspace: provider,
+        });
+
+        Ok(setup)
+    }
+
+    /// Get the setup result (if started).
+    pub fn setup(&self) -> Option<DaemonSetupResult> {
+        self.inner.lock().unwrap().setup.clone()
+    }
+
+    /// Stop the daemon (if we own it).
+    ///
+    /// This is called automatically on drop, but can be called explicitly.
+    pub fn stop(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+
+        if !inner.owns_daemon {
+            debug!("Not stopping daemon (using existing)");
+            return Ok(());
+        }
+
+        if inner.mode_state.is_none() {
+            debug!("No daemon state to clean up");
+            return Ok(());
+        }
+
+        info!("Stopping managed daemon");
+
+        // Drop the mode state to trigger cleanup
+        inner.mode_state = None;
+        inner.setup = None;
+
+        Ok(())
+    }
+}
+
+impl Drop for DaemonHarness {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            warn!(error = %e, "Failed to stop daemon during drop");
+        }
+    }
+}
+
+/// Check if daemon binaries are available.
+///
+/// Returns `None` if binaries are available, or `Some(reason)` if not.
+pub fn check_daemon_binaries_available() -> Option<String> {
+    // Check for agentfs-daemon binary (Interpose mode)
+    #[cfg(target_os = "macos")]
+    {
+        if agentfs::modes::find_daemon_path().is_err() {
+            return Some(
+                "agentfs-daemon not found. Build with: cargo build -p agentfs-daemon".to_string(),
+            );
+        }
+    }
+
+    // Check for agentfs-fuse-host binary (FUSE mode)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if agentfs::modes::find_fuse_host_path().is_err() {
+            return Some(
+                "agentfs-fuse-host not found. Build with: cargo build -p agentfs-fuse-host"
+                    .to_string(),
+            );
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_daemon_harness_creation() {
+        let config = DaemonHarnessConfig::default();
+        let harness = DaemonHarness::new(config);
+        assert!(harness.is_ok());
+    }
+
+    #[test]
+    fn test_resolve_mode() {
+        #[cfg(target_os = "macos")]
+        {
+            let mode = DaemonHarness::resolve_mode(&DaemonMode::Auto).unwrap();
+            assert_eq!(mode, DaemonMode::Interpose);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mode = DaemonHarness::resolve_mode(&DaemonMode::Auto).unwrap();
+            assert_eq!(mode, DaemonMode::Fuse);
+        }
+    }
+
+    #[test]
+    fn test_try_connect_existing_none() {
+        // With no environment variables set, should return None
+        let config = DaemonHarnessConfig::default();
+        let result = DaemonHarness::try_connect_existing(&config).unwrap();
+        assert!(result.is_none());
+    }
+}
