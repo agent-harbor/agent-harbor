@@ -3,32 +3,33 @@
 
 //! Agent start command implementation
 
-use ah_agents::mcp_config::load_mcp_config_file;
-use ah_agents::{AgentExecutor, AgentLaunchConfig};
-use ah_core::agent_executor::ah_full_path;
-use ah_domain_types::AgentSoftware as AgentType;
-use anyhow::Context;
 use clap::Args;
-use reqwest::Client;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process as stdprocess;
+use std::process::{Command, Stdio};
 use tracing::info;
 use uuid;
 
+use anyhow::Context;
+use reqwest::Client;
+
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
+use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
+use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::{AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat};
-use ah_fs_snapshots::{FsSnapshotProvider, PreparedWorkspace, WorkingCopyMode};
+use ah_domain_types::{
+    AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat, WorkspacePrepareOutput,
+};
+use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
     /// Agent type to start (includes `acp` to wrap an external ACP-compliant binary)
-    #[arg(long, default_value = "mock")]
+    #[arg(long, default_value = "claude")]
     pub agent: AgentSoftware,
 
     /// Output format: text (default), basic-text, json, or stream-json
@@ -216,10 +217,10 @@ impl AgentStartArgs {
         }
 
         for candidate in ["python", "python3"] {
-            let ok = stdprocess::Command::new(candidate)
+            let ok = Command::new(candidate)
                 .arg("--version")
-                .stdout(stdprocess::Stdio::null())
-                .stderr(stdprocess::Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             if let Ok(status) = ok {
                 if status.success() {
@@ -265,86 +266,99 @@ impl AgentStartArgs {
             self.working_copy
         );
 
-        // Select the snapshot provider based on fs_snapshots setting
-        let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
-            FsSnapshotsType::Auto => {
-                // Auto-detect the best available provider
-                ah_fs_snapshots::provider_for(&repo_path)
-                    .context("No filesystem snapshot provider available. Please ensure git is installed or use --working-copy=in-place")?
-            }
-            FsSnapshotsType::Git => {
-                #[cfg(feature = "git")]
-                {
-                    Box::new(ah_fs_snapshots::GitProvider::new())
-                }
-                #[cfg(not(feature = "git"))]
-                {
-                    return Err(anyhow::anyhow!(
-                        "Git provider not available. Please enable the git feature or use --fs-snapshots=auto"
-                    ));
-                }
-            }
-            FsSnapshotsType::Zfs => {
-                #[cfg(feature = "zfs")]
-                {
-                    Box::new(ah_fs_snapshots::ZfsProvider::new())
-                }
-                #[cfg(not(feature = "zfs"))]
-                {
-                    return Err(anyhow::anyhow!(
-                        "ZFS provider not available. Please enable the zfs feature or use --fs-snapshots=auto"
-                    ));
-                }
-            }
-            FsSnapshotsType::Btrfs => {
-                #[cfg(feature = "btrfs")]
-                {
-                    Box::new(ah_fs_snapshots::BtrfsProvider::new())
-                }
-                #[cfg(not(feature = "btrfs"))]
-                {
-                    return Err(anyhow::anyhow!(
-                        "Btrfs provider not available. Please enable the btrfs feature or use --fs-snapshots=auto"
-                    ));
-                }
-            }
-            FsSnapshotsType::Agentfs => {
-                // AgentFS requires the daemon to be running
-                #[cfg(all(target_os = "linux", feature = "agentfs"))]
-                {
-                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
-                }
-                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
-                {
-                    return Err(anyhow::anyhow!(
-                        "AgentFS is only available on Linux with the agentfs feature enabled"
-                    ));
-                }
-            }
-            FsSnapshotsType::Disable => {
-                return Err(anyhow::anyhow!(
-                    "Filesystem snapshots are disabled, but isolated workspace was requested. Use --working-copy=in-place or enable snapshots"
-                ));
+        // Build the workspace prepare command arguments
+        let ah_path =
+            ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
+        let mut cmd = Command::new(ah_path);
+        cmd.arg("agent").arg("workspace").arg("prepare").arg("--json");
+
+        // Add working copy mode if not auto
+        if self.working_copy != WorkingCopyMode::Auto {
+            cmd.arg("--working-copy").arg(format!("{:?}", self.working_copy).to_lowercase());
+        }
+
+        // Add filesystem snapshot provider if not auto
+        if self.fs_snapshots != FsSnapshotsType::Auto {
+            cmd.arg("--fs-snapshots").arg(format!("{:?}", self.fs_snapshots).to_lowercase());
+        }
+
+        // Add working directory if specified
+        if let Some(ref cwd) = self.cwd {
+            cmd.arg("--cwd").arg(cwd);
+        }
+
+        tracing::debug!("Executing workspace prepare command: {:?}", cmd);
+
+        // Execute the command and capture output
+        let output = cmd.output().context("Failed to execute workspace prepare command")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!(
+                "Workspace prepare command failed: {}",
+                stderr.trim()
+            ));
+        }
+
+        // Parse the JSON output
+        let stdout = String::from_utf8(output.stdout)
+            .context("Failed to parse workspace prepare command output as UTF-8")?;
+
+        let workspace_output: WorkspacePrepareOutput = serde_json::from_str(&stdout)
+            .context("Failed to parse workspace prepare JSON output")?;
+
+        tracing::info!(
+            "Successfully prepared workspace at: {} (mode: {}, provider: {})",
+            workspace_output.exec_path.display(),
+            workspace_output.working_copy,
+            workspace_output.provider
+        );
+
+        // Convert the output back to PreparedWorkspace struct
+        let working_copy = match workspace_output.working_copy.as_str() {
+            "auto" => WorkingCopyMode::Auto,
+            "cow_overlay" => WorkingCopyMode::CowOverlay,
+            "worktree" => WorkingCopyMode::Worktree,
+            "in_place" => WorkingCopyMode::InPlace,
+            _ => {
+                tracing::warn!(
+                    "Unknown working copy mode '{}', defaulting to Auto",
+                    workspace_output.working_copy
+                );
+                WorkingCopyMode::Auto
             }
         };
 
-        tracing::info!(
-            "Using {:?} provider for workspace isolation",
-            provider.kind()
-        );
+        let provider = match workspace_output.provider.as_str() {
+            "auto" => ah_fs_snapshots::SnapshotProviderKind::Auto,
+            "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
+            "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
+            "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
+            "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+            "disable" => ah_fs_snapshots::SnapshotProviderKind::Disable,
+            _ => {
+                tracing::warn!(
+                    "Unknown provider '{}', defaulting to Auto",
+                    workspace_output.provider
+                );
+                ah_fs_snapshots::SnapshotProviderKind::Auto
+            }
+        };
 
-        // Prepare the isolated workspace
-        let workspace = provider
-            .prepare_writable_workspace(&repo_path, self.working_copy)
-            .context("Failed to prepare isolated workspace")?;
+        let workspace = PreparedWorkspace {
+            exec_path: workspace_output.exec_path,
+            working_copy,
+            provider,
+            cleanup_token: workspace_output.cleanup_token.unwrap_or_default(),
+        };
 
         Ok(Some(workspace))
     }
 
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
-        // Convert CLI agent type to core agent type
-        let agent_type: AgentType = self.agent.clone();
+        // Use agent software type directly
+        let agent_software = self.agent.clone();
 
         tracing::info!(
             agent = ?agent_type,
@@ -356,16 +370,16 @@ impl AgentStartArgs {
         self.validate_args()?;
 
         // Get the agent executor from the abstraction layer
-        let agent: Box<dyn AgentExecutor> = match agent_type {
-            AgentType::Claude => Box::new(ah_agents::claude()),
-            AgentType::Codex => Box::new(ah_agents::codex()),
-            AgentType::Copilot => Box::new(ah_agents::copilot_cli()),
-            AgentType::CursorCli => Box::new(ah_agents::cursor_cli()),
-            AgentType::Gemini => Box::new(ah_agents::gemini()),
-            AgentType::Acp => Box::new(ah_agents::acp()),
-            // For agents not yet implemented in ah-agents, fall back to old logic
-            AgentType::Opencode | AgentType::Qwen | AgentType::Goose => {
-                return self.run_legacy_agent(agent_type).await;
+        let agent: Box<dyn AgentExecutor> = match agent_software {
+            AgentSoftware::Claude => Box::new(ah_agents::claude()),
+            AgentSoftware::Codex => Box::new(ah_agents::codex()),
+            AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
+            AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
+            AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
+            AgentSoftware::Acp => Box::new(ah_agents::acp()),
+            // For agents not yet implemented in ah-agents, return error
+            AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => {
+                anyhow::bail!("{} agent is not yet implemented", agent_software.cli_arg());
             }
         };
 
@@ -384,14 +398,14 @@ impl AgentStartArgs {
         // Handle LLM API proxy configuration
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key = self
-                .prepare_proxy_session(proxy_url, agent.as_ref(), agent_type.clone())
+                .prepare_proxy_session(proxy_url, agent.as_ref(), agent_software.clone())
                 .await?;
-            let mut config = self.build_agent_config(agent_type)?;
+            let mut config = self.build_agent_config(agent_software.clone())?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
             config
         } else {
-            self.build_agent_config(agent_type)?
+            self.build_agent_config(agent_software.clone())?
         };
 
         // If ACP with socket forwarding, use the special path
@@ -403,7 +417,6 @@ impl AgentStartArgs {
             }
             return result;
         }
-        
 
         tracing::info!("Using standard exec path (no socket forwarding)");
 
@@ -417,6 +430,8 @@ impl AgentStartArgs {
             );
             config = config.working_dir(workspace.exec_path.clone());
         }
+
+        tracing::error!("ASDFASFAS {:?}", config);
 
         // Execute the agent (replace current process)
         if self.sandbox {
@@ -614,7 +629,7 @@ impl AgentStartArgs {
         &self,
         proxy_url: &str,
         agent: &dyn AgentExecutor,
-        agent_type: AgentType,
+        agent_software: AgentSoftware,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -628,13 +643,13 @@ impl AgentStartArgs {
         if api_key.is_empty() {
             return Err(anyhow::anyhow!(
                 "No API credentials found for agent {:?}. Please ensure credentials are available.",
-                agent_type
+                agent_software
             ));
         }
 
         // Determine provider configuration based on agent type
-        let (provider_name, base_url, model_mappings) = match agent_type {
-            AgentType::Codex => (
+        let (provider_name, base_url, model_mappings) = match agent_software {
+            AgentSoftware::Codex => (
                 "openai",
                 "https://api.openai.com/v1",
                 vec![
@@ -642,7 +657,7 @@ impl AgentStartArgs {
                     serde_json::json!({"source_pattern": "gpt-3.5", "provider": "openai", "model": "gpt-3.5-turbo"}),
                 ],
             ),
-            AgentType::Claude => (
+            AgentSoftware::Claude => (
                 "anthropic",
                 "https://api.anthropic.com",
                 vec![
@@ -652,14 +667,14 @@ impl AgentStartArgs {
                     serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
                 ],
             ),
-            AgentType::Copilot => (
+            AgentSoftware::Copilot => (
                 "github",
                 "https://api.github.com",
                 vec![
                     serde_json::json!({"source_pattern": "copilot", "provider": "github", "model": "claude-sonnet-4-5-20250929"}),
                 ],
             ),
-            AgentType::Gemini => (
+            AgentSoftware::Gemini => (
                 "google",
                 "https://generativelanguage.googleapis.com/v1beta",
                 vec![
@@ -738,8 +753,11 @@ impl AgentStartArgs {
     }
 
     /// Build AgentLaunchConfig from command line arguments
-    fn build_agent_config(&self, agent_type: AgentType) -> anyhow::Result<AgentLaunchConfig> {
-        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_type.clone())?);
+    fn build_agent_config(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<AgentLaunchConfig> {
+        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_software.clone())?);
 
         // Set prompt if provided
         if let Some(prompt) = &self.prompt {
@@ -844,22 +862,22 @@ impl AgentStartArgs {
         }
 
         // Set model based on agent type and precedence rules
-        let model = match agent_type {
-            AgentType::Codex => {
+        let model = match agent_software {
+            AgentSoftware::Codex => {
                 // codex-model takes precedence over model
                 self.codex_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "gpt-5-codex".to_string())
             }
-            AgentType::Claude => {
+            AgentSoftware::Claude => {
                 // claude-model takes precedence over model
                 self.claude_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "sonnet".to_string())
             }
-            AgentType::Copilot => {
+            AgentSoftware::Copilot => {
                 // copilot-model takes precedence over model
                 self.copilot_model
                     .clone()
@@ -867,14 +885,14 @@ impl AgentStartArgs {
                     .unwrap_or_else(|| "claude-sonnet-4.5".to_string())
             }
 
-            AgentType::Gemini => {
+            AgentSoftware::Gemini => {
                 // gemini-model takes precedence over model
                 self.gemini_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "gemini-2.5-pro".to_string())
             }
-            AgentType::Acp => self.model.clone().unwrap_or_default(),
+            AgentSoftware::Acp => self.model.clone().unwrap_or_default(),
             // For other agents, use the general model flag or None
             _ => self.model.clone().unwrap_or_default(),
         };
@@ -935,18 +953,18 @@ impl AgentStartArgs {
     }
 
     /// Build the home directory path for the agent
-    fn build_home_dir(&self, agent_type: AgentType) -> anyhow::Result<PathBuf> {
+    fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
         let base_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".agent-harbor")
         });
 
-        let agent_name = match agent_type {
-            AgentType::Claude => "claude",
-            AgentType::Codex => "codex",
-            AgentType::CursorCli => "cursor-cli",
-            AgentType::Copilot => "copilot",
-            AgentType::Gemini => "gemini",
-            AgentType::Acp => "acp",
+        let agent_name = match agent_software {
+            AgentSoftware::Claude => "claude",
+            AgentSoftware::Codex => "codex",
+            AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Copilot => "copilot",
+            AgentSoftware::Gemini => "gemini",
+            AgentSoftware::Acp => "acp",
             _ => "unknown",
         };
 
@@ -1418,7 +1436,7 @@ mod tests {
 
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
-            agent: AgentType::Claude,
+            agent: AgentSoftware::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -1453,7 +1471,7 @@ mod tests {
             session_id: None,
         };
 
-        let result = args.build_agent_config(AgentType::Claude);
+        let result = args.build_agent_config(AgentSoftware::Claude);
 
         // Clean up
         std::fs::remove_file(&test_file).ok();
@@ -1498,7 +1516,7 @@ mod tests {
 
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
-            agent: AgentType::Claude,
+            agent: AgentSoftware::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -1533,7 +1551,7 @@ mod tests {
             session_id: None,
         };
 
-        let result = args.build_agent_config(AgentType::Claude);
+        let result = args.build_agent_config(AgentSoftware::Claude);
 
         // Verify the config loaded successfully
         assert!(
