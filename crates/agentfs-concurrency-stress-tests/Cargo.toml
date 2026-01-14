@@ -11,10 +11,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-core = { workspace = true }
 ah-fs-snapshots = { workspace = true, features = ["agentfs"] }
 ah-fs-snapshots-daemon = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 proptest = "1.5"
 rand = { version = "0.8", features = ["std", "small_rng"] }

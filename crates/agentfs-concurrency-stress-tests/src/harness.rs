@@ -8,12 +8,14 @@
 
 use crate::{
     ExpectedState, FsOperation, StressTestConfig, StressTestResult,
+    daemon_harness::{DaemonHarness, DaemonHarnessConfig, DaemonMode},
     worker::{Worker, WorkerConfig},
 };
 use agentfs_client::{AgentFsClient, BranchRecord, ClientConfig};
 use anyhow::{Context, Result, anyhow};
 use rand::Rng;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use tracing::{debug, info};
@@ -41,6 +43,10 @@ pub struct StressTestHarness {
 
     /// Expected state model (for verification)
     expected_state: ExpectedState,
+
+    /// Managed daemon harness (if using auto-launch)
+    /// This is kept alive to ensure the daemon doesn't terminate
+    _daemon_harness: Option<Arc<DaemonHarness>>,
 }
 
 impl StressTestHarness {
@@ -64,6 +70,60 @@ impl StressTestHarness {
             config,
             branches: Vec::new(),
             expected_state: ExpectedState::new(),
+            _daemon_harness: None,
+        })
+    }
+
+    /// Create a new stress test harness with automatic daemon management.
+    ///
+    /// This builder method automatically launches and manages the AgentFS daemon,
+    /// removing the need for manual daemon setup. The daemon will be stopped
+    /// automatically when the harness is dropped.
+    ///
+    /// # Arguments
+    /// * `config` - Test configuration
+    /// * `mode` - Daemon mode (Auto, Interpose, or Fuse)
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let mut harness = StressTestHarness::with_managed_daemon(
+    ///     StressTestConfig::default(),
+    ///     DaemonMode::Auto,
+    /// )?;
+    /// harness.setup()?;
+    /// let result = harness.run()?;
+    /// ```
+    pub fn with_managed_daemon(config: StressTestConfig, mode: DaemonMode) -> Result<Self> {
+        // Validate configuration
+        config.validate()?;
+
+        // Create daemon harness configuration
+        let daemon_config = DaemonHarnessConfig {
+            mode,
+            socket_path: None, // Auto-create temp socket
+            working_dir: None, // Auto-create temp directory
+        };
+
+        // Create and start daemon harness
+        let daemon_harness =
+            DaemonHarness::new(daemon_config).context("failed to create daemon harness")?;
+
+        let setup = daemon_harness.start().context("failed to start managed daemon")?;
+
+        info!(
+            socket = %setup.socket_path.display(),
+            working_dir = %setup.working_dir.display(),
+            "Using managed daemon"
+        );
+
+        Ok(Self {
+            socket_path: setup.socket_path,
+            working_directory: setup.working_dir,
+            config,
+            branches: Vec::new(),
+            expected_state: ExpectedState::new(),
+            _daemon_harness: Some(Arc::new(daemon_harness)),
         })
     }
 
