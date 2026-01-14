@@ -58,7 +58,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{broadcast, Mutex, Notify};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
@@ -100,6 +100,12 @@ pub struct AcpSessionConfig {
 
     /// Grace period for session sockets after command completion
     pub session_socket_grace_period_ms: u64,
+
+    /// Maximum messages to keep in backlog for late joiners (0 = disabled)
+    pub backlog_size: usize,
+
+    /// Maximum translated events to cache (0 = disabled)
+    pub event_cache_size: usize,
 }
 
 impl Default for AcpSessionConfig {
@@ -115,6 +121,8 @@ impl Default for AcpSessionConfig {
             pty_cols: 120,
             pty_rows: 40,
             session_socket_grace_period_ms: 5000,
+            backlog_size: 0,
+            event_cache_size: 0,
         }
     }
 }
@@ -137,6 +145,7 @@ struct AgentProcessHandle {
 /// - Message rewriting for ID isolation
 /// - Terminal command interception and execution
 /// - ACP protocol handling and event translation
+/// - Broadcast mode for multi-client access point scenarios
 pub struct AcpAgentSession {
     /// Unique session identifier
     session_id: String,
@@ -170,6 +179,22 @@ pub struct AcpAgentSession {
 
     /// Agent's original session ID (if different from ours)
     agent_session_id: Arc<Mutex<Option<String>>>,
+
+    /// Broadcast channel for raw JSON messages (for access point mode)
+    /// When Some, raw JSON messages are broadcast to all subscribers
+    raw_message_broadcast: Option<broadcast::Sender<String>>,
+
+    /// Message backlog for late joiners (bounded)
+    message_backlog: Arc<Mutex<VecDeque<String>>>,
+
+    /// Maximum backlog messages to keep
+    max_backlog_messages: usize,
+
+    /// Translated events cache for semantic querying
+    translated_events_cache: Arc<Mutex<Vec<TaskEvent>>>,
+
+    /// Maximum translated events to cache
+    max_translated_events: usize,
 }
 
 impl AcpAgentSession {
@@ -204,6 +229,17 @@ impl AcpAgentSession {
         };
         let terminal_executor = TerminalCommandExecutor::new(terminal_config);
 
+        // Initialize broadcast mode based on config
+        let (raw_message_broadcast, max_backlog_messages, max_translated_events) =
+            if config.backlog_size > 0 || config.event_cache_size > 0 {
+                // Create broadcast channel with reasonable capacity (16 messages)
+                // Lagging receivers will miss messages if they fall behind
+                let (tx, _rx) = broadcast::channel(16);
+                (Some(tx), config.backlog_size, config.event_cache_size)
+            } else {
+                (None, 0, 0)
+            };
+
         Ok(Self {
             session_id,
             config,
@@ -216,6 +252,11 @@ impl AcpAgentSession {
             event_notify: Arc::new(Notify::new()),
             ended: Arc::new(Mutex::new(false)),
             agent_session_id: Arc::new(Mutex::new(None)),
+            raw_message_broadcast,
+            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
+            max_backlog_messages,
+            translated_events_cache: Arc::new(Mutex::new(Vec::new())),
+            max_translated_events,
         })
     }
 
@@ -533,6 +574,77 @@ impl AcpAgentSession {
         Ok(())
     }
 
+    /// Subscribe to raw JSON message broadcast (for access point clients).
+    ///
+    /// Returns None if broadcast mode is not enabled (backlog_size and event_cache_size both 0).
+    /// When broadcast mode is enabled, subscribers receive raw ACP JSON messages in real-time.
+    ///
+    /// # Returns
+    ///
+    /// * `Some(Receiver<String>)` - A receiver for raw JSON messages if broadcast is enabled
+    /// * `None` - If broadcast mode is not enabled
+    pub fn subscribe_raw(&self) -> Option<broadcast::Receiver<String>> {
+        self.raw_message_broadcast.as_ref().map(|tx| tx.subscribe())
+    }
+
+    /// Get message backlog for late joiners.
+    ///
+    /// Returns a copy of all messages currently in the backlog. The backlog contains
+    /// raw ACP JSON messages, bounded by the configured backlog_size.
+    ///
+    /// # Returns
+    ///
+    /// A vector of raw JSON message strings in chronological order.
+    pub async fn get_backlog(&self) -> Vec<String> {
+        self.message_backlog.lock().await.iter().cloned().collect()
+    }
+
+    /// Get translated events cache for semantic queries.
+    ///
+    /// Returns a copy of all translated TaskEvents currently in the cache.
+    /// The cache contains TaskEvents translated from ACP messages, bounded by
+    /// the configured event_cache_size.
+    ///
+    /// # Returns
+    ///
+    /// A vector of TaskEvents in chronological order.
+    pub async fn get_translated_events(&self) -> Vec<TaskEvent> {
+        self.translated_events_cache.lock().await.clone()
+    }
+
+    /// Enable broadcast mode with specified backlog size.
+    ///
+    /// This method allows dynamically enabling broadcast mode after session creation.
+    /// If broadcast mode is already enabled, this will update the backlog and cache sizes.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_backlog` - Maximum number of raw JSON messages to keep in backlog
+    /// * `max_events` - Maximum number of translated TaskEvents to cache
+    ///
+    /// # Note
+    ///
+    /// This method is idempotent. If broadcast is already enabled, it updates the limits.
+    /// Existing backlog/cache will be trimmed if the new limits are smaller.
+    pub fn enable_broadcast_mode(&mut self, max_backlog: usize, max_events: usize) {
+        // Create broadcast channel if not already present
+        if self.raw_message_broadcast.is_none() {
+            let (tx, _rx) = broadcast::channel(16);
+            self.raw_message_broadcast = Some(tx);
+        }
+
+        // Update limits
+        self.max_backlog_messages = max_backlog;
+        self.max_translated_events = max_events;
+
+        debug!(
+            session_id = %self.session_id,
+            max_backlog = max_backlog,
+            max_events = max_events,
+            "Broadcast mode enabled"
+        );
+    }
+
     /// Spawn a background task to process agent output.
     ///
     /// This task reads lines from the agent's stdout, parses ACP messages,
@@ -551,6 +663,11 @@ impl AcpAgentSession {
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
+        let raw_message_broadcast = self.raw_message_broadcast.clone();
+        let message_backlog = self.message_backlog.clone();
+        let max_backlog_messages = self.max_backlog_messages;
+        let translated_events_cache = self.translated_events_cache.clone();
+        let max_translated_events = self.max_translated_events;
 
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
@@ -577,6 +694,11 @@ impl AcpAgentSession {
                     &event_buffer,
                     &sinks,
                     &event_notify,
+                    &raw_message_broadcast,
+                    &message_backlog,
+                    max_backlog_messages,
+                    &translated_events_cache,
+                    max_translated_events,
                 )
                 .await;
             }
@@ -633,6 +755,11 @@ impl AcpAgentSession {
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
     /// interception, rewrites IDs, and emits TaskEvents.
+    ///
+    /// When broadcast mode is enabled, this also:
+    /// - Stores raw JSON in backlog BEFORE transformation
+    /// - Broadcasts raw JSON to subscribers
+    /// - Stores translated events in cache
     #[allow(clippy::too_many_arguments)]
     async fn process_agent_line_static(
         session_id: &str,
@@ -644,7 +771,27 @@ impl AcpAgentSession {
         event_buffer: &Arc<Mutex<VecDeque<TaskEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
+        raw_message_broadcast: &Option<broadcast::Sender<String>>,
+        message_backlog: &Arc<Mutex<VecDeque<String>>>,
+        max_backlog_messages: usize,
+        translated_events_cache: &Arc<Mutex<Vec<TaskEvent>>>,
+        max_translated_events: usize,
     ) {
+        // Store raw JSON in backlog BEFORE any transformation (when broadcast enabled)
+        if max_backlog_messages > 0 {
+            let mut backlog = message_backlog.lock().await;
+            backlog.push_back(line.to_string());
+            // Trim backlog to max size
+            while backlog.len() > max_backlog_messages {
+                backlog.pop_front();
+            }
+        }
+
+        // Broadcast raw JSON to subscribers (when broadcast enabled)
+        if let Some(tx) = raw_message_broadcast {
+            // Ignore send errors (no active receivers or lagging receivers)
+            let _ = tx.send(line.to_string());
+        }
         // Parse as JSON-RPC message
         let mut val: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -807,6 +954,18 @@ impl AcpAgentSession {
 
                 // Emit each translated event
                 for event in events {
+                    // Store translated event in cache (when enabled)
+                    if max_translated_events > 0 {
+                        let mut cache = translated_events_cache.lock().await;
+                        cache.push(event.clone());
+                        // Trim cache to max size
+                        let cache_len = cache.len();
+                        if cache_len > max_translated_events {
+                            // Remove from the front to keep most recent events
+                            cache.drain(0..(cache_len - max_translated_events));
+                        }
+                    }
+
                     Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id)
                         .await;
                 }
