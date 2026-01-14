@@ -52,6 +52,7 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
+use crate::pending_request::PendingRequestTracker;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
@@ -64,11 +65,6 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::{Duration, Instant};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
-
-/// Type alias for pending request tracking.
-///
-/// Maps internal UUID to (original_request_id, oneshot sender for response).
-type PendingRequests = HashMap<String, (Value, tokio::sync::oneshot::Sender<String>)>;
 
 /// A shared ACP agent process that can handle multiple sessions.
 ///
@@ -104,16 +100,9 @@ struct AcpAgentProcess {
     /// Last activity timestamp (updated on any message send/receive)
     last_activity: Arc<Mutex<Instant>>,
 
-    /// Pending request responses (for routing responses before sessionId is established)
-    ///
-    /// Maps internal UUID to (original_request_id, oneshot sender).
-    /// Used during session/new handshake when sessionId isn't yet known.
-    pending_requests: Arc<Mutex<PendingRequests>>,
-
-    /// Request ID to session ID mappings for routing responses
-    ///
-    /// Maps request ID to session ID for responses that don't contain sessionId.
-    request_to_session: Arc<Mutex<HashMap<String, String>>>,
+    /// Pending request tracker for routing responses before sessionId is established
+    /// Handles request ID rewriting and session routing
+    pending_request_tracker: PendingRequestTracker,
 }
 
 #[allow(dead_code)]
@@ -132,8 +121,7 @@ impl AcpAgentProcess {
             stdin_writer: Arc::new(Mutex::new(stdin_writer)),
             active_sessions: Arc::new(RwLock::new(HashSet::new())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
-            pending_requests: Arc::new(Mutex::new(HashMap::new())),
-            request_to_session: Arc::new(Mutex::new(HashMap::new())),
+            pending_request_tracker: PendingRequestTracker::new(),
         }
     }
 
@@ -145,51 +133,35 @@ impl AcpAgentProcess {
         original_request_id: Value,
         tx: tokio::sync::oneshot::Sender<String>,
     ) -> String {
-        let internal_id = uuid::Uuid::new_v4().to_string();
-        let mut pending = self.pending_requests.lock().await;
-        pending.insert(internal_id.clone(), (original_request_id, tx));
-        internal_id
+        self.pending_request_tracker
+            .register_pending_request(original_request_id, tx)
+            .await
     }
 
     /// Try to complete a pending request with a response.
     ///
     /// If found, restores the original request ID in the response and sends it.
     /// Returns true if a pending request was found and completed.
-    async fn try_complete_pending_request(&self, internal_id: &Value, response_line: String) -> bool {
-        let Some(internal_id_str) = internal_id.as_str() else {
-            return false;
-        };
-
-        let mut pending = self.pending_requests.lock().await;
-        let Some((original_request_id, tx)) = pending.remove(internal_id_str) else {
-            return false;
-        };
-
-        // Restore the original request ID in the response
-        if let Ok(mut response_val) = serde_json::from_str::<Value>(&response_line) {
-            if let Some(obj) = response_val.as_object_mut() {
-                obj.insert("id".to_string(), original_request_id);
-                let modified_response = serde_json::to_string(&response_val).unwrap_or(response_line);
-                let _ = tx.send(modified_response);
-                return true;
-            }
-        }
-
-        // Fallback: send original response if JSON parsing fails
-        let _ = tx.send(response_line);
-        true
+    async fn try_complete_pending_request(
+        &self,
+        internal_id: &Value,
+        response_line: String,
+    ) -> bool {
+        self.pending_request_tracker
+            .try_complete_pending_request(internal_id, response_line)
+            .await
     }
 
     /// Register a request ID to session ID mapping for response routing.
     async fn register_request_session(&self, request_id: String, session_id: String) {
-        let mut mappings = self.request_to_session.lock().await;
-        mappings.insert(request_id, session_id);
+        self.pending_request_tracker
+            .register_request_session(request_id, session_id)
+            .await
     }
 
     /// Look up and remove a session ID by request ID.
     async fn take_request_session(&self, request_id: &str) -> Option<String> {
-        let mut mappings = self.request_to_session.lock().await;
-        mappings.remove(request_id)
+        self.pending_request_tracker.take_request_session(request_id).await
     }
 
     /// Add a session to this process.
@@ -217,10 +189,7 @@ impl AcpAgentProcess {
     /// Send a message to the agent process.
     async fn send_message(&self, message: String) -> Result<()> {
         let mut writer = self.stdin_writer.lock().await;
-        writer
-            .send(message)
-            .await
-            .context("send message to agent process")?;
+        writer.send(message).await.context("send message to agent process")?;
         self.update_activity().await;
         Ok(())
     }
@@ -398,8 +367,7 @@ impl AcpAgentPool {
         self.spawn_process_message_router(agent_process.clone(), stdout_reader);
 
         // Store in the process pool
-        self.processes
-            .insert(command_key.clone(), agent_process.clone());
+        self.processes.insert(command_key.clone(), agent_process.clone());
 
         info!(
             command_key = %command_key,

@@ -16,8 +16,9 @@
 use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::message_rewriter::MessageRewriter;
+use ah_agents::pending_request::PendingRequestTracker;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
-use ah_agents::terminal_interceptor::{intercept_terminal_create_with_handler, AccessPointHandler};
+use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
 use anyhow::{Context, Result, bail};
@@ -46,9 +47,6 @@ use tracing::{debug, error, info, warn};
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
 
-/// Type alias for pending request tracking: maps internal UUID to (original_request_id, response channel)
-type PendingRequests = HashMap<String, (serde_json::Value, tokio::sync::oneshot::Sender<String>)>;
-
 /// A shared agent process that can handle multiple sessions
 ///
 /// ACP agents like opencode/goose are designed to manage multiple sessions
@@ -72,14 +70,9 @@ struct AgentProcess {
     /// Channel for notifying when agent process exits
     exit_notifier: tokio::sync::broadcast::Sender<()>,
 
-    /// Pending request responses (for routing responses before sessionId is established)
-    /// Maps internal UUID to (original_request_id, oneshot sender)
-    /// We use UUIDs to avoid collisions when multiple connections send requests with the same ID
-    pending_requests: Arc<Mutex<PendingRequests>>,
-
-    /// Request ID to session ID mappings for routing responses without sessionId
-    /// Maps internal request UUID to session ID for response routing
-    request_to_session: Arc<Mutex<HashMap<String, String>>>,
+    /// Pending request tracker for routing responses before sessionId is established
+    /// Handles request ID rewriting and session routing
+    pending_request_tracker: PendingRequestTracker,
 }
 
 impl AgentProcess {
@@ -100,8 +93,7 @@ impl AgentProcess {
             active_sessions: Arc::new(RwLock::new(HashSet::new())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             exit_notifier: exit_tx,
-            pending_requests: Arc::new(Mutex::new(HashMap::new())),
-            request_to_session: Arc::new(Mutex::new(HashMap::new())),
+            pending_request_tracker: PendingRequestTracker::new(),
         }
     }
 
@@ -112,10 +104,9 @@ impl AgentProcess {
         original_request_id: serde_json::Value,
         tx: tokio::sync::oneshot::Sender<String>,
     ) -> String {
-        let internal_id = uuid::Uuid::new_v4().to_string();
-        let mut pending = self.pending_requests.lock().await;
-        pending.insert(internal_id.clone(), (original_request_id, tx));
-        internal_id
+        self.pending_request_tracker
+            .register_pending_request(original_request_id, tx)
+            .await
     }
 
     /// Try to complete a pending request with a response
@@ -126,42 +117,22 @@ impl AgentProcess {
         internal_id: &serde_json::Value,
         response_line: String,
     ) -> bool {
-        let Some(internal_id_str) = internal_id.as_str() else {
-            return false;
-        };
-
-        let mut pending = self.pending_requests.lock().await;
-        let Some((original_request_id, tx)) = pending.remove(internal_id_str) else {
-            return false;
-        };
-
-        // Restore the original request ID in the response
-        if let Ok(mut response_val) = serde_json::from_str::<Value>(&response_line) {
-            if let Some(obj) = response_val.as_object_mut() {
-                obj.insert("id".to_string(), original_request_id);
-                let modified_response =
-                    serde_json::to_string(&response_val).unwrap_or(response_line);
-                let _ = tx.send(modified_response);
-                return true;
-            }
-        }
-
-        // Fallback: send original response if JSON parsing fails
-        let _ = tx.send(response_line);
-        true
+        self.pending_request_tracker
+            .try_complete_pending_request(internal_id, response_line)
+            .await
     }
 
     /// Register a request ID to session ID mapping for response routing
     async fn register_request_session(&self, request_id: String, session_id: String) {
-        let mut mappings = self.request_to_session.lock().await;
-        mappings.insert(request_id, session_id);
+        self.pending_request_tracker
+            .register_request_session(request_id, session_id)
+            .await
     }
 
     /// Look up and remove a session ID by request ID
     /// Returns the session ID if found
     async fn take_request_session(&self, request_id: &str) -> Option<String> {
-        let mut mappings = self.request_to_session.lock().await;
-        mappings.remove(request_id)
+        self.pending_request_tracker.take_request_session(request_id).await
     }
 
     async fn add_session(&self, session_id: String) {
