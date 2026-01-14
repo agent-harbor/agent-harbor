@@ -14,7 +14,9 @@ mod common;
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_tui::settings::{FontStyle, KeyboardOperation, SelectionDialogStyle, Settings};
-use ah_tui::view_model::settings_dialog::{ConfigurationScope, SettingsDialogState, SettingsTab};
+use ah_tui::view_model::settings_dialog::{
+    ActiveAgentsRow, ConfigurationScope, SettingsDialogState, SettingsTab,
+};
 use ah_tui::view_model::{
     ActiveAgentsTabState, AgentSettingsTabState, GeneralTabState, KeyboardShortcutsTabState,
 };
@@ -780,6 +782,222 @@ fn test_keyboard_shortcut_persistence_in_toml() {
     assert!(
         contents.contains("\"Home\""),
         "Keyboard section should persist Home binding as string (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_active_agents_all_toggle_row_toggles_all_agents() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("active_agents_all_toggle");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Provide multiple available agents so the hierarchy has meaningful content.
+    let agent_choice_1 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let agent_choice_2 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Copilot,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Copilot GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    state.active_tab = SettingsTab::ActiveAgents;
+    state.active_agents.available_agents = vec![agent_choice_1.clone(), agent_choice_2.clone()];
+    state.active_agents.enabled_agents.clear();
+
+    // The first row in the hierarchy should be the global all-agents toggle.
+    let rows = state.active_agents.rows();
+    assert!(
+        matches!(rows.first(), Some(ActiveAgentsRow::AllAgentsToggle)),
+        "First row should be AllAgentsToggle (log: {log_hint})"
+    );
+
+    // Select the global toggle row and press Space: should enable all agents.
+    state.active_agents.selected_agent = 0;
+    let space_event = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled_space = state.handle_key_event(&space_event, &settings);
+
+    writeln!(
+        log,
+        "After Space on all toggle: handled={}, enabled_agents={:?}",
+        handled_space, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert!(
+        handled_space,
+        "Space should be handled on all-agents row (log: {log_hint})"
+    );
+    assert_eq!(
+        state.active_agents.enabled_agents.len(),
+        2,
+        "All agents should be enabled after toggling global row (log: {log_hint})"
+    );
+    assert!(
+        state.active_agents.enabled_agents.contains(&agent_choice_1)
+            && state.active_agents.enabled_agents.contains(&agent_choice_2),
+        "Both agents should be present in enabled_agents (log: {log_hint})"
+    );
+
+    // Press Space again: should disable all agents.
+    let handled_space_again = state.handle_key_event(&space_event, &settings);
+
+    writeln!(
+        log,
+        "After second Space on all toggle: handled={}, enabled_agents={:?}",
+        handled_space_again, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert!(
+        handled_space_again,
+        "Second Space should be handled on all-agents row (log: {log_hint})"
+    );
+    assert!(
+        state.active_agents.enabled_agents.is_empty(),
+        "Second toggle on global row should clear all enabled agents (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_active_agents_group_row_toggles_only_that_group() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("active_agents_group_toggle");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Two models for the same Claude agent, and one Copilot agent
+    let claude_model_1 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let claude_model_2 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "haiku".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Haiku".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let copilot_model = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Copilot,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Copilot GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    state.active_tab = SettingsTab::ActiveAgents;
+    state.active_agents.available_agents = vec![
+        claude_model_1.clone(),
+        claude_model_2.clone(),
+        copilot_model.clone(),
+    ];
+    state.active_agents.enabled_agents.clear();
+
+    // Find the first Claude group header row in the hierarchy
+    let rows = state.active_agents.rows();
+    let mut claude_group_row_index = None;
+
+    for (idx, row) in rows.iter().enumerate() {
+        if let ActiveAgentsRow::AgentGroup { software, version } = row {
+            if *software == AgentSoftware::Claude && version == "latest" {
+                claude_group_row_index = Some(idx);
+                break;
+            }
+        }
+    }
+
+    let claude_group_row_index = claude_group_row_index
+        .expect("Claude group header row should be present in Active Agents rows");
+
+    // Select the group header and toggle it on.
+    state.active_agents.selected_agent = claude_group_row_index;
+    let space_event = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    let handled_space = state.handle_key_event(&space_event, &settings);
+
+    writeln!(
+        log,
+        "After Space on Claude group: handled={}, enabled_agents={:?}",
+        handled_space, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert!(
+        handled_space,
+        "Space should be handled on agent group row (log: {log_hint})"
+    );
+
+    // Both Claude models should be enabled; Copilot should remain disabled.
+    assert!(
+        state.active_agents.enabled_agents.contains(&claude_model_1)
+            && state.active_agents.enabled_agents.contains(&claude_model_2),
+        "Toggling Claude group should enable all Claude models (log: {log_hint})"
+    );
+    assert!(
+        !state.active_agents.enabled_agents.contains(&copilot_model),
+        "Toggling Claude group should not affect Copilot model (log: {log_hint})"
+    );
+
+    // Toggle the same group off; it should clear only the Claude models.
+    let handled_space_again = state.handle_key_event(&space_event, &settings);
+
+    writeln!(
+        log,
+        "After second Space on Claude group: handled={}, enabled_agents={:?}",
+        handled_space_again, state.active_agents.enabled_agents
+    )
+    .expect("write log");
+
+    assert!(
+        handled_space_again,
+        "Second Space should be handled on agent group row (log: {log_hint})"
+    );
+    assert!(
+        state
+            .active_agents
+            .enabled_agents
+            .iter()
+            .all(|a| a.agent.software != AgentSoftware::Claude),
+        "Second toggle on Claude group should clear all Claude models (log: {log_hint})"
     );
 }
 

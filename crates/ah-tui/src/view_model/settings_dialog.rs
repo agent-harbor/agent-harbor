@@ -320,12 +320,31 @@ impl AgentSettingsTabState {
     }
 }
 
+/// Row type for the Active Agents tab list.
+///
+/// This allows the UI to present a hierarchical view:
+/// - A single global toggle affecting all agents/models
+/// - Per-agent group headers (software + version)
+/// - Individual model choices under each agent group
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveAgentsRow {
+    /// Global row that toggles all agents and models
+    AllAgentsToggle,
+    /// Header row for a specific agent software + version
+    AgentGroup {
+        software: AgentSoftware,
+        version: String,
+    },
+    /// Row for a specific agent/model choice, referencing its index in available_agents
+    AgentModel { index: usize },
+}
+
 /// Active agents tab state
 #[derive(Debug, Clone, Default)]
 pub struct ActiveAgentsTabState {
-    /// Currently selected agent index
+    /// Currently selected row index within the hierarchical list
     pub selected_agent: usize,
-    /// List of available agent choices
+    /// List of available agent choices (flat source of truth)
     pub available_agents: Vec<AgentChoice>,
     /// Set of enabled agent choices
     pub enabled_agents: Vec<AgentChoice>,
@@ -333,6 +352,98 @@ pub struct ActiveAgentsTabState {
     pub experimental_toggles: HashMap<AgentSoftware, bool>,
     /// Scroll offset
     pub scroll_offset: usize,
+}
+
+impl ActiveAgentsTabState {
+    /// Build the hierarchical row list for the Active Agents tab.
+    ///
+    /// Rows are ordered as:
+    /// - Global "all agents" toggle
+    /// - For each (software, version) group in the order they first appear
+    ///   in available_agents:
+    ///     - Agent group header
+    ///     - One row per model belonging to that group
+    pub fn rows(&self) -> Vec<ActiveAgentsRow> {
+        let mut rows = Vec::new();
+
+        if self.available_agents.is_empty() {
+            return rows;
+        }
+
+        // Always start with a global toggle row
+        rows.push(ActiveAgentsRow::AllAgentsToggle);
+
+        use std::collections::HashMap as StdHashMap;
+
+        // Group indices by (software, version) while preserving first-seen order
+        let mut groups: StdHashMap<(AgentSoftware, String), Vec<usize>> = StdHashMap::new();
+        let mut group_order: Vec<(AgentSoftware, String)> = Vec::new();
+
+        for (idx, choice) in self.available_agents.iter().enumerate() {
+            let key = (choice.agent.software.clone(), choice.agent.version.clone());
+            if !groups.contains_key(&key) {
+                group_order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(idx);
+        }
+
+        for (software, version) in &group_order {
+            rows.push(ActiveAgentsRow::AgentGroup {
+                software: software.clone(),
+                version: version.clone(),
+            });
+
+            if let Some(indices) = groups.get(&((*software).clone(), (*version).clone())) {
+                for index in indices {
+                    rows.push(ActiveAgentsRow::AgentModel { index: *index });
+                }
+            }
+        }
+
+        rows
+    }
+
+    /// Number of rows currently visible in the Active Agents tab
+    pub fn row_count(&self) -> usize {
+        self.rows().len()
+    }
+
+    /// Return true if all available agents are currently enabled
+    pub fn all_agents_enabled(&self) -> bool {
+        if self.available_agents.is_empty() {
+            return false;
+        }
+        self.available_agents.iter().all(|choice| self.enabled_agents.contains(choice))
+    }
+
+    /// Return true if at least one agent is enabled
+    pub fn any_agents_enabled(&self) -> bool {
+        !self.enabled_agents.is_empty()
+    }
+
+    /// Return (all_enabled, any_enabled) for a specific (software, version) group
+    pub fn group_enabled_state(&self, software: &AgentSoftware, version: &str) -> (bool, bool) {
+        let mut any = false;
+        let mut all = true;
+        let mut found_any = false;
+
+        for choice in &self.available_agents {
+            if &choice.agent.software == software && choice.agent.version == version {
+                found_any = true;
+                let enabled = self.enabled_agents.contains(choice);
+                any |= enabled;
+                if !enabled {
+                    all = false;
+                }
+            }
+        }
+
+        if !found_any {
+            (false, false)
+        } else {
+            (all, any)
+        }
+    }
 }
 
 /// Comprehensive settings dialog state
@@ -689,8 +800,8 @@ impl SettingsDialogState {
                 }
             }
             SettingsTab::ActiveAgents => {
-                if self.active_agents.selected_agent + 1 < self.active_agents.available_agents.len()
-                {
+                let row_count = self.active_agents.row_count();
+                if row_count > 0 && self.active_agents.selected_agent + 1 < row_count {
                     self.active_agents.selected_agent += 1;
                 }
             }
@@ -783,19 +894,9 @@ impl SettingsDialogState {
                 _ => {}
             },
             SettingsTab::ActiveAgents => {
-                // Toggle agent enabled state
-                if let Some(agent) =
-                    self.active_agents.available_agents.get(self.active_agents.selected_agent)
-                {
-                    let agent = agent.clone();
-                    if let Some(pos) =
-                        self.active_agents.enabled_agents.iter().position(|a| a == &agent)
-                    {
-                        self.active_agents.enabled_agents.remove(pos);
-                    } else {
-                        self.active_agents.enabled_agents.push(agent);
-                    }
-                }
+                // Delegate to the Active Agents toggle logic, which understands the
+                // hierarchical row model (all-agents, agent groups, individual models).
+                self.toggle_selected_agent();
             }
             _ => {}
         }
@@ -1408,8 +1509,8 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                let max_agents = self.active_agents.available_agents.len();
-                if max_agents > 0 && self.active_agents.selected_agent < max_agents - 1 {
+                let row_count = self.active_agents.row_count();
+                if row_count > 0 && self.active_agents.selected_agent + 1 < row_count {
                     self.active_agents.selected_agent += 1;
                 }
                 true
@@ -1460,16 +1561,57 @@ impl SettingsDialogState {
 
     /// Toggle the selected agent's enabled state
     fn toggle_selected_agent(&mut self) {
-        if let Some(agent) =
-            self.active_agents.available_agents.get(self.active_agents.selected_agent)
-        {
-            let agent_clone = agent.clone();
-            if self.active_agents.enabled_agents.contains(&agent_clone) {
-                self.active_agents.enabled_agents.retain(|a| a != &agent_clone);
-            } else {
-                self.active_agents.enabled_agents.push(agent_clone);
+        let rows = self.active_agents.rows();
+
+        if rows.is_empty() {
+            return;
+        }
+
+        if let Some(row) = rows.get(self.active_agents.selected_agent) {
+            match row {
+                ActiveAgentsRow::AllAgentsToggle => {
+                    // Toggle all agents on/off.
+                    if self.active_agents.all_agents_enabled() {
+                        self.active_agents.enabled_agents.clear();
+                    } else {
+                        self.active_agents.enabled_agents =
+                            self.active_agents.available_agents.clone();
+                    }
+                    self.has_unsaved_changes = true;
+                }
+                ActiveAgentsRow::AgentGroup { software, version } => {
+                    // Toggle all models belonging to this agent group.
+                    let (all_enabled, any_enabled) =
+                        self.active_agents.group_enabled_state(software, version);
+
+                    let should_enable = !all_enabled || !any_enabled;
+
+                    for choice in &self.active_agents.available_agents {
+                        if &choice.agent.software == software && choice.agent.version == *version {
+                            if should_enable {
+                                if !self.active_agents.enabled_agents.contains(choice) {
+                                    self.active_agents.enabled_agents.push(choice.clone());
+                                }
+                            } else {
+                                self.active_agents.enabled_agents.retain(|a| a != choice);
+                            }
+                        }
+                    }
+
+                    self.has_unsaved_changes = true;
+                }
+                ActiveAgentsRow::AgentModel { index } => {
+                    if let Some(agent) = self.active_agents.available_agents.get(*index) {
+                        let agent_clone = agent.clone();
+                        if self.active_agents.enabled_agents.contains(&agent_clone) {
+                            self.active_agents.enabled_agents.retain(|a| a != &agent_clone);
+                        } else {
+                            self.active_agents.enabled_agents.push(agent_clone);
+                        }
+                        self.has_unsaved_changes = true;
+                    }
+                }
             }
-            self.has_unsaved_changes = true;
         }
     }
 
