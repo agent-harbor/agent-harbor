@@ -12,6 +12,17 @@
 //!
 //! This is an initial scaffold; live streaming into the TUI and richer mappings
 //! (terminal/tool/file events) will follow in the next milestone.
+//!
+//! # Architecture Note
+//!
+//! The TUI uses the SDK connection layer (ClientSideConnection) because:
+//! 1. It's single-session (no multi-client multiplexing needed)
+//! 2. It can use LocalSet + spawn_local pattern for optimal performance
+//! 3. The SDK ensures protocol correctness and handles ACP framing
+//! 4. Unlike the access point, the TUI doesn't need ID rewriting or session sharing
+//!
+//! See specs/Public/ACP-Gaps.status.org M5 for the rationale behind keeping
+//! this architecture while using shared translation utilities from ah-acp-bridge.
 
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -477,11 +488,12 @@ fn format_plan(plan: &acp::Plan) -> String {
     )
 }
 
+/// Convert ACP tool call status to domain ToolStatus, using the shared translation
+/// utility from ah-acp-bridge. Handles None/Pending/InProgress as Started.
 fn tool_status_from_acp(status: Option<acp::ToolCallStatus>) -> ToolStatus {
     match status {
-        Some(acp::ToolCallStatus::Completed) => ToolStatus::Completed,
-        Some(acp::ToolCallStatus::Failed) => ToolStatus::Failed,
-        _ => ToolStatus::Started,
+        Some(status) => ah_acp_bridge::translation::map_tool_status(&status),
+        None => ToolStatus::Started,
     }
 }
 

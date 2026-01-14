@@ -76,11 +76,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
         SessionUpdate::UserMessageChunk { .. } => vec![],
         SessionUpdate::ToolCall(call) => vec![TaskEvent::ToolUse {
             tool_name: call.title.clone(),
-            tool_args: call
-                .raw_input
-                .as_ref()
-                .unwrap_or(&serde_json::Value::Null)
-                .clone(),
+            tool_args: call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null).clone(),
             tool_execution_id: call.id.0.to_string(),
             status: map_tool_status(&call.status),
             ts: Utc::now(),
@@ -93,12 +89,8 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                 .as_ref()
                 .map(map_tool_status)
                 .unwrap_or(ToolStatus::Started);
-            let tool_output = update
-                .fields
-                .raw_output
-                .as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_default();
+            let tool_output =
+                update.fields.raw_output.as_ref().map(|v| v.to_string()).unwrap_or_default();
 
             vec![TaskEvent::ToolResult {
                 tool_name,
@@ -122,7 +114,11 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
     }
 }
 
-fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
+/// Maps ACP protocol ToolCallStatus to domain ToolStatus.
+///
+/// This shared utility ensures consistent status translation across all Harbor components
+/// (REST gateway, CLI, TUI) that consume ACP events.
+pub fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
     match status {
         ToolCallStatus::Pending => ToolStatus::Started,
         ToolCallStatus::InProgress => ToolStatus::Started,
@@ -135,8 +131,8 @@ fn map_tool_status(status: &ToolCallStatus) -> ToolStatus {
 mod tests {
     use super::*;
     use agent_client_protocol::{
-        SessionId, SessionNotification, TextContent, ToolCall, ToolCallId,
-        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        SessionId, SessionNotification, TextContent, ToolCall, ToolCallId, ToolCallUpdate,
+        ToolCallUpdateFields, ToolKind,
     };
     use serde_json::json;
 
@@ -159,7 +155,9 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TaskEvent::Thought { thought, reasoning, .. } => {
+            TaskEvent::Thought {
+                thought, reasoning, ..
+            } => {
                 assert_eq!(thought, "Analyzing the problem...");
                 assert_eq!(reasoning, &None);
             }
