@@ -41,3 +41,20 @@ pub enum WorkingCopyMode {
     /// Execute directly in the original working copy (no isolation).
     InPlace,
 }
+
+/// JSON output structure from the `ah agent workspace prepare --json` command.
+///
+/// This type is used for serializing the result of workspace preparation
+/// and for deserializing the output when invoking the workspace prepare command
+/// as a subprocess.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePrepareOutput {
+    /// The path to the prepared workspace where the agent should execute.
+    pub exec_path: std::path::PathBuf,
+    /// The working copy mode that was used (e.g., "worktree", "cow_overlay", "in_place").
+    pub working_copy: String,
+    /// The snapshot provider that was used (e.g., "git", "zfs", "btrfs", "none").
+    pub provider: String,
+    /// An optional cleanup token that can be used to clean up the workspace later.
+    pub cleanup_token: Option<String>,
+}
