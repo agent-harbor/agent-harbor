@@ -918,8 +918,29 @@ pub fn render_model_selection_modal_with_hit_regions(
         };
         frame.render_widget(loading_paragraph, loading_rect);
     } else {
-        // Calculate visible range
-        let start_index = modal.selected_index.saturating_sub(3);
+        // Calculate visible range - show all items if they fit, otherwise scroll to keep selected visible
+        let total_items = modal.filtered_options.len();
+        let available_height = options_area.height as usize;
+
+        let (start_index, end_index) = if total_items <= available_height {
+            // All items fit, show them all
+            (0, total_items)
+        } else {
+            // Need to scroll - ensure selected item is visible
+            let half_window = available_height / 2;
+            let start = modal.selected_index.saturating_sub(half_window);
+            let end = (start + available_height).min(total_items);
+
+            // Adjust start if we're near the end
+            let start = if end == total_items {
+                end.saturating_sub(available_height)
+            } else {
+                start
+            };
+
+            (start, end)
+        };
+
         let visible_options: Vec<(
             usize,
             &crate::view_model::agents_selector_model::FilteredOption,
@@ -928,7 +949,7 @@ pub fn render_model_selection_modal_with_hit_regions(
             .iter()
             .enumerate()
             .skip(start_index)
-            .take(options_area.height as usize)
+            .take(end_index - start_index)
             .collect();
 
         for (i, (global_idx, option_item)) in visible_options.into_iter().enumerate() {
