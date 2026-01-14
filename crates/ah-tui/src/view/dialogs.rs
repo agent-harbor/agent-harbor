@@ -604,38 +604,126 @@ fn render_active_agents_tab(
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
-        for (i, choice) in available_agents.iter().enumerate() {
+        use crate::view_model::settings_dialog::ActiveAgentsRow;
+
+        let rows = settings_state.active_agents.rows();
+
+        for (i, row) in rows.iter().enumerate() {
             let is_selected = i == settings_state.active_agents.selected_agent;
-            let is_enabled = settings_state.active_agents.enabled_agents.contains(choice);
 
-            let checkbox = if is_enabled { "[✓]" } else { "[ ]" };
+            match row {
+                ActiveAgentsRow::AllAgentsToggle => {
+                    let (all_enabled, any_enabled) = (
+                        settings_state.active_agents.all_agents_enabled(),
+                        settings_state.active_agents.any_agents_enabled(),
+                    );
 
-            let style = if is_selected {
-                Style::default().fg(theme.text).bg(theme.primary).add_modifier(Modifier::DIM)
-            } else {
-                Style::default().fg(theme.text)
-            };
+                    let checkbox = if all_enabled {
+                        "[✓]"
+                    } else if any_enabled {
+                        "[-]"
+                    } else {
+                        "[ ]"
+                    };
 
-            let checkbox_style = if is_enabled {
-                Style::default().fg(theme.success)
-            } else {
-                Style::default().fg(theme.muted)
-            };
+                    let style = if is_selected {
+                        Style::default()
+                            .fg(theme.text)
+                            .bg(theme.primary)
+                            .add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
 
-            // Prefer the human-friendly display name when available; fall back to
-            // the raw model identifier otherwise.
-            let label = choice.display_name.clone().unwrap_or_else(|| choice.model.clone());
+                    let checkbox_style = if all_enabled || any_enabled {
+                        Style::default().fg(theme.success)
+                    } else {
+                        Style::default().fg(theme.muted)
+                    };
 
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", checkbox), checkbox_style),
-                Span::styled(label, style),
-            ]));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {} ", checkbox), checkbox_style),
+                        Span::styled("All agents and models", style),
+                    ]));
+                }
+                ActiveAgentsRow::AgentGroup { software, version } => {
+                    let (all_enabled, any_enabled) =
+                        settings_state.active_agents.group_enabled_state(software, version);
+
+                    let checkbox = if all_enabled {
+                        "[✓]"
+                    } else if any_enabled {
+                        "[-]"
+                    } else {
+                        "[ ]"
+                    };
+
+                    let style = if is_selected {
+                        Style::default()
+                            .fg(theme.text)
+                            .bg(theme.primary)
+                            .add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+
+                    let checkbox_style = if all_enabled || any_enabled {
+                        Style::default().fg(theme.success)
+                    } else {
+                        Style::default().fg(theme.muted)
+                    };
+
+                    // Use the Debug-style variant name (e.g., "Claude") to
+                    // display agent software with an initial capital letter.
+                    let software_name = format!("{:?}", software);
+                    let label = format!("{} ({})", software_name, version);
+
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {} ", checkbox), checkbox_style),
+                        Span::styled(label, style),
+                    ]));
+                }
+                ActiveAgentsRow::AgentModel { index } => {
+                    if let Some(choice) = available_agents.get(*index) {
+                        let is_enabled =
+                            settings_state.active_agents.enabled_agents.contains(choice);
+
+                        let checkbox = if is_enabled { "[✓]" } else { "[ ]" };
+
+                        let style = if is_selected {
+                            Style::default()
+                                .fg(theme.text)
+                                .bg(theme.primary)
+                                .add_modifier(Modifier::DIM)
+                        } else {
+                            Style::default().fg(theme.text)
+                        };
+
+                        let checkbox_style = if is_enabled {
+                            Style::default().fg(theme.success)
+                        } else {
+                            Style::default().fg(theme.muted)
+                        };
+
+                        // Prefer the human-friendly display name when available; fall back to
+                        // the raw model identifier otherwise.
+                        let label =
+                            choice.display_name.clone().unwrap_or_else(|| choice.model.clone());
+
+                        lines.push(Line::from(vec![
+                            // Extra indentation to visually nest models under their agent
+                            Span::styled(format!("    {} ", checkbox), checkbox_style),
+                            Span::styled(label, style),
+                        ]));
+                    }
+                }
+            }
         }
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "  Press Space to toggle selection",
+        "  Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model",
         Style::default().fg(theme.muted).italic(),
     )]));
 

@@ -6439,7 +6439,7 @@ impl ViewModel {
                             }
                         }
                         SettingsTab::ActiveAgents => {
-                            if field_index < settings_dialog.active_agents.available_agents.len() {
+                            if field_index < settings_dialog.active_agents.row_count() {
                                 settings_dialog.active_agents.selected_agent = field_index;
                                 self.needs_redraw = true;
                             }
