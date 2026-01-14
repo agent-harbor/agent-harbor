@@ -495,7 +495,7 @@ impl TaskExecutor {
                 &format!("{:?}", internal_session.session.agent.agent.software),
                 "sonnet", // Default model for REST server
                 &internal_session.session.task.prompt,
-                ah_core::WorkingCopyMode::Snapshots, // Server uses snapshot mode
+                ah_core::WorkingCopyMode::Auto, // Server uses auto snapshot mode
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
                 )),

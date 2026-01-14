@@ -92,10 +92,10 @@ pub use local_task_manager::LocalTaskManager;
 pub use remote_workspace_files_enumerator::RemoteWorkspaceFilesEnumerator;
 
 /// Re-export domain types
-pub use ah_domain_types::{LogLevel, TaskState, ToolStatus};
+pub use ah_domain_types::{LogLevel, TaskState, ToolStatus, WorkingCopyMode};
 
 /// Agent execution engine for spawning and managing agent processes.
-pub use agent_executor::{AgentExecutionConfig, AgentExecutor, WorkingCopyMode};
+pub use agent_executor::{AgentExecutionConfig, AgentExecutor};
 
 /// Agent catalog and enumeration functionality.
 pub use agent_catalog::{
