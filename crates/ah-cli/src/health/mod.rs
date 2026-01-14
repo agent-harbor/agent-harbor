@@ -16,6 +16,17 @@ use formatters::{HumanReadableFormatter, JsonFormatter};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
+/// Agent credential checking level
+#[derive(Clone, Debug, clap::ValueEnum)]
+pub enum AgentCredentialCheck {
+    /// Skip credential checking entirely
+    Skip,
+    /// Check credentials with standard behavior (default)
+    Check,
+    /// Check credentials and show sensitive token information (debug mode)
+    Debug,
+}
+
 /// Arguments for the health command
 #[derive(Args, Debug)]
 #[command(about = "Perform diagnostic health checks")]
@@ -32,16 +43,14 @@ pub struct HealthArgs {
     #[arg(long, help = "Output in JSON format")]
     pub(crate) json: bool,
 
-    /// Suppress warnings, only show errors
-    #[arg(long, help = "Suppress warnings, only show errors")]
-    pub(crate) quiet: bool,
-
-    /// Show credential paths and related info in output (does NOT expose actual tokens/secrets yet)
+    /// Agent credential checking level
     #[arg(
         long,
-        help = "Show credential paths and related info in output (does NOT expose actual tokens/secrets yet; planned for future)"
+        value_enum,
+        default_value = "check",
+        help = "Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)"
     )]
-    pub(crate) with_credentials: bool,
+    pub(crate) check_agent_credentials: AgentCredentialCheck,
 
     /// Path to analyze for filesystem snapshot provider status (default: current working directory)
     #[arg(long, help = "Path to analyze for filesystem snapshot provider status")]
@@ -74,6 +83,13 @@ impl HealthArgs {
             Some(fs_snapshot::collect_fs_snapshot_health(&path))
         };
 
+        // Determine credential display and exit behavior based on check level
+        let (show_credentials, exit_on_auth_failures) = match self.check_agent_credentials {
+            AgentCredentialCheck::Skip => (false, false),
+            AgentCredentialCheck::Check => (false, true),
+            AgentCredentialCheck::Debug => (true, false),
+        };
+
         // Check if any agent has authentication issues for exit code
         let has_auth_issues =
             agent_statuses.iter().any(|status| status.available && !status.authenticated);
@@ -89,7 +105,7 @@ impl HealthArgs {
                 &multiplexers,
                 &agent_statuses,
                 fs_snapshot_status.as_ref(),
-                self.with_credentials,
+                show_credentials,
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -101,14 +117,17 @@ impl HealthArgs {
                     &multiplexers,
                     &agent_statuses,
                     fs_snapshot_status.as_ref(),
-                    self.with_credentials
+                    show_credentials
                 )
             );
         }
 
         // Exit with non-zero code if any requested agent tool is present but unauthenticated
-        // unless --quiet is set (which permits soft warnings according to spec)
-        if has_auth_issues && !self.quiet {
+        // unless configured not to exit on auth failures
+        if has_auth_issues && exit_on_auth_failures {
+            eprintln!(
+                "Error: Some agent tools are available but not authenticated. Use --check-agent-credentials=skip to ignore this error."
+            );
             info!("Exiting with code 1 due to authentication issues");
             std::process::exit(1);
         }

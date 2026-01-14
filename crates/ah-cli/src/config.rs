@@ -1097,8 +1097,7 @@ editor = "vim"
         let health_args = HealthArgs {
             supported_agents: Some(vec!["codex".to_string(), "claude".to_string()]),
             json: false,
-            quiet: false,
-            with_credentials: false,
+            check_agent_credentials: crate::health::AgentCredentialCheck::Check,
             path: None,
             skip_fs: false,
         };
