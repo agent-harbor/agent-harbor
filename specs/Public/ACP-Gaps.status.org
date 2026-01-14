@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Consider implementing M4 (AcpAgentPool Process Sharing) if process reuse is needed
+  :next_steps: M7 (Terminal Interceptor Integration), M8 (Event Translation Integration), M9 (SessionState Deduplication)
   :last_updated: 2026-01-14
-  :current_milestone: COMPLETE (M0.5, M1, M1.5, M2, M3, M5, M6 implemented; M4 deferred)
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -24,96 +24,42 @@
   The access point should use the pull API (~poll_event()~) to forward events to IDE clients,
   while the Agent Activity TUI should use the push API (via ~TaskManagerSink~) to feed into UI.
 
-  *Current state:* Core components (~AcpAgentSession~, ~AcpAgentPool~, ~MessageRewriter~,
-  ~TerminalCommandExecutor~, ~TaskManagerSink~) are implemented in ~ah-agents~ crate.
+* Architecture Overview
 
-  *Completed milestones* (as of 2026-01-14):
-  - M0.5: Typed ACP parsing layer using SDK types (~ah-acp-bridge/src/parsing.rs~)
-  - M1: ACP message translation (~ah-acp-bridge/src/translation.rs~)
-  - M1.5: Terminal interception consolidation (~ah-agents/src/terminal_interceptor.rs~)
-  - M2: Exit code propagation from ~PassthroughRecorder~ through ~TerminalCommandExecutor~
-  - M3: Access point uses shared parsing utilities
-  - M5: TUI client architecture documented (SDK hybrid approach)
-  - M6: REST server SSE integration tested
+  The ACP implementation currently has three distinct client implementations:
 
-* Milestones
+  | Component | File | Lines | Use Case |
+  |-----------+------+-------+----------|
+  | Access Point | access_point.rs | 1710 | Multi-client Unix socket server with process pooling |
+  | AcpAgentSession | acp_session.rs | 949 | Single-session client with pull/push event modes |
+  | TUI Client | acp_client.rs | ~800 | SDK-based client for TUI with LocalSet execution |
+
+  *Current state:* Shared utilities exist (~ah-acp-bridge~, ~terminal_interceptor.rs~,
+  ~message_rewriter.rs~) but are not fully integrated. Each client still has duplicated
+  logic that should use the shared utilities.
+
+  *Key architectural constraint:* The ACP Rust SDK requires ~#[async_trait(?Send)]~ which
+  mandates ~LocalSet~ execution. This prevents the TUI client from migrating to ~AcpAgentSession~
+  without significant refactoring. The access point's multi-session process sharing also
+  requires a different architecture than ~AcpAgentSession~'s 1:1 session-to-process model.
+
+* Completed Milestones (Utilities Created)
 
 ** M0: Core Component Extraction
    :PROPERTIES:
    :status: completed
    :END:
 
+   Extracted shared ACP handling code from access_point.rs into reusable modules.
+
 *** Deliverables
-    - [x] Extract ~MessageRewriter~ to ~ah-agents/src/message_rewriter.rs~
-    - [x] Implement ~TerminalCommandExecutor~ in ~ah-agents/src/terminal_executor.rs~
-    - [x] Implement ~AcpAgentSession~ in ~ah-agents/src/acp_session.rs~
-    - [x] Implement ~AcpAgentPool~ in ~ah-agents/src/acp_pool.rs~
-    - [x] Implement ~TaskManagerSink~ in ~ah-agents/src/task_manager_sink.rs~
-    - [x] Add new ~TaskEvent~ variants: ~SandboxCommandStarted~, ~SandboxCommandCompleted~, ~RawAcpMessage~
-    - [x] Define ~AgentActivitySource~ and ~AgentActivitySink~ traits in ~ah-domain-types~
-
-*** Verification
-    - test_name: test_terminal_executor_config_default
-      file: crates/ah-agents/src/terminal_executor.rs
-      description: Verifies TerminalExecConfig defaults are sensible (120 cols, 40 rows, 5s grace period)
-      status: passing
-
-    - test_name: test_terminal_executor_creation
-      file: crates/ah-agents/src/terminal_executor.rs
-      description: Verifies TerminalCommandExecutor can be created with custom config
-      status: passing
-
-    - test_name: test_terminal_handle_running_state
-      file: crates/ah-agents/src/terminal_executor.rs
-      description: Verifies TerminalHandle correctly tracks running state
-      status: passing
-
-    - test_name: test_task_manager_sink_creation
-      file: crates/ah-agents/src/task_manager_sink.rs
-      description: Verifies TaskManagerSink can be created with task ID
-      status: passing
-
-    - test_name: test_task_manager_sink_forwards_events
-      file: crates/ah-agents/src/task_manager_sink.rs
-      description: Verifies events are forwarded via broadcast channel
-      status: passing
-
-    - test_name: test_build_snapshot_command_without_socket
-      file: crates/ah-agents/src/snapshot.rs
-      description: Verifies snapshot command builds correctly without recorder socket
-      status: passing
-
-    - test_name: test_build_snapshot_command_with_socket
-      file: crates/ah-agents/src/snapshot.rs
-      description: Verifies snapshot command includes recorder socket when env var is set
-      status: passing
-
-*** Implementation Details
-    The refactoring extracted shared ACP handling code from access_point.rs into
-    reusable modules in the ah-agents crate. Key architectural decisions:
-
-    1. *ID Rewriting Consolidation*: ~MessageRewriter~ handles all 4 types of ID rewriting:
-       - Request ID rewriting (UUID generation for collision prevention)
-       - Session ID rewriting (internal vs external session IDs)
-       - Terminal/create detection and extraction
-       - Request-to-session mapping for routing responses
-
-    2. *Terminal Execution Abstraction*: ~TerminalCommandExecutor~ wraps ~PassthroughRecorder~
-       with thread-spawning pattern (required because PassthroughRecorder uses non-Send types).
-       Each terminal runs in a dedicated thread with its own tokio runtime.
-
-    3. *Unified Event Interface*: ~AgentActivitySource~/~AgentActivitySink~ traits provide
-       both pull mode (~wait_for_events()~ + ~poll_event()~) and push mode (~attach_sink()~)
-       for event consumption.
-
-*** Key Source Files
-    - crates/ah-agents/src/acp_session.rs - Main AcpAgentSession implementation (939 lines)
-    - crates/ah-agents/src/acp_pool.rs - Multi-session pool management
-    - crates/ah-agents/src/message_rewriter.rs - ID rewriting logic
-    - crates/ah-agents/src/terminal_executor.rs - Terminal command execution
-    - crates/ah-agents/src/task_manager_sink.rs - Adapter to TaskManager broadcast channels
-    - crates/ah-domain-types/src/session.rs - AgentActivitySource/Sink traits, SessionState enum
-    - crates/ah-core/src/task_manager.rs - TaskEvent enum with new variants
+    - [x] ~MessageRewriter~ in ~ah-agents/src/message_rewriter.rs~ (531 lines)
+    - [x] ~TerminalCommandExecutor~ in ~ah-agents/src/terminal_executor.rs~ (654 lines)
+    - [x] ~AcpAgentSession~ in ~ah-agents/src/acp_session.rs~ (949 lines)
+    - [x] ~AcpAgentPool~ in ~ah-agents/src/acp_pool.rs~ (436 lines)
+    - [x] ~TaskManagerSink~ in ~ah-agents/src/task_manager_sink.rs~
+    - [x] New ~TaskEvent~ variants: ~SandboxCommandStarted~, ~SandboxCommandCompleted~, ~RawAcpMessage~
+    - [x] ~AgentActivitySource~ and ~AgentActivitySink~ traits in ~ah-domain-types~
 
 ** M0.5: Typed ACP Parsing Layer
    :PROPERTIES:
@@ -121,213 +67,87 @@
    :commit: 62eb55bd
    :END:
 
-   *Summary*: Created a typed parsing layer using SDK types without requiring the single-threaded
-   SDK connection layer. This provides protocol correctness while allowing multi-threaded architecture.
+   Created a typed parsing layer using SDK types without requiring the single-threaded
+   SDK connection layer.
 
 *** Deliverables
-    - [x] Created ~ah-acp-bridge/src/parsing.rs~ with ~AcpMessage~ enum
-    - [x] Implemented ~parse_acp_message()~ using SDK's ~agent_client_protocol~ types
-    - [x] Implemented ~extract_session_id()~ for session routing
-    - [x] Implemented ~is_terminal_create()~ for terminal interception detection
+    - [x] ~ah-acp-bridge/src/parsing.rs~ with ~AcpMessage~ enum (394 lines)
+    - [x] ~parse_acp_message()~ using SDK's ~agent_client_protocol~ types
+    - [x] ~extract_session_id()~ for session routing
+    - [x] ~is_terminal_create()~ for terminal interception detection
 
-*** Key Source Files
-    - crates/ah-acp-bridge/src/parsing.rs - Core typed parsing layer
-    - crates/ah-acp-bridge/src/lib.rs - Re-exports parsing utilities
-
-** M1: ACP Message Translation
+** M1: ACP Message Translation (Utility Created)
    :PROPERTIES:
-   :status: completed
+   :status: partial
    :commit: 62eb55bd
    :END:
 
-   *Summary*: Implemented full ACP message to TaskEvent translation for semantic event processing.
+   Created ACP message to TaskEvent translation function, but *not yet integrated*
+   into ~acp_session.rs~ or ~access_point.rs~.
 
 *** Deliverables
-    - [x] Implemented ~acp_message_to_task_events()~ function in ~ah-acp-bridge/src/translation.rs~
+    - [x] ~acp_message_to_task_events()~ function in ~ah-acp-bridge/src/translation.rs~ (401 lines)
     - [x] Parse ~session/update~ notifications for tool calls, results, status changes
     - [x] Parse error responses and emit appropriate events
-    - [x] Handle all ~SessionUpdate~ variants from ACP protocol
-    - [x] Made ~map_tool_status()~ public for use by TUI
+    - [x] ~map_tool_status()~ made public for TUI use
+    - [ ] *NOT INTEGRATED*: ~acp_session.rs~ still uses inline JSON parsing (lines 785-802)
+    - [ ] *NOT INTEGRATED*: ~access_point.rs~ forwards raw JSON without translation
 
-*** Key Source Files
-    - crates/ah-acp-bridge/src/translation.rs - ACP to TaskEvent translation
-    - crates/ah-acp-bridge/src/parsing.rs - Typed message parsing
-    - resources/acp-specs/rust/acp.rs - SessionUpdate enum definition (ACP types from external spec)
+** M1.5: Terminal Interception Consolidation (Utility Created)
+   :PROPERTIES:
+   :status: partial
+   :commit: 62eb55bd
+   :END:
 
-** M1.5: Terminal Interception Consolidation
+   Created shared terminal interception module, but *not fully integrated* into ~acp_session.rs~.
+
+*** Deliverables
+    - [x] ~ah-agents/src/terminal_interceptor.rs~ with shared logic (450 lines)
+    - [x] ~intercept_terminal_create()~ function
+    - [x] ~TerminalInterceptResult~ and ~TerminalInterceptError~ types
+    - [ ] *NOT INTEGRATED*: ~acp_session.rs~ lines 651-757 (~107 LOC) still has inline duplication
+    - [ ] *NOT INTEGRATED*: ~access_point.rs~ lines 451-547 (~97 LOC) still has inline duplication
+
+** M2: Exit Code Propagation
    :PROPERTIES:
    :status: completed
    :commit: 62eb55bd
    :END:
 
-   *Summary*: Consolidated ~200 LOC of duplicated terminal interception logic from
-   ~access_point.rs~ and ~acp_session.rs~ into a shared module.
+   Exit codes properly captured from ~PassthroughRecorder~ and propagated through
+   ~TerminalCommandExecutor~ to ~AcpAgentSession~.
 
 *** Deliverables
-    - [x] Created ~ah-agents/src/terminal_interceptor.rs~ with shared logic
-    - [x] Implemented ~intercept_terminal_create()~ function
-    - [x] Defined ~TerminalInterceptResult~ and ~TerminalInterceptError~ types
-    - [x] Updated ~acp_session.rs~ to use the shared interceptor
-
-*** Key Source Files
-    - crates/ah-agents/src/terminal_interceptor.rs - Shared interception logic
-    - crates/ah-agents/src/acp_session.rs - Uses terminal_interceptor
-
-** M2: Exit Code and Output Stats Propagation
-   :PROPERTIES:
-   :status: completed
-   :commit: 62eb55bd
-   :END:
-
-   *Summary*: Exit codes are now properly captured from ~PassthroughRecorder~ and propagated
-   through ~TerminalCommandExecutor~ to ~AcpAgentSession~.
-
-*** Deliverables
-    - [x] Added ~exit_status~ field to ~TerminalHandle~ struct
-    - [x] Modified spawned thread in ~create_terminal()~ to capture ~PassthroughRecorder::run()~ result
-    - [x] Added ~get_exit_status()~ and ~get_output_stats()~ methods to ~TerminalCommandExecutor~
-    - [x] Updated ~AcpAgentSession~ to retrieve and emit actual exit code
+    - [x] ~exit_status~ field in ~TerminalHandle~ struct
+    - [x] ~get_exit_status()~ and ~get_output_stats()~ methods
+    - [x] ~AcpAgentSession~ retrieves actual exit code
 
 *** Verification
     - test_name: test_terminal_executor_exit_code_capture
       file: crates/ah-agents/src/terminal_executor.rs
-      description: Verifies exit code is properly captured and retrievable
       status: passing
 
-*** Key Source Files
-    - crates/ah-agents/src/terminal_executor.rs - Exit status capture in TerminalHandle
-    - crates/ah-agents/src/acp_session.rs - Uses get_exit_status() for actual values
-
-** M3: Access Point Refactoring
+** M3: Access Point Shared Parsing
    :PROPERTIES:
    :status: completed
    :commit: 73d6edc7
    :END:
 
-   *Summary*: The access point now uses shared parsing utilities from M0.5. The existing
-   ~AgentProcess~/~AgentProcessPool~/~SessionEntry~ architecture is preserved as it handles
-   multi-session process sharing which ~AcpAgentSession~ doesn't yet support (see M4).
+   Access point uses shared parsing utilities from M0.5 for session ID extraction
+   and terminal/create detection.
 
 *** Deliverables
-    - [x] Updated ~access_point.rs~ to use ~extract_session_id()~ from ~ah-acp-bridge~
-    - [x] Updated ~access_point.rs~ to use ~is_terminal_create()~ from ~ah-acp-bridge~
-    - [x] Removed duplicated session ID extraction logic
+    - [x] ~access_point.rs~ uses ~extract_session_id()~ from ~ah-acp-bridge~
+    - [x] ~access_point.rs~ uses ~is_terminal_create()~ from ~ah-acp-bridge~
 
-*** Verification
-    - test_name: basic_session_join_early
-      file: crates/ah-cli/tests/acp_session_joining.rs
-      status: passing
-
-    - test_name: late_session_join_after_work
-      file: crates/ah-cli/tests/acp_session_joining.rs
-      status: passing
-
-    - test_name: multi_follower_session_observation
-      file: crates/ah-cli/tests/acp_session_joining.rs
-      status: passing
-
-*** Key Source Files
-    - crates/ah-cli/src/agent/access_point.rs - Uses shared parsing utilities
-    - crates/ah-acp-bridge/src/parsing.rs - Shared parsing functions
-
-** M4: AcpAgentPool Process Sharing (DEFERRED)
-   :PROPERTIES:
-   :status: deferred
-   :END:
-
-   *Gap Summary*: The current ~AcpAgentPool~ spawns one process per session. The access point's
-   ~AgentProcessPool~ supports process reuse across sessions (ACP agents like opencode/goose
-   handle multiple sessions per process). This capability needs to be added to ~AcpAgentPool~.
-
-   *Note*: This milestone was deferred because the access point's existing process sharing
-   implementation is working and well-tested. Migrating to ~AcpAgentPool~ can be done as a
-   future optimization when needed.
-
-*** Deliverables
-    - [ ] Add process sharing to ~AcpAgentPool~
-    - [ ] Implement session-to-process multiplexing
-    - [ ] Handle process capacity limits
-    - [ ] Implement idle timeout for shared processes
-
-*** Verification
-    - test_name: test_acp_pool_process_reuse
-      description: Verifies multiple sessions can share the same agent process
-      status: pending
-
-    - test_name: test_acp_pool_session_isolation
-      description: Verifies sessions are isolated despite sharing a process
-      status: pending
-
-    - test_name: test_acp_pool_process_idle_timeout
-      description: Verifies idle processes are cleaned up after timeout
-      status: pending
-
-    - test_name: test_acp_pool_capacity_limits
-      description: Verifies process capacity limits are enforced
-      status: pending
-
-*** Implementation Details
-    *Current implementation (acp_pool.rs:61-73)*:
-
-    #+begin_src rust
-    pub struct AcpAgentPool {
-        /// Map of session ID to session instance
-        sessions: HashMap<String, AcpAgentSession>,
-        /// Notifier for wait_for_events across all sessions
-        notify: Arc<Notify>,
-    }
-    #+end_src
-
-    Currently each session gets its own ~AcpAgentSession~ which spawns its own process.
-
-    *Reference implementation (access_point.rs:212-...)*:
-
-    The ~AgentProcessPool~ maintains:
-    - Multiple ~AgentProcess~ instances
-    - Tracking of which sessions are handled by which process
-    - Process selection logic for new sessions
-    - Idle timeout cleanup
-
-    *Required changes*:
-
-    1. Add process abstraction layer between pool and sessions
-    2. Route session messages to appropriate shared process
-    3. Handle session-to-process mapping
-    4. Implement process lifecycle (spawn, reuse, cleanup)
-
-*** Key Source Files
-    - crates/ah-agents/src/acp_pool.rs:61-73 - Current simple implementation
-    - crates/ah-cli/src/agent/access_point.rs:212-... - Reference AgentProcessPool
-
-*** Outstanding Tasks
-    - [ ] Design process sharing API
-    - [ ] Implement process-level state separate from session state
-    - [ ] Add session routing within shared processes
-    - [ ] Port idle timeout logic from access_point
-
-** M5: TUI ACP Client Architecture Documentation
+** M5: TUI Client Architecture Documentation
    :PROPERTIES:
    :status: completed
    :commit: 0517a68a
    :END:
 
-   *Summary*: Documented the SDK hybrid approach decision for the TUI ACP client. The TUI
-   uses the SDK types (via ~map_tool_status()~ from ~ah-acp-bridge~) for protocol correctness
-   while maintaining its own connection layer for the required ~LocalSet~ execution model.
-
-   *Architecture Decision*: The TUI's ~acp_client.rs~ implements ~acp::Client~ trait directly
-   because the ACP Rust SDK requires ~#[async_trait(?Send)]~ which mandates ~LocalSet~ execution.
-   Full migration to ~AcpAgentSession~ was deferred as the current approach provides protocol
-   correctness through shared type utilities.
-
-*** Deliverables
-    - [x] Added architecture documentation to ~acp_client.rs~ explaining SDK decision
-    - [x] Updated TUI to use ~map_tool_status()~ from ~ah-acp-bridge~ for type consistency
-    - [x] Preserved existing ~UiClient~ implementation with SDK trait compliance
-
-*** Key Source Files
-    - crates/ah-tui/src/acp_client.rs - Architecture documentation and map_tool_status usage
-    - crates/ah-acp-bridge/src/translation.rs - Shared map_tool_status() function
+   Documented the SDK hybrid approach decision. Full migration to ~AcpAgentSession~ deferred
+   due to SDK's ~#[async_trait(?Send)]~ requirement.
 
 ** M6: REST Server SSE Integration
    :PROPERTIES:
@@ -335,29 +155,208 @@
    :commit: f9f2436d
    :END:
 
-   *Summary*: Added unit tests verifying that ~SandboxCommandStarted~ and ~SandboxCommandCompleted~
-   TaskEvent variants are correctly serialized to SSE-compatible JSON format.
-
-*** Deliverables
-    - [x] Added ~test_sandbox_command_started_to_sse~ test
-    - [x] Added ~test_sandbox_command_completed_to_sse~ test
-    - [x] Verified SSE serialization produces correct JSON format with camelCase keys
-    - [x] Verified event types match expected format ("sandbox_command_started", "sandbox_command_completed")
+   Added unit tests for ~SandboxCommandStarted~ and ~SandboxCommandCompleted~ SSE serialization.
 
 *** Verification
     - test_name: test_sandbox_command_started_to_sse
       file: crates/ah-acp-bridge/tests/translation_tests.rs
-      description: Verifies SandboxCommandStarted produces correct SSE JSON
       status: passing
 
     - test_name: test_sandbox_command_completed_to_sse
       file: crates/ah-acp-bridge/tests/translation_tests.rs
-      description: Verifies SandboxCommandCompleted produces correct SSE JSON
       status: passing
 
-*** Key Source Files
-    - crates/ah-acp-bridge/src/lib.rs - task_event_to_notification() with sandbox event handling
-    - crates/ah-acp-bridge/tests/translation_tests.rs - SSE serialization tests
+* Remaining Work (Integration Milestones)
+
+** M7: Terminal Interceptor Integration
+   :PROPERTIES:
+   :status: planned
+   :priority: P1
+   :effort: 2-4 hours
+   :END:
+
+   *Goal*: Eliminate ~200 LOC of duplicated terminal interception logic by integrating
+   the ~terminal_interceptor.rs~ module into ~acp_session.rs~.
+
+   *Current duplication*:
+   - ~acp_session.rs~ lines 651-757: ~107 lines of inline terminal/create handling
+   - ~terminal_interceptor.rs~ lines 161-252: Consolidated version (exists but unused)
+
+*** Deliverables
+    - [ ] Replace inline terminal/create handling in ~acp_session.rs~ with call to ~intercept_terminal_create()~
+    - [ ] Handle ~TerminalInterceptResult~ properly (emit event, start monitoring task)
+    - [ ] Preserve existing background monitoring for ~SandboxCommandCompleted~ events
+    - [ ] Update error handling to match ~TerminalInterceptError~ types
+
+*** Verification
+    - test_name: test_acp_session_terminal_interception
+      description: Verifies terminal/create requests are properly intercepted and executed
+      status: pending
+
+    - test_name: test_acp_session_sandbox_events
+      description: Verifies SandboxCommandStarted and SandboxCommandCompleted events are emitted
+      status: pending
+
+*** Implementation Notes
+    The change should be straightforward:
+
+    #+begin_src rust
+    // In acp_session.rs, replace lines 651-757 with:
+    if let Some(result) = terminal_interceptor::intercept_terminal_create(
+        &val, &mut self.executor, &self.session_id, &self.cwd
+    ).await {
+        match result {
+            Ok(intercept_result) => {
+                self.emit_event(intercept_result.event).await;
+                // Start background monitoring task (existing pattern from lines 700-730)
+            }
+            Err(e) => { /* existing error handling */ }
+        }
+        return;
+    }
+    #+end_src
+
+** M8: Event Translation Integration
+   :PROPERTIES:
+   :status: planned
+   :priority: P2
+   :effort: 8-16 hours
+   :END:
+
+   *Goal*: Integrate ~acp_message_to_task_events()~ from ~ah-acp-bridge~ into ~acp_session.rs~
+   to provide rich semantic events instead of basic inline translation.
+
+   *Current state*:
+   - ~ah-acp-bridge/src/translation.rs~ has full translation function
+   - ~acp_session.rs~ lines 785-802 has TODO comment and basic inline translation
+
+*** Deliverables
+    - [ ] Replace inline event translation in ~acp_session.rs~ with ~acp_message_to_task_events()~
+    - [ ] Emit all translated ~TaskEvent~ variants (ToolUse, ToolResult, Thought, Status, etc.)
+    - [ ] Preserve ~RawAcpMessage~ fallback for unknown message types
+    - [ ] Add unit tests for translation integration
+
+*** Verification
+    - test_name: test_acp_session_tool_call_events
+      description: Verifies session/update with ToolCall produces TaskEvent::ToolUse
+      status: pending
+
+    - test_name: test_acp_session_tool_result_events
+      description: Verifies session/update with ToolCallUpdate produces TaskEvent::ToolResult
+      status: pending
+
+    - test_name: test_acp_session_thought_events
+      description: Verifies session/update with AgentThoughtChunk produces TaskEvent::Thought
+      status: pending
+
+** M9: SessionState Deduplication
+   :PROPERTIES:
+   :status: planned
+   :priority: P1
+   :effort: 30 minutes
+   :END:
+
+   *Goal*: Remove duplicate ~SessionState~ enum definition from ~access_point.rs~.
+
+   *Current duplication*:
+   - ~access_point.rs~ lines 52-62: Local ~SessionState~ enum (4 variants)
+   - ~ah_domain_types/src/session.rs~: Shared ~SessionState~ enum
+
+*** Deliverables
+    - [ ] Replace local ~SessionState~ in ~access_point.rs~ with import from ~ah_domain_types~
+    - [ ] Ensure all state transitions still work correctly
+
+*** Verification
+    - test_name: basic_session_join_early
+      file: crates/ah-cli/tests/acp_session_joining.rs
+      status: passing (should remain passing)
+
+** M10: Access Point Event Translation (Optional)
+   :PROPERTIES:
+   :status: planned
+   :priority: P3
+   :effort: 8-12 hours
+   :END:
+
+   *Goal*: Add selective event translation to ~access_point.rs~ for richer backlog storage.
+
+   *Current state*: Access point stores raw JSON strings in backlog for late joiners.
+   Could store ~TaskEvent~ for semantic querying and filtering.
+
+   *Note*: This is optional because the current raw JSON forwarding works correctly.
+   The benefit would be enabling event filtering and semantic backlog queries.
+
+*** Deliverables
+    - [ ] Change backlog from ~VecDeque<String>~ to ~VecDeque<TaskEvent>~
+    - [ ] Translate incoming messages using ~acp_message_to_task_events()~
+    - [ ] Serialize ~TaskEvent~ back to JSON for client forwarding
+    - [ ] Preserve backward compatibility with existing clients
+
+** M4: AcpAgentPool Process Sharing (Deferred)
+   :PROPERTIES:
+   :status: deferred
+   :priority: P4
+   :effort: 2-3 weeks
+   :END:
+
+   *Goal*: Add multi-session process sharing to ~AcpAgentPool~, matching ~access_point.rs~ capability.
+
+   *Current state*: ~AcpAgentPool~ spawns one process per session. The access point's
+   ~AgentProcessPool~ supports process reuse across sessions.
+
+   *Deferral reason*: The access point's existing process sharing implementation is
+   working and well-tested. This can be done as a future optimization when ~AcpAgentPool~
+   needs to support the same use case.
+
+*** Deliverables
+    - [ ] Add process abstraction layer between pool and sessions
+    - [ ] Implement session-to-process multiplexing
+    - [ ] Handle process capacity limits
+    - [ ] Implement idle timeout for shared processes
+
+*** Reference Implementation
+    ~access_point.rs~ lines 207-311 (~AgentProcessPool~) shows:
+    - Multiple ~AgentProcess~ instances
+    - Session-to-process tracking
+    - Process selection logic
+    - Idle timeout cleanup
+
+** M11: Unified Terminal Interception Layer (Future)
+   :PROPERTIES:
+   :status: future
+   :priority: P4
+   :effort: 4-8 hours
+   :END:
+
+   *Goal*: Create a unified terminal interception layer that supports all three client
+   implementations with custom event emission.
+
+   *Rationale*: Currently ~access_point.rs~ and ~acp_session.rs~ have slightly different
+   terminal handling patterns (follower command vs event emission). A trait-based approach
+   could unify this while preserving architectural differences.
+
+*** Design Sketch
+    #+begin_src rust
+    pub trait TerminalInterceptionHandler {
+        async fn on_execution_start(&mut self, ...);
+        async fn on_execution_complete(&mut self, ...);
+    }
+
+    pub struct AccessPointHandler { /* delegates to follower_command */ }
+    pub struct SessionHandler { /* emits TaskEvents */ }
+    pub struct TUIHandler { /* delegates to local execution */ }
+    #+end_src
+
+* Code Duplication Summary
+
+  | Location | Type | Lines | Status |
+  |----------+------+-------+--------|
+  | acp_session.rs:651-757 | Terminal interception | ~107 | M7 will fix |
+  | access_point.rs:451-547 | Terminal interception | ~97 | M11 could fix |
+  | access_point.rs:52-62 | SessionState enum | ~10 | M9 will fix |
+  | acp_session.rs:785-802 | Event translation | ~17 | M8 will fix |
+
+  *Total duplicated lines to eliminate*: ~230 LOC (via M7, M8, M9)
 
 * References
   - [[file:Session-Events.md][Session-Events.md]] - Main architecture document for unified event model
