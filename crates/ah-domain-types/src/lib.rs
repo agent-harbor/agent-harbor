@@ -26,7 +26,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ModelInfo,
 };
 pub use experimental_features::ExperimentalFeature;
-pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
+pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode, WorkspacePrepareOutput};
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;
