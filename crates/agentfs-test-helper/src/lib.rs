@@ -105,7 +105,7 @@ impl CommandResult {
 /// This is useful for displaying help information and for test harnesses
 /// to enumerate available tests.
 pub fn available_commands() -> Vec<&'static str> {
-    let mut commands = vec![
+    let commands = vec![
         // File operations
         "basic-open",
         "large-file",

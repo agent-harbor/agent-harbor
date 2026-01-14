@@ -13,7 +13,9 @@ use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+use tracing::warn;
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 use ah_fs_snapshots_daemon::client::{AgentfsFuseState, DaemonClient};

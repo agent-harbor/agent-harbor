@@ -58,6 +58,23 @@ const FIRST_DYNAMIC_INO: u64 = CONTROL_FILE_INO + 1;
 /// IOCTL command for AgentFS control operations (matches _IOWR('A','F', 4096))
 const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146;
 
+/// Macro to handle mode constant type conversions on macOS where some libc constants
+/// (like S_IFMT, S_IFDIR, etc.) are u16 instead of u32 as expected by the code.
+/// On Linux these constants are already u32, so no cast is needed.
+#[cfg(target_os = "macos")]
+macro_rules! mode_constant {
+    ($expr:expr) => {
+        $expr as u32
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! mode_constant {
+    ($expr:expr) => {
+        $expr
+    };
+}
+
 /// Maximum single path component length to guard against overly long names
 const NAME_MAX: usize = 255;
 
@@ -1303,14 +1320,15 @@ impl AgentFsFuse {
     }
 
     fn stat_to_file_attr(&self, stat: &StatData, ino: u64) -> FileAttr {
-        // Cast libc constants to u32 for cross-platform compatibility (they're u16 on macOS)
-        let kind = match stat.st_mode & (libc::S_IFMT as u32) {
-            m if m == libc::S_IFDIR as u32 => FileType::Directory,
-            m if m == libc::S_IFLNK as u32 => FileType::Symlink,
-            m if m == libc::S_IFCHR as u32 => FileType::CharDevice,
-            m if m == libc::S_IFBLK as u32 => FileType::BlockDevice,
-            m if m == libc::S_IFIFO as u32 => FileType::NamedPipe,
-            m if m == libc::S_IFSOCK as u32 => FileType::Socket,
+        // Use mode_constant! macro for cross-platform compatibility (libc constants are u16 on
+        // macOS but u32 on Linux)
+        let kind = match stat.st_mode & mode_constant!(libc::S_IFMT) {
+            m if m == mode_constant!(libc::S_IFDIR) => FileType::Directory,
+            m if m == mode_constant!(libc::S_IFLNK) => FileType::Symlink,
+            m if m == mode_constant!(libc::S_IFCHR) => FileType::CharDevice,
+            m if m == mode_constant!(libc::S_IFBLK) => FileType::BlockDevice,
+            m if m == mode_constant!(libc::S_IFIFO) => FileType::NamedPipe,
+            m if m == mode_constant!(libc::S_IFSOCK) => FileType::Socket,
             _ => FileType::RegularFile,
         };
 
@@ -2488,7 +2506,7 @@ impl fuser::Filesystem for AgentFsFuse {
             if flags & O_NOFOLLOW != 0 {
                 if let Ok(stat) = self.core.lstat(&client_pid, path) {
                     let mode = stat.st_mode;
-                    if (mode & libc::S_IFMT as u32) == libc::S_IFLNK as u32 {
+                    if (mode & mode_constant!(libc::S_IFMT)) == mode_constant!(libc::S_IFLNK) {
                         reply.error(ELOOP);
                         return;
                     }
@@ -2688,7 +2706,7 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let perm_bits = mode & 0o7777;
         let masked_perm = perm_bits & (!umask & 0o7777);
-        let file_type = mode & (libc::S_IFMT as u32);
+        let file_type = mode & mode_constant!(libc::S_IFMT);
         let final_mode = file_type | masked_perm;
         debug!(
             target: "agentfs::fuse",

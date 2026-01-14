@@ -62,6 +62,7 @@ const META_EXPORT_SCOPE: &str = "agentfs.export.scope";
 /// Returns None if:
 /// - No repo root env var is set
 /// - The workspace path is not inside the repo root
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
 fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String> {
     // Try AGENTFS_INTERPOSE_REPO_ROOT first (set by test harness), then AGENTFS_REPO_ROOT
     let repo_root = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
