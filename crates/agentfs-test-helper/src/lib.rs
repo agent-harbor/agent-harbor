@@ -105,7 +105,9 @@ impl CommandResult {
 /// This is useful for displaying help information and for test harnesses
 /// to enumerate available tests.
 pub fn available_commands() -> Vec<&'static str> {
-    let commands = vec![
+    // `mut` is needed on macOS where we push fsevents-test; unused on other platforms.
+    #[allow(unused_mut)]
+    let mut commands = vec![
         // File operations
         "basic-open",
         "large-file",
