@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
                 | AgentCommands::Start(_)
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
+                | AgentCommands::Workspace(_)
         ),
         _ => false,
     };
