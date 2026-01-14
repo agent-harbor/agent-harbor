@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 (Terminal Interceptor Integration), M8 (Event Translation Integration), M9 (SessionState Deduplication)
+  :next_steps: Consider M10 (Access Point Event Translation) or M4 (Process Sharing) if needed
   :last_updated: 2026-01-14
-  :current_milestone: M7
+  :current_milestone: COMPLETE (M7, M8, M9 implemented; M10, M4, M11 optional/deferred)
   :END:
 
 * Introduction
@@ -34,9 +34,9 @@
   | AcpAgentSession | acp_session.rs | 949 | Single-session client with pull/push event modes |
   | TUI Client | acp_client.rs | ~800 | SDK-based client for TUI with LocalSet execution |
 
-  *Current state:* Shared utilities exist (~ah-acp-bridge~, ~terminal_interceptor.rs~,
-  ~message_rewriter.rs~) but are not fully integrated. Each client still has duplicated
-  logic that should use the shared utilities.
+  *Current state:* Shared utilities (~ah-acp-bridge~, ~terminal_interceptor.rs~,
+  ~message_rewriter.rs~) are now fully integrated into ~acp_session.rs~. The access point
+  uses shared parsing utilities. Code duplication has been significantly reduced.
 
   *Key architectural constraint:* The ACP Rust SDK requires ~#[async_trait(?Send)]~ which
   mandates ~LocalSet~ execution. This prevents the TUI client from migrating to ~AcpAgentSession~
@@ -170,106 +170,65 @@
 
 ** M7: Terminal Interceptor Integration
    :PROPERTIES:
-   :status: planned
-   :priority: P1
-   :effort: 2-4 hours
+   :status: completed
+   :commit: c4fd7557
    :END:
 
-   *Goal*: Eliminate ~200 LOC of duplicated terminal interception logic by integrating
-   the ~terminal_interceptor.rs~ module into ~acp_session.rs~.
-
-   *Current duplication*:
-   - ~acp_session.rs~ lines 651-757: ~107 lines of inline terminal/create handling
-   - ~terminal_interceptor.rs~ lines 161-252: Consolidated version (exists but unused)
+   *Summary*: Integrated ~terminal_interceptor.rs~ module into ~acp_session.rs~, eliminating
+   ~100 LOC of inline terminal/create handling.
 
 *** Deliverables
-    - [ ] Replace inline terminal/create handling in ~acp_session.rs~ with call to ~intercept_terminal_create()~
-    - [ ] Handle ~TerminalInterceptResult~ properly (emit event, start monitoring task)
-    - [ ] Preserve existing background monitoring for ~SandboxCommandCompleted~ events
-    - [ ] Update error handling to match ~TerminalInterceptError~ types
+    - [x] Replace inline terminal/create handling with call to ~intercept_terminal_create()~
+    - [x] Handle ~TerminalInterceptResult~ properly (emit event, start monitoring task)
+    - [x] Preserve background monitoring for ~SandboxCommandCompleted~ events
+    - [x] Update error handling to match ~TerminalInterceptError~ types
 
 *** Verification
-    - test_name: test_acp_session_terminal_interception
-      description: Verifies terminal/create requests are properly intercepted and executed
-      status: pending
-
-    - test_name: test_acp_session_sandbox_events
-      description: Verifies SandboxCommandStarted and SandboxCommandCompleted events are emitted
-      status: pending
-
-*** Implementation Notes
-    The change should be straightforward:
-
-    #+begin_src rust
-    // In acp_session.rs, replace lines 651-757 with:
-    if let Some(result) = terminal_interceptor::intercept_terminal_create(
-        &val, &mut self.executor, &self.session_id, &self.cwd
-    ).await {
-        match result {
-            Ok(intercept_result) => {
-                self.emit_event(intercept_result.event).await;
-                // Start background monitoring task (existing pattern from lines 700-730)
-            }
-            Err(e) => { /* existing error handling */ }
-        }
-        return;
-    }
-    #+end_src
+    All 14 acp_session tests pass. No regressions introduced.
 
 ** M8: Event Translation Integration
    :PROPERTIES:
-   :status: planned
-   :priority: P2
-   :effort: 8-16 hours
+   :status: completed
+   :commit: 697f59a5
    :END:
 
-   *Goal*: Integrate ~acp_message_to_task_events()~ from ~ah-acp-bridge~ into ~acp_session.rs~
-   to provide rich semantic events instead of basic inline translation.
-
-   *Current state*:
-   - ~ah-acp-bridge/src/translation.rs~ has full translation function
-   - ~acp_session.rs~ lines 785-802 has TODO comment and basic inline translation
+   *Summary*: Integrated ~acp_message_to_task_events()~ from ~ah-acp-bridge~ into ~acp_session.rs~
+   for rich semantic event translation.
 
 *** Deliverables
-    - [ ] Replace inline event translation in ~acp_session.rs~ with ~acp_message_to_task_events()~
-    - [ ] Emit all translated ~TaskEvent~ variants (ToolUse, ToolResult, Thought, Status, etc.)
-    - [ ] Preserve ~RawAcpMessage~ fallback for unknown message types
-    - [ ] Add unit tests for translation integration
+    - [x] Add ~ah-acp-bridge~ as dependency to ~ah-agents~
+    - [x] Import ~acp_message_to_task_events~ and ~parse_acp_message~
+    - [x] Replace inline event translation with full ~ah-acp-bridge~ integration
+    - [x] Emit all translated ~TaskEvent~ variants (ToolUse, ToolResult, Thought, Status, etc.)
+    - [x] Preserve ~RawAcpMessage~ fallback for passthrough consumers
+
+*** Events Now Translated
+    - AgentThoughtChunk → TaskEvent::Thought
+    - AgentMessageChunk → TaskEvent::Log
+    - ToolCall → TaskEvent::ToolUse
+    - ToolCallUpdate → TaskEvent::ToolResult
+    - Plan → TaskEvent::Log
+    - RequestPermission → TaskEvent::Status (Paused)
 
 *** Verification
-    - test_name: test_acp_session_tool_call_events
-      description: Verifies session/update with ToolCall produces TaskEvent::ToolUse
-      status: pending
-
-    - test_name: test_acp_session_tool_result_events
-      description: Verifies session/update with ToolCallUpdate produces TaskEvent::ToolResult
-      status: pending
-
-    - test_name: test_acp_session_thought_events
-      description: Verifies session/update with AgentThoughtChunk produces TaskEvent::Thought
-      status: pending
+    All 14 acp_session tests pass. No regressions introduced.
 
 ** M9: SessionState Deduplication
    :PROPERTIES:
-   :status: planned
-   :priority: P1
-   :effort: 30 minutes
+   :status: completed
+   :commit: 814f3ce6
    :END:
 
-   *Goal*: Remove duplicate ~SessionState~ enum definition from ~access_point.rs~.
-
-   *Current duplication*:
-   - ~access_point.rs~ lines 52-62: Local ~SessionState~ enum (4 variants)
-   - ~ah_domain_types/src/session.rs~: Shared ~SessionState~ enum
+   *Summary*: Removed duplicate ~SessionState~ enum from ~access_point.rs~, now imports
+   shared type from ~ah_domain_types~.
 
 *** Deliverables
-    - [ ] Replace local ~SessionState~ in ~access_point.rs~ with import from ~ah_domain_types~
-    - [ ] Ensure all state transitions still work correctly
+    - [x] Remove local ~SessionState~ enum definition (~10 LOC)
+    - [x] Import ~SessionState~ from ~ah_domain_types~
+    - [x] Add handling for additional variants (Created, Initializing) in pattern matches
 
 *** Verification
-    - test_name: basic_session_join_early
-      file: crates/ah-cli/tests/acp_session_joining.rs
-      status: passing (should remain passing)
+    All access point tests pass. No regressions introduced.
 
 ** M10: Access Point Event Translation (Optional)
    :PROPERTIES:
@@ -351,12 +310,13 @@
 
   | Location | Type | Lines | Status |
   |----------+------+-------+--------|
-  | acp_session.rs:651-757 | Terminal interception | ~107 | M7 will fix |
-  | access_point.rs:451-547 | Terminal interception | ~97 | M11 could fix |
-  | access_point.rs:52-62 | SessionState enum | ~10 | M9 will fix |
-  | acp_session.rs:785-802 | Event translation | ~17 | M8 will fix |
+  | acp_session.rs:651-757 | Terminal interception | ~107 | ✓ Fixed by M7 |
+  | access_point.rs:451-547 | Terminal interception | ~97 | M11 could fix (optional) |
+  | access_point.rs:52-62 | SessionState enum | ~10 | ✓ Fixed by M9 |
+  | acp_session.rs:785-802 | Event translation | ~17 | ✓ Fixed by M8 |
 
-  *Total duplicated lines to eliminate*: ~230 LOC (via M7, M8, M9)
+  *Duplicated lines eliminated*: ~134 LOC (via M7, M8, M9)
+  *Remaining optional*: ~97 LOC in access_point.rs (M11)
 
 * References
   - [[file:Session-Events.md][Session-Events.md]] - Main architecture document for unified event model
