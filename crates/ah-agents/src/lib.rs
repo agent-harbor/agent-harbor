@@ -56,6 +56,7 @@
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_session;
+pub mod agent_init;
 pub mod credential_acquisition;
 pub mod credentials;
 pub mod mcp_config;

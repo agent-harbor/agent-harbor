@@ -52,19 +52,20 @@
 //! ```
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
+use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_router::{MessageRoutingContext, route_message};
 use crate::shared_process::SharedAgentProcess;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::process::{ChildStdout, Command};
+use tokio::process::ChildStdout;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::Duration;
-use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, error, info, warn};
 
 /// Pool of ACP agent processes that can handle multiple sessions.
@@ -223,66 +224,33 @@ impl AcpAgentPool {
             return Ok(process.clone());
         }
 
-        // Spawn new agent process
+        // Spawn new agent process using shared initialization logic
         info!(command_key = %command_key, "Spawning new agent process");
 
-        let mut child = Command::new(&agent_command.binary)
-            .args(&agent_command.args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Failed to spawn agent process")?;
+        let init_config = AgentInitConfig::new().protocol_version(1).client_capabilities(
+            serde_json::json!({
+                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+                "mcpCapabilities": {"http": false, "sse": false},
+                "loadSession": false
+            }),
+        );
 
-        let stdin = child.stdin.take().context("Failed to get agent stdin")?;
-        let stdout = child.stdout.take().context("Failed to get agent stdout")?;
-
-        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
-        let mut stdout_reader = FramedRead::new(stdout, LinesCodec::new());
-
-        // Send initialize to the agent
-        let mut stdin_writer_tmp = stdin_writer;
-        let init_request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 99999,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                    "mcpCapabilities": {"http": false, "sse": false},
-                    "loadSession": false
-                }
-            }
-        });
-
-        stdin_writer_tmp
-            .send(init_request.to_string())
+        let init_result = spawn_and_initialize(agent_command, &init_config)
             .await
-            .context("Failed to send initialize to agent")?;
+            .context("Failed to spawn and initialize agent process")?;
 
-        // Read and validate initialize response
-        if let Some(response) = stdout_reader.next().await {
-            match response {
-                Ok(line) => {
-                    debug!(command_key = %command_key, "Agent initialized: {}", line);
-                }
-                Err(err) => {
-                    anyhow::bail!("Failed to read initialize response: {}", err);
-                }
-            }
-        } else {
-            anyhow::bail!("Agent process closed before sending initialize response");
-        }
+        debug!(
+            command_key = %command_key,
+            "Agent initialized successfully"
+        );
 
         // Create the shared process wrapper
         // Note: We don't pass stdout to SharedAgentProcess because we've already
         // consumed it for reading the initialize response. The router will use
-        // the stdout_reader we created above.
+        // the stdout_reader we got from initialization.
         let agent_process = Arc::new(SharedAgentProcess::new(
-            child,
-            stdin_writer_tmp.into_inner(),
+            init_result.child,
+            init_result.stdin_writer.into_inner(),
             command_key.clone(),
         ));
 
@@ -290,7 +258,7 @@ impl AcpAgentPool {
         // We pass stdout_reader directly since we've already consumed the initialize response
         Self::spawn_process_message_router(
             agent_process.clone(),
-            stdout_reader,
+            init_result.stdout_reader,
             self.session_channels.clone(),
         );
 

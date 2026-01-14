@@ -15,6 +15,7 @@
 
 use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
+use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
 use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::message_router::{MessageRoutingContext, route_message};
 use ah_agents::pending_request::PendingRequestTracker;
@@ -38,7 +39,7 @@ use std::{
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     net::UnixListener,
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::{Mutex, RwLock, broadcast},
     time::{Duration, Instant},
 };
@@ -209,49 +210,28 @@ impl AgentProcessPool {
             }
         }
 
-        // Spawn new agent process
+        // Spawn new agent process using shared initialization logic
         info!(prefix = %prefix, "spawning new agent process");
-        let mut process = spawn_agent_process(agent)?;
 
-        // Separate stdin/stdout from process
-        let stdout = process.stdout.take().context("agent stdout")?;
-        let stdin = process.stdin.take().context("agent stdin")?;
-        let mut stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let init_config = AgentInitConfig::new().client_capabilities(init_params.clone());
 
-        // Send initialize to the new agent
-        let upstream_init = json!({
-            "jsonrpc": "2.0",
-            "id": 99999,
-            "method": "initialize",
-            "params": init_params,
-        });
-        stdin_writer
-            .send(upstream_init.to_string())
+        let init_result = spawn_and_initialize(&agent.cmd, &init_config)
             .await
-            .context("send initialize to agent")?;
+            .context("spawn and initialize agent")?;
 
-        // Read and discard initialize response
-        let mut stdout_reader = FramedRead::new(stdout, LinesCodec::new());
-        if let Some(response) = stdout_reader.next().await {
-            match response {
-                Ok(line) => {
-                    debug!(prefix = %prefix, "agent initialized: {}", line);
-                }
-                Err(err) => {
-                    bail!("failed to read initialize response: {}", err);
-                }
-            }
-        } else {
-            bail!("agent process closed before sending initialize response");
-        }
+        debug!(prefix = %prefix, "agent initialized successfully");
 
         // Create AgentProcess with the separated stdin_writer
-        let agent_process = Arc::new(AgentProcess::new(agent.clone(), process, stdin_writer));
+        let agent_process = Arc::new(AgentProcess::new(
+            agent.clone(),
+            init_result.child,
+            init_result.stdin_writer,
+        ));
 
         // Spawn message router task for this agent
         spawn_agent_message_router(
             agent_process.clone(),
-            stdout_reader,
+            init_result.stdout_reader,
             session_registry.clone(),
         );
 
@@ -1575,20 +1555,6 @@ async fn cleanup_stale_sessions(registry: SessionRegistry) {
             }
         }
     }
-}
-
-fn spawn_agent_process(agent: &AgentDescriptor) -> Result<tokio::process::Child> {
-    let mut child = Command::new(&agent.cmd.binary);
-    child
-        .args(&agent.cmd.args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .envs(std::env::vars())
-        .kill_on_drop(true);
-    child
-        .spawn()
-        .with_context(|| format!("spawn agent '{}'", agent.cmd.to_command_string()))
 }
 
 fn choose_agent<'a>(

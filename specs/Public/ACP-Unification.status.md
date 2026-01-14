@@ -3,8 +3,8 @@
 ## Document Properties
 
 - **Last Updated**: 2026-01-15
-- **Current Milestone**: M18a Complete
-- **Next Steps**: Consider M18b (Agent Initialization Extraction) or M19 (TUI Integration)
+- **Current Milestone**: M18b Complete
+- **Next Steps**: Consider M19 (TUI Integration) or M20 (Unified Session Entry)
 
 ## Executive Summary
 
@@ -237,18 +237,26 @@ Both implement nearly identical features using shared utilities (`SharedAgentPro
 - Both implementations now share core routing flow while maintaining architecture-specific processing
 - All tests pass (1850/1856), linter clean
 
-#### M18b: Agent Initialization Extraction
+#### M18b: Agent Initialization Extraction ✅ COMPLETE
 
 **Goal**: Extract common initialization handshake.
 
 **Deliverables**:
 
-- [ ] Create `ah-agents/src/agent_init.rs` (~100 LOC)
-- [ ] Extract spawn → initialize → session/new pattern
-- [ ] Update all three initialization paths
+- [x] Create `ah-agents/src/agent_init.rs` (~240 LOC)
+- [x] Extract spawn → initialize pattern (session/new is architecture-specific)
+- [x] Update all three initialization paths
 
-**Estimated Effort**: 2-3 days
-**Risk**: Medium
+**Completed**: 2026-01-15
+**Actual Effort**: ~1 day
+**Implementation Notes**:
+
+- Created `AgentInitConfig` for flexible initialization parameters
+- Created `AgentInitResult` containing stdin/stdout/child/response
+- Shared `spawn_and_initialize()` function handles subprocess spawn + initialize handshake
+- All three callers (access_point, acp_pool, acp_session) now use shared logic
+- Removed ~150 LOC of duplicated initialization code
+- All tests pass, linter clean
 
 ### M19: TUI Integration (~400 LOC savings)
 

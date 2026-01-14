@@ -57,11 +57,12 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_rewriter::MessageRewriter;
 use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
@@ -437,66 +438,31 @@ impl AcpAgentSession {
             return Ok(());
         }
 
-        // Standalone mode: spawn agent subprocess
-        let mut child = Command::new(&self.config.agent_command.binary)
-            .args(&self.config.agent_command.args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Failed to spawn ACP agent subprocess")?;
-
-        let stdin = child.stdin.take().context("Failed to get agent stdin")?;
-        let stdout = child.stdout.take().context("Failed to get agent stdout")?;
-
-        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
-        let mut stdout_reader = FramedRead::new(stdout, LinesCodec::new());
-
+        // Standalone mode: spawn agent subprocess using shared initialization logic
         debug!(
             session_id = %self.session_id,
             command = ?self.config.agent_command,
-            "Spawned ACP agent subprocess"
+            "Spawning ACP agent subprocess"
         );
 
-        // Send initialize request
-        let init_request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": self.config.protocol_version,
-                "clientCapabilities": {
-                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                    "mcpCapabilities": {"http": false, "sse": false},
-                    "loadSession": false
-                }
-            }
-        });
+        let init_config = AgentInitConfig::new()
+            .protocol_version(self.config.protocol_version as u32)
+            .client_capabilities(serde_json::json!({
+                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+                "mcpCapabilities": {"http": false, "sse": false},
+                "loadSession": false
+            }))
+            .request_id(1);
 
-        // Store process handle temporarily
-        let mut process_handle = AgentProcessHandle {
-            child,
-            stdin_writer,
-        };
-
-        // Send initialize
-        process_handle
-            .stdin_writer
-            .send(init_request.to_string())
+        let mut init_result = spawn_and_initialize(&self.config.agent_command, &init_config)
             .await
-            .context("Failed to send initialize request")?;
-
-        // Read initialize response
-        let init_response = stdout_reader
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Agent closed before sending initialize response"))?
-            .context("Failed to read initialize response")?;
+            .context("Failed to spawn and initialize ACP agent subprocess")?;
 
         debug!(
             session_id = %self.session_id,
-            response = %init_response,
+            response_preview = %serde_json::to_string(&init_result.init_response)
+                .unwrap_or_else(|_| "invalid".to_string())
+                .chars().take(100).collect::<String>(),
             "Received initialize response"
         );
 
@@ -519,14 +485,16 @@ impl AcpAgentSession {
             }
         });
 
-        process_handle
+        use futures::SinkExt;
+        init_result
             .stdin_writer
             .send(session_new_request.to_string())
             .await
             .context("Failed to send session/new request")?;
 
         // Read session/new response
-        let session_new_response = stdout_reader
+        let session_new_response = init_result
+            .stdout_reader
             .next()
             .await
             .ok_or_else(|| anyhow::anyhow!("Agent closed before sending session/new response"))?
@@ -563,13 +531,16 @@ impl AcpAgentSession {
         }
 
         // Store process handle
-        *self.agent_process.lock().await = Some(process_handle);
+        *self.agent_process.lock().await = Some(AgentProcessHandle {
+            child: init_result.child,
+            stdin_writer: init_result.stdin_writer,
+        });
 
         // Update state to Active
         *self.state.lock().await = SessionState::Active;
 
         // Spawn background task to process agent output
-        self.spawn_output_processor(stdout_reader).await;
+        self.spawn_output_processor(init_result.stdout_reader).await;
 
         // Send initial prompt if provided
         let initial_prompt = self.config.initial_prompt.clone();
