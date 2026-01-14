@@ -702,17 +702,25 @@ impl AcpAgentSession {
                                 }
                             }
 
+                            // Get actual exit status and stats from terminal executor
+                            let executor = executor_clone.lock().await;
+                            let exit_status = executor.get_exit_status(&execution_id).await;
+                            let exit_code = exit_status.as_ref().and_then(|s| s.code);
+
+                            // Get output stats (currently None until PassthroughRecorder implements tracking)
+                            let stats = executor.get_output_stats(&execution_id).await.unwrap_or(OutputStats {
+                                stdout_bytes: 0,
+                                stderr_bytes: 0,
+                                total_lines: 0,
+                                estimated_tokens: None,
+                            });
+
                             // Emit SandboxCommandCompleted event
                             let event = TaskEvent::SandboxCommandCompleted {
                                 execution_id: execution_id.clone(),
-                                exit_code: Some(0), // TODO: Get actual exit code from terminal executor
+                                exit_code,
                                 signal: None,
-                                stats: OutputStats {
-                                    stdout_bytes: 0, // TODO: Get from terminal executor
-                                    stderr_bytes: 0,
-                                    total_lines: 0,
-                                    estimated_tokens: None,
-                                },
+                                stats,
                                 pipeline_status: None,
                                 ts: Utc::now(),
                             };

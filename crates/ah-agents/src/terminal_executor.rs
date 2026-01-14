@@ -61,6 +61,8 @@
 //! ```
 
 use ah_config_types::sandbox::SandboxConfig;
+use ah_core::task_manager::OutputStats;
+use ah_recorder::passthrough_recorder::ExitStatus;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -135,6 +137,14 @@ pub struct TerminalHandle {
     /// Whether the terminal is still running.
     /// This is updated by the executor when the command exits.
     running: Arc<Mutex<bool>>,
+
+    /// Exit status of the command (available after completion).
+    exit_status: Arc<Mutex<Option<ExitStatus>>>,
+
+    /// Output statistics (available after completion).
+    /// Note: Currently PassthroughRecorder doesn't track output stats,
+    /// so this will be None until that functionality is added.
+    output_stats: Arc<Mutex<Option<OutputStats>>>,
 }
 
 impl TerminalHandle {
@@ -252,11 +262,16 @@ impl TerminalCommandExecutor {
         let running = Arc::new(Mutex::new(true));
         let running_thread = running.clone();
 
+        // Create exit status and output stats shared between executor and spawned thread
+        let exit_status = Arc::new(Mutex::new(None));
+        let exit_status_thread = exit_status.clone();
+        let output_stats = Arc::new(Mutex::new(None));
+        let _output_stats_thread = output_stats.clone();
+
         // Clone values for the spawned thread
         let exec_id_clone = execution_id.clone();
         let full_cmd_clone = full_command.clone();
         let cwd_clone = effective_cwd.clone();
-        let active_terminals = self.active_terminals.clone();
 
         // Use a oneshot channel to signal when the recorder has started and socket is ready
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -336,12 +351,17 @@ impl TerminalCommandExecutor {
 
                         // Run the recorder until the command exits
                         match recorder.run().await {
-                            Ok(exit_status) => {
+                            Ok(status) => {
                                 info!(
                                     execution_id = %exec_id_clone,
-                                    exit_code = ?exit_status.code,
+                                    exit_code = ?status.code,
                                     "Terminal execution completed"
                                 );
+                                // Capture the exit status
+                                *exit_status_thread.lock().await = Some(status);
+
+                                // TODO: Once PassthroughRecorder tracks output stats, populate them here
+                                // For now, we leave output_stats as None
                             }
                             Err(e) => {
                                 warn!(
@@ -349,16 +369,18 @@ impl TerminalCommandExecutor {
                                     error = %e,
                                     "Terminal execution error"
                                 );
+                                // Even on error, we might have partial exit status
+                                // Leave it as None if we don't have it
                             }
                         }
 
-                        // Mark as not running and remove from active terminals
+                        // Mark as not running (but keep in active_terminals so exit status can be retrieved)
+                        // The terminal is only removed when release() is called
                         *running_thread.lock().await = false;
-                        active_terminals.lock().await.remove(&exec_id_clone);
 
                         debug!(
                             execution_id = %exec_id_clone,
-                            "Terminal execution thread terminating"
+                            "Terminal execution completed, waiting for release()"
                         );
                     }
                     Err(e) => {
@@ -390,6 +412,8 @@ impl TerminalCommandExecutor {
             command: full_command,
             cwd: effective_cwd,
             running,
+            exit_status,
+            output_stats,
         };
 
         // Store in active terminals
@@ -441,6 +465,37 @@ impl TerminalCommandExecutor {
     pub async fn active_execution_ids(&self) -> Vec<String> {
         self.active_terminals.lock().await.keys().cloned().collect()
     }
+
+    /// Get the exit status of a terminal execution.
+    ///
+    /// Returns None if:
+    /// - The terminal doesn't exist
+    /// - The terminal is still running
+    /// - The command exited with an error before capturing the exit status
+    pub async fn get_exit_status(&self, execution_id: &str) -> Option<ExitStatus> {
+        if let Some(handle) = self.get_terminal(execution_id).await {
+            *handle.exit_status.lock().await
+        } else {
+            None
+        }
+    }
+
+    /// Get the output statistics of a terminal execution.
+    ///
+    /// Returns None if:
+    /// - The terminal doesn't exist
+    /// - The terminal is still running
+    /// - Output stats tracking is not yet implemented in PassthroughRecorder
+    ///
+    /// Note: This currently returns None as PassthroughRecorder doesn't track
+    /// output statistics yet. This will be populated once that functionality is added.
+    pub async fn get_output_stats(&self, execution_id: &str) -> Option<OutputStats> {
+        if let Some(handle) = self.get_terminal(execution_id).await {
+            handle.output_stats.lock().await.clone()
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -480,12 +535,110 @@ mod tests {
             command: "echo test".to_string(),
             cwd: None,
             running: running.clone(),
+            exit_status: Arc::new(Mutex::new(None)),
+            output_stats: Arc::new(Mutex::new(None)),
         };
 
         assert!(handle.is_running().await);
 
         *running.lock().await = false;
         assert!(!handle.is_running().await);
+    }
+
+    #[tokio::test]
+    async fn test_terminal_executor_exit_code_capture() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        // Create a temporary directory for session sockets
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone(),
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        // Execute a simple command that exits with code 0
+        let (execution_id, _socket_path) =
+            executor.create_terminal("sh", &["-c".to_string(), "exit 0".to_string()], None, &[])
+                .await
+                .expect("Failed to create terminal");
+
+        // Wait for command to complete
+        let mut attempts = 0;
+        while executor.is_running(&execution_id).await && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+
+        // Verify command has exited
+        assert!(!executor.is_running(&execution_id).await, "Command should have exited");
+
+        // Get exit status
+        let exit_status = executor.get_exit_status(&execution_id).await;
+        assert!(exit_status.is_some(), "Exit status should be captured");
+        let status = exit_status.unwrap();
+        assert_eq!(status.code, Some(0), "Exit code should be 0");
+
+        // Cleanup
+        executor.release(&execution_id).await;
+        let _ = fs::remove_dir_all(&session_socket_dir);
+    }
+
+    #[tokio::test]
+    async fn test_terminal_executor_get_exit_status() {
+        use std::fs;
+        use tempfile::TempDir;
+
+        // Create a temporary directory for session sockets
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone(),
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        // Test non-zero exit code
+        let (execution_id, _socket_path) = executor
+            .create_terminal("sh", &["-c".to_string(), "exit 42".to_string()], None, &[])
+            .await
+            .expect("Failed to create terminal");
+
+        // Wait for command to complete
+        let mut attempts = 0;
+        while executor.is_running(&execution_id).await && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+
+        // Get exit status
+        let exit_status = executor.get_exit_status(&execution_id).await;
+        assert!(exit_status.is_some(), "Exit status should be captured");
+        let status = exit_status.unwrap();
+        assert_eq!(status.code, Some(42), "Exit code should be 42");
+
+        // Test get_exit_status for non-existent execution
+        let non_existent_status = executor.get_exit_status("non-existent-id").await;
+        assert!(non_existent_status.is_none(), "Should return None for non-existent execution");
+
+        // Test get_output_stats (currently returns None)
+        let output_stats = executor.get_output_stats(&execution_id).await;
+        assert!(
+            output_stats.is_none(),
+            "Output stats should be None until PassthroughRecorder implements tracking"
+        );
+
+        // Cleanup
+        executor.release(&execution_id).await;
+        let _ = fs::remove_dir_all(&session_socket_dir);
     }
 
     // Note: Full integration tests for TerminalCommandExecutor with actual
