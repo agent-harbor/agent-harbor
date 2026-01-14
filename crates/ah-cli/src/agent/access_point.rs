@@ -13,10 +13,11 @@
 
 #![cfg(unix)]
 
-use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create};
-use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
+use ah_acp_bridge::parsing::{extract_session_id, is_terminal_create, parse_acp_message};
+use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
 use ah_rest_server::acp::recorder::follower_command;
 use anyhow::{Context, Result, bail};
@@ -694,6 +695,13 @@ struct SessionEntry {
     message_backlog: Arc<Mutex<VecDeque<String>>>,
     max_backlog_messages: usize,
 
+    /// Translated events for semantic querying and filtering
+    /// Each message in the backlog can be optionally translated to TaskEvent(s)
+    /// for richer querying capabilities. This is stored separately from the
+    /// raw JSON to maintain backward compatibility with client forwarding.
+    translated_events: Arc<Mutex<Vec<TaskEvent>>>,
+    max_translated_events: usize,
+
     /// Current state of the session
     state: Arc<Mutex<SessionState>>,
 
@@ -769,6 +777,8 @@ impl SessionEntry {
             workspace_dir,
             message_backlog: Arc::new(Mutex::new(VecDeque::new())),
             max_backlog_messages: 1000,
+            translated_events: Arc::new(Mutex::new(Vec::new())),
+            max_translated_events: 1000,
             state: Arc::new(Mutex::new(SessionState::Active)),
             created_at: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -810,16 +820,53 @@ impl SessionEntry {
     }
 
     async fn add_to_backlog(&self, message: String) {
+        // Store raw JSON for client forwarding
         let mut backlog = self.message_backlog.lock().await;
-        backlog.push_back(message);
+        backlog.push_back(message.clone());
         if backlog.len() > self.max_backlog_messages {
             backlog.pop_front();
+        }
+        drop(backlog);
+
+        // Translate message to TaskEvent(s) for semantic querying
+        // This is done on a best-effort basis - parsing/translation failures
+        // are silently ignored to maintain backward compatibility
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&message) {
+            if let Ok(acp_msg) = parse_acp_message(&json_val) {
+                let task_events = acp_message_to_task_events(&acp_msg);
+                if !task_events.is_empty() {
+                    let mut translated = self.translated_events.lock().await;
+                    translated.extend(task_events);
+                    // Trim translated events to max size
+                    if translated.len() > self.max_translated_events {
+                        let excess = translated.len() - self.max_translated_events;
+                        translated.drain(0..excess);
+                    }
+                }
+            }
         }
     }
 
     async fn get_backlog(&self) -> Vec<String> {
         let backlog = self.message_backlog.lock().await;
         backlog.iter().cloned().collect()
+    }
+
+    /// Get translated TaskEvent representations of backlog messages for semantic querying
+    ///
+    /// This method returns the translated events that have been parsed from the
+    /// raw JSON backlog messages. These events can be filtered, queried, and analyzed
+    /// for semantic understanding of the session history.
+    ///
+    /// # Example Use Cases
+    /// - Filter events by type (e.g., only tool calls, only thoughts)
+    /// - Count specific event types (e.g., number of completed tools)
+    /// - Extract semantic information (e.g., all file edits)
+    /// - Build session statistics and summaries
+    #[allow(dead_code)]
+    async fn get_translated_events(&self) -> Vec<TaskEvent> {
+        let translated = self.translated_events.lock().await;
+        translated.clone()
     }
 }
 
