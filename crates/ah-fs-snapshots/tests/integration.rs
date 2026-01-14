@@ -19,32 +19,52 @@ use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 fn configure_agentfs_env(
     command: &mut StdCommand,
-    driver_path: &std::path::Path,
+    _driver_path: &std::path::Path,
 ) -> tempfile::TempDir {
-    use std::fs;
-    let socket_dir = tempfile::Builder::new()
-        .prefix("agentfs-driver-")
-        .tempdir()
-        .expect("failed to create temporary directory for AgentFS socket");
-    let socket_path = socket_dir.path().join("agentfs.sock");
-    let _ = fs::remove_file(&socket_path);
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    use tracing::{info, warn};
 
-    // Use HINT env vars instead of activating the shim immediately.
-    // The harness will read these hints and set the real AGENTFS_INTERPOSE_SOCKET
-    // and AGENTFS_INTERPOSE_EXE only after the daemon is confirmed ready.
-    // This prevents the shim from trying to connect before the daemon is up.
-    command.env("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
-    // Note: Don't set AGENTFS_INTERPOSE_EXE here - the harness will set it after daemon ready
-
-    // Ensure we use the agentfs-daemon from the same directory as the driver
-    if let Some(parent) = driver_path.parent() {
-        let daemon_path = parent.join("agentfs-daemon");
-        if daemon_path.exists() {
-            command.env("AGENTFS_INTERPOSE_DAEMON_BIN", daemon_path);
+    // Query the daemon for the interpose socket path BEFORE spawning the subprocess.
+    // This is critical: the interpose shim (loaded via DYLD_INSERT_LIBRARIES) needs
+    // AGENTFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
+    // falls back to native syscalls (violating the "no fallback" invariant in the spec).
+    let client = DaemonClient::new();
+    if let Ok(status) = client.status_agentfs_interpose() {
+        let socket_path = String::from_utf8_lossy(&status.socket_path);
+        if !socket_path.is_empty() {
+            info!(
+                socket = %socket_path,
+                "Setting AGENTFS_INTERPOSE_SOCKET for subprocess from daemon status"
+            );
+            command.env("AGENTFS_INTERPOSE_SOCKET", socket_path.as_ref());
         }
+        // Also set the runtime dir if available
+        let runtime_dir = String::from_utf8_lossy(&status.runtime_dir);
+        if !runtime_dir.is_empty() {
+            command.env("AGENTFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
+        }
+        // Pass the repo root so the driver can create temp directories inside the workspace.
+        // This is required because under interpose mode, ALL filesystem operations are
+        // intercepted and must be inside the workspace - including temp directories.
+        let repo_root = String::from_utf8_lossy(&status.repo_root);
+        if !repo_root.is_empty() {
+            info!(
+                repo_root = %repo_root,
+                "Setting AGENTFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
+            );
+            command.env("AGENTFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
+        }
+    } else {
+        warn!(
+            "Could not query daemon for interpose status - subprocess may fall back to native syscalls"
+        );
     }
 
-    socket_dir
+    // Return a temp dir for compatibility, but it's not used for socket setup anymore
+    tempfile::Builder::new()
+        .prefix("agentfs-driver-")
+        .tempdir()
+        .expect("failed to create temporary directory")
 }
 
 /// Integration test for ZFS snapshot providers executed via the harness driver.

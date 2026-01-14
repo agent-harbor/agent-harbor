@@ -10,10 +10,27 @@ status-level = "leak"
 # Show any skipped tests in the end
 final-status-level = "skip"
 
-# Mark tests “slow” after 30s and kill them after 2 periods (60s),
+# Mark tests "slow" after 30s and kill them after 2 periods (60s),
 # with a 10s grace period before SIGKILL (Unix).
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
 global-timeout = "5m"
+
+# Serialize AgentFS tests across all crates to prevent daemon contention.
+# The #[serial_test::file_serial(agentfs)] attribute only works within a single
+# test binary, but nextest runs multiple binaries in parallel. This test-group
+# ensures only one AgentFS test runs at a time across the entire workspace.
+#
+# Filter syntax: https://nexte.st/book/filter-expressions
+[test-groups]
+agentfs = { max-threads = 1 }
+
+[[profile.default.overrides]]
+# Match all tests that use AgentFS daemon infrastructure:
+# - Tests with "agentfs" in the name (covers shared_fs_tests, smoke tests, etc.)
+# - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
+# - Provider core behavior tests for AgentFS
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs)'
+test-group = 'agentfs'
 
 [profile.single]
 status-level = "fail"
