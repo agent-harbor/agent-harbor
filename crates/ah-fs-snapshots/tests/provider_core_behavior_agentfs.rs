@@ -28,27 +28,58 @@ use {std::env, std::process::Command as StdCommand};
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempfile::TempDir {
-    use std::fs;
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    use tracing::{info, warn};
 
-    let socket_dir = tempfile::Builder::new()
+    // Query the daemon for the interpose socket path BEFORE spawning the subprocess.
+    // This is critical: the interpose shim (loaded via DYLD_INSERT_LIBRARIES) needs
+    // AGENTFS_INTERPOSE_SOCKET to be set at process startup. If it's not set, the shim
+    // falls back to native syscalls (violating the "no fallback" invariant in the spec).
+    let client = DaemonClient::new();
+    if let Ok(status) = client.status_agentfs_interpose() {
+        let socket_path = String::from_utf8_lossy(&status.socket_path);
+        if !socket_path.is_empty() {
+            info!(
+                socket = %socket_path,
+                "Setting AGENTFS_INTERPOSE_SOCKET for subprocess from daemon status"
+            );
+            command.env("AGENTFS_INTERPOSE_SOCKET", socket_path.as_ref());
+        }
+        // Also set the runtime dir if available
+        let runtime_dir = String::from_utf8_lossy(&status.runtime_dir);
+        if !runtime_dir.is_empty() {
+            command.env("AGENTFS_INTERPOSE_RUNTIME_DIR", runtime_dir.as_ref());
+        }
+        // Pass the repo root so the driver can create temp directories inside the workspace.
+        // This is required because under interpose mode, ALL filesystem operations are
+        // intercepted and must be inside the workspace - including temp directories.
+        let repo_root = String::from_utf8_lossy(&status.repo_root);
+        if !repo_root.is_empty() {
+            info!(
+                repo_root = %repo_root,
+                "Setting AGENTFS_INTERPOSE_REPO_ROOT for subprocess from daemon status"
+            );
+            command.env("AGENTFS_INTERPOSE_REPO_ROOT", repo_root.as_ref());
+        }
+    } else {
+        warn!(
+            "Could not query daemon for interpose status - subprocess may fall back to native syscalls"
+        );
+    }
+
+    // Return a temp dir for compatibility, but it's not used for socket setup anymore
+    tempfile::Builder::new()
         .prefix("agentfs-provider-core-")
         .tempdir()
-        .expect("failed to create temporary directory for AgentFS socket");
-    let socket_path = socket_dir.path().join("agentfs.sock");
-    let _ = fs::remove_file(&socket_path);
-
-    // Use HINT env var instead of activating the shim immediately.
-    // The harness will read this hint and set the real AGENTFS_INTERPOSE_SOCKET
-    // and AGENTFS_INTERPOSE_EXE only after the daemon is confirmed ready.
-    // This prevents the shim from trying to connect before the daemon is up.
-    command.env("AGENTFS_INTERPOSE_SOCKET_HINT", &socket_path);
-    // Note: Don't set AGENTFS_INTERPOSE_EXE here - the harness will set it after daemon ready
-    socket_dir
+        .expect("failed to create temporary directory")
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
 fn provider_core_behavior_agentfs() {
+    use fs_snapshots_test_harness::run_subprocess_with_timeout;
+    use std::time::Duration;
+
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
     let client = DaemonClient::new();
@@ -77,19 +108,39 @@ fn provider_core_behavior_agentfs() {
     }
     let _socket_dir = configure_agentfs_env(&mut command, driver.as_path());
 
-    let output = command
-        .output()
-        .expect("failed to execute fs-snapshots harness provider-matrix agentfs scenario");
+    // Use internal timeout shorter than nextest's per-test timeout (240s via slow-timeout override)
+    // to ensure we capture and print output before being killed externally.
+    // AgentFS interpose mode has significant IPC overhead so needs a longer timeout.
+    let result = run_subprocess_with_timeout(
+        command,
+        Duration::from_secs(180),
+        "AgentFS provider-matrix (provider_core_behavior)",
+    )
+    .expect("failed to execute subprocess");
+
+    // Check for timeout
+    if result.timed_out {
+        panic!(
+            "AgentFS provider-matrix subprocess timed out.\n\
+             This may indicate the daemon is not responding or the test is hanging.\n\
+             STDOUT:\n{}\n\
+             STDERR:\n{}",
+            result.stdout, result.stderr
+        );
+    }
+
+    // Check exit status
+    let status = result.status.expect("subprocess did not produce an exit status");
 
     assert!(
-        output.status.success(),
+        status.success(),
         "provider-matrix agentfs scenario exited with status {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        status.code(),
+        result.stdout,
+        result.stderr
     );
 
-    let stdout = String::from_utf8(output.stdout).expect("stdout not valid utf-8");
+    let stdout = result.stdout;
     if env::var_os("FS_SNAPSHOTS_HARNESS_DEBUG").is_some() {
         let _ = writeln!(io::stdout(), "AgentFS provider matrix stdout:\n{}", stdout);
     }
