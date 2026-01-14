@@ -35,6 +35,13 @@ use tokio::sync::Mutex;
 /// Maps internal UUID to (original request ID, response channel).
 type PendingRequestsMap = HashMap<String, (Value, tokio::sync::oneshot::Sender<String>)>;
 
+/// Type alias for the reverse lookup map.
+///
+/// Maps original request ID (as JSON string) to internal UUID.
+/// This allows us to find pending requests even when the agent responds
+/// with the original ID instead of the rewritten UUID.
+type ReverseRequestMap = HashMap<String, String>;
+
 /// Tracker for pending ACP requests that expect responses.
 ///
 /// This tracker prevents request ID collisions by generating unique UUIDs
@@ -77,6 +84,13 @@ pub struct PendingRequestTracker {
     /// response back to the caller.
     pending_requests: Arc<Mutex<PendingRequestsMap>>,
 
+    /// Reverse map from original request ID to internal UUID
+    ///
+    /// This allows looking up pending requests when the agent responds with
+    /// the original request ID instead of the rewritten UUID. This can happen
+    /// if the agent's JSON-RPC layer doesn't properly echo back the request ID.
+    reverse_lookup: Arc<Mutex<ReverseRequestMap>>,
+
     /// Map request ID to session ID for routing
     ///
     /// Some responses don't include sessionId in their payload. This map
@@ -89,6 +103,7 @@ impl PendingRequestTracker {
     pub fn new() -> Self {
         Self {
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
+            reverse_lookup: Arc::new(Mutex::new(HashMap::new())),
             request_to_session: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -124,7 +139,14 @@ impl PendingRequestTracker {
     ) -> String {
         let internal_id = uuid::Uuid::new_v4().to_string();
         let mut pending = self.pending_requests.lock().await;
-        pending.insert(internal_id.clone(), (original_id, tx));
+        pending.insert(internal_id.clone(), (original_id.clone(), tx));
+
+        // Add reverse lookup mapping for cases where agent responds with original ID
+        // Convert original ID to string for lookup
+        let original_id_key = original_id.to_string();
+        let mut reverse = self.reverse_lookup.lock().await;
+        reverse.insert(original_id_key, internal_id.clone());
+
         internal_id
     }
 
@@ -163,14 +185,50 @@ impl PendingRequestTracker {
         internal_id: &Value,
         response_line: String,
     ) -> bool {
-        let Some(internal_id_str) = internal_id.as_str() else {
-            return false;
+        // Try to get the internal ID as a string (UUID)
+        let internal_id_str = if let Some(s) = internal_id.as_str() {
+            s.to_string()
+        } else {
+            // If the ID is not a string (e.g., it's a number), convert it to string
+            // and try to look it up in the reverse mapping
+            let id_key = internal_id.to_string();
+            tracing::debug!(
+                response_id = ?internal_id,
+                response_id_str = %id_key,
+                "response ID is not a string, trying reverse lookup"
+            );
+
+            let reverse = self.reverse_lookup.lock().await;
+            if let Some(uuid) = reverse.get(&id_key) {
+                tracing::debug!(
+                    response_id = %id_key,
+                    internal_id = %uuid,
+                    "found internal ID via reverse lookup"
+                );
+                uuid.clone()
+            } else {
+                tracing::debug!(
+                    response_id = %id_key,
+                    "no reverse lookup mapping found"
+                );
+                return false;
+            }
         };
 
         let mut pending = self.pending_requests.lock().await;
-        let Some((original_request_id, tx)) = pending.remove(internal_id_str) else {
+        let Some((original_request_id, tx)) = pending.remove(&internal_id_str) else {
+            tracing::debug!(
+                internal_id = %internal_id_str,
+                pending_count = pending.len(),
+                "no pending request found for internal ID"
+            );
             return false;
         };
+
+        // Clean up reverse lookup mapping
+        let original_id_key = original_request_id.to_string();
+        let mut reverse = self.reverse_lookup.lock().await;
+        reverse.remove(&original_id_key);
 
         // Restore the original request ID in the response
         if let Ok(mut response_val) = serde_json::from_str::<Value>(&response_line) {
