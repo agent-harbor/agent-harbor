@@ -205,7 +205,7 @@ impl WorkspacePrepareArgs {
         if self.json {
             let result = WorkspacePrepareOutput {
                 exec_path: workspace.exec_path.clone(),
-                working_copy: format!("{:?}", workspace.working_copy).to_lowercase(),
+                working_copy: workspace.working_copy.as_str().to_string(),
                 provider: format!("{:?}", workspace.provider).to_lowercase(),
                 cleanup_token: Some(workspace.cleanup_token.clone()),
             };
@@ -220,7 +220,7 @@ impl WorkspacePrepareArgs {
             writeln!(
                 io::stdout(),
                 "Working copy mode: {}",
-                format!("{:?}", workspace.working_copy).to_lowercase()
+                workspace.working_copy.as_str()
             )?;
             writeln!(
                 io::stdout(),
