@@ -251,12 +251,12 @@ impl AgentStartArgs {
 
         // Add working copy mode if not auto
         if self.working_copy != WorkingCopyMode::Auto {
-            cmd.arg("--working-copy").arg(format!("{:?}", self.working_copy).to_lowercase());
+            cmd.arg("--working-copy").arg(self.working_copy.as_str());
         }
 
         // Add filesystem snapshot provider if not auto
         if self.fs_snapshots != FsSnapshotsType::Auto {
-            cmd.arg("--fs-snapshots").arg(format!("{:?}", self.fs_snapshots).to_lowercase());
+            cmd.arg("--fs-snapshots").arg(self.fs_snapshots.as_config_str());
         }
 
         // Add working directory if specified
