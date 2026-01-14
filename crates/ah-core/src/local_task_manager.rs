@@ -456,7 +456,9 @@ where
 
             // Construct the workspace prepare command
             let working_copy_arg = match params.working_copy_mode() {
-                crate::WorkingCopyMode::Snapshots => "auto",
+                crate::WorkingCopyMode::Auto => "auto",
+                crate::WorkingCopyMode::CowOverlay => "cow-overlay",
+                crate::WorkingCopyMode::Worktree => "worktree",
                 crate::WorkingCopyMode::InPlace => "in-place",
             };
 
@@ -524,8 +526,8 @@ where
                 (crate::WorkingCopyMode::InPlace, None)
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                // For filesystem snapshots, always use snapshots mode
-                (crate::WorkingCopyMode::Snapshots, Some(snapshot_id.clone()))
+                // For filesystem snapshots, always use auto mode
+                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
             }
         };
 

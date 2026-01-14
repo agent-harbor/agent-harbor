@@ -1505,10 +1505,10 @@ impl ViewModel {
             let working_copy_mode = if let Some(options) = &advanced_options {
                 match options.working_copy_mode.as_str() {
                     "in-place" => ah_core::WorkingCopyMode::InPlace,
-                    _ => ah_core::WorkingCopyMode::Snapshots, // Auto/worktree/cow-overlay all use Snapshots
+                    _ => ah_core::WorkingCopyMode::Auto, // Auto/worktree/cow-overlay all use Auto
                 }
             } else {
-                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Snapshots) // Safe default
+                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Auto) // Safe default
             };
 
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
