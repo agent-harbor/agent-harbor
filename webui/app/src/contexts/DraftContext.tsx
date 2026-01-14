@@ -16,7 +16,7 @@ import {
 
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
-import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
+import type { AgentSelection } from '../components/common/ModelsDropdown';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -412,6 +412,10 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const [AgentSelections, setAgentSelections] = createSignal<AgentSelection[]>([]);
   let textareaRef: HTMLTextAreaElement | undefined;
+  // Track the last user-set selection to prevent sync from overwriting it
+  let lastUserSelectionKey = '';
+  // Track if we're currently in a user-initiated change to prevent sync interference
+  let isUserChangingSelections = false;
 
   const draft = createMemo(() => getDraft());
 
@@ -442,10 +446,27 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     setDraftFocus(draft().id, countAgents(AgentSelections()));
   };
 
-  const changeAgentSelections = (selections: AgentSelection[]) => {
+  const changeAgentSelections = async (selections: AgentSelection[]) => {
+    // Mark that we're in a user-initiated change to prevent sync interference
+    isUserChangingSelections = true;
+
     setAgentSelections(selections);
     updateDraftAgentCount(draft().id, countAgents(selections));
-    void updateDraft(draft().id, { agents: selectionsToAgents(selections) });
+    // Track this as a user-initiated change
+    const selectionsKey = JSON.stringify(
+      [...selections].sort((a, b) => a.model.localeCompare(b.model)),
+    );
+    lastUserSelectionKey = selectionsKey;
+
+    try {
+      await updateDraft(draft().id, { agents: selectionsToAgents(selections) });
+    } finally {
+      // Clear the flag after the update completes (success or failure)
+      // Use a small delay to allow the ModelsDropdown to process the change
+      setTimeout(() => {
+        isUserChangingSelections = false;
+      }, 100);
+    }
   };
 
   const remove = async () => {
@@ -504,18 +525,8 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
       const taskId = `session-${Date.now()}`;
       const currentDraft = draft();
 
-      // Update draft with final values before creating task
-      await updateDraft(currentDraft.id, {
-        prompt: autoSave.prompt(),
-        repo: {
-          mode: 'git',
-          url: repository.url,
-          branch: selectedBranch(),
-        },
-        agents,
-      });
-
-      // Create the session and remove draft
+      // Create the session directly from current state and remove draft
+      // No need to update draft first since we're creating the session immediately
       await handleDraftTaskCreated(
         {
           ...currentDraft,
@@ -548,16 +559,35 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   };
 
   const syncAgentSelectionsFromDraft = () => {
+    // Skip synchronization if user is actively changing selections
+    if (isUserChangingSelections) {
+      return;
+    }
+
     const agents = draft().agents || [];
     if (agents.length === 0) {
       return;
     }
 
     const selections = agents.map(agentToAgentSelection);
-    const currentKey = JSON.stringify(AgentSelections());
-    const nextKey = JSON.stringify(selections);
-    if (currentKey !== nextKey) {
+    const selectionsKey = JSON.stringify(
+      [...selections].sort((a, b) => a.model.localeCompare(b.model)),
+    );
+    const currentSelections = AgentSelections();
+    const currentKey = JSON.stringify(
+      [...currentSelections].sort((a, b) => a.model.localeCompare(b.model)),
+    );
+
+    // Don't overwrite if this matches the last user-initiated selection
+    // This prevents the sync from resetting the dropdown when the user is making changes
+    if (selectionsKey === lastUserSelectionKey) {
+      updateDraftAgentCount(draft().id, countAgents(selections));
+      return;
+    }
+
+    if (currentKey !== selectionsKey) {
       setAgentSelections(selections);
+      lastUserSelectionKey = selectionsKey; // Update the tracked key
     }
     updateDraftAgentCount(draft().id, countAgents(selections));
   };
@@ -567,6 +597,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   });
 
   createEffect(() => {
+    draft(); // Depend on draft changes
     syncAgentSelectionsFromDraft();
   });
 

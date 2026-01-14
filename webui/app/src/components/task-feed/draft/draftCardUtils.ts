@@ -4,7 +4,7 @@
  */
 
 import { DraftTask, DraftUpdate } from '../../../lib/api';
-import type { AgentSelection } from './ModelMultiSelect';
+import type { AgentSelection } from '../../common/ModelsDropdown';
 
 export type DraftRepository = {
   id: string;

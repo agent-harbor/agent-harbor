@@ -4,12 +4,27 @@
  */
 
 import { createEffect, createMemo, createSignal, For, Show, onCleanup } from 'solid-js';
+import Fuse from 'fuse.js';
 
 import { Icon } from './Icon';
+
+export type AgentSelection = {
+  model: string;
+  instances: number;
+};
 
 type Model = {
   count: number;
   model: string;
+};
+
+type ModelsDropdownProps = {
+  availableModels: string[];
+  selectedModels: AgentSelection[];
+  onSelectionChange: (selections: AgentSelection[]) => void;
+  placeholder?: string;
+  testId?: string;
+  class?: string;
 };
 
 type ModelItemHandlers = {
@@ -26,6 +41,8 @@ type CountButtonProps = {
   model: Model;
   size: 'sm' | 'md';
 } & Pick<ModelItemHandlers, 'increment' | 'decrement'>;
+
+const MAX_INSTANCES = 10;
 
 // TODO: Use @apply directive
 const countIconClass = 'bg-white border border-[#E2E8F0] rounded-[110px] cursor-pointer';
@@ -126,19 +143,62 @@ const ModelOption = (props: ModelItemProps) => (
   </li>
 );
 
-export const ModelsDropdown = () => {
+export const ModelsDropdown = (props: ModelsDropdownProps) => {
   const [isOpen, setIsOpen] = createSignal(false);
-  const [models, setModels] = createSignal<Model[]>([
-    { count: 0, model: 'Claude 3.5 Sonnet' },
-    { count: 0, model: 'Claude 3.5' },
-    { count: 0, model: 'Claude 3' },
-  ]);
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [models, setModels] = createSignal<Model[]>([]);
   let dropdownRef: Element;
+  let searchInputRef: HTMLInputElement | undefined;
+
+  // Convert AgentSelection[] to Model[]
+  const selectionsToModels = (selections: AgentSelection[], available: string[]): Model[] => {
+    const selectionMap = new Map<string, number>();
+    for (const selection of selections) {
+      selectionMap.set(selection.model, selection.instances);
+    }
+    return available.map(modelName => ({
+      model: modelName,
+      count: selectionMap.get(modelName) || 0,
+    }));
+  };
+
+  // Convert Model[] to AgentSelection[]
+  const modelsToSelections = (models: Model[]): AgentSelection[] => {
+    return models.filter(m => m.count > 0).map(m => ({ model: m.model, instances: m.count }));
+  };
+
+  // Initialize models from props on mount and when props change
+  createEffect(() => {
+    const available = props.availableModels ?? [];
+    const selected = props.selectedModels ?? [];
+    const currentModels = selectionsToModels(selected, available);
+    setModels(currentModels);
+  });
+
+  // Create Fuse instance that updates when models change
+  const fuseInstance = createMemo(() => {
+    const currentModels = models();
+    return new Fuse(currentModels, {
+      keys: ['model'],
+      threshold: 0.3,
+      includeScore: true,
+    });
+  });
 
   const updateModel = (name: string, updater: (count: number) => number) => {
-    setModels(prev =>
-      prev.map(m => (m.model === name ? { ...m, count: Math.max(0, updater(m.count)) } : m)),
+    const currentModels = models();
+    const updated = currentModels.map(m =>
+      m.model === name
+        ? { ...m, count: Math.max(0, Math.min(MAX_INSTANCES, updater(m.count))) }
+        : m,
     );
+
+    // Update internal state immediately to prevent resets
+    setModels(updated);
+
+    // Notify parent of changes - let parent control the state
+    const selections = modelsToSelections(updated);
+    props.onSelectionChange(selections);
   };
   const incrementModelCount = (model: Model) => updateModel(model.model, c => c + 1);
   const decrementModelCount = (model: Model) => updateModel(model.model, c => c - 1);
@@ -147,24 +207,59 @@ export const ModelsDropdown = () => {
   const selectedModels = createMemo(() => models().filter(model => model.count > 0));
   const hasSelectedModels = createMemo(() => selectedModels().length > 0);
 
+  // Filter models based on search query
+  const filteredModels = createMemo(() => {
+    const query = searchQuery().trim();
+    if (!query) {
+      return models();
+    }
+
+    const instance = fuseInstance();
+    const results = instance.search(query);
+    return results.map(result => result.item);
+  });
+
   const toggleDropdown = () => {
-    setIsOpen(prev => !prev);
+    setIsOpen(prev => {
+      const newValue = !prev;
+      if (newValue && searchInputRef) {
+        // Focus search input when opening
+        setTimeout(() => searchInputRef?.focus(), 0);
+      } else {
+        // Clear search when closing
+        setSearchQuery('');
+      }
+      return newValue;
+    });
   };
 
   createEffect(() => {
     if (!isOpen()) return;
 
     const handleClickOutside = (event: MouseEvent) => {
+      // Only close if dropdown is still open and click is actually outside
+      if (!isOpen()) return;
       if (!dropdownRef) return;
+
       const path = event.composedPath();
-      if (!path.includes(dropdownRef)) {
-        setIsOpen(false);
-      }
+      if (path.includes(dropdownRef)) return;
+
+      setIsOpen(false);
+      setSearchQuery('');
     };
 
-    window.addEventListener('click', handleClickOutside);
-    onCleanup(() => window.removeEventListener('click', handleClickOutside));
+    // Use a small timeout to avoid closing immediately after opening
+    const timeoutId = setTimeout(() => {
+      window.addEventListener('click', handleClickOutside);
+    }, 0);
+
+    onCleanup(() => {
+      clearTimeout(timeoutId);
+      window.removeEventListener('click', handleClickOutside);
+    });
   });
+
+  const containerClass = () => (props.class ? `relative ${props.class}` : 'relative');
 
   return (
     <section
@@ -172,7 +267,8 @@ export const ModelsDropdown = () => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class="relative w-fit min-w-[431px]"
+      class={containerClass()}
+      data-testid={props.testId}
     >
       <div
         classList={{
@@ -198,7 +294,7 @@ export const ModelsDropdown = () => {
                 `}
                 aria-hidden="true"
               >
-                Model
+                {props.placeholder || 'Model'}
               </li>
             }
           >
@@ -231,37 +327,52 @@ export const ModelsDropdown = () => {
         />
       </div>
       <Show when={isOpen()}>
-        <ul
+        <div
           class={`
-            absolute right-0 left-0 z-10 mt-1 list-none rounded-lg border
-            border-[#D4DAE3] bg-white p-0
+            absolute right-0 left-0 z-10 mt-1 rounded-lg border
+            border-[#D4DAE3] bg-white
           `}
-          aria-label="Available models"
-          role="listbox"
+          onMouseDown={e => {
+            // Prevent closing when clicking inside the dropdown
+            e.stopPropagation();
+          }}
         >
-          <For
-            each={models()}
-            fallback={
-              <li
-                class={`
-                  p-2 text-[14px] leading-normal font-medium tracking-[-0.14px]
-                  text-[#4A5868]
-                `}
-              >
-                No models found
-              </li>
-            }
-          >
-            {model => (
-              <ModelOption
-                model={model}
-                increment={incrementModelCount}
-                decrement={decrementModelCount}
-                reset={resetModelCount}
-              />
-            )}
-          </For>
-        </ul>
+          <div class="border-b border-[#D4DAE3] p-2">
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery()}
+              onInput={e => setSearchQuery(e.currentTarget.value)}
+              placeholder="Search models..."
+              class="w-full rounded-md border border-[#D4DAE3] px-3 py-1.5 text-[14px] focus:border-[#004DFF] focus:outline-none focus:ring-2 focus:ring-[#004DFF]"
+              aria-label="Search models"
+            />
+          </div>
+          <ul class="list-none p-0" aria-label="Available models" role="listbox">
+            <For
+              each={filteredModels()}
+              fallback={
+                <li
+                  class={`
+                    p-2 text-[14px] leading-normal font-medium tracking-[-0.14px]
+                    text-[#4A5868]
+                  `}
+                >
+                  No models found
+                </li>
+              }
+            >
+              {model => (
+                <ModelOption
+                  model={model}
+                  increment={incrementModelCount}
+                  decrement={decrementModelCount}
+                  reset={resetModelCount}
+                />
+              )}
+            </For>
+          </ul>
+        </div>
       </Show>
     </section>
   );

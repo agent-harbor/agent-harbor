@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ModelMultiSelect } from './ModelMultiSelect';
-import { TomSelectComponent } from '../../common/TomSelect';
+import { ModelsDropdown } from '../../common/ModelsDropdown';
+import { RepositorySelect } from './RepositorySelect';
+import { BranchSelect } from './BranchSelect';
 import type { DraftRepository } from './draftCardUtils';
 import { useDraftCardState } from '../../../contexts/DraftContext';
 
@@ -46,17 +47,11 @@ export const DraftExecutionControls = () => {
         <label for="repo-select" class="sr-only">
           Repository
         </label>
-        <TomSelectComponent<DraftRepository>
+        <RepositorySelect
           id="repo-select"
           items={DEFAULT_DRAFT_REPOSITORIES}
           selectedItem={state.selectedRepository()}
           onSelect={state.changeRepository}
-          getDisplayText={(repository: DraftRepository) => repository.name}
-          getKey={(repository: DraftRepository) => repository.id}
-          getSearchTokens={(repository: DraftRepository) => {
-            const base = repository.name.replace(/[^a-z0-9]/gi, '');
-            return [base, ...(repository.keywords ?? [])];
-          }}
           placeholder="Repository"
           class="w-48"
           testId="repo-selector"
@@ -67,14 +62,11 @@ export const DraftExecutionControls = () => {
         <label for="branch-select" class="sr-only">
           Branch
         </label>
-        <TomSelectComponent
+        <BranchSelect
           id="branch-select"
           items={DEFAULT_BRANCH_OPTIONS}
           selectedItem={state.selectedBranch()}
           onSelect={state.changeBranch}
-          getDisplayText={(branch: string) => branch}
-          getKey={(branch: string) => branch}
-          getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
           placeholder="Branch"
           class="w-32"
           testId="branch-selector"
@@ -85,7 +77,7 @@ export const DraftExecutionControls = () => {
         <label for="model-select" class="sr-only">
           Models
         </label>
-        <ModelMultiSelect
+        <ModelsDropdown
           availableModels={DEFAULT_MODEL_OPTIONS}
           selectedModels={state.AgentSelections()}
           onSelectionChange={state.changeAgentSelections}
