@@ -17,36 +17,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Error type for filesystem snapshot operations.
 pub use error::Error;
 
-/// Provider kinds for filesystem snapshot operations.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SnapshotProviderKind {
-    /// Auto-detect the best provider for the given path.
-    Auto,
-    /// ZFS snapshot provider.
-    Zfs,
-    /// Btrfs snapshot provider.
-    Btrfs,
-    /// AgentFS user-space filesystem provider.
-    AgentFs,
-    /// Git-based snapshot provider.
-    Git,
-    /// Disable snapshotting entirely.
-    Disable,
-}
-
-/// Working copy modes for prepared workspaces.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
-pub enum WorkingCopyMode {
-    /// Auto-detect the best working copy mode.
-    Auto,
-    /// Use copy-on-write overlay mounting to preserve path stability.
-    CowOverlay,
-    /// Use a separate worktree directory.
-    Worktree,
-    /// Execute directly in the original working copy (no isolation).
-    InPlace,
-}
+// Re-export domain types for convenience
+pub use ah_domain_types::{SnapshotProviderKind, WorkingCopyMode};
 
 /// Capabilities detected for a provider on a given repository path.
 #[derive(Clone, Debug)]

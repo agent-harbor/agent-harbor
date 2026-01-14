@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod cli;
 pub mod experimental_features;
+pub mod fs_snapshots;
 pub mod mcp;
 pub mod multi_os;
 pub mod repository;
@@ -25,6 +26,7 @@ pub use agent::{
     AgentSoftware, AgentSoftwareBuild, ModelInfo,
 };
 pub use experimental_features::ExperimentalFeature;
+pub use fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};
 pub use multi_os::*;
 pub use repository::*;

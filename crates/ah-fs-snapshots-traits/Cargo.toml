@@ -15,8 +15,9 @@ default = []
 clap = ["dep:clap"]
 
 [dependencies]
+ah-domain-types = { workspace = true, features = ["clap"] }
 anyhow = { workspace = true }
-async-trait = "0.1"
+async-trait = { workspace = true }
 clap = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
