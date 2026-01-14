@@ -926,12 +926,14 @@ Output and exit codes:
 ah health [OPTIONS]
 
 DESCRIPTION
-  Perform diagnostic health checks for configured agent tools.
+  Perform diagnostic health checks for configured agent tools, filesystem snapshot providers, and runtime environment.
 
 OPTIONS
   --supported-agents <all|codex|claude|cursor|windsurf|zed|copilot|...>
                                Supported agent types (default: all)
   --with-credentials           Include sensitive credential information in output (WARNING: exposes tokens/secrets)
+  --path <PATH>                Path to analyze for filesystem snapshot provider status (default: current working directory)
+  --skip-fs                    Skip filesystem snapshot provider detection
 ```
 
 Behavior:
@@ -940,9 +942,11 @@ Behavior:
 
 - When `--with-credentials` is specified, full credential information (including tokens and secrets) is included in both human-readable and JSON output. This flag should be used with caution as it may expose sensitive authentication information.
 
+- **FS Snapshot Provider Status**: Runs filesystem snapshot provider detection for the specified path (or current working directory) using the standard [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm. Reports the selected provider, capabilities, and mount point information. This is the same detection logic used by `ah agent fs status`, integrated into the unified health check output. Use `--skip-fs` to omit this section.
+
 Output and exit codes:
 
-- Human‑readable table by default; `--json` emits `{ agent: { present, version, authenticated, details } }` per tool. Non‑zero exit if any requested agent tool is present but unauthenticated, unless `--quiet` and policy permit soft warnings.
+- Human‑readable table by default; `--json` emits `{ agent: { present, version, authenticated, details }, fs_snapshot: { provider, path, mount_point, capabilities, provider_data } }` per tool. Non‑zero exit if any requested agent tool is present but unauthenticated, unless `--quiet` and policy permit soft warnings.
 
 - When `--with-credentials` is used, JSON output includes an additional `token` field containing the actual credential value for authenticated agents.
 
