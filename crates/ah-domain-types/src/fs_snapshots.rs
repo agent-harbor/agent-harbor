@@ -42,6 +42,18 @@ pub enum WorkingCopyMode {
     InPlace,
 }
 
+impl WorkingCopyMode {
+    /// Convert to the kebab-case string representation used by clap and CLI arguments.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkingCopyMode::Auto => "auto",
+            WorkingCopyMode::CowOverlay => "cow-overlay",
+            WorkingCopyMode::Worktree => "worktree",
+            WorkingCopyMode::InPlace => "in-place",
+        }
+    }
+}
+
 /// JSON output structure from the `ah agent workspace prepare --json` command.
 ///
 /// This type is used for serializing the result of workspace preparation
