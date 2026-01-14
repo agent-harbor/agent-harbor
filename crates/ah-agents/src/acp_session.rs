@@ -66,6 +66,9 @@ use crate::message_rewriter::MessageRewriter;
 use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use crate::terminal_interceptor::intercept_terminal_create;
 
+// Import translation functions from ah-acp-bridge
+use ah_acp_bridge::{acp_message_to_task_events, parse_acp_message};
+
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
 type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<TaskEvent>>>>>;
@@ -761,7 +764,7 @@ impl AcpAgentSession {
             }
         }
 
-        // Emit RawAcpMessage event for passthrough (if needed)
+        // Emit RawAcpMessage event for passthrough (always preserved for consumers)
         let raw_event = TaskEvent::RawAcpMessage {
             raw_json: if modified {
                 serde_json::to_string(&val).unwrap_or_else(|_| line.to_string())
@@ -775,24 +778,29 @@ impl AcpAgentSession {
 
         Self::emit_event_static(raw_event, event_buffer, sinks, event_notify, session_id).await;
 
-        // TODO: Translate ACP message to TaskEvent using ah-acp-bridge
-        // For now, we emit basic events based on message type
-        if let Some("session/update") = val.get("method").and_then(|m| m.as_str()) {
-            // Parse session update and emit appropriate event
-            // This is a placeholder - full implementation would use ah-acp-bridge
-            if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                if let Some(thought) = update.get("thought").and_then(|t| t.as_str()) {
-                    let event = TaskEvent::Thought {
-                        thought: thought.to_string(),
-                        reasoning: None,
-                        ts: Utc::now(),
-                    };
+        // Translate ACP message to rich TaskEvents using ah-acp-bridge
+        // Parse the JSON value into a typed AcpMessage, then translate to TaskEvents
+        match parse_acp_message(&val) {
+            Ok(acp_msg) => {
+                // Get all translated events from this ACP message
+                let events = acp_message_to_task_events(&acp_msg);
+
+                // Emit each translated event
+                for event in events {
                     Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id)
                         .await;
                 }
             }
+            Err(parse_err) => {
+                // If parsing fails, log the error but don't fail the session
+                // The RawAcpMessage event above ensures the message is still available
+                debug!(
+                    session_id = %session_id,
+                    error = %parse_err,
+                    "Failed to parse ACP message for translation"
+                );
+            }
         }
-        // Other methods handled via RawAcpMessage above
     }
 
     /// Emit an event (either buffer or push to sinks).
