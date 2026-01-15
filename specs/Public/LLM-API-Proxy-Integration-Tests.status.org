@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M13 (Stop Reasons) implementation with StopReason validation
+  :next_steps: Begin M14 (Session Loading) implementation with loadSession capability
   :last_updated: 2026-01-15
-  :current_milestone: M13
+  :current_milestone: M14
   :END:
 
 * Introduction
@@ -897,37 +897,45 @@
 
 ** M13: Stop Reasons
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify all =StopReason= variants in =PromptResponse=.
 
 *** Deliverables
-    - [ ] Test =StopReason::EndTurn= (normal completion)
-    - [ ] Test =StopReason::MaxTokens= (token limit reached)
-    - [ ] Test =StopReason::MaxTurnRequests= (request limit)
-    - [ ] Test =StopReason::Refusal= (content policy)
-    - [ ] Test =StopReason::Cancelled= (user cancellation)
+    - [X] Test =StopReason::EndTurn= (normal completion)
+    - [X] Test =StopReason::MaxTokens= (token limit reached)
+    - [X] Test =StopReason::MaxTurnRequests= (request limit)
+    - [X] Test =StopReason::Refusal= (content policy)
+    - [X] Test =StopReason::Cancelled= (user cancellation - via M10)
 
 *** Verification
     - test_name: e2e_stop_reason_end_turn
       description: Normal completion returns EndTurn
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/stop_reasons.rs
+      status: passing
 
     - test_name: e2e_stop_reason_max_tokens
       description: Token limit produces MaxTokens stop reason
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/stop_reasons.rs
+      status: passing
 
     - test_name: e2e_stop_reason_refusal
       description: Policy refusal produces Refusal stop reason
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/stop_reasons.rs
+      status: passing
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Created stop_reasons.rs test file with 8+ tests
+    - Scenarios demonstrate each stop reason with appropriate context
+    - Cancelled already covered by M10 userCancelSession
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/stop_reasons.rs
-    - (May need new scenarios for MaxTokens, Refusal - extend existing or add to basic/ or session/)
+    - tests/scenarios/session/stop_reason_end_turn.yaml
+    - tests/scenarios/session/stop_reason_max_tokens.yaml
+    - tests/scenarios/session/stop_reason_max_turn_requests.yaml
+    - tests/scenarios/session/stop_reason_refusal.yaml
 
 ** M14: Session Loading (loadSession)
    :PROPERTIES:

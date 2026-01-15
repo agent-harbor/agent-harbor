@@ -1,0 +1,59 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M13: Stop Reasons - MaxTurnRequests
+#
+# This scenario tests turn request limit reached with StopReason::MaxTurnRequests.
+# MaxTurnRequests indicates the turn was terminated because the agent
+# exceeded the allowed number of requests (e.g., tool calls) within a single turn.
+
+name: stop_reason_max_turn_requests
+tags: [acp, stop_reason, m13, session]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # User sends a prompt that would trigger multiple tool calls
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read all the files in the project and analyze them'
+
+  # Session start with expected max_turn_requests stop reason
+  - sessionStart:
+      sessionId: 'stop-max-turn-requests'
+      expectedPromptResponse:
+        sessionId: 'stop-max-turn-requests'
+        stopReason: max_turn_requests
+
+  # Agent makes first tool call
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: tool-1
+      args:
+        path: 'file1.txt'
+      status: ok
+
+  # Agent makes second tool call
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: tool-2
+      args:
+        path: 'file2.txt'
+      status: ok
+
+  # Agent makes third tool call
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: tool-3
+      args:
+        path: 'file3.txt'
+      status: ok
+
+  # Agent tries to make more calls but hits the turn request limit
+  # The turn is terminated with MaxTurnRequests stop reason
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "I've read three files so far, but I need to read more to complete the analysis"

@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M13: Stop Reasons - MaxTokens
+#
+# This scenario tests token limit reached with StopReason::MaxTokens.
+# MaxTokens indicates the response was truncated because it hit
+# the configured maximum token limit for the turn.
+
+name: stop_reason_max_tokens
+tags: [acp, stop_reason, m13, session]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # User sends a prompt that would generate a long response
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write a very detailed explanation of quantum computing, covering all aspects in depth.'
+
+  # Session start with expected max_tokens stop reason
+  - sessionStart:
+      sessionId: 'stop-max-tokens'
+      expectedPromptResponse:
+        sessionId: 'stop-max-tokens'
+        stopReason: max_tokens
+
+  # Agent starts responding but hits token limit mid-generation
+  # The response is truncated (incomplete sentence/thought)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Quantum computing is a revolutionary approach to computation that leverages quantum mechanical phenomena such as superposition and entanglement. At its core, quantum computing uses quantum bits, or qubits, which unlike classical bits that can only be in states 0 or 1, can exist in a superposition of both states simultaneously. This fundamental difference allows quantum computers to process vast amounts of information in parallel, potentially solving certain types of problems exponentially faster than classical computers. Key principles include quantum superposition, where qubits can be in multiple states at once; quantum entanglement, where qubits become correlated in ways that have no classical analog; and quantum interference, which is used to amplify correct answers and cancel out wrong ones. Quantum gates manipulate qubits through carefully controlled quantum operations, and quantum algorithms like Shor's algorithm for factoring large numbers and Grover's algorithm for database searching demonstrate the potential computational advantages. However, quantum computers face significant challenges including decoherence, where quantum states decay due to environmental interactions, and the need for error correction schemes that require many physical qubits to represent a single logical qubit. Current quantum computers are in the NISQ (Noisy Intermediate-Scale Quantum) era, with limited qubits and high error rates, but ongoing research in quantum error correction, topological qubits, and improved qubit technologies continues to advance the field toward practical quantum advantage for real-world applications such as drug discovery, optimization problems, cryptography, and materials science. The development of quantum computing involves multiple approaches including superconducting qubits, trapped ions, photonic systems, and topological qubits, each with their own advantages and challenges in terms of coherence times, gate fidelities, and scalability"
