@@ -156,13 +156,18 @@ impl AgentLauncher {
     /// Codex uses environment variables for configuration:
     /// - OPENAI_API_KEY: Set to the session ID for tracking
     /// - OPENAI_BASE_URL: Set to the proxy URL
+    /// - HOME: Set to working directory to avoid using cached auth tokens
+    ///
+    /// Note: Codex stores auth tokens in ~/.codex/auth.json. To prevent test
+    /// interference with the user's actual Codex login, we set HOME to a temp
+    /// directory, giving Codex a fresh config without cached credentials.
     async fn spawn_codex_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
         let base_url = format!("http://localhost:{}/v1", proxy_port);
         let api_key = format!("test-session-{}", session_id);
 
         debug!(
-            "Spawning Codex with OPENAI_BASE_URL={}, OPENAI_API_KEY={}",
-            base_url, api_key
+            "Spawning Codex with OPENAI_BASE_URL={}, OPENAI_API_KEY={}, HOME={}",
+            base_url, api_key, self.working_dir.display()
         );
 
         // Build command with environment variables
@@ -175,7 +180,11 @@ impl AgentLauncher {
         }
 
         // Set environment variables
-        cmd.env("OPENAI_BASE_URL", &base_url).env("OPENAI_API_KEY", &api_key);
+        // HOME is set to working_dir to prevent Codex from using cached auth
+        // tokens from ~/.codex/auth.json
+        cmd.env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_KEY", &api_key)
+            .env("HOME", &self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
