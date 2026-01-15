@@ -12,7 +12,11 @@
 //! adapted for our use case.
 
 pub mod anthropic_to_openai;
+pub mod anthropic_to_responses;
+pub mod chat_to_responses;
 pub mod openai_to_anthropic;
+pub mod responses_to_anthropic;
+pub mod responses_to_chat;
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +82,62 @@ pub fn anthropic_to_openai_response(
     anthropic_to_openai::convert_response(response)
 }
 
+/// Convert OpenAI Chat request to Responses request
+pub fn chat_to_responses_request(
+    request: openai::CreateChatCompletionRequest,
+) -> Result<ConversionResponse<crate::openai_responses_types::ResponsesRequest>, crate::Error> {
+    chat_to_responses::convert_request(request)
+}
+
+/// Convert Responses response to OpenAI Chat response
+pub fn responses_to_chat_response(
+    response: crate::openai_responses_types::ResponsesResponse,
+) -> Result<ConversionResponse<openai::CreateChatCompletionResponse>, crate::Error> {
+    chat_to_responses::convert_response(response)
+}
+
+/// Convert Responses request to OpenAI Chat request
+pub fn responses_to_chat_request(
+    request: crate::openai_responses_types::ResponsesRequest,
+) -> Result<ConversionResponse<openai::CreateChatCompletionRequest>, crate::Error> {
+    responses_to_chat::convert_request(request)
+}
+
+/// Convert OpenAI Chat response to Responses response
+pub fn chat_to_responses_response(
+    response: openai::CreateChatCompletionResponse,
+) -> Result<ConversionResponse<crate::openai_responses_types::ResponsesResponse>, crate::Error> {
+    responses_to_chat::convert_response(response)
+}
+
+/// Convert Anthropic request to Responses request
+pub fn anthropic_to_responses_request(
+    request: anthropic::message::CreateMessageParams,
+) -> Result<ConversionResponse<crate::openai_responses_types::ResponsesRequest>, crate::Error> {
+    anthropic_to_responses::convert_request(request)
+}
+
+/// Convert Responses response to Anthropic response
+pub fn responses_to_anthropic_response(
+    response: crate::openai_responses_types::ResponsesResponse,
+) -> Result<ConversionResponse<anthropic::message::CreateMessageResponse>, crate::Error> {
+    anthropic_to_responses::convert_response(response)
+}
+
+/// Convert Responses request to Anthropic request
+pub fn responses_to_anthropic_request(
+    request: crate::openai_responses_types::ResponsesRequest,
+) -> Result<ConversionResponse<anthropic::message::CreateMessageParams>, crate::Error> {
+    responses_to_anthropic::convert_request(request)
+}
+
+/// Convert Anthropic response to Responses response
+pub fn anthropic_to_responses_response(
+    response: anthropic::message::CreateMessageResponse,
+) -> Result<ConversionResponse<crate::openai_responses_types::ResponsesResponse>, crate::Error> {
+    responses_to_anthropic::convert_response(response)
+}
+
 /// Convert streaming responses
 pub mod streaming {
     use super::*;
@@ -95,5 +155,40 @@ pub mod streaming {
     ) -> Result<Option<ConversionResponse<openai::CreateChatCompletionStreamResponse>>, crate::Error>
     {
         anthropic_to_openai::convert_stream_chunk(event)
+    }
+
+    /// Convert Chat streaming chunk to Responses format
+    pub fn chat_to_responses_chunk(
+        chunk: openai::CreateChatCompletionStreamResponse,
+    ) -> Result<
+        Option<ConversionResponse<crate::openai_responses_types::ResponsesStreamChunk>>,
+        crate::Error,
+    > {
+        responses_to_chat::convert_stream_chunk(chunk)
+    }
+
+    /// Convert Responses streaming chunk to Chat format
+    pub fn responses_to_chat_chunk(
+        chunk: crate::openai_responses_types::ResponsesStreamChunk,
+    ) -> Result<Option<ConversionResponse<openai::CreateChatCompletionStreamResponse>>, crate::Error>
+    {
+        chat_to_responses::convert_stream_chunk(chunk)
+    }
+
+    /// Convert Anthropic streaming event to Responses format
+    pub fn anthropic_to_responses_chunk(
+        event: anthropic::message::StreamEvent,
+    ) -> Result<
+        Option<ConversionResponse<crate::openai_responses_types::ResponsesStreamChunk>>,
+        crate::Error,
+    > {
+        responses_to_anthropic::convert_stream_chunk(event)
+    }
+
+    /// Convert Responses streaming chunk to Anthropic format
+    pub fn responses_to_anthropic_chunk(
+        chunk: crate::openai_responses_types::ResponsesStreamChunk,
+    ) -> Result<Option<ConversionResponse<anthropic::message::StreamEvent>>, crate::Error> {
+        anthropic_to_responses::convert_stream_chunk(chunk)
     }
 }
