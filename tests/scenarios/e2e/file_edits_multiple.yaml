@@ -1,0 +1,64 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Multiple File Edits E2E
+description: E2E test with multiple file edit operations - tests Edit tool with various string replacement scenarios
+tags: [e2e, live, tool_call, file_edit, multiple_edits, m23]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Update config.json to change the port from 8080 to 3000 and enable debug mode'
+        expectedResponse:
+          sessionId: 'e2e-multi-edit'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-multi-edit'
+  # Agent reads the current config
+  - agentFileReads:
+      files:
+        - path: 'config.json'
+          expectedContent: '{"port": 8080, "debug": false, "host": "localhost"}'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-config-1
+      args:
+        file_path: 'config.json'
+      result: '{"port": 8080, "debug": false, "host": "localhost"}'
+      status: ok
+  # First edit - change port
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-config-port
+      args:
+        file_path: 'config.json'
+        old_string: '"port": 8080'
+        new_string: '"port": 3000'
+      result: 'File edited successfully'
+      status: ok
+  - agentEdits:
+      path: 'config.json'
+      linesAdded: 0
+      linesRemoved: 0
+  # Second edit - enable debug
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-config-debug
+      args:
+        file_path: 'config.json'
+        old_string: '"debug": false'
+        new_string: '"debug": true'
+      result: 'File edited successfully'
+      status: ok
+  - agentEdits:
+      path: 'config.json'
+      linesAdded: 0
+      linesRemoved: 0
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'I have updated config.json to change the port from 8080 to 3000 and enabled debug mode.'
+expect:
+  stopReason: end_turn
