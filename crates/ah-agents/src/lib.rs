@@ -64,6 +64,7 @@ pub mod message_rewriter;
 pub mod message_router;
 pub mod oauth_key_exchange;
 pub mod pending_request;
+pub mod process_pool;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;
@@ -109,6 +110,7 @@ pub use traits::{
 // Re-export ACP session types
 pub use acp_pool::AcpAgentPool;
 pub use acp_session::{AcpAgentSession, AcpSessionConfig};
+pub use process_pool::ProcessPool;
 pub use session_entry::{UnifiedSessionEntry, UnifiedSessionEntryBuilder};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
