@@ -8,7 +8,7 @@
 
 use acp_client_runs_scenario::{
     TestContext, agent_launcher::AgentLauncher, agent_types::AgentType, client::TestAcpClient,
-    orchestrator::TestOrchestrator,
+    orchestrator::TestOrchestrator, port_allocator::allocate_port,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -85,10 +85,14 @@ async fn e2e_goose_simple_text() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, 18095)
+        .spawn_proxy(&scenario_file, port)
         .await
         .context("Failed to spawn proxy")?;
     info!("Proxy spawned on port {}", proxy.port());
@@ -96,7 +100,7 @@ async fn e2e_goose_simple_text() -> Result<()> {
     // Spawn Goose agent
     info!("Spawning Goose agent...");
     let agent = orchestrator
-        .spawn_agent_by_type(AgentType::Goose, 18095)
+        .spawn_agent_by_type(AgentType::Goose, port)
         .await
         .context("Failed to spawn Goose agent")?;
     info!("Goose agent spawned with PID: {}", agent.pid());
@@ -246,15 +250,19 @@ async fn e2e_goose_tool_call() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
     // Spawn proxy
     let _proxy = orchestrator
-        .spawn_proxy(&scenario_file, 18096)
+        .spawn_proxy(&scenario_file, port)
         .await
         .context("Failed to spawn proxy")?;
 
     // Spawn Goose agent
     let agent = orchestrator
-        .spawn_agent_by_type(AgentType::Goose, 18096)
+        .spawn_agent_by_type(AgentType::Goose, port)
         .await
         .context("Failed to spawn Goose agent")?;
 

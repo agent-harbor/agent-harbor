@@ -50,6 +50,7 @@ pub mod config_gen;
 pub mod filesystem;
 pub mod matcher;
 pub mod orchestrator;
+pub mod port_allocator;
 pub mod proxy_handle;
 pub mod terminal;
 

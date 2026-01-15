@@ -44,7 +44,7 @@
 
 use acp_client_runs_scenario::{
     TestConfig, TestContext, client::TestAcpClient, config_gen::ApiStyle,
-    orchestrator::TestOrchestrator,
+    orchestrator::TestOrchestrator, port_allocator::allocate_port,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -143,10 +143,14 @@ async fn e2e_live_openai_api_style() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, 18101)
+        .spawn_proxy(&scenario_file, port)
         .await
         .context("Failed to spawn proxy")?;
     info!("Proxy spawned on port {}", proxy.port());
@@ -154,7 +158,7 @@ async fn e2e_live_openai_api_style() -> Result<()> {
     // Spawn agent with OpenAI API style
     info!("Spawning OpenCode agent with OpenAI API style...");
     let agent = orchestrator
-        .spawn_agent_with_api_style(18101, ApiStyle::OpenAi)
+        .spawn_agent_with_api_style(port, ApiStyle::OpenAi)
         .await
         .context("Failed to spawn agent")?;
     info!("Agent spawned with PID: {}", agent.pid());
@@ -303,10 +307,14 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, 18102)
+        .spawn_proxy(&scenario_file, port)
         .await
         .context("Failed to spawn proxy")?;
     info!("Proxy spawned on port {}", proxy.port());
@@ -314,7 +322,7 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
     // Spawn agent with Anthropic API style
     info!("Spawning OpenCode agent with Anthropic API style...");
     let agent = orchestrator
-        .spawn_agent_with_api_style(18102, ApiStyle::Anthropic)
+        .spawn_agent_with_api_style(port, ApiStyle::Anthropic)
         .await
         .context("Failed to spawn agent")?;
     info!("Agent spawned with PID: {}", agent.pid());
@@ -471,13 +479,17 @@ async fn e2e_live_api_style_tool_translation() -> Result<()> {
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(10));
 
+        // Allocate port dynamically
+        let port = allocate_port().await.context("Failed to allocate port")?;
+        info!("Allocated port: {}", port);
+
         let _proxy = orchestrator
-            .spawn_proxy(&scenario_file, 18103)
+            .spawn_proxy(&scenario_file, port)
             .await
             .context("Failed to spawn proxy")?;
 
         let agent = orchestrator
-            .spawn_agent_with_api_style(18103, ApiStyle::OpenAi)
+            .spawn_agent_with_api_style(port, ApiStyle::OpenAi)
             .await
             .context("Failed to spawn agent")?;
 
@@ -559,13 +571,17 @@ async fn e2e_live_api_style_tool_translation() -> Result<()> {
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(10));
 
+        // Allocate port dynamically
+        let port = allocate_port().await.context("Failed to allocate port")?;
+        info!("Allocated port: {}", port);
+
         let _proxy = orchestrator
-            .spawn_proxy(&scenario_file, 18104)
+            .spawn_proxy(&scenario_file, port)
             .await
             .context("Failed to spawn proxy")?;
 
         let agent = orchestrator
-            .spawn_agent_with_api_style(18104, ApiStyle::Anthropic)
+            .spawn_agent_with_api_style(port, ApiStyle::Anthropic)
             .await
             .context("Failed to spawn agent")?;
 
@@ -684,10 +700,14 @@ async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
     // Spawn proxy
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, 18105)
+        .spawn_proxy(&scenario_file, port)
         .await
         .context("Failed to spawn proxy")?;
     info!("Proxy spawned on port {}", proxy.port());
@@ -695,7 +715,7 @@ async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
     // Spawn agent with Anthropic API style (required for thinking blocks)
     info!("Spawning OpenCode agent with Anthropic API style...");
     let agent = orchestrator
-        .spawn_agent_with_api_style(18105, ApiStyle::Anthropic)
+        .spawn_agent_with_api_style(port, ApiStyle::Anthropic)
         .await
         .context("Failed to spawn agent")?;
     info!("Agent spawned with PID: {}", agent.pid());
