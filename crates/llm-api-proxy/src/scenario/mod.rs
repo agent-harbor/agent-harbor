@@ -937,6 +937,27 @@ impl ScenarioSession {
                         }
                     }
                 }
+
+                // Look-ahead: collect consecutive agentToolUse and agentEdits events that
+                // immediately follow the llmResponse. This implements the spec requirement
+                // (Scenario-Format.md lines 300-309) that tool use suggestions should be
+                // included in the LLM response when tool events follow immediately.
+                let mut look_ahead_idx = next_idx + 1;
+                while look_ahead_idx < scenario.timeline.len() {
+                    match &scenario.timeline[look_ahead_idx] {
+                        TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                            response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
+                            look_ahead_idx += 1;
+                        }
+                        TimelineEvent::AgentEdits { agent_edits, .. } => {
+                            response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                            look_ahead_idx += 1;
+                        }
+                        // Stop at any other event type (userInputs, llmResponse, etc.)
+                        _ => break,
+                    }
+                }
+
                 let aggregated = self.process_response_parts(response_parts)?;
                 return if streaming {
                     self.generate_streaming_response(aggregated, client_format)
