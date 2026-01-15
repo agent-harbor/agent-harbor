@@ -29,6 +29,12 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
+sandbox-core = { workspace = true, features = [
+  "cgroups",
+  "seccomp",
+  "net",
+  "devices",
+] }
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }

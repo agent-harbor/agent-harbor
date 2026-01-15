@@ -99,6 +99,7 @@ dependencies = [
  "async-trait",
  "libc",
  "rstest",
+ "sandbox-core",
  "serde_json",
  "serial_test",
  "tempfile",
