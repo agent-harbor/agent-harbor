@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name: Multi-Turn Basic E2E
-description: Basic two-turn conversation - verifies session persistence across turns
+description: Basic two-turn conversation with tool calls - verifies proxy maintains state
 tags: [e2e, live, multi_turn, m25]
 acp:
   capabilities:
     loadSession: true
 timeline:
-  # Turn 1: Simple counting request
+  # Turn 1: Create a file
   - userInputs:
       - relativeTime: 0
-        input: 'Hello, can you count to 3?'
+        input: 'Create a file called test.txt with the content "Hello World"'
         expectedResponse:
           sessionId: 'e2e-multi-turn-1'
           stopReason: end_turn
@@ -20,18 +20,45 @@ timeline:
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: 'Sure! 1, 2, 3.'
+            content: 'I will create the file test.txt for you.'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-test-1
+      args:
+        file_path: 'test.txt'
+        content: 'Hello World'
+      result: 'File written successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I have created test.txt with the content "Hello World".'
 
-  # Turn 2: Count backwards
+  # Turn 2: Read the file back
   - userInputs:
       - relativeTime: 0
-        input: 'Now count backwards from 3.'
+        input: 'Now read the file test.txt'
         expectedResponse:
           sessionId: 'e2e-multi-turn-1'
           stopReason: end_turn
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: '3, 2, 1. Done!'
+            content: 'Let me read the file for you.'
+  - agentFileReads:
+      files:
+        - path: 'test.txt'
+          expectedContent: 'Hello World'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-test-1
+      args:
+        file_path: 'test.txt'
+      result: 'Hello World'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'The file test.txt contains: "Hello World"'
 expect:
   stopReason: end_turn
