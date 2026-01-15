@@ -66,6 +66,7 @@ pub mod assertions;
 pub mod client;
 pub mod config_gen;
 pub mod filesystem;
+pub mod full_stack_orchestrator;
 pub mod matcher;
 pub mod orchestrator;
 pub mod port_allocator;
