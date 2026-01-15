@@ -1395,7 +1395,7 @@
     - [X] Create =opencode.jsonc= template generation pointing to proxy
     - [X] Handle cleanup on test success and failure
     - [X] Add timeout handling for hung processes
-    - [ ] Create =just test-llm-proxy-e2e= target for running live tests
+    - [X] Create =just test-llm-proxy-e2e= target for running live tests
 
 *** Architecture
     The test orchestrator manages the full test lifecycle:

@@ -199,6 +199,15 @@ test-rust-verbose *args: build-rust-test-binaries
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'
 
+# Run LLM API Proxy E2E integration tests (M21-M26)
+# These tests verify OpenCode (ACP agent) works correctly with the LLM API Proxy
+test-llm-proxy-e2e:
+    cargo nextest run -p acp-client-runs-scenario -E 'test(/^e2e_live_/)'
+
+# Run all LLM API Proxy integration tests (unit tests + E2E)
+test-llm-proxy-all:
+    cargo nextest run -p acp-client-runs-scenario
+
 # Cloud automation mock pipeline (headless, provider streaming)
 test-cloud-automation-mock:
     cargo test -p cloud-automation-core -- driver_mock_provider_streams_events -- --nocapture
