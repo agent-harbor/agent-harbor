@@ -73,7 +73,18 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                 vec![]
             }
         }
-        SessionUpdate::UserMessageChunk { .. } => vec![],
+        SessionUpdate::UserMessageChunk { content } => {
+            // Convert user message chunks to UserInput events
+            if let ContentBlock::Text(text_content) = content {
+                vec![TaskEvent::UserInput {
+                    author: "user".into(),
+                    content: text_content.text.clone(),
+                    ts: chrono::Utc::now(),
+                }]
+            } else {
+                vec![]
+            }
+        }
         SessionUpdate::ToolCall(call) => vec![TaskEvent::ToolUse {
             tool_name: call.title.clone(),
             tool_args: call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null).clone(),

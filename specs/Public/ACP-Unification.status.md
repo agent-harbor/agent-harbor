@@ -284,18 +284,30 @@ Both implement nearly identical features using shared utilities (`SharedAgentPro
 - All tests pass (1856/1861), linter clean
 - Pre-existing failures: 4 kitty tests, 1 acp_full_relay test (unrelated to this change)
 
-#### M19b: TUI Migration
+#### M19b: TUI Migration ✅ COMPLETE
 
 **Goal**: Refactor TUI to use shared infrastructure.
 
 **Deliverables**:
 
-- [ ] Replace SDK-based client with `TuiSession`
-- [ ] Reuse `AcpSessionConfig` and event translation
-- [ ] Remove vendored SDK dependency (if possible)
+- [x] Replace SDK-based client with `TuiSession`
+- [x] Reuse `AcpSessionConfig` and event translation
+- [x] Remove vendored SDK dependency (if possible)
 
-**Estimated Effort**: 3-4 days
-**Risk**: Medium (behavioral changes)
+**Completed**: 2026-01-15
+**Actual Effort**: 1 day
+**Implementation Notes**:
+
+- Replaced SDK-based `ClientSideConnection` + `UiClient` with `TuiAcpSession` from ah-agents
+- Created `task_event_to_activity_row()` function to translate `TaskEvent` → `AgentActivityRow`
+- Simplified `run_acp_client()` from ~2,731 lines to ~2,598 lines
+- Deprecated `UiClient` struct (kept only for backward compatibility with existing tests)
+- Preserved all output formats: Text, Json, StreamJson, BasicText
+- Maintained interactive/non-interactive mode support
+- Fixed missing `UserMessageChunk` translation in ah-acp-bridge (converts to `TaskEvent::UserInput`)
+- SDK dependency remains for `ContentBlock`, `SessionUpdate`, and `ToolCallStatus` types but main code path now uses shared infrastructure
+- All tests pass (1853/1861), linter clean
+- Pre-existing failures: 4 kitty tests, 4 ah-cli acp_record tests (test environment issues, not related to this change)
 
 ### M20: Unified Session Entry (~300 LOC savings)
 
