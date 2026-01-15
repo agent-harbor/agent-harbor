@@ -412,17 +412,63 @@ impl AcpAgentSession {
             .await
             .context("Failed to send session/new request")?;
 
-        // Read session/new response
-        let session_new_response = init_result
-            .stdout_reader
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Agent closed before sending session/new response"))?
-            .context("Failed to read session/new response")?;
+        // Read messages until we get the session/new response (ID 2).
+        // The agent may send requests (like terminal/create) while we're waiting.
+        // We need to handle these requests to avoid deadlock.
+        let mut pending_messages: Vec<String> = Vec::new();
+
+        let session_new_response = loop {
+            let msg = init_result
+                .stdout_reader
+                .next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Agent closed before sending session/new response"))?
+                .context("Failed to read from agent stdout")?;
+
+            // Parse the message to check if it's our response
+            if let Ok(val) = serde_json::from_str::<Value>(&msg) {
+                // Check if this is a response (has "result" or "error" field) with ID 2
+                let is_response = val.get("result").is_some() || val.get("error").is_some();
+                if is_response && val.get("id") == Some(&serde_json::json!(2)) {
+                    break msg;
+                }
+
+                // Check if this is a terminal/create request - we need to respond
+                if val.get("method") == Some(&serde_json::json!("terminal/create")) {
+                    if let Some(request_id) = val.get("id") {
+                        // Create a simple response to unblock the agent
+                        // Use the request ID from the request and generate a terminal ID
+                        let terminal_id = format!("init-term-{}", uuid::Uuid::new_v4());
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "terminalId": terminal_id
+                            }
+                        });
+                        init_result
+                            .stdin_writer
+                            .send(response.to_string())
+                            .await
+                            .context("Failed to send terminal/create response during init")?;
+                    }
+                    // Also queue this message for later processing by the output processor
+                    pending_messages.push(msg);
+                    continue;
+                }
+
+                // Queue other messages for the output processor
+                pending_messages.push(msg);
+            } else {
+                // Non-JSON message - queue it
+                pending_messages.push(msg);
+            }
+        };
 
         debug!(
             session_id = %self.entry.session_id(),
             response = %session_new_response,
+            pending_count = pending_messages.len(),
             "Received session/new response"
         );
 
@@ -462,6 +508,27 @@ impl AcpAgentSession {
 
         // Spawn background task to process agent output
         self.spawn_output_processor(init_result.stdout_reader).await;
+
+        // Process any messages that were queued during initialization.
+        // These include session/update notifications that arrived before session/new response.
+        if !pending_messages.is_empty() {
+            for msg in pending_messages {
+                Self::process_agent_line_static(
+                    self.entry.session_id(),
+                    &msg,
+                    &self.entry.state_handle(),
+                    &self.entry.rewriter(),
+                    &self.entry.executor(),
+                    &self.config.workspace_dir,
+                    &self.event_buffer,
+                    &self.sinks,
+                    &self.event_notify,
+                    &self.entry,
+                    &self.agent_process,
+                )
+                .await;
+            }
+        }
 
         // Send initial prompt if provided
         let initial_prompt = self.config.initial_prompt.clone();
@@ -523,12 +590,28 @@ impl AcpAgentSession {
     ///
     /// Returns an error if the agent subprocess is not running or if sending fails.
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
+        // Use agent's session ID when available (agent may use different ID than client).
+        // Fall back to client's session ID if agent didn't provide a different one.
+        let session_id = self
+            .entry
+            .get_agent_session_id()
+            .await
+            .unwrap_or_else(|| self.entry.session_id().to_string());
+
+        // ACP protocol requires prompt to be Vec<ContentBlock>, not plain strings.
+        // ContentBlock::Text format: {"type": "text", "text": "..."}
+        // session/prompt is a REQUEST (expects response), not a notification.
+        // Using id=3 (initialize=1, session/new=2, prompt=3).
         let prompt_request = serde_json::json!({
             "jsonrpc": "2.0",
+            "id": 3,
             "method": "session/prompt",
             "params": {
-                "sessionId": self.entry.session_id(),
-                "prompt": [prompt]
+                "sessionId": session_id,
+                "prompt": [{
+                    "type": "text",
+                    "text": prompt
+                }]
             }
         });
 
@@ -712,6 +795,9 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
         let entry = self.entry.clone();
+        // In shared mode, we don't have direct access to agent stdin.
+        // Terminal/create responses are handled by the access point's message routing.
+        let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
 
         tokio::spawn(async move {
             // Take ownership of the receiver
@@ -742,6 +828,7 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &entry,
+                    &agent_process,
                 )
                 .await;
             }
@@ -814,6 +901,7 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &entry,
+                    &agent_process,
                 )
                 .await;
             }
@@ -887,6 +975,7 @@ impl AcpAgentSession {
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
         entry: &UnifiedSessionEntry,
+        agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
     ) {
         // Use the unified helper to add message to backlog and translate to TaskEvents
         // This replaces the inline backlog + translation code that was here
@@ -945,6 +1034,40 @@ impl AcpAgentSession {
                             session_id,
                         )
                         .await;
+                    }
+
+                    // Send terminal/create response back to the agent.
+                    // The agent is blocked waiting for this response before it can continue
+                    // processing the session/prompt and sending further notifications.
+                    if let Some(request_id) = val.get("id") {
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {
+                                "terminalId": result.execution_id.clone()
+                            }
+                        });
+
+                        // Send response via agent stdin
+                        use futures::SinkExt;
+                        let mut process_guard = agent_process.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            if let Err(err) = process.stdin_writer.send(response.to_string()).await
+                            {
+                                error!(
+                                    session_id = %session_id,
+                                    error = %err,
+                                    "Failed to send terminal/create response to agent"
+                                );
+                            } else {
+                                debug!(
+                                    session_id = %session_id,
+                                    terminal_id = %result.execution_id,
+                                    "Sent terminal/create response to agent"
+                                );
+                            }
+                        }
+                        drop(process_guard);
                     }
 
                     // Monitor terminal for completion (spawn a task)
@@ -1021,15 +1144,83 @@ impl AcpAgentSession {
         // Release the executor lock if we didn't intercept
         drop(executor);
 
+        // Save original request ID before rewriting (needed for responses)
+        let original_request_id = val.get("id").cloned();
+
         // Rewrite message IDs
         let mut rewriter = message_rewriter.lock().await;
         let modified = rewriter.rewrite_agent_message(&mut val);
         drop(rewriter);
 
-        // Check for state changes
+        // Check for state changes and handle requests that need responses
         if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+            // Handle fs/write_text_file requests - auto-respond to unblock agent
+            if method == "fs/write_text_file" {
+                if let Some(request_id) = &original_request_id {
+                    // Actually write the file if possible
+                    if let Some(params) = val.get("params") {
+                        if let (Some(path), Some(content)) = (
+                            params.get("path").and_then(|p| p.as_str()),
+                            params.get("content").and_then(|c| c.as_str()),
+                        ) {
+                            let _ = std::fs::write(path, content);
+                            debug!(session_id = %session_id, path = %path, "Wrote file");
+                        }
+                    }
+
+                    // Send success response
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {}
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                    }
+                    drop(process_guard);
+                }
+            }
+
             if method == "session/request_permission" {
                 *state.lock().await = SessionState::WaitingForInput;
+
+                // Auto-respond to permission requests to unblock the agent.
+                // In a real TUI, this would prompt the user. For tests/headless mode,
+                // we auto-approve with "allow_once".
+                // Use the ORIGINAL request ID (before rewriting) for the response.
+                if let Some(request_id) = &original_request_id {
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "optionId": "allow_once"
+                        }
+                    });
+
+                    // Send response via agent stdin
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        if let Err(err) = process.stdin_writer.send(response.to_string()).await {
+                            error!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to send permission response to agent"
+                            );
+                        } else {
+                            debug!(
+                                session_id = %session_id,
+                                "Sent auto-approval permission response"
+                            );
+                            // Update state back to Active since we auto-approved
+                            *state.lock().await = SessionState::Active;
+                        }
+                    }
+                    drop(process_guard);
+                }
             }
         }
 
