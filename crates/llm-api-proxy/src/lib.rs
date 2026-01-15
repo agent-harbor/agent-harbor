@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod routing;
 pub mod scenario;
+pub mod translation_common;
 
 pub use config::ProxyConfig;
 pub use error::{Error, Result};
