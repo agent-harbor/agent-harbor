@@ -61,7 +61,7 @@ impl acp::Client for TestAcpClient {
             );
         }
 
-        let ctx = self.context.lock().await;
+        let mut ctx = self.context.lock().await;
 
         // Look through the scenario timeline for matching agentPermissionRequest
         let mut found_decision: Option<ah_scenario_format::UserDecision> = None;
@@ -137,6 +137,30 @@ impl acp::Client for TestAcpClient {
         };
 
         debug!("Permission decision: {:?}", outcome);
+
+        // Record the permission request for test validation
+        let permission_outcome = match &outcome {
+            acp::RequestPermissionOutcome::Selected { option_id } => {
+                crate::PermissionOutcome::Selected {
+                    option_id: option_id.0.to_string(),
+                }
+            }
+            acp::RequestPermissionOutcome::Cancelled => crate::PermissionOutcome::Cancelled,
+        };
+
+        ctx.permission_requests.push(crate::PermissionRequest {
+            session_id: args.session_id.0.to_string(),
+            tool_call_id: args.tool_call.id.0.to_string(),
+            title: args.tool_call.fields.title.clone().unwrap_or_else(|| "Unknown".to_string()),
+            num_options: args.options.len(),
+            outcome: permission_outcome,
+            timestamp: std::time::Instant::now(),
+        });
+
+        debug!(
+            "Recorded permission request (total: {})",
+            ctx.permission_requests.len()
+        );
 
         Ok(acp::RequestPermissionResponse {
             outcome,
