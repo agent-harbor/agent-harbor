@@ -1,0 +1,37 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Cross-Style Translation - OpenAI to Anthropic with Tools
+description: |
+  Test cross-style API translation for tool calls where the agent uses
+  OpenAI format and the backend mock responds in Anthropic format.
+tags: [e2e, live, translation, openai, anthropic, m28, cross-style, tools]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the content of test.txt'
+        expectedResponse:
+          sessionId: 'e2e-translation-openai-anthropic-tools'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-translation-openai-anthropic-tools'
+  - agentFileReads:
+      files:
+        - path: 'test.txt'
+          expectedContent: 'Test file content for cross-style translation'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-test-1
+      args:
+        file_path: 'test.txt'
+      result: 'Test file content for cross-style translation'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'I have read the file test.txt. It contains: Test file content for cross-style translation'
+expect:
+  stopReason: end_turn

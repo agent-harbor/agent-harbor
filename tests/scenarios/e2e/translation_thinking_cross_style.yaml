@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Cross-Style Translation - Thinking Blocks
+description: |
+  Test cross-style API translation with thinking blocks. Anthropic-style
+  thinking blocks should be properly translated when crossing style boundaries.
+tags: [e2e, live, translation, anthropic, thinking, m28, cross-style]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Think through calculating 123 + 456 step by step'
+        expectedResponse:
+          sessionId: 'e2e-translation-thinking'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-translation-thinking'
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'Let me break this down: 123 + 456. First, I will add the ones place: 3 + 6 = 9. Then the tens place: 2 + 5 = 7. Finally the hundreds place: 1 + 4 = 5. So the answer is 579.'
+      - assistant:
+          - relativeTime: 200
+            content: 'The answer is 579. I calculated it by adding each place value: 3+6=9 (ones), 2+5=7 (tens), and 1+4=5 (hundreds).'
+expect:
+  stopReason: end_turn

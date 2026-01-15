@@ -367,6 +367,12 @@ pub struct ScenarioConfig {
 
     /// Symbols for scenario rule evaluation (KEY=VAL). When provided, these take precedence over the environment variable AH_SCENARIO_DEFINES.
     pub scenario_defines: Option<Vec<String>>,
+
+    /// Backend API style for cross-style translation testing
+    /// If specified, the mock backend will respond in this format, forcing the proxy
+    /// to translate between the agent's format and the backend format.
+    /// Valid values: "openai", "anthropic"
+    pub backend_style: Option<String>,
 }
 
 impl ProxyConfig {

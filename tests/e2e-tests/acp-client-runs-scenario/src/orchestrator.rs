@@ -131,12 +131,46 @@ impl TestOrchestrator {
         scenario_file: impl AsRef<Path>,
         port: u16,
     ) -> Result<ProxyHandle> {
+        self.spawn_proxy_with_backend_style(scenario_file, port, None).await
+    }
+
+    /// Spawn the LLM API Proxy in test-server mode with optional backend style
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario file for mock responses
+    /// * `port` - Port to bind the proxy to
+    /// * `backend_style` - Optional backend API style for cross-style translation testing
+    ///
+    /// # Returns
+    /// A `ProxyHandle` that manages the proxy process lifecycle
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use std::path::PathBuf;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let proxy = orchestrator.spawn_proxy_with_backend_style(
+    ///     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
+    ///     18081,
+    ///     Some("anthropic"),
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_proxy_with_backend_style(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+        backend_style: Option<&str>,
+    ) -> Result<ProxyHandle> {
         let scenario_file = scenario_file.as_ref();
 
         info!(
-            "Spawning LLM API Proxy on port {} with scenario: {}",
+            "Spawning LLM API Proxy on port {} with scenario: {} (backend_style: {:?})",
             port,
-            scenario_file.display()
+            scenario_file.display(),
+            backend_style
         );
 
         // Verify scenario file exists
@@ -153,6 +187,11 @@ impl TestOrchestrator {
             .arg(scenario_file)
             .arg("--agent-type")
             .arg("opencode");
+
+        // Add backend style if specified
+        if let Some(style) = backend_style {
+            cmd.arg("--backend-style").arg(style);
+        }
 
         // Spawn with timeout
         let spawn_future = ProxyHandle::spawn(cmd, port, scenario_file.to_path_buf());
