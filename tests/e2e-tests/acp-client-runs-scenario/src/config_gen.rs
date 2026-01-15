@@ -1,0 +1,371 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! OpenCode configuration file generation for integration testing.
+//!
+//! This module generates `opencode.jsonc` configuration files that point to the
+//! LLM API Proxy running in test-server mode. The configuration uses the
+//! `@ai-sdk/openai-compatible` provider to connect to the proxy.
+//!
+//! # Configuration Structure
+//!
+//! The generated configuration includes:
+//! - Provider configuration pointing to the proxy's base URL
+//! - API key with the test session ID for tracking
+//! - Model configuration with tool calling enabled
+//! - Disabled default providers (anthropic, openai, google)
+//!
+//! See the OpenCode.md specification for details on configuration precedence
+//! and ACP mode requirements.
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::debug;
+
+/// Generate an `opencode.jsonc` configuration file pointing to the test proxy
+///
+/// # Arguments
+/// * `working_dir` - Directory where the config file will be created
+/// * `proxy_port` - Port where the LLM API Proxy is listening
+/// * `session_id` - Unique session ID for this test run
+///
+/// # Returns
+/// The path to the generated configuration file
+///
+/// # Example
+/// ```no_run
+/// # use acp_client_runs_scenario::config_gen::generate_opencode_config;
+/// # use std::path::PathBuf;
+/// # fn example() -> anyhow::Result<()> {
+/// let config_path = generate_opencode_config(
+///     &PathBuf::from("/tmp"),
+///     18081,
+///     "test-session-12345",
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn generate_opencode_config(
+    working_dir: impl AsRef<Path>,
+    proxy_port: u16,
+    session_id: &str,
+) -> Result<PathBuf> {
+    let working_dir = working_dir.as_ref();
+
+    // Ensure working directory exists
+    fs::create_dir_all(working_dir).context(format!(
+        "Failed to create working directory: {}",
+        working_dir.display()
+    ))?;
+
+    // Generate unique filename with session ID
+    let config_filename = format!("opencode-{}.jsonc", session_id);
+    let config_path = working_dir.join(config_filename);
+
+    // Build the configuration
+    // See specs/Public/3rd-Party-Agents/OpenCode.md for configuration details
+    let config = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "test-proxy": {
+                "name": "Test LLM Proxy",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": format!("http://localhost:{}/v1", proxy_port),
+                    "apiKey": format!("test-session-{}", session_id)
+                },
+                "models": {
+                    "test-model": {
+                        "id": "gpt-4",
+                        "tool_call": true,
+                        "limit": {
+                            "context": 128000,
+                            "output": 4096
+                        }
+                    }
+                }
+            }
+        },
+        "model": "test-proxy/test-model",
+        "disabled_providers": ["anthropic", "openai", "google"]
+    });
+
+    // Write configuration as pretty-printed JSONC
+    // Note: JSONC is JSON with comments, but we don't add comments programmatically
+    let config_str =
+        serde_json::to_string_pretty(&config).context("Failed to serialize config to JSON")?;
+
+    fs::write(&config_path, config_str).context(format!(
+        "Failed to write config file: {}",
+        config_path.display()
+    ))?;
+
+    debug!("Generated OpenCode config at: {}", config_path.display());
+
+    Ok(config_path)
+}
+
+/// Configuration options for OpenCode config generation
+#[derive(Debug, Clone)]
+pub struct ConfigOptions {
+    /// Port where the proxy is listening
+    pub proxy_port: u16,
+
+    /// Session ID for tracking
+    pub session_id: String,
+
+    /// Model ID to use (default: "gpt-4")
+    pub model_id: String,
+
+    /// Whether to enable tool calling (default: true)
+    pub tool_call: bool,
+
+    /// Context token limit (default: 128000)
+    pub context_limit: u32,
+
+    /// Output token limit (default: 4096)
+    pub output_limit: u32,
+}
+
+impl Default for ConfigOptions {
+    fn default() -> Self {
+        Self {
+            proxy_port: 18081,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            model_id: "gpt-4".to_string(),
+            tool_call: true,
+            context_limit: 128000,
+            output_limit: 4096,
+        }
+    }
+}
+
+impl ConfigOptions {
+    /// Create new config options with default values
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the proxy port
+    pub fn with_proxy_port(mut self, port: u16) -> Self {
+        self.proxy_port = port;
+        self
+    }
+
+    /// Set the session ID
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self
+    }
+
+    /// Set the model ID
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = model_id.into();
+        self
+    }
+
+    /// Enable or disable tool calling
+    pub fn with_tool_call(mut self, enabled: bool) -> Self {
+        self.tool_call = enabled;
+        self
+    }
+
+    /// Set the context token limit
+    pub fn with_context_limit(mut self, limit: u32) -> Self {
+        self.context_limit = limit;
+        self
+    }
+
+    /// Set the output token limit
+    pub fn with_output_limit(mut self, limit: u32) -> Self {
+        self.output_limit = limit;
+        self
+    }
+}
+
+/// Generate an OpenCode configuration file with custom options
+///
+/// This is a more flexible version of `generate_opencode_config` that allows
+/// customization of model settings, token limits, etc.
+///
+/// # Example
+/// ```no_run
+/// # use acp_client_runs_scenario::config_gen::{generate_opencode_config_with_options, ConfigOptions};
+/// # use std::path::PathBuf;
+/// # fn example() -> anyhow::Result<()> {
+/// let options = ConfigOptions::new()
+///     .with_proxy_port(18081)
+///     .with_session_id("test-session-12345")
+///     .with_model_id("gpt-4-turbo");
+///
+/// let config_path = generate_opencode_config_with_options(
+///     &PathBuf::from("/tmp"),
+///     &options,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn generate_opencode_config_with_options(
+    working_dir: impl AsRef<Path>,
+    options: &ConfigOptions,
+) -> Result<PathBuf> {
+    let working_dir = working_dir.as_ref();
+
+    // Ensure working directory exists
+    fs::create_dir_all(working_dir).context(format!(
+        "Failed to create working directory: {}",
+        working_dir.display()
+    ))?;
+
+    // Generate unique filename with session ID
+    let config_filename = format!("opencode-{}.jsonc", options.session_id);
+    let config_path = working_dir.join(config_filename);
+
+    // Build the configuration with custom options
+    let config = json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "test-proxy": {
+                "name": "Test LLM Proxy",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": format!("http://localhost:{}/v1", options.proxy_port),
+                    "apiKey": format!("test-session-{}", options.session_id)
+                },
+                "models": {
+                    "test-model": {
+                        "id": options.model_id,
+                        "tool_call": options.tool_call,
+                        "limit": {
+                            "context": options.context_limit,
+                            "output": options.output_limit
+                        }
+                    }
+                }
+            }
+        },
+        "model": "test-proxy/test-model",
+        "disabled_providers": ["anthropic", "openai", "google"]
+    });
+
+    // Write configuration as pretty-printed JSONC
+    let config_str =
+        serde_json::to_string_pretty(&config).context("Failed to serialize config to JSON")?;
+
+    fs::write(&config_path, config_str).context(format!(
+        "Failed to write config file: {}",
+        config_path.display()
+    ))?;
+
+    debug!(
+        "Generated OpenCode config at: {} with options: {:?}",
+        config_path.display(),
+        options
+    );
+
+    Ok(config_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_generate_opencode_config() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let config_path = generate_opencode_config(temp_dir.path(), 18081, "test-session-12345")?;
+
+        // Verify file was created
+        assert!(config_path.exists());
+
+        // Verify content is valid JSON
+        let content = fs::read_to_string(&config_path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&content)?;
+
+        // Verify structure
+        assert_eq!(parsed["model"], "test-proxy/test-model");
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["options"]["baseURL"],
+            "http://localhost:18081/v1"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["options"]["apiKey"],
+            "test-session-test-session-12345"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["id"],
+            "gpt-4"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["tool_call"],
+            true
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_generate_opencode_config_with_options() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let options = ConfigOptions::new()
+            .with_proxy_port(19999)
+            .with_session_id("custom-session")
+            .with_model_id("gpt-4-turbo")
+            .with_tool_call(false)
+            .with_context_limit(200000)
+            .with_output_limit(8192);
+
+        let config_path = generate_opencode_config_with_options(temp_dir.path(), &options)?;
+
+        // Verify file was created
+        assert!(config_path.exists());
+
+        // Verify content
+        let content = fs::read_to_string(&config_path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&content)?;
+
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["options"]["baseURL"],
+            "http://localhost:19999/v1"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["id"],
+            "gpt-4-turbo"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["tool_call"],
+            false
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["limit"]["context"],
+            200000
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["models"]["test-model"]["limit"]["output"],
+            8192
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_config_options_builder() {
+        let options = ConfigOptions::new()
+            .with_proxy_port(18081)
+            .with_session_id("test-123")
+            .with_model_id("gpt-4")
+            .with_tool_call(true)
+            .with_context_limit(128000)
+            .with_output_limit(4096);
+
+        assert_eq!(options.proxy_port, 18081);
+        assert_eq!(options.session_id, "test-123");
+        assert_eq!(options.model_id, "gpt-4");
+        assert!(options.tool_call);
+        assert_eq!(options.context_limit, 128000);
+        assert_eq!(options.output_limit, 4096);
+    }
+}
