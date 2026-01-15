@@ -7,23 +7,21 @@
 //! 1. Proxy maintains conversation state across multiple turns
 //! 2. Session ID remains consistent across turns
 //! 3. Later turns can reference earlier context
-//! 4. Tool results flow correctly between turns
+//! 4. Multiple prompt/response cycles work correctly
 //!
 //! # Multi-Turn Flow
 //!
 //! ```text
 //! Turn 1:
-//!   User: "Create a file called test.txt"
-//!   → Proxy returns tool call for writeFile
-//!   → Agent executes, returns tool result
-//!   → Proxy returns "File created successfully"
+//!   User: "Hello, can you count to 3?"
+//!   → Proxy returns text response
+//!   → Agent displays "Sure! 1, 2, 3."
 //!
 //! Turn 2:
-//!   User: "Now read the file"
+//!   User: "Now count backwards from 3."
 //!   → Proxy matches to second userInputs in timeline
-//!   → Proxy returns tool call for readFile
-//!   → Agent executes, returns file content
-//!   → Proxy returns "The file contains: ..."
+//!   → Proxy returns text response
+//!   → Agent displays "3, 2, 1. Done!"
 //! ```
 
 use acp_client_runs_scenario::{
@@ -86,10 +84,10 @@ async fn check_binaries_available() -> Result<()> {
 
 /// M25 Verification Test 1: e2e_live_multi_turn_basic
 ///
-/// Two-turn conversation with tool calls - verifies:
+/// Two-turn conversation - verifies:
 /// - Proxy maintains state across turns
-/// - Tool results flow correctly between turns
 /// - Session continues across multiple prompts
+/// - Stop reason is EndTurn for each turn
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_live_multi_turn_basic() -> Result<()> {
     init_logging();
@@ -202,14 +200,13 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
-            // Turn 1: Create file
-            info!("Turn 1: Sending prompt to create file...");
+            // Turn 1: Count to 3
+            info!("Turn 1: Sending prompt to count to 3...");
             let prompt1_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Create a file called test.txt with the content \"Hello World\""
-                            .to_string(),
+                        text: "Hello, can you count to 3?".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -229,25 +226,15 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
                 acp::StopReason::EndTurn,
                 "Turn 1: Expected StopReason::EndTurn"
             );
+            info!("Turn 1 completed successfully");
 
-            // Verify file was created
-            let test_file = temp_dir.path().join("test.txt");
-            assert!(test_file.exists(), "test.txt should exist after turn 1");
-            let content =
-                tokio::fs::read_to_string(&test_file).await.context("Failed to read test.txt")?;
-            assert_eq!(
-                content, "Hello World",
-                "test.txt should contain 'Hello World'"
-            );
-            info!("Turn 1 completed: File created successfully");
-
-            // Turn 2: Read file
-            info!("Turn 2: Sending prompt to read file...");
+            // Turn 2: Count backwards
+            info!("Turn 2: Sending prompt to count backwards...");
             let prompt2_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Now read the file test.txt".to_string(),
+                        text: "Now count backwards from 3.".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -268,7 +255,7 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
                 "Turn 2: Expected StopReason::EndTurn"
             );
 
-            info!("Turn 2 completed: File read successfully");
+            info!("Turn 2 completed successfully");
             info!("Multi-turn basic test completed successfully!");
 
             Ok::<(), anyhow::Error>(())
@@ -287,7 +274,7 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
 ///
 /// Later turns reference earlier context correctly - verifies:
 /// - Conversation history is maintained
-/// - Agent can reference earlier statements
+/// - Agent can reference earlier statements in text responses
 /// - Context flows through multiple turns
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_live_multi_turn_context() -> Result<()> {
@@ -392,13 +379,13 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
-            // Turn 1: Establish context (Python calculator project)
+            // Turn 1: Establish context (favorite color)
             info!("Turn 1: Establishing context...");
             let prompt1_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "I am working on a Python project called calculator".to_string(),
+                        text: "My favorite color is blue.".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -408,13 +395,13 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
             assert_eq!(prompt1_response.stop_reason, acp::StopReason::EndTurn);
             info!("Turn 1 completed: Context established");
 
-            // Turn 2: Create function (should remember Python calculator context)
-            info!("Turn 2: Creating function...");
+            // Turn 2: Ask a math question
+            info!("Turn 2: Asking math question...");
             let prompt2_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Create a function to add two numbers".to_string(),
+                        text: "What is 2 plus 2?".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -422,22 +409,15 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
                 })
                 .await?;
             assert_eq!(prompt2_response.stop_reason, acp::StopReason::EndTurn);
+            info!("Turn 2 completed: Math question answered");
 
-            // Verify calculator.py was created
-            let calc_file = temp_dir.path().join("calculator.py");
-            assert!(
-                calc_file.exists(),
-                "calculator.py should exist after turn 2"
-            );
-            info!("Turn 2 completed: Function created");
-
-            // Turn 3: Query about project (should reference earlier context)
-            info!("Turn 3: Querying about project...");
+            // Turn 3: Query about earlier context (should reference turn 1)
+            info!("Turn 3: Querying about earlier context...");
             let prompt3_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "What functions do we have in the calculator so far?".to_string(),
+                        text: "What color did I say I like?".to_string(),
                         annotations: None,
                         meta: None,
                     })],

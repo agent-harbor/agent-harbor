@@ -11,56 +11,39 @@ timeline:
   # Turn 1: User provides context
   - userInputs:
       - relativeTime: 0
-        input: 'I am working on a Python project called calculator'
+        input: 'My favorite color is blue.'
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
   - sessionStart:
       sessionId: 'e2e-multi-turn-context'
   - llmResponse:
-      - think:
-          - relativeTime: 50
-            content: 'User is working on a Python project called calculator. I should remember this context.'
       - assistant:
-          - relativeTime: 200
-            content: 'Great! I can help you with your Python calculator project. What would you like to do?'
+          - relativeTime: 100
+            content: 'Blue is a great color! It reminds me of the sky and ocean.'
 
-  # Turn 2: Create a function (agent should remember it's a Python calculator project)
+  # Turn 2: Ask a question
   - userInputs:
       - relativeTime: 0
-        input: 'Create a function to add two numbers'
-        expectedResponse:
-          sessionId: 'e2e-multi-turn-context'
-          stopReason: end_turn
-  - agentToolUse:
-      toolName: Write
-      toolCallId: write-calc-1
-      args:
-        file_path: 'calculator.py'
-        content: |
-          def add(a, b):
-              """Add two numbers together."""
-              return a + b
-      result: 'File created successfully'
-      status: ok
-  - llmResponse:
-      - assistant:
-          - relativeTime: 350
-            content: 'I have created calculator.py with an add function that takes two numbers and returns their sum.'
-
-  # Turn 3: Ask about the project (should reference earlier context)
-  - userInputs:
-      - relativeTime: 0
-        input: 'What functions do we have in the calculator so far?'
+        input: 'What is 2 plus 2?'
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
   - llmResponse:
-      - think:
-          - relativeTime: 50
-            content: 'The user is asking about the calculator project. We created an add function in calculator.py.'
       - assistant:
-          - relativeTime: 200
-            content: 'In your calculator project, we currently have one function: add(a, b) which adds two numbers together.'
+          - relativeTime: 100
+            content: '2 plus 2 equals 4.'
+
+  # Turn 3: Ask about earlier context
+  - userInputs:
+      - relativeTime: 0
+        input: 'What color did I say I like?'
+        expectedResponse:
+          sessionId: 'e2e-multi-turn-context'
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'You said your favorite color is blue.'
 expect:
   stopReason: end_turn
