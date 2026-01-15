@@ -337,6 +337,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
   - `ah-agents/src/acp_session.rs` — ACP session management with event forwarding via `AgentActivitySource` trait
   - `ah-agents/src/acp_pool.rs` — multi-session pool management for concurrent sessions
   - `ah-agents/src/task_manager_sink.rs` — adapter from `AgentActivitySource` to TaskManager broadcast channels
+  - **For comprehensive architecture documentation, component reference, usage examples, and migration guides, see [`crates/ah-agents/README.md`](../crates/ah-agents/README.md)**.
 - New `AgentActivitySource` and `AgentActivitySink` traits in `ah-domain-types/src/session.rs` provide unified event interface for both pull and push consumption modes.
 - The `ah acp` REST bridge now consumes real REST SSE streams (`/api/v1/sessions/{id}/events`) and emits typed `session/update` notifications to ACP clients, preserving original metadata under `_meta`.
 - The REST client implements SSE via `eventsource-client`, honoring API key/JWT headers; fallback still seeds status from `/sessions/{id}` when SSE is unavailable.

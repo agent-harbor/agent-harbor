@@ -520,6 +520,7 @@ The verification strategy for this milestone relies on two complementary testing
 - `crates/ah-agents/src/traits.rs` (extend `AgentLaunchConfig` if needed)
 - `crates/ah-domain-types/src/session.rs` (`AgentActivitySource`, `AgentActivitySink`, `SessionState` traits)
 - `crates/ah-cli/src/commands/agent/start.rs` (ACP launch command parsing)
+- **[`crates/ah-agents/README.md`](../crates/ah-agents/README.md)** — Comprehensive architecture documentation, component reference, usage examples, and migration guides for all shared ACP infrastructure
 
 #### Verification
 
