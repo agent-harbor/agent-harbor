@@ -38,7 +38,27 @@ impl TestAcpClient {
 impl acp::Client for TestAcpClient {
     async fn session_notification(&self, args: acp::SessionNotification) -> Result<(), acp::Error> {
         debug!("Received session notification: {:?}", args);
-        // Will implement full matching logic
+
+        // Track mode change events
+        if let agent_client_protocol_schema::SessionUpdate::CurrentModeUpdate { current_mode_id } =
+            &args.update
+        {
+            debug!(
+                "Mode change detected: session_id={}, mode_id={}",
+                args.session_id, current_mode_id.0
+            );
+
+            let mut ctx = self.context.lock().await;
+            ctx.mode_changes.push(crate::ModeChange {
+                session_id: args.session_id.0.to_string(),
+                mode_id: current_mode_id.0.to_string(),
+                source: crate::ModeChangeSource::SessionUpdate,
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!("Recorded mode change (total: {})", ctx.mode_changes.len());
+        }
+
         Ok(())
     }
 

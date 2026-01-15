@@ -173,6 +173,9 @@ pub struct TestContext {
 
     /// Permission requests received from the agent during the test
     pub permission_requests: Vec<PermissionRequest>,
+
+    /// Mode changes tracked during the test (both client-initiated and session updates)
+    pub mode_changes: Vec<ModeChange>,
 }
 
 impl std::fmt::Debug for TestContext {
@@ -231,6 +234,31 @@ pub enum PermissionOutcome {
     Cancelled,
 }
 
+/// Record of a mode change for validation
+#[derive(Debug, Clone)]
+pub struct ModeChange {
+    /// Session ID
+    pub session_id: String,
+
+    /// Mode ID that was set
+    pub mode_id: String,
+
+    /// Whether this was from a client request or session update
+    pub source: ModeChangeSource,
+
+    /// Timestamp
+    pub timestamp: std::time::Instant,
+}
+
+/// Source of a mode change event
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeChangeSource {
+    /// Client called set_session_mode
+    ClientRequest,
+    /// Agent sent CurrentModeUpdate notification
+    SessionUpdate,
+}
+
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
@@ -247,6 +275,7 @@ impl TestContext {
             filesystem_manager,
             file_operations: Vec::new(),
             permission_requests: Vec::new(),
+            mode_changes: Vec::new(),
         }
     }
 
