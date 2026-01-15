@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M2 implementation - change BranchId from [u8; 16] to u64, fix thread-safety in BranchId::new()
+  :next_steps: Begin M3 implementation - add _in_branch() APIs to FsCore while keeping existing bind_process_to_branch() API unchanged
   :last_updated: 2026-01-15
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -116,7 +116,7 @@
 
 ** M2: BranchId Type Change (Coordinated)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    CRITICAL: This milestone changes BranchId across entire codebase atomically.

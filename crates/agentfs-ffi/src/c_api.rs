@@ -39,10 +39,10 @@ pub struct AfSnapshotId {
     pub bytes: [u8; 16],
 }
 
-/// Branch ID (16 bytes)
+/// Branch ID (8 bytes, u64)
 #[repr(C)]
 pub struct AfBranchId {
-    pub bytes: [u8; 16],
+    pub id: u64,
 }
 
 /// Handle ID
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn af_branch_create_from_snapshot(
 
     match core.branch_create_from_snapshot(snapshot_id, name_str) {
         Ok(branch_id) => {
-            unsafe { (*out_id).bytes.copy_from_slice(&branch_id.0) };
+            unsafe { (*out_id).id = branch_id.0 };
             AfResult::AfOk
         }
         Err(e) => fs_error_to_af_result(&e),
@@ -338,7 +338,7 @@ pub unsafe extern "C" fn af_bind_process_to_branch(fs: AfFs, branch: AfBranchId)
         None => return AfResult::AfErrInval,
     };
 
-    let branch_id = agentfs_core::BranchId(branch.bytes);
+    let branch_id = agentfs_core::BranchId(branch.id);
 
     match core.bind_process_to_branch(branch_id) {
         Ok(()) => AfResult::AfOk,
