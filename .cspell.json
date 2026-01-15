@@ -691,6 +691,7 @@
     "libvterm",
     "lifecycles",
     "limactl",
+    "linearizability",
     "linearizable",
     "linkat",
     "linkpath",

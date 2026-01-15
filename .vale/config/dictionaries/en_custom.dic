@@ -1,4 +1,4 @@
-1572
+1576
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -410,6 +410,7 @@ Winspool
 Workstreams
 Worktrees
 XFAIL
+XTIMES
 Xcodegen
 Xlinker
 Xqpgv
@@ -908,6 +909,7 @@ libsystem
 libvterm
 lifecycles
 limactl
+linearizability
 linearizable
 linkat
 linkpath
@@ -1076,6 +1078,7 @@ optparse
 orhun
 osascript
 osbuilder
+osxfuse
 otherapp
 otool
 outputlines
@@ -1207,6 +1210,7 @@ remediations
 removexattr
 renameat
 renameatx
+renamex
 reparenting
 replayable
 repr
