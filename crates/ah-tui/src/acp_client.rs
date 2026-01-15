@@ -422,11 +422,6 @@ impl TaskManager for NullTaskManager {
     }
 }
 
-/// Translate ACP content into plain text for a lightweight UI row.
-///
-/// NOTE: This function is only used by legacy SDK-based tests and will be removed
-/// once tests are migrated to use TuiAcpSession.
-#[allow(dead_code)]
 /// Translate TaskEvent from TuiAcpSession into AgentActivityRow for TUI display.
 ///
 /// This function bridges the gap between the session event system (TaskEvent)
