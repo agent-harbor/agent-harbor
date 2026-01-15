@@ -250,7 +250,7 @@ impl AcpAgentPool {
         // the stdout_reader we got from initialization.
         let agent_process = Arc::new(SharedAgentProcess::new(
             init_result.child,
-            init_result.stdin_writer.into_inner(),
+            init_result.stdin_writer,
             command_key.clone(),
         ));
 
