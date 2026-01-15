@@ -18,7 +18,8 @@ pub enum Request {
     SnapshotExport((Vec<u8>, SnapshotExportRequest)), // (version, request)
     SnapshotExportRelease((Vec<u8>, SnapshotExportReleaseRequest)), // (version, request)
     BranchCreate((Vec<u8>, BranchCreateRequest)),     // (version, request)
-    BranchBind((Vec<u8>, BranchBindRequest)),         // (version, request)
+    BranchList(Vec<u8>),                              // version
+    BranchBind((Vec<u8>, BranchBindRequest)),         // (version, request) - Interpose mode only
     BranchUnbind((Vec<u8>, BranchUnbindRequest)),     // (version, request)
     BranchDelete((Vec<u8>, BranchDeleteRequest)),     // (version, request)
     FdOpen((Vec<u8>, FdOpenRequest)),                 // (version, request)
@@ -119,7 +120,8 @@ pub enum Response {
     SnapshotExport(SnapshotExportResponse),
     SnapshotExportRelease(SnapshotExportReleaseResponse),
     BranchCreate(BranchCreateResponse),
-    BranchBind(BranchBindResponse),
+    BranchList(BranchListResponse),
+    BranchBind(BranchBindResponse), // Interpose mode only
     BranchUnbind(BranchUnbindResponse),
     BranchDelete(BranchDeleteResponse),
     FdOpen(FdOpenResponse),
@@ -295,14 +297,20 @@ pub struct BranchInfo {
     pub parent: Vec<u8>,
 }
 
-/// Branch bind request payload
+/// Branch list response payload
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct BranchListResponse {
+    pub branches: Vec<BranchInfo>,
+}
+
+/// Branch bind request payload - Interpose mode only
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct BranchBindRequest {
     pub branch: Vec<u8>,
     pub pid: Option<u32>,
 }
 
-/// Branch bind response payload
+/// Branch bind response payload - Interpose mode only
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct BranchBindResponse {
     pub branch: Vec<u8>,
@@ -1549,6 +1557,10 @@ impl Request {
         ))
     }
 
+    pub fn branch_list() -> Self {
+        Self::BranchList(b"1".to_vec())
+    }
+
     pub fn branch_bind(branch: String, pid: Option<u32>) -> Self {
         Self::BranchBind((
             b"1".to_vec(),
@@ -2126,6 +2138,10 @@ impl Response {
 
     pub fn branch_create(branch: BranchInfo) -> Self {
         Self::BranchCreate(BranchCreateResponse { branch })
+    }
+
+    pub fn branch_list(branches: Vec<BranchInfo>) -> Self {
+        Self::BranchList(BranchListResponse { branches })
     }
 
     pub fn branch_bind(branch: Vec<u8>, pid: u32) -> Self {
