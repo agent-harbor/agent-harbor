@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: API Style Tool Translation E2E
+description: E2E test verifying tool calls work correctly with both API styles
+tags: [e2e, live, api_style, tool_translation, m24]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the file data.txt'
+        expectedResponse:
+          sessionId: 'e2e-tool-translation'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-tool-translation'
+  - agentFileReads:
+      files:
+        - path: 'data.txt'
+          expectedContent: 'Sample data content'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-data-1
+      args:
+        file_path: 'data.txt'
+      result: 'Sample data content'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'I read the file data.txt which contains: Sample data content'
+expect:
+  stopReason: end_turn

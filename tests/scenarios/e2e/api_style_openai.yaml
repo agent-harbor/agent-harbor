@@ -1,0 +1,24 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: OpenAI API Style E2E
+description: E2E test using OpenAI API style - verifies proxy bidirectional translation
+tags: [e2e, live, api_style, openai, m24]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write a simple greeting'
+        expectedResponse:
+          sessionId: 'e2e-api-openai'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-api-openai'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! I am here to help you. How can I assist you today?'
+expect:
+  stopReason: end_turn
