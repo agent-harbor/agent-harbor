@@ -2254,6 +2254,7 @@ pub enum MouseAction {
     /// (index is the 0-based index into the task_cards vector, not including
     /// the draft card).
     OpenTaskInfo(usize),
+    CopyTaskInfo(usize),
     OpenSettings,
     EditFilter(FilterControl),
     Footer(FooterAction),
@@ -5763,6 +5764,10 @@ impl ViewModel {
         row: u16,
         bounds: &ratatui::layout::Rect,
     ) -> bool {
+        debug!(
+            "🖱️  Mouse click at ({}, {}) with action: {:?}",
+            column, row, action
+        );
         self.clear_exit_confirmation();
 
         match action.clone() {
@@ -6871,11 +6876,71 @@ impl ViewModel {
                 // Just close the settings dialog without saving
                 let _ = self.handle_dismiss_overlay();
             }
+            MouseAction::CopyTaskInfo(index) => {
+                debug!(
+                    "CopyTaskInfo action triggered for task_cards index: {}",
+                    index
+                );
+
+                // The index is directly into task_cards (view only generates CopyTaskInfo for task cards)
+                let task_id = self
+                    .task_cards
+                    .get(index)
+                    .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
+
+                if let Some(id) = task_id {
+                    match self.copy_to_clipboard(&id) {
+                        Ok(()) => {
+                            debug!("Successfully copied task ID to clipboard: {}", id);
+                        }
+                        Err(e) => {
+                            debug!("Failed to copy to clipboard: {}", e);
+                        }
+                    }
+                } else {
+                    debug!(
+                        "No task found at task_cards index {} (total tasks: {})",
+                        index,
+                        self.task_cards.len()
+                    );
+                }
+            }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, EditFilter, Footer
             }
         }
         self.needs_redraw = true;
+    }
+
+    /// Copy text to the system clipboard
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+        debug!("Attempting to copy to clipboard: '{}'", text);
+
+        let text = text.to_string();
+
+        // Spawn a background thread to handle clipboard operations
+        // Keep the clipboard alive for 2 seconds to ensure clipboard managers capture it
+        std::thread::spawn(move || {
+            use arboard::Clipboard;
+
+            if let Ok(mut clipboard) = Clipboard::new() {
+                if clipboard.set_text(&text).is_ok() {
+                    // On Linux, use wait() which blocks until another app takes ownership
+                    #[cfg(target_os = "linux")]
+                    {
+                        use arboard::SetExtLinux;
+                        let _ = clipboard.set().wait();
+                    }
+
+                    // Keep the clipboard (and thread) alive for 2 seconds
+                    // This gives clipboard managers plenty of time to capture the content
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
+        });
+
+        debug!("Clipboard operation dispatched to background thread");
+        Ok(())
     }
 
     // Process any pending task events from the event receiver
