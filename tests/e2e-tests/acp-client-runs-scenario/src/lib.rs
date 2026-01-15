@@ -150,6 +150,9 @@ pub struct TestContext {
     /// Terminal manager for handling terminal operations
     pub terminal_manager: terminal::TerminalManager,
 
+    /// Filesystem manager for handling file read/write operations
+    pub filesystem_manager: filesystem::FilesystemManager,
+
     /// Files that have been read/written during the test
     pub file_operations: Vec<FileOperation>,
 }
@@ -162,7 +165,7 @@ impl std::fmt::Debug for TestContext {
             .field("timeline_position", &self.timeline_position)
             .field("diagnostics", &self.diagnostics)
             .field("file_operations", &self.file_operations)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -182,12 +185,17 @@ pub struct FileOperation {
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
+        // Initialize filesystem manager and register expected files from scenario
+        let mut filesystem_manager = filesystem::FilesystemManager::new(&config.working_directory);
+        filesystem_manager.register_expected_files(&scenario.timeline);
+
         Self {
             scenario,
             config,
             timeline_position: 0,
             diagnostics: Vec::new(),
             terminal_manager: terminal::TerminalManager::new(),
+            filesystem_manager,
             file_operations: Vec::new(),
         }
     }

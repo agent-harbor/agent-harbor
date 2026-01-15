@@ -60,18 +60,64 @@ impl acp::Client for TestAcpClient {
         &self,
         args: acp::ReadTextFileRequest,
     ) -> Result<acp::ReadTextFileResponse, acp::Error> {
-        debug!("File read requested: {}", args.path.display());
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+        debug!(
+            "File read requested: {} (line={:?}, limit={:?})",
+            args.path.display(),
+            args.line,
+            args.limit
+        );
+
+        let ctx = self.context.lock().await;
+
+        // Read file using the filesystem manager
+        // The manager will use scenario expectations if available, or read from disk
+        let content = ctx
+            .filesystem_manager
+            .read_text_file(&args.path, args.line, args.limit)
+            .await
+            .map_err(|e| {
+                debug!("File read failed: {}", e);
+                acp::Error::internal_error()
+            })?;
+
+        debug!("File read successful: {} bytes", content.len());
+
+        Ok(acp::ReadTextFileResponse {
+            content,
+            meta: None,
+        })
     }
 
     async fn write_text_file(
         &self,
         args: acp::WriteTextFileRequest,
     ) -> Result<acp::WriteTextFileResponse, acp::Error> {
-        debug!("File write requested: {}", args.path.display());
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+        debug!(
+            "File write requested: {} ({} bytes)",
+            args.path.display(),
+            args.content.len()
+        );
+
+        let mut ctx = self.context.lock().await;
+
+        // Write file using the filesystem manager
+        ctx.filesystem_manager
+            .write_text_file(&args.path, &args.content)
+            .await
+            .map_err(|e| {
+                debug!("File write failed: {}", e);
+                acp::Error::internal_error()
+            })?;
+
+        // Record the write operation for tracking
+        ctx.filesystem_manager.record_write(&args.path, args.content.clone());
+
+        // Track the file operation for diagnostics
+        ctx.record_file_operation("write", &args.path);
+
+        debug!("File write successful");
+
+        Ok(acp::WriteTextFileResponse { meta: None })
     }
 
     async fn create_terminal(
