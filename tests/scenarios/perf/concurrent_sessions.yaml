@@ -1,0 +1,197 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M29: Performance Testing - Concurrent Sessions
+#
+# This scenario represents a single session with multiple turns that can be
+# used to test concurrent session handling by running multiple instances
+# of the test in parallel.
+
+name: Concurrent Sessions Performance
+description: Test multiple concurrent sessions handled correctly
+tags: [perf, concurrent, m29, multi_turn]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # Turn 1: Create a file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a configuration file'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'perf-concurrent-session'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will create a configuration file for you.'
+
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-config-1
+      args:
+        file_path: 'config.json'
+        content: |
+          {
+            "version": "1.0.0",
+            "environment": "development",
+            "debug": true
+          }
+      result: 'File created successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'I have created a configuration file at config.json with basic settings.'
+
+  # Turn 2: Read the file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the configuration file'
+        expectedResponse:
+          stopReason: end_turn
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will read the configuration file.'
+
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-config-1
+      args:
+        file_path: 'config.json'
+      result: |
+        {
+          "version": "1.0.0",
+          "environment": "development",
+          "debug": true
+        }
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'The configuration file contains version 1.0.0 with development environment and debug mode enabled.'
+
+  # Turn 3: Update the file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Update the environment to production'
+        expectedResponse:
+          stopReason: end_turn
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will update the environment setting to production.'
+
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-config-1
+      args:
+        file_path: 'config.json'
+        old_string: '"environment": "development"'
+        new_string: '"environment": "production"'
+      result: 'File edited successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'I have updated the environment setting to production in the configuration file.'
+
+  # Turn 4: Add more settings
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add database and cache settings'
+        expectedResponse:
+          stopReason: end_turn
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will add database and cache configuration settings.'
+
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-config-2
+      args:
+        file_path: 'config.json'
+        old_string: '  "debug": true'
+        new_string: |
+          "debug": true,
+            "database": {
+              "host": "localhost",
+              "port": 5432,
+              "name": "myapp"
+            },
+            "cache": {
+              "enabled": true,
+              "ttl": 3600
+            }
+      result: 'File edited successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'I have added database and cache configuration settings to the file.'
+
+  # Turn 5: Verify the final state
+  - userInputs:
+      - relativeTime: 0
+        input: 'Show me the final configuration'
+        expectedResponse:
+          stopReason: end_turn
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Let me read the final configuration.'
+
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-config-2
+      args:
+        file_path: 'config.json'
+      result: |
+        {
+          "version": "1.0.0",
+          "environment": "production",
+          "debug": true,
+          "database": {
+            "host": "localhost",
+            "port": 5432,
+            "name": "myapp"
+          },
+          "cache": {
+            "enabled": true,
+            "ttl": 3600
+          }
+        }
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Here is the final configuration with production environment, database settings for localhost:5432, and cache enabled with 1-hour TTL.'
+
+expect:
+  stopReason: end_turn
