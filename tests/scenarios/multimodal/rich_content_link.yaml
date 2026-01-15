@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_content_link
+tags: [acp, multimodal, m12, resource_link]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input:
+          - type: text
+            text: 'Review this file'
+          - type: resourceLink
+            name: main.rs
+            uri: 'file:///src/main.rs'
+            description: 'Main source file'
+            title: 'Main Program'
+            mimeType: text/x-rust
+            size: 1024
+        expectedResponse:
+          sessionId: 'rich-link'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'rich-link'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will review main.rs for you.'

@@ -1433,4 +1433,67 @@ events:
             "expected legacy rejection, got {err}"
         );
     }
+
+    #[test]
+    fn parse_rich_content_block_from_yaml() {
+        use model::RichContentBlock;
+        // Test parsing rich content blocks (image, audio) from YAML.
+        // Verifies that `#[serde(rename = "mimeType")]` attributes correctly map
+        // camelCase YAML field names to snake_case Rust field names.
+        let yaml = r#"
+type: image
+data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/wIAAgMBApT9swAAAABJRU5ErkJggg=='
+mimeType: image/png
+"#;
+        let block: RichContentBlock =
+            serde_yaml::from_str(yaml).expect("Failed to parse rich content block");
+        match block {
+            RichContentBlock::Image {
+                mime_type, data, ..
+            } => {
+                assert_eq!(mime_type, "image/png");
+                assert!(data.is_some());
+            }
+            _ => panic!("Expected Image variant"),
+        }
+
+        // Also verify audio variant
+        let yaml_audio = r#"
+type: audio
+data: 'UklGRigAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA='
+mimeType: audio/wav
+"#;
+        let block_audio: RichContentBlock =
+            serde_yaml::from_str(yaml_audio).expect("Failed to parse audio content block");
+        match block_audio {
+            RichContentBlock::Audio {
+                mime_type, data, ..
+            } => {
+                assert_eq!(mime_type, "audio/wav");
+                assert!(data.is_some());
+            }
+            _ => panic!("Expected Audio variant"),
+        }
+    }
+
+    #[test]
+    fn parse_rich_input_content_from_yaml() {
+        use model::InputContent;
+        // Test parsing InputContent::Rich from YAML with multiple content blocks
+        let yaml = r#"
+- type: text
+  text: 'Describe the image'
+- type: image
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/wIAAgMBApT9swAAAABJRU5ErkJggg=='
+  mimeType: image/png
+"#;
+        let content: InputContent =
+            serde_yaml::from_str(yaml).expect("Failed to parse input content");
+        match content {
+            InputContent::Rich(blocks) => {
+                assert_eq!(blocks.len(), 2);
+            }
+            _ => panic!("Expected Rich variant"),
+        }
+    }
 }

@@ -668,11 +668,13 @@ pub enum RichContentBlock {
         annotations: Option<Vec<ContentAnnotation>>,
     },
     Image {
+        #[serde(rename = "mimeType")]
         mime_type: String,
         path: Option<String>,
         data: Option<String>, // base64 encoded
     },
     Audio {
+        #[serde(rename = "mimeType")]
         mime_type: String,
         path: Option<String>,
         data: Option<String>, // base64 encoded
@@ -683,6 +685,7 @@ pub enum RichContentBlock {
     ResourceLink {
         uri: String,
         name: String,
+        #[serde(rename = "mimeType")]
         mime_type: Option<String>,
         title: Option<String>,
         description: Option<String>,
@@ -691,7 +694,9 @@ pub enum RichContentBlock {
     },
     Diff {
         path: String,
+        #[serde(rename = "oldText")]
         old_text: Option<String>,
+        #[serde(rename = "newText")]
         new_text: String, // Required per ACP spec
     },
     Plan {

@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_content_audio
+tags: [acp, multimodal, m12, audio]
+acp:
+  capabilities:
+    loadSession: true
+    promptCapabilities:
+      audio: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input:
+          - type: text
+            text: 'Transcribe the audio'
+          - type: audio
+            data: 'UklGRigAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA='
+            mimeType: audio/wav
+  - sessionStart:
+      sessionId: 'rich-audio'
+      expectedPromptResponse:
+        sessionId: 'rich-audio'
+        stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Received audio.'

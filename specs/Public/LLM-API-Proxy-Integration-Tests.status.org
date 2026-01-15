@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M12 (Rich Content Types) implementation with image, audio, and resource support
+  :next_steps: Begin M13 (Stop Reasons) implementation with StopReason validation
   :last_updated: 2026-01-15
-  :current_milestone: M12
+  :current_milestone: M13
   :END:
 
 * Introduction
@@ -844,42 +844,56 @@
 
 ** M12: Rich Content Types
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify rich content in messages: images, audio, resources, resource links.
 
 *** Deliverables
-    - [ ] Test =RichContentBlock::Image= in prompts
-    - [ ] Test =RichContentBlock::Audio= in prompts (if agent supports)
-    - [ ] Test =RichContentBlock::Resource= (embedded context)
-    - [ ] Test =RichContentBlock::ResourceLink= references
-    - [ ] Verify content annotations (audience, priority)
-    - [ ] Test =ContentBlock::Diff= in tool results
+    - [X] Test =RichContentBlock::Image= in prompts
+    - [X] Test =RichContentBlock::Audio= in prompts (if agent supports)
+    - [X] Test =RichContentBlock::Resource= (embedded context)
+    - [X] Test =RichContentBlock::ResourceLink= references
+    - [X] Verify content annotations (audience, priority)
+    - [X] Test =ContentBlock::Diff= in tool results (via M4)
 
 *** Verification
     - test_name: e2e_prompt_with_image
       description: User prompt includes image content block
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
+      status: passing
 
     - test_name: e2e_embedded_resource
       description: Prompt includes EmbeddedResource with URI and content
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
+      status: passing
 
     - test_name: e2e_resource_link
       description: Prompt includes ResourceLink reference
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
+      status: passing
 
     - test_name: e2e_content_annotations
       description: Content blocks include annotations (audience, priority)
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
+      status: passing
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Fixed serde deserialization for RichContentBlock enum variants
+    - Added explicit #[serde(rename = "mimeType")] attributes to fields
+    - Discovered that rename_all="camelCase" on internally-tagged enums
+      doesn't apply to variant fields (serde/serde_yaml behavior)
+    - Created comprehensive test scenarios for each content type
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/rich_content.rs
     - tests/scenarios/multimodal/acp_meta_multimodal.yaml - Image and audio content
+    - tests/scenarios/multimodal/rich_content_image.yaml - Image content
+    - tests/scenarios/multimodal/rich_content_audio.yaml - Audio content
+    - tests/scenarios/multimodal/rich_content_resource.yaml - Embedded resource
+    - tests/scenarios/multimodal/rich_content_link.yaml - Resource link
+    - tests/scenarios/multimodal/rich_content_annotations.yaml - Annotations
+    - crates/ah-scenario-format/src/model.rs - RichContentBlock serde fixes
 
 ** M13: Stop Reasons
    :PROPERTIES:

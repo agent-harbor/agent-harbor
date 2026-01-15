@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_content_resource
+tags: [acp, multimodal, m12, resource]
+acp:
+  capabilities:
+    loadSession: true
+    promptCapabilities:
+      embeddedContext: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input:
+          - type: text
+            text: 'Analyze this code'
+          - type: resource
+            resource:
+              uri: 'file:///example.rs'
+              text: 'fn main() { println!("Hello"); }'
+              mimeType: text/x-rust
+        expectedResponse:
+          sessionId: 'rich-resource'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'rich-resource'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'This is a simple Rust program.'
