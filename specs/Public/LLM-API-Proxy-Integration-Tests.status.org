@@ -1531,7 +1531,9 @@
 
 ** M22: First Live E2E Test - Simple Text Response
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :depends_on: M21
    :END:
 
@@ -1539,11 +1541,11 @@
    send prompt via ACP, receive response, validate against scenario.
 
 *** Deliverables
-    - [ ] Create simple text response scenario for E2E testing
-    - [ ] Implement full test flow: proxy → agent → ACP client → validation
-    - [ ] Verify AgentMessageChunk events match scenario's llmResponse.assistant
-    - [ ] Verify PromptResponse with correct StopReason
-    - [ ] Add comprehensive logging for debugging
+    - [X] Create simple text response scenario for E2E testing
+    - [X] Implement full test flow: proxy → agent → ACP client → validation
+    - [X] Verify AgentMessageChunk events match scenario's llmResponse.assistant
+    - [X] Verify PromptResponse with correct StopReason
+    - [X] Add comprehensive logging for debugging
 
 *** Test Flow
     #+BEGIN_SRC text
@@ -1562,15 +1564,21 @@
 *** Verification
     - test_name: e2e_live_simple_text_response
       description: Complete E2E test with proxy, OpenCode, and simple text scenario
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs
 
     - test_name: e2e_live_response_streaming
       description: Verify AgentMessageChunk events stream correctly
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs
 
     - test_name: e2e_live_stop_reason
       description: Verify PromptResponse has correct StopReason
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs - Live E2E tests
