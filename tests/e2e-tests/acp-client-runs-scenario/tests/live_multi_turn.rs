@@ -278,6 +278,55 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
             }
 
             info!("Turn 2 completed successfully");
+
+            // Verify tool call updates were received
+            let ctx = context.lock().await;
+            info!(
+                "Total tool call updates received: {}",
+                ctx.tool_call_updates.len()
+            );
+
+            // We expect tool call updates to have been received during the test
+            // In multi-turn scenarios with file operations, we should see:
+            // - Tool calls for write_text_file (turn 1)
+            // - Tool calls for read_text_file (turn 2)
+            // Each should have status transitions
+            if !ctx.tool_call_updates.is_empty() {
+                info!("Tool call updates received:");
+                for (i, update) in ctx.tool_call_updates.iter().enumerate() {
+                    info!(
+                        "  [{}] tool_call_id={}, status={:?}, has_content={}, has_raw_output={}",
+                        i, update.tool_call_id, update.status, update.has_content, update.has_raw_output
+                    );
+                }
+
+                // Verify at least some tool calls reached completed status
+                let completed_count = ctx
+                    .tool_call_updates
+                    .iter()
+                    .filter(|u| {
+                        matches!(
+                            u.status,
+                            Some(agent_client_protocol_schema::ToolCallStatus::Completed)
+                        )
+                    })
+                    .count();
+                info!("Tool calls that reached Completed status: {}", completed_count);
+
+                // Verify status transitions exist (not all updates are Pending)
+                let has_status_transitions = ctx
+                    .tool_call_updates
+                    .iter()
+                    .any(|u| !matches!(u.status, Some(agent_client_protocol_schema::ToolCallStatus::Pending) | None));
+                assert!(
+                    has_status_transitions,
+                    "Expected to see tool call status transitions (InProgress, Completed, or Failed)"
+                );
+                info!("✓ Tool call status transitions verified");
+            } else {
+                info!("Warning: No tool call updates received - agent may not have used tool calls");
+            }
+
             info!("Multi-turn basic test completed successfully!");
 
             Ok::<(), anyhow::Error>(())

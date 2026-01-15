@@ -180,6 +180,10 @@ pub struct TestContext {
     /// Thought chunks received from the agent during the test
     /// These represent the agent's internal reasoning process streamed via AgentThoughtChunk
     pub thought_chunks: Vec<ThoughtChunk>,
+
+    /// Tool call updates received from the agent during the test
+    /// These track the lifecycle of tool executions (status transitions, content updates)
+    pub tool_call_updates: Vec<ToolCallUpdateRecord>,
 }
 
 impl std::fmt::Debug for TestContext {
@@ -280,6 +284,44 @@ pub struct ThoughtChunk {
     pub timestamp: std::time::Instant,
 }
 
+/// Record of a tool call update for validation
+///
+/// Tool call updates track the lifecycle of tool executions via
+/// SessionUpdate::ToolCallUpdate. These updates show status transitions
+/// (Pending → InProgress → Completed/Failed) and intermediate content.
+#[derive(Debug, Clone)]
+pub struct ToolCallUpdateRecord {
+    /// Session ID
+    pub session_id: String,
+
+    /// Tool call ID being updated
+    pub tool_call_id: String,
+
+    /// Updated status (if provided)
+    pub status: Option<agent_client_protocol_schema::ToolCallStatus>,
+
+    /// Updated title (if provided)
+    pub title: Option<String>,
+
+    /// Updated kind (if provided)
+    pub kind: Option<agent_client_protocol_schema::ToolKind>,
+
+    /// Whether content was provided in this update
+    pub has_content: bool,
+
+    /// Whether locations were provided in this update
+    pub has_locations: bool,
+
+    /// Whether raw_input was provided in this update
+    pub has_raw_input: bool,
+
+    /// Whether raw_output was provided in this update
+    pub has_raw_output: bool,
+
+    /// Timestamp when the update was received
+    pub timestamp: std::time::Instant,
+}
+
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
@@ -298,6 +340,7 @@ impl TestContext {
             permission_requests: Vec::new(),
             mode_changes: Vec::new(),
             thought_chunks: Vec::new(),
+            tool_call_updates: Vec::new(),
         }
     }
 
@@ -333,6 +376,31 @@ impl TestContext {
     /// Check if we've reached the end of the timeline
     pub fn is_complete(&self) -> bool {
         self.timeline_position >= self.scenario.timeline.len()
+    }
+
+    /// Get all tool call updates for a specific tool call ID
+    pub fn tool_call_updates_for(&self, tool_call_id: &str) -> Vec<&ToolCallUpdateRecord> {
+        self.tool_call_updates
+            .iter()
+            .filter(|u| u.tool_call_id == tool_call_id)
+            .collect()
+    }
+
+    /// Get all tool call updates with a specific status
+    pub fn tool_call_updates_with_status(
+        &self,
+        status: agent_client_protocol_schema::ToolCallStatus,
+    ) -> Vec<&ToolCallUpdateRecord> {
+        self.tool_call_updates.iter().filter(|u| u.status == Some(status)).collect()
+    }
+
+    /// Get all unique tool call IDs that have been updated
+    pub fn tool_call_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> =
+            self.tool_call_updates.iter().map(|u| u.tool_call_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 }
 
