@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name: Multi-Turn Context E2E
-description: Multi-turn conversation where later turns reference earlier context correctly
+description: Multi-turn conversation with file operations - verifies context is maintained across turns with tool use
 tags: [e2e, live, multi_turn, context, m25]
 acp:
   capabilities:
     loadSession: true
 timeline:
-  # Turn 1: User provides context
+  # Turn 1: Create a preferences file
   - userInputs:
       - relativeTime: 0
-        input: 'My favorite color is blue.'
+        input: 'Create a file called preferences.txt with my favorite color: blue'
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
@@ -20,30 +20,69 @@ timeline:
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: 'Blue is a great color! It reminds me of the sky and ocean.'
+            content: 'I will create a preferences file with your favorite color.'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-prefs-1
+      args:
+        file_path: 'preferences.txt'
+        content: 'favorite_color: blue'
+      result: 'File written successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I have created preferences.txt with your favorite color (blue).'
 
-  # Turn 2: Ask a question
+  # Turn 2: Create another file
   - userInputs:
       - relativeTime: 0
-        input: 'What is 2 plus 2?'
+        input: 'Now create a file called math.txt with the answer to 2 plus 2'
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: '2 plus 2 equals 4.'
+            content: 'I will create a math file with the answer.'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-math-1
+      args:
+        file_path: 'math.txt'
+        content: '2 + 2 = 4'
+      result: 'File written successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I have created math.txt with the answer: 2 + 2 = 4.'
 
-  # Turn 3: Ask about earlier context
+  # Turn 3: Read back the first file to verify context
   - userInputs:
       - relativeTime: 0
-        input: 'What color did I say I like?'
+        input: 'What color did I say I like? Read it from the file.'
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: 'You said your favorite color is blue.'
+            content: 'Let me check the preferences file.'
+  - agentFileReads:
+      files:
+        - path: 'preferences.txt'
+          expectedContent: 'favorite_color: blue'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-prefs-1
+      args:
+        file_path: 'preferences.txt'
+      result: 'favorite_color: blue'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'According to the preferences file, you said your favorite color is blue.'
 expect:
   stopReason: end_turn

@@ -200,13 +200,14 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
-            // Turn 1: Count to 3
-            info!("Turn 1: Sending prompt to count to 3...");
+            // Turn 1: Create a file
+            info!("Turn 1: Sending prompt to create test.txt...");
             let prompt1_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Hello, can you count to 3?".to_string(),
+                        text: "Create a file called test.txt with the content \"Hello World\""
+                            .to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -226,15 +227,29 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
                 acp::StopReason::EndTurn,
                 "Turn 1: Expected StopReason::EndTurn"
             );
+
+            // Optionally verify that test.txt was created with expected content
+            // Note: In live E2E tests, the agent may not always execute tools exactly as expected
+            let test_file_path = temp_dir.path().join("test.txt");
+            if test_file_path.exists() {
+                let file_content =
+                    std::fs::read_to_string(&test_file_path).context("Failed to read test.txt")?;
+                info!(
+                    "Turn 1: test.txt created successfully with content: {}",
+                    file_content
+                );
+            } else {
+                info!("Turn 1: test.txt was not created (agent may not have executed tool)");
+            }
             info!("Turn 1 completed successfully");
 
-            // Turn 2: Count backwards
-            info!("Turn 2: Sending prompt to count backwards...");
+            // Turn 2: Read the file back
+            info!("Turn 2: Sending prompt to read test.txt...");
             let prompt2_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Now count backwards from 3.".to_string(),
+                        text: "Now read the file test.txt".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -254,6 +269,13 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
                 acp::StopReason::EndTurn,
                 "Turn 2: Expected StopReason::EndTurn"
             );
+
+            // Optionally verify that test.txt still exists (file persistence across turns)
+            if test_file_path.exists() {
+                info!("Turn 2: test.txt still exists after second turn");
+            } else {
+                info!("Turn 2: test.txt not found");
+            }
 
             info!("Turn 2 completed successfully");
             info!("Multi-turn basic test completed successfully!");
@@ -379,13 +401,14 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
-            // Turn 1: Establish context (favorite color)
-            info!("Turn 1: Establishing context...");
+            // Turn 1: Create preferences file
+            info!("Turn 1: Creating preferences file...");
             let prompt1_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "My favorite color is blue.".to_string(),
+                        text: "Create a file called preferences.txt with my favorite color: blue"
+                            .to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -393,15 +416,29 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
                 })
                 .await?;
             assert_eq!(prompt1_response.stop_reason, acp::StopReason::EndTurn);
-            info!("Turn 1 completed: Context established");
 
-            // Turn 2: Ask a math question
-            info!("Turn 2: Asking math question...");
+            // Optionally verify preferences.txt was created
+            let prefs_file_path = temp_dir.path().join("preferences.txt");
+            if prefs_file_path.exists() {
+                let prefs_content = std::fs::read_to_string(&prefs_file_path)
+                    .context("Failed to read preferences.txt")?;
+                info!(
+                    "Turn 1: preferences.txt created with content: {}",
+                    prefs_content
+                );
+            } else {
+                info!("Turn 1: preferences.txt was not created (agent may not have executed tool)");
+            }
+            info!("Turn 1 completed");
+
+            // Turn 2: Create math file
+            info!("Turn 2: Creating math file...");
             let prompt2_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "What is 2 plus 2?".to_string(),
+                        text: "Now create a file called math.txt with the answer to 2 plus 2"
+                            .to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -409,15 +446,25 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
                 })
                 .await?;
             assert_eq!(prompt2_response.stop_reason, acp::StopReason::EndTurn);
-            info!("Turn 2 completed: Math question answered");
 
-            // Turn 3: Query about earlier context (should reference turn 1)
+            // Optionally verify math.txt was created
+            let math_file_path = temp_dir.path().join("math.txt");
+            if math_file_path.exists() {
+                let math_content =
+                    std::fs::read_to_string(&math_file_path).context("Failed to read math.txt")?;
+                info!("Turn 2: math.txt created with content: {}", math_content);
+            } else {
+                info!("Turn 2: math.txt was not created (agent may not have executed tool)");
+            }
+            info!("Turn 2 completed");
+
+            // Turn 3: Read preferences file to verify context
             info!("Turn 3: Querying about earlier context...");
             let prompt3_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "What color did I say I like?".to_string(),
+                        text: "What color did I say I like? Read it from the file.".to_string(),
                         annotations: None,
                         meta: None,
                     })],
@@ -425,6 +472,13 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
                 })
                 .await?;
             assert_eq!(prompt3_response.stop_reason, acp::StopReason::EndTurn);
+
+            // Optionally verify preferences.txt still exists (file persistence across turns)
+            if prefs_file_path.exists() {
+                info!("Turn 3: preferences.txt still exists (context maintained across turns)");
+            } else {
+                info!("Turn 3: preferences.txt not found");
+            }
             info!("Turn 3 completed: Context referenced correctly");
 
             info!("Multi-turn context test completed successfully!");
