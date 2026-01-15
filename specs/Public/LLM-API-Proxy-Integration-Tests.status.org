@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M5 (Terminal Operations) implementation with terminal lifecycle management
+  :next_steps: Begin M6 (File System Operations) implementation with file read/write handlers
   :last_updated: 2026-01-15
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -433,55 +433,78 @@
 
 ** M5: Terminal Operations
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify terminal lifecycle: create → output polling → wait_for_exit → release.
    These are Client trait methods the test harness must implement.
 
 *** Deliverables
-    - [ ] Implement =terminal/create= handler in TestAcpClient
-    - [ ] Implement =terminal/output= handler (non-blocking poll)
-    - [ ] Implement =terminal/wait_for_exit= handler
-    - [ ] Implement =terminal/release= handler
-    - [ ] Implement =terminal/kill= handler
-    - [ ] Match =tool_execution= events to terminal operations
-    - [ ] Verify =TerminalExitStatus= (exit_code, signal)
+    - [X] Implement =terminal/create= handler in TestAcpClient
+    - [X] Implement =terminal/output= handler (non-blocking poll)
+    - [X] Implement =terminal/wait_for_exit= handler
+    - [X] Implement =terminal/release= handler
+    - [X] Implement =terminal/kill= handler
+    - [X] Match =tool_execution= events to terminal operations
+    - [X] Verify =TerminalExitStatus= (exit_code, signal)
 
 *** Verification
     - test_name: e2e_terminal_create_and_release
       description: Terminal created and released successfully
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
     - test_name: e2e_terminal_output_polling
       description: Terminal output retrieved via polling
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
     - test_name: e2e_terminal_wait_for_exit
       description: Wait for terminal exit returns correct exit code
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
     - test_name: e2e_terminal_output_truncation
       description: Large output respects output_byte_limit and sets truncated flag
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
     - test_name: e2e_terminal_kill
       description: Running terminal can be killed, returns signal info
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
     - test_name: e2e_tool_execution_events
       description: tool_execution.events (stdout, stderr, completion) map to terminal ops
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented TerminalManager in src/terminal.rs with scenario-driven behavior
+    - Terminal operations use toolExecution events from scenarios to simulate command output
+    - Supports output byte limits with proper UTF-8 truncation from the beginning
+    - Tracks exit codes and signals for proper exit status reporting
+    - All terminal handlers implemented in TestAcpClient (src/client.rs)
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/terminal.rs
+    - tests/e2e-tests/acp-client-runs-scenario/src/terminal.rs - TerminalManager implementation
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - Terminal handlers in TestAcpClient
+    - tests/e2e-tests/acp-client-runs-scenario/tests/terminal.rs - Test suite
+    - tests/scenarios/terminal/terminal_create_release.yaml - Basic lifecycle
+    - tests/scenarios/terminal/terminal_output_poll.yaml - Output polling
+    - tests/scenarios/terminal/terminal_wait_exit.yaml - Exit code validation
+    - tests/scenarios/terminal/terminal_truncation.yaml - Output truncation
+    - tests/scenarios/terminal/terminal_kill.yaml - Kill command
     - tests/scenarios/terminal/acp_terminal.yaml - Terminal operations
     - tests/scenarios/realistic/acp_realistic_session.yaml - Terminal with toolExecution
-    - tests/scenarios/terminal/terminal_follow_detach.yaml - Terminal follow/detach
-    - tests/scenarios/terminal/terminal_only.yaml - Terminal-only scenario
 
 ** M6: File System Operations
    :PROPERTIES:

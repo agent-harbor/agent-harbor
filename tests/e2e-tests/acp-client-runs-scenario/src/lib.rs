@@ -36,7 +36,6 @@ pub mod filesystem;
 pub mod matcher;
 pub mod terminal;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
@@ -135,7 +134,6 @@ impl TestConfig {
 }
 
 /// Test execution context that tracks state across the test
-#[derive(Debug)]
 pub struct TestContext {
     /// The loaded scenario
     pub scenario: ah_scenario_format::Scenario,
@@ -149,33 +147,23 @@ pub struct TestContext {
     /// Accumulated test results and diagnostics
     pub diagnostics: Vec<String>,
 
-    /// Mapping of terminal IDs to their state
-    pub terminals: HashMap<String, TerminalState>,
+    /// Terminal manager for handling terminal operations
+    pub terminal_manager: terminal::TerminalManager,
 
     /// Files that have been read/written during the test
     pub file_operations: Vec<FileOperation>,
 }
 
-/// State of a terminal session
-#[derive(Debug, Clone)]
-pub struct TerminalState {
-    /// Terminal ID
-    pub id: String,
-
-    /// Command being executed
-    pub command: String,
-
-    /// Working directory
-    pub cwd: Option<PathBuf>,
-
-    /// Whether the terminal has exited
-    pub exited: bool,
-
-    /// Exit code if available
-    pub exit_code: Option<i32>,
-
-    /// Accumulated output
-    pub output: Vec<u8>,
+impl std::fmt::Debug for TestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestContext")
+            .field("scenario", &self.scenario.name)
+            .field("config", &self.config)
+            .field("timeline_position", &self.timeline_position)
+            .field("diagnostics", &self.diagnostics)
+            .field("file_operations", &self.file_operations)
+            .finish()
+    }
 }
 
 /// Record of a file operation for diagnostics
@@ -199,7 +187,7 @@ impl TestContext {
             config,
             timeline_position: 0,
             diagnostics: Vec::new(),
-            terminals: HashMap::new(),
+            terminal_manager: terminal::TerminalManager::new(),
             file_operations: Vec::new(),
         }
     }
