@@ -48,8 +48,17 @@
 //! - `access_point_handle`: Process handle for managing `ah agent access-point` lifecycle
 //! - Direct UDS socket connection without `ah acp` daemon auto-spawning
 //! - Predictable process management for E2E testing
+//!
+//! ## ACP Client Testing (M32)
+//!
+//! The test harness provides infrastructure for testing `ah acp` client behavior:
+//!
+//! - `acp_client_handle`: Process handle for managing `ah acp` client lifecycle
+//! - Tests client behavior when connecting to managed daemons
+//! - Uses `--daemonize never` to prevent automatic daemon spawning
 
 pub mod access_point_handle;
+pub mod acp_client_handle;
 pub mod agent_handle;
 pub mod agent_launcher;
 pub mod agent_types;
