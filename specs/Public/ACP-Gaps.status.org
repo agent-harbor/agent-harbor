@@ -30,18 +30,16 @@
 
   | Component | File | Lines | Use Case |
   |-----------+------+-------+----------|
-  | Access Point | access_point.rs | 1710 | Multi-client Unix socket server with process pooling |
-  | AcpAgentSession | acp_session.rs | 949 | Single-session client with pull/push event modes |
-  | TUI Client | acp_client.rs | ~800 | SDK-based client for TUI with LocalSet execution |
+  | Access Point | access_point.rs | ~1,700 | Multi-client Unix socket server with process pooling |
+  | AcpAgentSession | acp_session.rs | ~1,424 | Single-session client with pull/push event modes |
+  | TUI Client | acp_client.rs | ~1,164 | TuiAcpSession-based client for TUI |
 
-  *Current state:* Shared utilities (~ah-acp-bridge~, ~terminal_interceptor.rs~,
-  ~message_rewriter.rs~) are now fully integrated into ~acp_session.rs~. The access point
-  uses shared parsing utilities. Code duplication has been significantly reduced.
-
-  *Key architectural constraint:* The ACP Rust SDK requires ~#[async_trait(?Send)]~ which
-  mandates ~LocalSet~ execution. This prevents the TUI client from migrating to ~AcpAgentSession~
-  without significant refactoring. The access point's multi-session process sharing also
-  requires a different architecture than ~AcpAgentSession~'s 1:1 session-to-process model.
+  *Current state:* The ACP unification is complete (see ~specs/Public/ACP-Unification.status.md~).
+  All three integration paths (Access Point, ACP Pool/Session, TUI Session) now share robust
+  common infrastructure (~UnifiedSessionEntry~, ~MessageRoutingContext~, ~AgentInit~,
+  ~MessageRewriter~, ~TerminalExecutor~, ~terminal_interceptor~). TUI client uses ~TuiAcpSession~
+  from ah-agents which wraps ~AcpAgentSession~. See ~crates/ah-agents/README.md~ for architecture
+  documentation.
 
 * Milestones
 
