@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M27 (Multi-Agent Support + Quirks), M28 (Cross-Style Translation), M29 (Performance), M30 (Error Handling)
+  :next_steps: All milestones M0-M30 completed. Future work: additional agents, extended stress testing
   :last_updated: 2026-01-15
-  :current_milestone: M27
+  :current_milestone: M30
   :END:
 
 * Introduction
@@ -1940,7 +1940,7 @@
 
 ** M27: Multi-Agent Support (codex-acp, claude-code-acp, goose)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M26
    :END:
 
@@ -2101,7 +2101,7 @@
 
 ** M28: Cross-Style API Translation Testing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M27
    :END:
 
@@ -2200,7 +2200,7 @@
 
 ** M29: Performance and Stress Testing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M28
    :END:
 
@@ -2245,7 +2245,7 @@
 
 ** M30: Error Handling and Edge Cases
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M28
    :END:
 
