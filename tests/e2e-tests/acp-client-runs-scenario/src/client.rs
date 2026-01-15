@@ -91,6 +91,32 @@ impl acp::Client for TestAcpClient {
             );
         }
 
+        // Track tool call update events
+        if let agent_client_protocol_schema::SessionUpdate::ToolCallUpdate(update) = &args.update {
+            debug!(
+                "Tool call update detected: session_id={}, tool_call_id={}, status={:?}",
+                args.session_id, update.id.0, update.fields.status
+            );
+
+            ctx.tool_call_updates.push(crate::ToolCallUpdateRecord {
+                session_id: args.session_id.0.to_string(),
+                tool_call_id: update.id.0.to_string(),
+                status: update.fields.status,
+                title: update.fields.title.clone(),
+                kind: update.fields.kind,
+                has_content: update.fields.content.is_some(),
+                has_locations: update.fields.locations.is_some(),
+                has_raw_input: update.fields.raw_input.is_some(),
+                has_raw_output: update.fields.raw_output.is_some(),
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!(
+                "Recorded tool call update (total: {})",
+                ctx.tool_call_updates.len()
+            );
+        }
+
         Ok(())
     }
 
