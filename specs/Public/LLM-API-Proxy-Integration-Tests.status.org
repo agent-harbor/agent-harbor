@@ -2290,7 +2290,8 @@
 
 ** M31: Agent Harbor Access-Point Direct Mode Testing
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
    :depends_on: M30
    :END:
 
