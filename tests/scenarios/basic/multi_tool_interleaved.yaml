@@ -1,0 +1,41 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: multi_tool_interleaved
+tags: [acp, basic, multi_tool, m11]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Process files with interleaved updates'
+        expectedResponse:
+          sessionId: 'multi-tool-interleaved'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'multi-tool-interleaved'
+  # Tool 1 starts
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-1
+      args:
+        path: 'file1.txt'
+      progress:
+        - relativeTime: 0
+          message: 'Starting to read file1.txt'
+        - relativeTime: 100
+          message: 'Reading file1.txt'
+      status: ok
+  # Tool 2 starts and completes (interleaved with Tool 1)
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-2
+      args:
+        path: 'file2.txt'
+      progress:
+        - relativeTime: 50
+          message: 'Starting to read file2.txt'
+        - relativeTime: 150
+          message: 'Reading file2.txt'
+      status: ok

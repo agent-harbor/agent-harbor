@@ -1,0 +1,40 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: multi_tool_parallel
+tags: [acp, basic, multi_tool, m11]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read multiple files at once'
+        expectedResponse:
+          sessionId: 'multi-tool-parallel'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'multi-tool-parallel'
+  # Multiple tools initiated in the same response (parallel)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "I'll read all the files for you."
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-1
+      args:
+        path: 'file1.txt'
+      status: ok
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-2
+      args:
+        path: 'file2.txt'
+      status: ok
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-3
+      args:
+        path: 'file3.txt'
+      status: ok

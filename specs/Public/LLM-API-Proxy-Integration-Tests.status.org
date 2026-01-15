@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M11 (Multiple Tool Calls) implementation with sequential and parallel tool handling
+  :next_steps: Begin M12 (Rich Content Types) implementation with image, audio, and resource support
   :last_updated: 2026-01-15
-  :current_milestone: M10
+  :current_milestone: M12
   :END:
 
 * Introduction
@@ -774,41 +774,73 @@
 
 ** M11: Multiple Tool Calls
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify scenarios with multiple tool calls, both sequential and parallel.
 
 *** Deliverables
-    - [ ] Test sequential tool calls (one after another)
-    - [ ] Test parallel tool calls (multiple in single response)
-    - [ ] Verify tool_call_id uniqueness
-    - [ ] Match tool call order to scenario timeline
-    - [ ] Handle interleaved ToolCall and ToolCallUpdate events
+    - [X] Test sequential tool calls (one after another)
+    - [X] Test parallel tool calls (multiple in single response)
+    - [X] Verify tool_call_id uniqueness
+    - [X] Match tool call order to scenario timeline
+    - [X] Handle interleaved ToolCall and ToolCallUpdate events
 
 *** Verification
     - test_name: e2e_sequential_tool_calls
       description: Multiple tools called sequentially, each completes before next
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
 
     - test_name: e2e_parallel_tool_calls
       description: Multiple tools in single response, may execute concurrently
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
 
     - test_name: e2e_tool_call_id_uniqueness
       description: Each tool call has unique tool_call_id
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
 
     - test_name: e2e_interleaved_tool_updates
       description: ToolCallUpdate events for different tools interleave correctly
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Created three comprehensive multi-tool scenarios:
+    - multi_tool_sequential.yaml - Three tools called in sequence (read, edit, execute)
+    - multi_tool_parallel.yaml - Multiple tools initiated in single response (3 parallel reads)
+    - multi_tool_interleaved.yaml - Two tools with interleaved progress updates
+
+    Created comprehensive test suite (tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs):
+    - e2e_sequential_tool_calls: Verifies sequential execution with proper ordering
+    - e2e_parallel_tool_calls: Verifies parallel tool calls in same response
+    - e2e_tool_call_id_uniqueness: Validates each tool call has unique ID
+    - e2e_interleaved_tool_updates: Verifies interleaved updates handled correctly
+    - test_multi_tool_scenario_loader: Validates all scenarios load successfully
+    - test_multi_tool_matcher_processing: Validates matcher processes multi-tool scenarios
+    - test_multi_tool_state_tracking: Verifies independent tracking of multiple tools
+    - test_tool_call_order_in_sequential: Verifies tool order maintained in sequential scenario
+
+    The existing ScenarioAcpMatcher from M3 already supports multiple tool calls:
+    - active_tool_calls HashMap tracks each tool independently by tool_call_id
+    - Status transitions validated per tool
+    - No cross-contamination between concurrent tool states
+    - All tests pass with proper multi-tool state management
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs
-    - tests/scenarios/mock-agent/ - Contains scenarios with multiple tool calls
+    - tests/e2e-tests/acp-client-runs-scenario/tests/multi_tool.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - Multi-tool state tracking (M3)
+    - tests/scenarios/basic/multi_tool_sequential.yaml - Sequential tool execution
+    - tests/scenarios/basic/multi_tool_parallel.yaml - Parallel tool execution
+    - tests/scenarios/basic/multi_tool_interleaved.yaml - Interleaved progress updates
 
 ** M12: Rich Content Types
    :PROPERTIES:
