@@ -126,6 +126,8 @@ static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
 static MODEL_SELECTION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
+    KeyboardOperation::MoveToNextField,
+    KeyboardOperation::MoveToPreviousField,
     KeyboardOperation::ActivateCurrentItem,
     KeyboardOperation::IncrementValue,
     KeyboardOperation::DecrementValue,

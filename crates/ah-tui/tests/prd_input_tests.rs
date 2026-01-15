@@ -4390,4 +4390,156 @@ mod mouse {
             );
         }
     }
+
+    #[test]
+    fn agent_selection_modal_tab_navigation() {
+        let mut vm = new_view_model();
+
+        // Check for loaded agents
+        vm.check_background_loading();
+
+        // Open model selection modal
+        vm.open_modal(ModalState::ModelSearch);
+        assert!(vm.active_modal.is_some());
+
+        // Verify we have a model selection modal with multiple options
+        let initial_selected_index = if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { options } => {
+                    assert!(
+                        options.len() >= 2,
+                        "Need at least 2 options to test navigation"
+                    );
+                    modal.selected_index
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        } else {
+            panic!("Modal should be open");
+        };
+
+        // Test Tab (MoveToNextField) navigation
+        expect_screen_redraw(&mut vm, "pressing Tab to navigate to next option", |vm| {
+            let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+            assert!(
+                vm.handle_key_event(tab_event),
+                "Tab should be handled by modal"
+            );
+        });
+
+        // Verify selection moved to next option
+        if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { options } => {
+                    let expected_index = (initial_selected_index + 1) % options.len();
+                    assert_eq!(
+                        modal.selected_index, expected_index,
+                        "Selection should move to next option with Tab"
+                    );
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        }
+
+        // Test Shift+Tab (MoveToPreviousField) navigation
+        expect_screen_redraw(
+            &mut vm,
+            "pressing Shift+Tab to navigate to previous option",
+            |vm| {
+                let shift_tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+                assert!(
+                    vm.handle_key_event(shift_tab_event),
+                    "Shift+Tab should be handled by modal"
+                );
+            },
+        );
+
+        // Verify selection moved back to original option
+        if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { .. } => {
+                    assert_eq!(
+                        modal.selected_index, initial_selected_index,
+                        "Selection should move back to original option with Shift+Tab"
+                    );
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        }
+    }
+
+    #[test]
+    fn agent_selection_modal_tab_navigation_wraparound() {
+        let mut vm = new_view_model();
+
+        // Check for loaded agents
+        vm.check_background_loading();
+
+        // Open model selection modal
+        vm.open_modal(ModalState::ModelSearch);
+        assert!(vm.active_modal.is_some());
+
+        // Get the total number of options
+        let options_len = if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { options } => {
+                    assert!(
+                        options.len() >= 2,
+                        "Need at least 2 options to test wraparound"
+                    );
+                    options.len()
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        } else {
+            panic!("Modal should be open");
+        };
+
+        // Navigate to the last option
+        for _ in 0..options_len {
+            expect_screen_redraw(&mut vm, "pressing Tab to navigate forward", |vm| {
+                let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                assert!(
+                    vm.handle_key_event(tab_event),
+                    "Tab should be handled by modal"
+                );
+            });
+        }
+
+        // Verify we're back at the first option (wraparound)
+        if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { .. } => {
+                    assert_eq!(
+                        modal.selected_index, 0,
+                        "Selection should wrap around to first option after navigating past last"
+                    );
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        }
+
+        // Test Shift+Tab wraparound from first to last option
+        expect_screen_redraw(&mut vm, "pressing Shift+Tab from first option", |vm| {
+            let shift_tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+            assert!(
+                vm.handle_key_event(shift_tab_event),
+                "Shift+Tab should be handled by modal"
+            );
+        });
+
+        // Verify we're at the last option
+        if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { .. } => {
+                    assert_eq!(
+                        modal.selected_index,
+                        options_len - 1,
+                        "Shift+Tab from first option should wrap to last option"
+                    );
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        }
+    }
 }
