@@ -607,10 +607,22 @@ impl FsCore {
         branches.get(&BranchId::DEFAULT).map(|b| b.sealed_from_lower).unwrap_or(false)
     }
 
+    /// Check if a branch is sealed (doesn't fallback to lower layer)
+    fn is_branch_sealed(&self, branch_id: BranchId) -> bool {
+        let branches = self.branches.lock().unwrap();
+        branches.get(&branch_id).map(|b| b.sealed_from_lower).unwrap_or(false)
+    }
+
     /// Check if lower layer fallback should be used for the given process.
     /// Returns false if the branch is sealed (Eager/CloneEager), true otherwise.
     fn should_fallback_to_lower(&self, pid: &PID) -> bool {
         self.is_overlay_enabled() && !self.is_branch_sealed_for_pid(pid)
+    }
+
+    /// Check if lower layer fallback should be used for the given branch.
+    /// Returns false if the branch is sealed (Eager/CloneEager), true otherwise.
+    fn should_fallback_to_lower_for_branch(&self, branch_id: BranchId) -> bool {
+        self.is_overlay_enabled() && !self.is_branch_sealed(branch_id)
     }
 
     /// Check if a path has an upper entry in the current branch
@@ -1220,12 +1232,16 @@ impl FsCore {
         PathCategory::ReadOnlyPassthrough
     }
 
+    /// Internal implementation of path resolution that takes explicit branch_id and user
     /// Resolve a path to a node ID and parent information (read-only)
-    /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
-    fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
-        let current_branch = self.branch_for_process(pid);
+    fn resolve_path_impl(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        user_opt: Option<User>,
+    ) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
         let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
         let mut current_node_id = branch.root_id;
 
         // Handle absolute paths when interpose mode is enabled:
@@ -1272,7 +1288,6 @@ impl FsCore {
         }
 
         let nodes = self.nodes.lock().unwrap();
-        let user_opt = self.user_for_process(pid);
         // Enforce that a process must be registered when permission checks are enabled
         if self.config.security.enforce_posix_permissions && user_opt.is_none() {
             return Err(FsError::AccessDenied);
@@ -1331,6 +1346,14 @@ impl FsCore {
         }
 
         Ok((current_node_id, parent_node_id.zip(parent_name)))
+    }
+
+    /// Resolve a path to a node ID and parent information (read-only)
+    /// In overlay mode, this will fall back to lower filesystem if no upper entry exists
+    fn resolve_path(&self, pid: &PID, path: &Path) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        let current_branch = self.branch_for_process(pid);
+        let user_opt = self.user_for_process(pid);
+        self.resolve_path_impl(current_branch, path, user_opt)
     }
 
     fn path_exists(&self, pid: &PID, path: &Path) -> FsResult<bool> {
@@ -1804,6 +1827,32 @@ impl FsCore {
     /// Get file attributes
     pub fn getattr(&self, pid: &PID, path: &Path) -> FsResult<Attributes> {
         self.getattr_with_node_id(pid, path).map(|(attrs, _)| attrs)
+    }
+
+    /// Get file attributes in a specific branch
+    pub fn getattr_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<Attributes> {
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                let attrs = self.get_node_attributes(node_id)?;
+                Ok(attrs)
+            }
+            Err(FsError::NotFound) => {
+                // Fall back to lower layer only if overlay is enabled and branch is not sealed
+                if self.should_fallback_to_lower_for_branch(branch) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        return lower_fs.stat(path);
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Get node attributes
@@ -2870,6 +2919,12 @@ impl FsCore {
         Ok(())
     }
 
+    /// Check if a branch exists in the filesystem
+    pub fn branch_exists(&self, branch_id: BranchId) -> bool {
+        let branches = self.branches.lock().unwrap();
+        branches.contains_key(&branch_id)
+    }
+
     // Directory file descriptor mapping operations for *at functions
     pub fn register_process_dirfd_mapping(&self, pid: u32) -> FsResult<()> {
         let mut mappings = self.process_dirfd_mappings.lock().unwrap();
@@ -3293,6 +3348,80 @@ impl FsCore {
         Ok(handle_id)
     }
 
+    /// Create a file in a specific branch
+    pub fn create_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        // Check if the path already exists
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+
+        // Permission check for parent directory w+x access
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if children.contains_key(parent_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Allocate content for the file
+        let content_id = self.storage.allocate(&[])?;
+        let file_node_id = self.create_file_node(content_id)?;
+
+        self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
+
+        // Set ownership to creating process
+        if let Some(user) = user_opt {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(n) = nodes.get_mut(&file_node_id) {
+                n.uid = user.uid;
+                n.gid = user.gid;
+            }
+        }
+
+        // Create handle
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id: file_node_id,
+            path: path.to_path_buf(),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+
+        self.handles.lock().unwrap().insert(handle_id, handle);
+
+        // Emit event
+        let path_str = path.to_string_lossy().to_string();
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created { path: path_str });
+
+        Ok(handle_id)
+    }
+
     pub fn mkfifo(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
         self.create_special_at_path(pid, path, SpecialNodeKind::Fifo, mode)
     }
@@ -3391,6 +3520,82 @@ impl FsCore {
                     }
                 }
 
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Open a file in a specific branch
+    pub fn open_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt.clone()) {
+            Ok((node_id, _)) => {
+                // Permission check
+                if self.config.security.enforce_posix_permissions {
+                    let Some(user) = user_opt else {
+                        return Err(FsError::AccessDenied);
+                    };
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+                    self.log_permission_event(
+                        "open",
+                        Some(path),
+                        node,
+                        &user,
+                        opts.read,
+                        opts.write,
+                        false,
+                        None,
+                        None,
+                        None,
+                        allow,
+                    );
+                    if !allow {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                // Check share mode conflicts with existing handles
+                if self.share_mode_conflicts(node_id, opts) {
+                    return Err(FsError::AccessDenied);
+                }
+
+                // Create handle
+                let handle_id = self.allocate_handle_id();
+                let handle = Handle {
+                    id: handle_id,
+                    node_id,
+                    path: path.to_path_buf(),
+                    kind: HandleType::File {
+                        options: opts.clone(),
+                        deleted: false,
+                    },
+                };
+
+                self.handles.lock().unwrap().insert(handle_id, handle);
+                Ok(handle_id)
+            }
+            Err(FsError::NotFound) => {
+                // No upper entry, check if we can open from lower filesystem in overlay mode.
+                if self.should_fallback_to_lower_for_branch(branch)
+                    && opts.read
+                    && !opts.write
+                    && !opts.create
+                {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            return Err(FsError::Unsupported);
+                        }
+                    }
+                }
                 Err(FsError::NotFound)
             }
             Err(e) => Err(e),
@@ -4589,6 +4794,76 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
                 if let Some(user) = self.user_for_process(pid) {
+                    dir_node.uid = user.uid;
+                    dir_node.gid = user.gid;
+                }
+                dir_node.mode = mode;
+            }
+        }
+
+        self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+
+        // Emit event
+        let path_str = path.to_string_lossy().to_string();
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created { path: path_str });
+
+        Ok(())
+    }
+
+    /// Create a directory in a specific branch
+    pub fn mkdir_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        // Check if the path already exists
+        if self.resolve_path_impl(branch, path, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        // Get parent directory
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+
+        // Permission check for parent directory write+execute access
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = &user_opt {
+                let nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                if !self.allowed_for_user(parent_node, user, false, true, true) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+
+        match &parent_node.kind {
+            NodeKind::Directory { children } => {
+                if children.contains_key(dir_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+            }
+            NodeKind::File { .. } => return Err(FsError::NotADirectory),
+            NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
+        }
+        drop(nodes);
+
+        // Create directory node
+        let dir_node_id = self.create_directory_node()?;
+
+        // Initialize directory node ownership and mode
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
+                if let Some(user) = user_opt {
                     dir_node.uid = user.uid;
                     dir_node.gid = user.gid;
                 }
@@ -6997,6 +7272,532 @@ impl FsCore {
         nodes.insert(node_id, node);
 
         Ok(node_id)
+    }
+
+    // M3: Branch Directory Architecture - _in_branch API variants
+    // These methods allow operations on specific branches without binding the process
+
+    /// Remove a directory in a specific branch
+    pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let Some((parent_id, name)) = parent_info else {
+            return Err(FsError::InvalidArgument); // Can't remove root
+        };
+
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        match &node.kind {
+            NodeKind::Directory { children } => {
+                if !children.is_empty() {
+                    return Err(FsError::Busy);
+                }
+            }
+            _ => return Err(FsError::NotADirectory),
+        }
+
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.unlink_child_from_parent(parent_id, &name);
+        self.nodes.lock().unwrap().remove(&node_id);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Unlink a file in a specific branch
+    pub fn unlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let Some((parent_id, name)) = parent_info else {
+            return Err(FsError::InvalidArgument); // Can't unlink root
+        };
+
+        let node = {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+        };
+
+        if let NodeKind::Directory { .. } = &node.kind {
+            return Err(FsError::IsADirectory);
+        }
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+
+        let mut handles = self.handles.lock().unwrap();
+        let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+        let remaining_links = self.decrement_link_count(node_id);
+
+        if has_open_handles {
+            for handle in handles.values_mut() {
+                if handle.node_id == node_id {
+                    if let HandleType::File { deleted, .. } = &mut handle.kind {
+                        *deleted = true;
+                    }
+                }
+            }
+        }
+        drop(handles);
+
+        let (sec, nsec) = FsCore::current_time_components();
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.times.ctime = sec;
+                node.times.ctime_nsec = nsec;
+            }
+            if remaining_links == 0 && !has_open_handles {
+                nodes.remove(&node_id);
+            }
+        }
+
+        self.unlink_child_from_parent(parent_id, &name);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Rename a file/directory in a specific branch
+    pub fn rename_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (old_node_id, old_parent_info) =
+            self.resolve_path_impl(branch, old, user_opt.clone())?;
+
+        let Some((old_parent_id, old_name)) = old_parent_info else {
+            return Err(FsError::InvalidArgument); // Can't rename root
+        };
+
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (new_parent_id, _) =
+            self.resolve_path_impl(branch, new_parent_path, user_opt.clone())?;
+
+        // Permission checks
+        self.check_dir_permissions(pid, old_parent_id, None)?;
+        self.check_dir_permissions(pid, new_parent_id, None)?;
+
+        // Check if destination exists
+        if let Ok((new_node_id, _)) = self.resolve_path_impl(branch, new, user_opt) {
+            let nodes = self.nodes.lock().unwrap();
+            let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
+            match (&old_node_id, &new_node.kind) {
+                (_, NodeKind::Directory { children }) if !children.is_empty() => {
+                    return Err(FsError::Busy);
+                }
+                _ => {}
+            }
+            drop(nodes);
+            self.unlink_child_from_parent(new_parent_id, new_name);
+            self.nodes.lock().unwrap().remove(&new_node_id);
+        }
+
+        self.unlink_child_from_parent(old_parent_id, &old_name);
+        self.link_child_into_parent(new_parent_id, new_name, old_node_id)?;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.get_mut(&old_node_id) {
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+        }
+
+        Ok(())
+    }
+
+    /// Create a symlink in a specific branch
+    pub fn symlink_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        target: &Path,
+        link: &Path,
+    ) -> FsResult<()> {
+        let target_str = target.to_str().ok_or(FsError::InvalidName)?;
+        Self::validate_symlink_target(target_str)?;
+
+        let user_opt = self.user_for_process(pid);
+        if self.resolve_path_impl(branch, link, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let parent_path = link.parent().ok_or(FsError::InvalidArgument)?;
+        let link_name = link.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
+        self.check_dir_permissions(pid, parent_id, None)?;
+
+        let node_id = self.allocate_node_id();
+        let (now_sec, now_nsec) = Self::current_time_components();
+
+        let node = Node {
+            id: node_id,
+            kind: NodeKind::Symlink {
+                target: target_str.to_string(),
+            },
+            times: FileTimes {
+                atime: now_sec,
+                atime_nsec: now_nsec,
+                mtime: now_sec,
+                mtime_nsec: now_nsec,
+                ctime: now_sec,
+                ctime_nsec: now_nsec,
+                birthtime: now_sec,
+                birthtime_nsec: now_nsec,
+            },
+            mode: 0o777,
+            uid: user_opt.as_ref().map(|u| u.uid).unwrap_or(self.config.security.default_uid),
+            gid: user_opt.as_ref().map(|u| u.gid).unwrap_or(self.config.security.default_gid),
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+        self.link_child_into_parent(parent_id, link_name, node_id)?;
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Created {
+            path: link.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Read a symlink in a specific branch
+    pub fn readlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<String> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        match &node.kind {
+            NodeKind::Symlink { target } => Ok(target.clone()),
+            _ => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// Set file times in a specific branch
+    pub fn set_times_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        times: FileTimes,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        self.update_node_times(node_id, times);
+        Ok(())
+    }
+
+    /// Set file owner in a specific branch
+    pub fn set_owner_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                if user.uid != 0 {
+                    return Err(FsError::AccessDenied);
+                }
+            } else {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        node.uid = uid;
+        node.gid = gid;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// Set file mode in a specific branch
+    pub fn set_mode_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let new_mode = self.sanitize_mode_change(pid, node, mode)?;
+        node.mode = new_mode;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        drop(nodes);
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Modified {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Create a hard link in a specific branch
+    pub fn link_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (old_node_id, _) = self.resolve_path_impl(branch, old, user_opt.clone())?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&old_node_id).ok_or(FsError::NotFound)?;
+            if matches!(node.kind, NodeKind::Directory { .. }) {
+                return Err(FsError::IsADirectory);
+            }
+        }
+
+        if self.resolve_path_impl(branch, new, user_opt.clone()).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        let new_name = new.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        let (new_parent_id, _) = self.resolve_path_impl(branch, new_parent_path, user_opt)?;
+        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.link_child_into_parent(new_parent_id, new_name, old_node_id)?;
+        self.increment_link_count(old_node_id);
+
+        Ok(())
+    }
+
+    /// Get filesystem statistics in a specific branch
+    pub fn statfs_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<StatfsData> {
+        let user_opt = self.user_for_process(pid);
+        let _ = self.resolve_path_impl(branch, path, user_opt)?;
+        // Return filesystem statistics
+        Ok(StatfsData {
+            f_bsize: 4096,      // 4KB block size
+            f_frsize: 4096,     // Fragment size same as block size
+            f_blocks: 1000000,  // 4GB total in 4KB blocks
+            f_bfree: 500000,    // 2GB free
+            f_bavail: 450000,   // 1.8GB available
+            f_files: 100000,    // 100K inodes total
+            f_ffree: 95000,     // 95K free inodes
+            f_favail: 90000,    // 90K available inodes
+            f_fsid: 0x12345678, // Dummy filesystem ID
+            f_flag: 0,          // No special flags
+            f_namemax: 255,     // Max filename length
+        })
+    }
+
+    /// Check path access in a specific branch
+    pub fn check_path_access_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        r: bool,
+        w: bool,
+        x: bool,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt.clone())?;
+
+        if self.config.security.enforce_posix_permissions {
+            let Some(user) = user_opt else {
+                return Err(FsError::AccessDenied);
+            };
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            if !self.allowed_for_user(node, &user, r, w, x) {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Get extended attribute in a specific branch
+    pub fn xattr_get_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+    ) -> FsResult<Vec<u8>> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    /// Set extended attribute in a specific branch
+    pub fn xattr_set_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+        value: &[u8],
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.insert(name.to_string(), value.to_vec());
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// List extended attributes in a specific branch
+    pub fn xattr_list_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<Vec<String>> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
+    }
+
+    /// Remove extended attribute in a specific branch
+    pub fn xattr_remove_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        name: &str,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.xattrs.remove(name).ok_or(FsError::NotFound)?;
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
+    /// Open a directory in a specific branch
+    pub fn opendir_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<HandleId> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        match &node.kind {
+            NodeKind::Directory { .. } => {}
+            _ => return Err(FsError::NotADirectory),
+        }
+
+        if self.config.security.enforce_posix_permissions {
+            if let Some(user) = self.user_for_process(pid) {
+                if !self.allowed_for_user(node, &user, true, false, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+        }
+
+        drop(nodes);
+
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id,
+            path: path.to_path_buf(),
+            kind: HandleType::Directory {
+                position: 0,
+                entries: Vec::new(),
+            },
+        };
+
+        self.handles.lock().unwrap().insert(handle_id, handle);
+        Ok(handle_id)
+    }
+
+    /// Clean up process entries - removes stale process information
+    pub fn process_cleanup(&self, pid: u32) -> FsResult<()> {
+        let mut process_branches = self.process_branches.lock().unwrap();
+        process_branches.remove(&pid);
+        drop(process_branches);
+
+        let mut process_identities = self.process_identities.lock().unwrap();
+        process_identities.remove(&pid);
+        drop(process_identities);
+
+        let mut process_children = self.process_children.lock().unwrap();
+        process_children.remove(&pid);
+        drop(process_children);
+
+        let mut process_parents = self.process_parents.lock().unwrap();
+        process_parents.remove(&pid);
+        drop(process_parents);
+
+        let mut process_dirfd_mappings = self.process_dirfd_mappings.lock().unwrap();
+        process_dirfd_mappings.remove(&pid);
+        drop(process_dirfd_mappings);
+
+        Ok(())
     }
 }
 

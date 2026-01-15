@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M3 implementation - add _in_branch() APIs to FsCore while keeping existing bind_process_to_branch() API unchanged
+  :next_steps: Begin M4 implementation - add FUSE adapter branch directories with path-based resolution
   :last_updated: 2026-01-15
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -181,7 +181,7 @@
 
 ** M3: Add _in_branch() APIs (Additive)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    CRITICAL: This milestone is ADDITIVE ONLY. Do NOT rename or remove any existing APIs.
