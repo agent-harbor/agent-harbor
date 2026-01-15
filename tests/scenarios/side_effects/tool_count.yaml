@@ -1,0 +1,103 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Tool execution count and exit code verification
+# This scenario demonstrates tracking tool execution counts and verifying exit codes
+
+name: Side Effect - Tool Count and Exit Codes
+tags:
+  - side_effects
+  - tools
+  - verification
+  - exit_codes
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks agent to perform multiple operations
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read file1.txt, then edit file2.txt, then run a command'
+
+  # Agent performs first tool use - Read
+  - agentToolUse:
+      toolName: Read
+      args:
+        path: file1.txt
+
+  # Agent performs second tool use - Edit
+  - agentToolUse:
+      toolName: Edit
+      args:
+        path: file2.txt
+        content: 'Modified content'
+
+  # Agent performs third tool use - Execute command
+  - agentToolUse:
+      toolName: Execute
+      args:
+        command: echo "Success"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 50
+            content: "Success\n"
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      status: ok
+
+  # Agent performs fourth tool use - Execute command that fails
+  - agentToolUse:
+      toolName: Execute
+      args:
+        command: ls /nonexistent
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stderr
+            timeMs: 50
+            content: "ls: cannot access '/nonexistent': No such file or directory\n"
+          - type: completion
+            timeMs: 100
+            exitCode: 1
+      status: error
+
+  # Final response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: "I've completed all operations."
+
+  # Assertions
+  - assert:
+      acp:
+        session:
+          - stopReason: end_turn

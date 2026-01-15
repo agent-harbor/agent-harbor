@@ -1,0 +1,70 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Diff lines verification
+# This scenario demonstrates verifying that diffs show correct lines_added/lines_removed
+
+name: Side Effect - Diff Verification
+tags:
+  - side_effects
+  - diff
+  - verification
+  - agentEdits
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks agent to modify a file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add two new lines to config.txt'
+
+  # Agent modifies the file
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll add two new lines to config.txt."
+
+  # Agent edits the file - this should produce a ToolCallContent::Diff
+  - agentEdits:
+      path: config.txt
+      linesAdded: 2
+      linesRemoved: 0
+
+  # Another edit that removes lines
+  - agentEdits:
+      path: config.txt
+      linesAdded: 1
+      linesRemoved: 3
+
+  # Final edit that both adds and removes
+  - agentEdits:
+      path: settings.yaml
+      linesAdded: 5
+      linesRemoved: 2
