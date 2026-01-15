@@ -2774,7 +2774,10 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn opendir(&mut self, req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
-        if ino == AGENTFS_DIR_INO {
+        // Handle virtual directories that don't have real paths
+        // This includes root, branches container, .agentfs, and dynamically-generated
+        // branch root/path inodes (which aren't in the static inode map)
+        if ino == FUSE_ROOT_ID || ino == BRANCHES_INO || ino == AGENTFS_DIR_INO {
             reply.opened(0, 0);
             return;
         }
@@ -2782,7 +2785,10 @@ impl fuser::Filesystem for AgentFsFuse {
         let path_bytes = match self.inode_to_path(ino) {
             Some(p) => p,
             None => {
-                reply.error(ENOENT);
+                // Inode not in static map - likely a branch directory inode
+                // (generated dynamically by generate_inode). Allow opendir;
+                // readdir will properly handle BranchRoot and BranchPath.
+                reply.opened(0, 0);
                 return;
             }
         };
