@@ -110,7 +110,10 @@ pub struct SharedAgentProcess {
     /// This tracks which sessions are currently using this process. When the
     /// set becomes empty, the process may be eligible for shutdown (depending
     /// on idle timeout policy).
-    active_sessions: Arc<RwLock<HashSet<String>>>,
+    ///
+    /// This field is public to allow direct access for complex routing logic
+    /// (e.g., notifying all sessions of process exit).
+    pub active_sessions: Arc<RwLock<HashSet<String>>>,
 
     /// Last activity timestamp (any message from any session)
     ///
@@ -131,6 +134,13 @@ pub struct SharedAgentProcess {
     /// by the agent pool to determine whether an existing process can be reused
     /// for a new session request.
     command_key: String,
+
+    /// Channel for notifying when agent process exits
+    ///
+    /// This broadcast sender allows multiple listeners to be notified when the
+    /// agent process terminates. This is useful for cleanup tasks and detecting
+    /// unexpected process exits.
+    exit_notifier: tokio::sync::broadcast::Sender<()>,
 }
 
 impl SharedAgentProcess {
@@ -143,7 +153,7 @@ impl SharedAgentProcess {
     /// # Arguments
     ///
     /// * `child` - The spawned agent subprocess
-    /// * `stdin` - The stdin writer for sending messages to the agent
+    /// * `stdin_writer` - The framed stdin writer for sending messages to the agent
     /// * `command_key` - Unique identifier for this agent command configuration
     ///
     /// # Design Note
@@ -152,15 +162,23 @@ impl SharedAgentProcess {
     /// extracted from the child process and owned by a message router task.
     /// Use `take_stdout()` to extract it after construction.
     ///
+    /// This method accepts a framed writer directly rather than raw stdin to
+    /// match the initialization pattern where stdin is already framed.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let mut child = Command::new("opencode").arg("acp").spawn()?;
     /// let stdin = child.stdin.take().expect("stdin");
-    /// let process = SharedAgentProcess::new(child, stdin, "opencode-acp".to_string());
+    /// let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+    /// let process = SharedAgentProcess::new(child, stdin_writer, "opencode-acp".to_string());
     /// ```
-    pub fn new(child: Child, stdin: ChildStdin, command_key: String) -> Self {
-        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+    pub fn new(
+        child: Child,
+        stdin_writer: FramedWrite<ChildStdin, LinesCodec>,
+        command_key: String,
+    ) -> Self {
+        let (exit_tx, _) = tokio::sync::broadcast::channel(16);
 
         Self {
             child_handle: Arc::new(Mutex::new(Some(child))),
@@ -169,6 +187,7 @@ impl SharedAgentProcess {
             last_activity: Arc::new(Mutex::new(Instant::now())),
             pending_request_tracker: PendingRequestTracker::new(),
             command_key,
+            exit_notifier: exit_tx,
         }
     }
 
@@ -461,6 +480,49 @@ impl SharedAgentProcess {
         let mut child = self.child_handle.lock().await;
         child.as_mut()?.stdout.take()
     }
+
+    /// Get a reference to the exit notifier broadcast channel.
+    ///
+    /// This can be used to subscribe to process exit notifications. When the
+    /// process terminates, a message will be sent on this channel.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the broadcast sender.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let mut exit_rx = process.exit_notifier().subscribe();
+    /// tokio::spawn(async move {
+    ///     let _ = exit_rx.recv().await;
+    ///     println!("Agent process exited");
+    /// });
+    /// ```
+    pub fn exit_notifier(&self) -> &tokio::sync::broadcast::Sender<()> {
+        &self.exit_notifier
+    }
+
+    /// Get a mutable reference to the child process handle.
+    ///
+    /// This provides access to the underlying Child process for operations
+    /// like waiting for exit or sending signals.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the Arc<Mutex<Option<Child>>>.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let mut child = process.child_handle().lock().await;
+    /// if let Some(child) = child.as_mut() {
+    ///     let status = child.wait().await?;
+    /// }
+    /// ```
+    pub fn child_handle(&self) -> &Arc<Mutex<Option<Child>>> {
+        &self.child_handle
+    }
 }
 
 #[cfg(test)]
@@ -480,7 +542,8 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
-        let process = SharedAgentProcess::new(child, stdin, "test".to_string());
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
 
         // Initially no sessions
         assert_eq!(process.session_count().await, 0);
@@ -513,7 +576,8 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
-        let process = SharedAgentProcess::new(child, stdin, "test".to_string());
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
 
         let first_activity = process.last_activity().await;
 
@@ -536,7 +600,8 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
-        let process = SharedAgentProcess::new(child, stdin, "test".to_string());
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
 
         // Register a pending request
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -572,7 +637,8 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
-        let process = SharedAgentProcess::new(child, stdin, "test".to_string());
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
 
         let request_id = "req-123".to_string();
         let session_id = "session-456".to_string();
@@ -599,8 +665,9 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
         let command_key = "opencode-acp".to_string();
-        let process = SharedAgentProcess::new(child, stdin, command_key.clone());
+        let process = SharedAgentProcess::new(child, stdin_writer, command_key.clone());
 
         assert_eq!(process.command_key(), command_key);
     }
@@ -615,7 +682,8 @@ mod tests {
             .expect("spawn sleep");
 
         let stdin = child.stdin.take().expect("stdin");
-        let process = SharedAgentProcess::new(child, stdin, "test".to_string());
+        let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+        let process = SharedAgentProcess::new(child, stdin_writer, "test".to_string());
 
         // First take should succeed
         let stdout = process.take_stdout().await;

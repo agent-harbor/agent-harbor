@@ -17,8 +17,8 @@ use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
 use ah_agents::message_router::{MessageRoutingContext, route_message};
-use ah_agents::pending_request::PendingRequestTracker;
 use ah_agents::session_entry::UnifiedSessionEntry;
+use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
@@ -39,7 +39,7 @@ use std::{
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     net::UnixListener,
-    process::{Child, ChildStdin, ChildStdout},
+    process::ChildStdout,
     sync::{Mutex, RwLock, broadcast},
     time::Duration,
 };
@@ -50,53 +50,26 @@ use tracing::{debug, error, info, warn};
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
 
-/// A shared agent process that can handle multiple sessions
+/// A shared agent process entry that pairs an AgentDescriptor with SharedAgentProcess
 ///
-/// ACP agents like opencode/goose are designed to manage multiple sessions
-/// within a single process. This structure represents one agent process instance.
+/// This thin wrapper associates metadata about the agent (from AgentDescriptor)
+/// with the shared process infrastructure (from SharedAgentProcess).
+/// It allows the access point to track which agent binary is running while
+/// delegating all process management to the shared implementation.
 struct AgentProcess {
-    /// Agent descriptor (for identification)
+    /// Agent descriptor (for identification and model prefixing)
     agent: AgentDescriptor,
 
-    /// Agent process handle
-    process: Arc<Mutex<Child>>,
-
-    /// Writer to agent stdin (shared among all sessions on this agent)
-    stdin_writer: Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>>,
-
-    /// Set of active session IDs handled by this agent
-    active_sessions: Arc<RwLock<HashSet<String>>>,
-
-    /// Last activity timestamp (any message from any session)
-    last_activity: Arc<Mutex<Instant>>,
-
-    /// Channel for notifying when agent process exits
-    exit_notifier: tokio::sync::broadcast::Sender<()>,
-
-    /// Pending request tracker for routing responses before sessionId is established
-    /// Handles request ID rewriting and session routing
-    pending_request_tracker: PendingRequestTracker,
+    /// Shared agent process (handles stdin/stdout, session tracking, etc.)
+    shared_process: Arc<SharedAgentProcess>,
 }
 
 impl AgentProcess {
-    /// Create a new agent process wrapper with separated stdin/stdout
-    ///
-    /// Note: This doesn't spawn the reader task yet. Call spawn_message_router after creation.
-    fn new(
-        agent: AgentDescriptor,
-        process: Child,
-        stdin_writer: FramedWrite<ChildStdin, LinesCodec>,
-    ) -> Self {
-        let (exit_tx, _) = tokio::sync::broadcast::channel(16);
-
+    /// Create a new agent process entry with a shared process
+    fn new(agent: AgentDescriptor, shared_process: Arc<SharedAgentProcess>) -> Self {
         Self {
             agent,
-            process: Arc::new(Mutex::new(process)),
-            stdin_writer: Arc::new(Mutex::new(stdin_writer)),
-            active_sessions: Arc::new(RwLock::new(HashSet::new())),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
-            exit_notifier: exit_tx,
-            pending_request_tracker: PendingRequestTracker::new(),
+            shared_process,
         }
     }
 
@@ -107,9 +80,7 @@ impl AgentProcess {
         original_request_id: serde_json::Value,
         tx: tokio::sync::oneshot::Sender<String>,
     ) -> String {
-        self.pending_request_tracker
-            .register_pending_request(original_request_id, tx)
-            .await
+        self.shared_process.register_pending_request(original_request_id, tx).await
     }
 
     /// Try to complete a pending request with a response
@@ -120,49 +91,42 @@ impl AgentProcess {
         internal_id: &serde_json::Value,
         response_line: String,
     ) -> bool {
-        self.pending_request_tracker
+        self.shared_process
             .try_complete_pending_request(internal_id, response_line)
             .await
     }
 
     /// Register a request ID to session ID mapping for response routing
     async fn register_request_session(&self, request_id: String, session_id: String) {
-        self.pending_request_tracker
-            .register_request_session(request_id, session_id)
-            .await
+        self.shared_process.register_request_session(request_id, session_id).await
     }
 
     /// Look up and remove a session ID by request ID
     /// Returns the session ID if found
     async fn take_request_session(&self, request_id: &str) -> Option<String> {
-        self.pending_request_tracker.take_request_session(request_id).await
+        self.shared_process.take_request_session(request_id).await
     }
 
     async fn add_session(&self, session_id: String) {
-        let mut sessions = self.active_sessions.write().await;
-        sessions.insert(session_id);
+        self.shared_process.add_session(session_id).await;
     }
 
     async fn remove_session(&self, session_id: &str) {
-        let mut sessions = self.active_sessions.write().await;
-        sessions.remove(session_id);
+        self.shared_process.remove_session(session_id).await;
     }
 
     #[allow(dead_code)]
     async fn session_count(&self) -> usize {
-        self.active_sessions.read().await.len()
+        self.shared_process.session_count().await
     }
 
     async fn update_activity(&self) {
-        *self.last_activity.lock().await = Instant::now();
+        self.shared_process.update_activity().await;
     }
 
     /// Send a message to the agent process
     async fn send_message(&self, message: String) -> Result<()> {
-        let mut writer = self.stdin_writer.lock().await;
-        writer.send(message).await.context("send message to agent")?;
-        self.update_activity().await;
-        Ok(())
+        self.shared_process.send_message(&message).await
     }
 }
 
@@ -221,14 +185,18 @@ impl AgentProcessPool {
 
         debug!(prefix = %prefix, "agent initialized successfully");
 
-        // Create AgentProcess with the separated stdin_writer
-        let agent_process = Arc::new(AgentProcess::new(
-            agent.clone(),
+        // Create SharedAgentProcess with the child and stdin_writer
+        let shared_process = Arc::new(SharedAgentProcess::new(
             init_result.child,
             init_result.stdin_writer,
+            prefix.clone(),
         ));
 
-        // Spawn message router task for this agent
+        // Wrap SharedAgentProcess with AgentDescriptor
+        let agent_process = Arc::new(AgentProcess::new(agent.clone(), shared_process.clone()));
+
+        // Spawn message router task for this agent using the stdout_reader from initialization
+        // (stdout was already taken and framed during spawn_and_initialize)
         spawn_agent_message_router(
             agent_process.clone(),
             init_result.stdout_reader,
@@ -290,7 +258,7 @@ impl MessageRoutingContext for AccessPointRoutingContext {
         // If not found, the agent might be using its original sessionId
         // Search ONLY this agent's sessions for one with matching agent_session_id
         if session_entry.is_none() {
-            let active_sessions = self.agent_process.active_sessions.read().await;
+            let active_sessions = self.agent_process.shared_process.active_sessions.read().await;
             for our_session_id in active_sessions.iter() {
                 if let Some(potential_session) = self.session_registry.get(our_session_id).await {
                     if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
@@ -501,14 +469,16 @@ fn spawn_agent_message_router(
 
         // Wait for process to fully exit and get status
         let exit_status = {
-            let mut process = agent_process.process.lock().await;
+            let child_handle = agent_process.shared_process.child_handle();
+            let mut process_guard = child_handle.lock().await;
+            let process = process_guard.as_mut().expect("child process should exist");
             match process.wait().await {
                 Ok(status) => status,
                 Err(err) => {
                     error!(agent = ?agent_name, prefix = %agent_prefix, "error waiting for agent process: {}", err);
 
                     // Notify all active sessions of the error
-                    let sessions = agent_process.active_sessions.read().await;
+                    let sessions = agent_process.shared_process.active_sessions.read().await;
                     for session_id in sessions.iter() {
                         if let Some(session_entry) = session_registry.get(session_id).await {
                             session_entry.set_state(SessionState::Failed).await;
@@ -544,7 +514,7 @@ fn spawn_agent_message_router(
             SessionState::Failed
         };
 
-        let sessions = agent_process.active_sessions.read().await;
+        let sessions = agent_process.shared_process.active_sessions.read().await;
         for session_id in sessions.iter() {
             if let Some(session_entry) = session_registry.get(session_id).await {
                 session_entry.set_state(final_state).await;
@@ -569,7 +539,7 @@ fn spawn_agent_message_router(
         }
 
         // Notify via exit notifier
-        let _ = agent_process.exit_notifier.send(());
+        let _ = agent_process.shared_process.exit_notifier().send(());
     });
 }
 
