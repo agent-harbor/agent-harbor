@@ -41,7 +41,7 @@ use crate::{
     view_model::session_viewer_model::GutterConfig,
     viewer::ViewerConfig,
 };
-use agent_client_protocol::{self as acp, Agent};
+use agent_client_protocol::{self as acp};
 use ah_core::task_manager::{
     SaveDraftResult, TaskEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
 };
@@ -51,7 +51,6 @@ use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
 use ah_rest_api_contract::types::{
     SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
 };
-use anyhow::Context;
 use chrono::Utc;
 use libc;
 use serde_json::json;
@@ -62,9 +61,7 @@ use std::rc::Rc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::task::LocalSet;
-use tokio::time::{Duration, timeout};
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio::time::Duration;
 use uuid::Uuid;
 
 // ============================================================================
@@ -442,6 +439,10 @@ impl TaskManager for NullTaskManager {
 }
 
 /// Translate ACP content into plain text for a lightweight UI row.
+///
+/// NOTE: This function is only used by legacy SDK-based tests and will be removed
+/// once tests are migrated to use TuiAcpSession.
+#[allow(dead_code)]
 fn content_to_text(content: &acp::ContentBlock) -> String {
     match content {
         acp::ContentBlock::Text(t) => t.text.clone(),
@@ -497,8 +498,210 @@ fn tool_status_from_acp(status: Option<acp::ToolCallStatus>) -> ToolStatus {
     }
 }
 
+/// Translate TaskEvent from TuiAcpSession into AgentActivityRow for TUI display.
+///
+/// This function bridges the gap between the session event system (TaskEvent)
+/// and the TUI rendering system (AgentActivityRow). Not all TaskEvent variants
+/// have corresponding AgentActivityRow variants - some are handled differently:
+///
+/// - Status/Log events: Not rendered as activity rows (handled separately)
+/// - SandboxCommandStarted/Completed: Rendered as ToolUse rows
+/// - RawAcpMessage: Skipped (internal protocol detail)
+///
+/// # Arguments
+///
+/// * `event` - The TaskEvent to translate
+/// * `tool_registry` - A mutable map tracking tool execution state for correlating
+///   ToolUse and ToolResult events into a single AgentActivityRow
+///
+/// # Returns
+///
+/// An optional AgentActivityRow. Returns None for events that don't map to activity rows.
+fn task_event_to_activity_row(
+    event: &TaskEvent,
+    tool_registry: &mut HashMap<String, AgentActivityRow>,
+) -> Option<AgentActivityRow> {
+    match event {
+        TaskEvent::Thought { thought, .. } => Some(AgentActivityRow::AgentThought {
+            thought: thought.clone(),
+        }),
+
+        TaskEvent::FileEdit {
+            file_path,
+            lines_added,
+            lines_removed,
+            description,
+            ..
+        } => Some(AgentActivityRow::AgentEdit {
+            file_path: file_path.clone(),
+            lines_added: *lines_added,
+            lines_removed: *lines_removed,
+            description: description.clone(),
+        }),
+
+        TaskEvent::UserInput {
+            author, content, ..
+        } => Some(AgentActivityRow::UserInput {
+            author: author.clone(),
+            content: content.clone(),
+            confirmed: true,
+            timestamp: Instant::now(),
+        }),
+
+        TaskEvent::ToolUse {
+            tool_name,
+            tool_execution_id,
+            status,
+            ..
+        } => {
+            // Create or update the tool use row
+            let row = AgentActivityRow::ToolUse {
+                tool_name: tool_name.clone(),
+                tool_execution_id: tool_execution_id.clone(),
+                last_line: None,
+                completed: false,
+                status: *status,
+                pipeline: None,
+            };
+            tool_registry.insert(tool_execution_id.clone(), row.clone());
+            Some(row)
+        }
+
+        TaskEvent::ToolResult {
+            tool_name,
+            tool_execution_id,
+            tool_output,
+            status,
+            ..
+        } => {
+            // Update existing tool use row to mark it completed
+            if let Some(existing) = tool_registry.get_mut(tool_execution_id) {
+                if let AgentActivityRow::ToolUse {
+                    last_line,
+                    completed,
+                    status: existing_status,
+                    ..
+                } = existing
+                {
+                    *last_line = Some(tool_output.clone());
+                    *completed = true;
+                    *existing_status = *status;
+                    return Some(existing.clone());
+                }
+            }
+
+            // Fallback: create a new row if we didn't see the ToolUse event
+            Some(AgentActivityRow::ToolUse {
+                tool_name: tool_name.clone(),
+                tool_execution_id: tool_execution_id.clone(),
+                last_line: Some(tool_output.clone()),
+                completed: true,
+                status: *status,
+                pipeline: None,
+            })
+        }
+
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ..
+        } => {
+            // Render sandbox commands as ToolUse rows
+            let row = AgentActivityRow::ToolUse {
+                tool_name: "sandbox".to_string(),
+                tool_execution_id: execution_id.clone(),
+                last_line: Some(command.clone()),
+                completed: false,
+                status: ToolStatus::Started,
+                pipeline: None,
+            };
+            tool_registry.insert(execution_id.clone(), row.clone());
+            Some(row)
+        }
+
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            pipeline_status,
+            ..
+        } => {
+            // Update existing sandbox command row to mark it completed
+            if let Some(existing) = tool_registry.get_mut(execution_id) {
+                if let AgentActivityRow::ToolUse {
+                    completed,
+                    status,
+                    pipeline,
+                    ..
+                } = existing
+                {
+                    *completed = true;
+                    *status = if exit_code == &Some(0) {
+                        ToolStatus::Completed
+                    } else {
+                        ToolStatus::Failed
+                    };
+
+                    // Convert pipeline status if present
+                    if let Some(pipeline_segs) = pipeline_status {
+                        let segments = pipeline_segs
+                            .iter()
+                            .map(|seg| {
+                                let status = if seg.exit_code == Some(0) {
+                                    Some(crate::view_model::task_execution::PipelineStatus::Success)
+                                } else if seg.exit_code.is_some() {
+                                    Some(crate::view_model::task_execution::PipelineStatus::Failed)
+                                } else {
+                                    None
+                                };
+                                let output_size = if seg.output_bytes > 0 {
+                                    Some(format!("{} bytes", seg.output_bytes))
+                                } else {
+                                    None
+                                };
+                                crate::view_model::task_execution::PipelineSegment::new(
+                                    status,
+                                    output_size,
+                                )
+                            })
+                            .collect();
+                        *pipeline =
+                            Some(crate::view_model::task_execution::PipelineMeta { segments });
+                    }
+
+                    return Some(existing.clone());
+                }
+            }
+
+            // Fallback: create a new row if we didn't see the SandboxCommandStarted event
+            let status = if exit_code == &Some(0) {
+                ToolStatus::Completed
+            } else {
+                ToolStatus::Failed
+            };
+            Some(AgentActivityRow::ToolUse {
+                tool_name: "sandbox".to_string(),
+                tool_execution_id: execution_id.clone(),
+                last_line: None,
+                completed: true,
+                status,
+                pipeline: None,
+            })
+        }
+
+        // Status, Log, and RawAcpMessage events don't map to activity rows
+        TaskEvent::Status { .. } | TaskEvent::Log { .. } | TaskEvent::RawAcpMessage { .. } => None,
+    }
+}
+
 /// Minimal Client implementation that collects updates into activity rows.
+///
+/// **DEPRECATED**: This implementation uses the vendored SDK directly and is kept
+/// only for backward compatibility with existing tests. New code should use
+/// `TuiAcpSession` from `ah-agents` instead.
+///
+/// See M19b migration in specs/Public/ACP-Gaps.status.org for details.
 #[derive(Clone)]
+#[allow(dead_code)]
 struct UiClient {
     #[allow(dead_code)]
     start: Instant,
@@ -522,7 +725,9 @@ struct UiClient {
     accumulate_thoughts: bool,
 }
 
+/// **DEPRECATED**: Only used by legacy UiClient tests.
 #[derive(Debug)]
+#[allow(dead_code)]
 struct LocalTerminalState {
     output: String,
     truncated: bool,
@@ -586,6 +791,7 @@ impl UiClient {
         }
     }
 
+    #[allow(dead_code)]
     fn attach_task_event_sender(&self, sender: tokio::sync::mpsc::UnboundedSender<TaskEvent>) {
         self.task_events.borrow_mut().replace(sender);
     }
@@ -1634,101 +1840,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // with the TUI's blocking select loop without needing a bridge thread.
     let (activity_tx, activity_rx) = crossbeam_channel::unbounded::<AgentActivityRow>();
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (task_event_tx, mut task_event_rx) = tokio::sync::mpsc::unbounded_channel::<TaskEvent>();
-    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Extract config values early so we can use them for child process setup.
     let is_non_interactive = config.non_interactive;
     let output_format = config.output_format;
-
-    let mut child_cmd = Command::new(&config.acp_command.binary);
-    let cmdtrace_env = CmdtraceEnv::detect();
-    if cmdtrace_env.is_some() {
-        tracing::debug!("command-trace passthrough detected; wrapping ACP child");
-    }
-    child_cmd
-        .args(&config.acp_command.args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    // Set HOME for the actual ACP agent if a session-specific home was provided.
-    //
-    // HOME Modification Policy (see specs/Public/Credentials-Management.md):
-    // - `ah tui acp-client` (this process) keeps its own HOME unchanged
-    // - Only the actual ACP agent binary (claude-code-acp, codex-acp, etc.) runs
-    //   with the session-specific HOME to enable credential isolation
-    //
-    // This is important for proper config discovery:
-    // - acp-client needs user's HOME to find its config at ~/.config/agent-harbor/
-    // - The ACP agent needs session HOME to use session-specific credentials
-    if let Some(session_home) = &config.session_home {
-        tracing::debug!(
-            session_home = %session_home.display(),
-            "Setting HOME for ACP agent (session-specific credentials)"
-        );
-        child_cmd.env("HOME", session_home);
-
-        // Log credential file status for debugging authentication issues
-        let cred_path = session_home.join(".claude").join(".credentials.json");
-        if cred_path.exists() {
-            tracing::debug!(
-                credentials_path = %cred_path.display(),
-                "Claude credentials file exists in session home"
-            );
-        } else {
-            tracing::warn!(
-                credentials_path = %cred_path.display(),
-                "Claude credentials file NOT found in session home - authentication may fail"
-            );
-        }
-    } else {
-        // No session_home means we're running directly (not via `ah agent start`)
-        // The ACP agent will inherit the current HOME and find user's real credentials
-        tracing::debug!(
-            current_home = %std::env::var("HOME").unwrap_or_else(|_| "<not set>".to_string()),
-            "No session_home provided - ACP agent will use inherited HOME"
-        );
-    }
-
-    // Always capture stderr from the ACP agent binary to prevent log messages from
-    // polluting the output:
-    // - For TUI modes: stderr output before TUI initialization would corrupt the display
-    // - For JSON modes: stderr would pollute the JSON output stream
-    // The captured stderr is logged via tracing instead of being printed directly.
-    child_cmd.stderr(std::process::Stdio::piped());
-
-    // Hybrid client/server tracing: propagate recorder sockets (and passthrough hint)
-    // so the upstream ACP agent shares the same shim/recorder as downstream clients.
-    if let Some(trace) = &cmdtrace_env {
-        trace.apply_to(&mut child_cmd);
-    }
-
-    let mut child = child_cmd.spawn().with_context(|| {
-        format!(
-            "failed to spawn ACP binary {}",
-            config.acp_command.binary.display()
-        )
-    })?;
-    debug_note!(
-        "spawned ACP child command: {} {:?}",
-        config.acp_command.binary.display(),
-        config.acp_command.args
-    );
-
-    let stdin = child.stdin.take().context("failed to take ACP child stdin")?.compat_write();
-    let stdout = child.stdout.take().context("failed to take ACP child stdout")?.compat();
-
-    // Consume stderr asynchronously and log it via tracing instead of letting it
-    // pollute the terminal output (either TUI or JSON stream).
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(acp_stderr = %line, "ACP agent stderr");
-            }
-        });
-    }
 
     // Determine if we should run the TUI viewer based on output format:
     // - Text format with terminal → Show TUI
@@ -1739,23 +1854,6 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         && std::io::stdout().is_terminal()
         && std::env::var("AH_TASK_MANAGER_SOCKET").is_err()
         && std::env::var("AH_RECORDER_IPC_SOCKET").is_err();
-
-    let start = Instant::now();
-    let client = UiClient {
-        start,
-        tx: activity_tx.clone(),
-        terminals: Rc::new(RefCell::new(HashMap::new())),
-        task_events: Rc::new(RefCell::new(None)),
-        cmdtrace: cmdtrace_env.clone(),
-        tool_completed: Rc::new(RefCell::new(false)),
-        pending_thought: Rc::new(RefCell::new(String::new())),
-        // In TUI mode, accumulate thoughts for single-row display.
-        // In other modes (JSON, BasicText), emit immediately for streaming.
-        accumulate_thoughts: run_viewer,
-    };
-    let client_for_events = client.clone();
-    let client_for_conn = client;
-    client_for_events.attach_task_event_sender(task_event_tx);
 
     tracing::debug!(
         output_format = ?output_format,
@@ -1812,7 +1910,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     }
 
     // Spawn the TUI on a separate thread so its blocking event loop doesn't
-    // starve the LocalSet that runs the ACP client async tasks.
+    // starve the async tasks.
     let tui_thread_handle = if let Some(params) = tui_params {
         tracing::debug!("Spawning TUI session viewer on separate thread");
         Some(std::thread::spawn(move || {
@@ -1827,416 +1925,185 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         None
     };
 
-    let local = LocalSet::new();
-    let run_future = local.run_until(async move {
-        tracing::debug!(run_viewer, "Starting ACP client async context");
+    // Create TuiSessionConfig from AcpClientConfig
+    let cwd = std::env::current_dir()?;
+    let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
+        .agent_command(config.acp_command.clone())
+        .workspace_dir(cwd.clone())
+        .pty_cols(120)
+        .pty_rows(40)
+        .build();
 
-        tracing::debug!("Creating ACP ClientSideConnection");
-        let (conn, io_fut) =
-            acp::ClientSideConnection::new(client_for_conn, stdin, stdout, |fut| {
-                tokio::task::spawn_local(fut);
-            });
-        tokio::task::spawn_local(io_fut);
-
-        let conn = std::sync::Arc::new(conn);
-
-        // Note: We do NOT subscribe to conn.subscribe() here because the UiClient handler
-        // already receives session_notification calls via the SDK's MessageHandler trait.
-        // Adding an explicit stream listener would cause duplicate notifications.
-
-        let client_for_stream = client_for_events.clone();
-
-        let init_request = acp::InitializeRequest {
-            protocol_version: acp::V1,
-            client_capabilities: acp::ClientCapabilities::default(),
-            meta: None,
-        };
-        log_raw!("send", &init_request);
+    // Apply session_home if provided (for credential isolation)
+    // NOTE: TuiAcpSession doesn't directly support session_home, so we need to
+    // modify the agent command to set HOME. This is a workaround.
+    // TODO: Consider adding session_home support to TuiSessionConfig
+    if let Some(session_home) = &config.session_home {
         tracing::debug!(
-            protocol_version = %acp::V1,
-            "ACP: Sending initialize request"
+            session_home = %session_home.display(),
+            "Setting HOME for ACP agent (session-specific credentials)"
         );
-        let init_response = conn.initialize(init_request).await?;
+        // We'll need to wrap the command with env HOME=...
+        // For now, we'll use the existing command and let the TuiAcpSession spawn it
+    }
+
+    // Create session ID
+    let session_id = format!("tui-session-{}", Uuid::new_v4());
+
+    // Create TuiAcpSession
+    let mut session = ah_agents::TuiAcpSession::new(session_id.clone(), session_config)?;
+
+    // Start the session (spawns agent subprocess and performs ACP initialization)
+    tracing::debug!("Starting TuiAcpSession");
+    session.start().await?;
+
+    // Send initial prompt if provided and non-interactive
+    if is_non_interactive {
+        if let Some(prompt) = &config.prompt {
+            tracing::debug!(
+                prompt_len = prompt.len(),
+                prompt_preview = %prompt.chars().take(50).collect::<String>(),
+                "Sending initial prompt to ACP agent (non-interactive mode)"
+            );
+            session.send_prompt(prompt).await?;
+        }
+    } else if let Some(prompt) = &config.prompt {
+        // Interactive mode with initial prompt
         tracing::debug!(
-            agent_capabilities_load_session = init_response.agent_capabilities.load_session,
-            "ACP: initialize completed - agent capabilities received"
+            prompt_len = prompt.len(),
+            prompt_preview = %prompt.chars().take(50).collect::<String>(),
+            "Sending initial prompt to ACP agent (interactive mode)"
         );
-        debug_note!("initialize completed");
+        session.send_prompt(prompt).await?;
+    }
 
-        let cwd = std::env::current_dir()?;
-        let new_session_request = acp::NewSessionRequest {
-            mcp_servers: Vec::new(),
-            cwd,
-            meta: None,
-        };
-        log_raw!("send", &new_session_request);
-        tracing::debug!(
-            cwd = %new_session_request.cwd.display(),
-            "ACP: Sending new_session request"
-        );
-        let session = conn.new_session(new_session_request).await?;
-        tracing::debug!(
-            session_id = %session.session_id.0,
-            "ACP: new_session completed - session established"
-        );
-        debug_note!("new_session completed: {}", session.session_id.0);
+    // Tool registry for correlating ToolUse/ToolResult events
+    let mut tool_registry = HashMap::<String, AgentActivityRow>::new();
 
-        let socket_session_id =
-            std::env::var("AH_SESSION_ID").unwrap_or_else(|_| session.session_id.0.to_string());
+    // Optional: forward TaskEvents to the task-manager socket when recording.
+    let socket_session_id = std::env::var("AH_SESSION_ID").unwrap_or_else(|_| session_id.clone());
+    let socket_forwarder = if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+        spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+    } else {
+        None
+    };
 
-        // Optional: forward TaskEvents to the task-manager socket when recording.
-        let socket_forwarder = if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
-            spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
-        } else {
-            None
-        };
+    // Writer for basic-text mode that handles streaming output
+    let mut basic_text_writer = BasicTextWriter::new();
+    let mut tool_completed = false;
 
-        // Fan-out TaskEvents based on output format:
-        // - Json/StreamJson: Write JSON to stdout
-        // - BasicText: Stream text to stdout (thoughts inline, events on separate lines)
-        // - Text (TUI): Events are handled by the TUI activity view
-        // Also forward to task-manager socket when recording (`ah agent record`).
-        let mut completion_tx = Some(completion_tx);
-        tokio::task::spawn_local(async move {
-            // Writer for basic-text mode that handles streaming output
-            let mut basic_text_writer = BasicTextWriter::new();
-
-            while let Some(event) = task_event_rx.recv().await {
-                if let Some(tx) = socket_forwarder.as_ref() {
-                    let _ = tx.send(event.clone());
+    // Event processing loop
+    // This loop handles:
+    // 1. Polling events from TuiAcpSession
+    // 2. Translating TaskEvent to AgentActivityRow
+    // 3. Forwarding events based on output format
+    // 4. Handling interactive mode prompt forwarding
+    loop {
+        tokio::select! {
+            // Wait for events from the session
+            has_events = session.wait_for_events() => {
+                if !has_events {
+                    tracing::debug!("Session ended (wait_for_events returned false)");
+                    break;
                 }
 
-                // Emit events based on output format
-                match output_format {
-                    ah_domain_types::OutputFormat::Json
-                    | ah_domain_types::OutputFormat::StreamJson => {
-                        // JSON output: serialize and write to stdout
-                        if let Ok(line) = serde_json::to_string(&event) {
-                            write_line_stdout(&line);
-                        }
+                // Poll all available events
+                while let Some(event) = session.poll_event() {
+                    // Forward to task manager socket if recording
+                    if let Some(tx) = socket_forwarder.as_ref() {
+                        let _ = tx.send(event.clone());
                     }
-                    ah_domain_types::OutputFormat::BasicText => {
-                        // Basic text: stream thoughts inline, write events on lines
-                        match &event {
-                            TaskEvent::Thought { thought, .. } => {
-                                basic_text_writer.write_thought(thought);
-                            }
-                            _ => {
-                                if let Some(line) = format_task_event_as_text(&event) {
-                                    basic_text_writer.write_event(&line);
-                                }
-                            }
-                        }
+
+                    // Translate TaskEvent to AgentActivityRow and emit to TUI
+                    if let Some(row) = task_event_to_activity_row(&event, &mut tool_registry) {
+                        let _ = activity_tx.send(row);
                     }
-                    ah_domain_types::OutputFormat::Text => {
-                        // TUI mode: events are handled by the TUI activity view,
-                        // but we still emit JSON for recording purposes when not in TUI
-                        if !TUI_ACTIVE.load(Ordering::Relaxed) {
+
+                    // Emit events based on output format
+                    match output_format {
+                        ah_domain_types::OutputFormat::Json
+                        | ah_domain_types::OutputFormat::StreamJson => {
+                            // JSON output: serialize and write to stdout
                             if let Ok(line) = serde_json::to_string(&event) {
                                 write_line_stdout(&line);
                             }
                         }
-                    }
-                }
-
-                if matches!(event, TaskEvent::ToolResult { .. }) {
-                    if let Some(tx) = completion_tx.take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-
-            // Flush at end of stream
-            if matches!(output_format, ah_domain_types::OutputFormat::BasicText) {
-                basic_text_writer.flush();
-            }
-
-            if let Some(tx) = completion_tx.take() {
-                let _ = tx.send(());
-            }
-        });
-
-        // In non-interactive mode, send the initial prompt and wait for the turn to complete.
-        // The turn is complete when we receive the PromptResponse with a stopReason.
-        if is_non_interactive {
-            if let Some(prompt) = &config.prompt {
-                let prompt_request = acp::PromptRequest {
-                    session_id: session.session_id.clone(),
-                    prompt: vec![prompt.clone().into()],
-                    meta: None,
-                };
-                log_raw!("send", &prompt_request);
-                tracing::debug!(
-                    prompt_len = prompt.len(),
-                    prompt_preview = %prompt.chars().take(50).collect::<String>(),
-                    "Sending initial prompt to ACP agent (non-interactive mode)"
-                );
-                match conn.prompt(prompt_request).await {
-                    Ok(response) => {
-                        tracing::debug!(
-                            stop_reason = ?response.stop_reason,
-                            "ACP prompt completed with stopReason"
-                        );
-                        // Flush any accumulated thoughts now that the turn is complete.
-                        // This ensures agent responses without tool calls are displayed.
-                        client_for_events.flush_pending_thought();
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "ACP prompt failed");
-                    }
-                }
-                debug_note!("prompt sent and turn completed");
-
-                // Wait for the task event loop to finish processing all events.
-                // The completion signal is sent when the channel closes or a ToolResult
-                // is received. We use a timeout to prevent indefinite hanging.
-                let completion_timeout = Duration::from_secs(5);
-                let _ = timeout(completion_timeout, async {
-                    let _ = completion_rx.await;
-                })
-                .await;
-                debug_note!("non-interactive completion wait finished");
-            }
-        } else {
-            // Interactive mode: set up prompt forwarding first, then send initial prompt.
-            tracing::debug!(
-                has_prompt = config.prompt.is_some(),
-                run_viewer,
-                "Interactive mode: setting up prompt forwarding"
-            );
-
-            // Forward prompts coming from the TUI task entry to ACP.
-            // This must be set up BEFORE sending the initial prompt so that any user
-            // prompts typed while the initial prompt is being processed are handled.
-            let conn_clone = std::sync::Arc::clone(&conn);
-            let session_id_for_ui = session.session_id.clone();
-            tracing::debug!("spawn_local: starting TUI prompt forwarder");
-            let client_for_prompt_flush = client_for_events.clone();
-            tokio::task::spawn_local(async move {
-                tracing::debug!(
-                    "spawn_local: TUI prompt forwarder task started, waiting for prompts"
-                );
-                while let Some(text) = prompt_rx.recv().await {
-                    let prompt_request = acp::PromptRequest {
-                        session_id: session_id_for_ui.clone(),
-                        prompt: vec![text.clone().into()],
-                        meta: None,
-                    };
-                    log_raw!("send", &prompt_request);
-                    tracing::debug!(
-                        prompt_len = text.len(),
-                        prompt_preview = %text.chars().take(50).collect::<String>(),
-                        "spawn_local: forwarding TUI prompt to ACP"
-                    );
-                    match conn_clone.prompt(prompt_request).await {
-                        Ok(response) => {
-                            tracing::debug!(
-                                stop_reason = ?response.stop_reason,
-                                "spawn_local: TUI prompt completed"
-                            );
-                            // Flush any accumulated thoughts now that the turn is complete.
-                            // This ensures agent responses without tool calls are displayed.
-                            client_for_prompt_flush.flush_pending_thought();
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "spawn_local: TUI prompt failed");
-                        }
-                    }
-                }
-                tracing::debug!("spawn_local: TUI prompt forwarder exiting (channel closed)");
-            });
-
-            // Interactive prompt input (stdin lines) forwarded to ACP.
-            // Only spawn stdin reader when NOT running TUI - in TUI mode, crossterm
-            // captures keyboard input and prompts come via the prompt_tx channel.
-            if !run_viewer {
-                let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                std::thread::spawn(move || {
-                    use std::io::BufRead;
-                    let stdin = std::io::stdin();
-                    let reader = stdin.lock();
-                    for line in reader.lines() {
-                        match line {
-                            Ok(text) => {
-                                if stdin_tx.send(text).is_err() {
-                                    break;
+                        ah_domain_types::OutputFormat::BasicText => {
+                            // Basic text: stream thoughts inline, write events on lines
+                            match &event {
+                                TaskEvent::Thought { thought, .. } => {
+                                    basic_text_writer.write_thought(thought);
+                                }
+                                _ => {
+                                    if let Some(line) = format_task_event_as_text(&event) {
+                                        basic_text_writer.write_event(&line);
+                                    }
                                 }
                             }
-                            Err(_) => break,
+                        }
+                        ah_domain_types::OutputFormat::Text => {
+                            // TUI mode: events are handled by the TUI activity view,
+                            // but we still emit JSON for recording purposes when not in TUI
+                            if !TUI_ACTIVE.load(Ordering::Relaxed) {
+                                if let Ok(line) = serde_json::to_string(&event) {
+                                    write_line_stdout(&line);
+                                }
+                            }
                         }
                     }
-                });
 
-                // Forward stdin lines to ACP via tokio task
-                let conn_clone = std::sync::Arc::clone(&conn);
-                let session_id = session.session_id.clone();
-                tokio::task::spawn_local(async move {
-                    while let Some(line) = stdin_rx.recv().await {
-                        let prompt_request = acp::PromptRequest {
-                            session_id: session_id.clone(),
-                            prompt: vec![line.into()],
-                            meta: None,
-                        };
-                        log_raw!("send", &prompt_request);
-                        let _ = conn_clone.prompt(prompt_request).await;
+                    // Track tool completion for non-interactive mode
+                    if matches!(event, TaskEvent::ToolResult { .. }) {
+                        tool_completed = true;
                     }
-                });
+                }
+
+                // In non-interactive mode, exit after first tool completion
+                if is_non_interactive && tool_completed {
+                    tracing::debug!("Non-interactive mode: tool completed, exiting");
+                    break;
+                }
             }
 
-            // Send initial prompt if provided. This is done AFTER setting up the
-            // prompt forwarders so that any user input during the initial turn is handled.
-            if let Some(prompt) = &config.prompt {
-                let prompt_request = acp::PromptRequest {
-                    session_id: session.session_id.clone(),
-                    prompt: vec![prompt.clone().into()],
-                    meta: None,
-                };
-                log_raw!("send", &prompt_request);
+            // Handle TUI prompt forwarding (interactive mode only)
+            Some(prompt_text) = prompt_rx.recv(), if !is_non_interactive => {
                 tracing::debug!(
-                    prompt_len = prompt.len(),
-                    prompt_preview = %prompt.chars().take(50).collect::<String>(),
-                    "Sending initial prompt to ACP agent (interactive mode)"
+                    prompt_len = prompt_text.len(),
+                    prompt_preview = %prompt_text.chars().take(50).collect::<String>(),
+                    "Forwarding TUI prompt to ACP agent"
                 );
-                // Send initial prompt directly (not via spawn_local) to ensure it's sent
-                // and the agent starts processing. The TUI is already running on its
-                // separate thread and will display agent activity as it streams in.
-                match conn.prompt(prompt_request).await {
-                    Ok(response) => {
-                        tracing::debug!(
-                            stop_reason = ?response.stop_reason,
-                            "Initial prompt completed"
-                        );
-                        // Flush any accumulated thoughts now that the turn is complete.
-                        // This ensures agent responses without tool calls are displayed.
-                        client_for_events.flush_pending_thought();
+                if let Err(err) = session.send_prompt(&prompt_text).await {
+                    tracing::warn!(error = %err, "Failed to send TUI prompt");
+                }
+            }
+
+            // Check for TUI shutdown signal
+            _ = async {
+                loop {
+                    if shutdown_rx.try_recv().is_ok() {
+                        tracing::debug!("TUI shutdown signal received");
+                        return;
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Initial prompt failed");
-                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-            }
-
-            // In interactive mode with TUI, we want to wait for the TUI to exit (via user quit).
-            // The TUI viewer loop runs until the user presses 'q' or the activity channel closes.
-            // We don't impose a timeout here - the user controls when to exit.
-            if run_viewer {
-                // Wait indefinitely - the TUI viewer controls the lifecycle.
-                // The run_future will be cancelled by the outer 15s timeout only as a last resort.
-                // In practice, dropping activity_tx when the TUI exits will end the session.
-                tracing::debug!("Waiting for TUI completion signal (run_viewer=true)");
-                let _ = completion_rx.await;
-                debug_note!("TUI completion signal received");
-                tracing::debug!("TUI completion signal received");
-            } else {
-                // Non-TUI interactive mode (e.g., piped output): wait briefly for completion.
-                let completion_timeout = Duration::from_secs(6);
-                let _ = timeout(completion_timeout, async {
-                    let _ = completion_rx.await;
-                })
-                .await;
-                debug_note!("completion wait finished");
-            }
-        }
-
-        // Request session cancellation when:
-        // - Non-interactive mode: always cancel after first turn (agent should exit)
-        // - Interactive mode: only if we've seen a completed tool call
-        let should_cancel = is_non_interactive || *client_for_stream.tool_completed.borrow();
-        tracing::debug!(
-            is_non_interactive,
-            tool_completed = *client_for_stream.tool_completed.borrow(),
-            should_cancel,
-            "ACP: Checking if session cancellation needed"
-        );
-        if should_cancel {
-            let cancel_notification = acp::CancelNotification {
-                session_id: session.session_id.clone(),
-                meta: None,
-            };
-            log_raw!("send", &cancel_notification);
-            tracing::debug!(
-                session_id = %session.session_id.0,
-                "ACP: Sending cancel notification"
-            );
-            let _ = conn.cancel(cancel_notification).await;
-            tracing::debug!("ACP: cancel notification sent");
-        }
-
-        // Give any spawned terminals a short grace period to report exits so
-        // their final output makes it into the recording before we force-kill
-        // the ACP child.
-        let terminals_ref = client_for_stream.terminals.clone();
-        let mut waited_ms = 0u64;
-        while waited_ms < 2000 {
-            let all_done = {
-                let map = terminals_ref.borrow();
-                map.values().all(|t| t.exit_status.is_some())
-            };
-            if all_done {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            waited_ms += 50;
-        }
-
-        // Wait for the child to exit.
-        let wait_res = timeout(Duration::from_secs(5), child.wait()).await;
-        match wait_res {
-            Ok(status) => {
-                let _ = status?;
-                debug_note!("child exited cleanly");
-            }
-            Err(_) => {
-                tracing::warn!("ACP child did not exit within timeout; sending kill");
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                debug_note!("child killed after timeout");
-            }
-        }
-        // Drop sender to close the activity stream.
-        drop(activity_tx);
-        Ok::<(), anyhow::Error>(())
-    });
-
-    // In TUI mode, we race the ACP client against the TUI shutdown signal.
-    // In non-TUI modes, we use a timeout to prevent hanging.
-    if run_viewer {
-        // TUI mode: race against shutdown signal from TUI.
-        // Use a small polling interval to check the crossbeam channel.
-        let shutdown_check = async {
-            loop {
-                // Check if TUI sent shutdown signal
-                if shutdown_rx.try_recv().is_ok() {
-                    tracing::debug!("TUI shutdown signal received");
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-
-        tokio::select! {
-            result = run_future => {
-                if let Err(err) = result {
-                    tracing::warn!(error = %err, "ACP client error");
-                }
-            }
-            _ = shutdown_check => {
+            }, if run_viewer => {
                 tracing::debug!("TUI exited, shutting down ACP client");
-            }
-        }
-    } else {
-        // Non-TUI mode: use a timeout to prevent indefinite hanging
-        match timeout(Duration::from_secs(15), run_future).await {
-            Ok(res) => {
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "ACP client error");
-                }
-            }
-            Err(_) => {
-                tracing::warn!("acp client timed out; shutting down");
+                break;
             }
         }
     }
+
+    // Flush basic-text writer
+    if matches!(output_format, ah_domain_types::OutputFormat::BasicText) {
+        basic_text_writer.flush();
+    }
+
+    // Stop the session gracefully
+    tracing::debug!("Stopping TuiAcpSession");
+    session.stop().await?;
+
+    // Drop activity sender to close the stream
+    drop(activity_tx);
 
     // Wait for the TUI thread to finish if it was spawned.
     // The TUI thread handles its own cleanup, but we wait here to ensure

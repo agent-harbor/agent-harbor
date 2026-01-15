@@ -1344,6 +1344,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "ah-acp-bridge",
+ "ah-agents",
  "ah-client-api",
  "ah-core",
  "ah-domain-types",
