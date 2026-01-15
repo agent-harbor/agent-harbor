@@ -2893,11 +2893,15 @@ impl FsCore {
     }
 
     // Process binding operations
-    pub fn bind_process_to_branch(&self, branch_id: BranchId) -> FsResult<()> {
-        self.bind_process_to_branch_with_pid(branch_id, Self::current_process_id())
+    pub fn bind_process_to_branch_for_interpose(&self, branch_id: BranchId) -> FsResult<()> {
+        self.bind_process_to_branch_for_interpose_with_pid(branch_id, Self::current_process_id())
     }
 
-    pub fn bind_process_to_branch_with_pid(&self, branch_id: BranchId, pid: u32) -> FsResult<()> {
+    pub fn bind_process_to_branch_for_interpose_with_pid(
+        &self,
+        branch_id: BranchId,
+        pid: u32,
+    ) -> FsResult<()> {
         let branches = self.branches.lock().unwrap();
         if !branches.contains_key(&branch_id) {
             return Err(FsError::NotFound);
@@ -2909,11 +2913,11 @@ impl FsCore {
         Ok(())
     }
 
-    pub fn unbind_process(&self) -> FsResult<()> {
-        self.unbind_process_with_pid(Self::current_process_id())
+    pub fn unbind_process_for_interpose(&self) -> FsResult<()> {
+        self.unbind_process_for_interpose_with_pid(Self::current_process_id())
     }
 
-    pub fn unbind_process_with_pid(&self, pid: u32) -> FsResult<()> {
+    pub fn unbind_process_for_interpose_with_pid(&self, pid: u32) -> FsResult<()> {
         let mut process_branches = self.process_branches.lock().unwrap();
         process_branches.remove(&pid);
         Ok(())

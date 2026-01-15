@@ -1988,7 +1988,7 @@ impl AgentFsFuse {
                     .map(|id| id.to_string().into_bytes())
                     .unwrap_or_default();
 
-                match self.core.unbind_process_with_pid(pid) {
+                match self.core.unbind_process_for_interpose_with_pid(pid) {
                     Ok(()) => {
                         let response = Response::branch_unbind(pid, previous_branch);
                         Ok(Self::frame_response_bytes(

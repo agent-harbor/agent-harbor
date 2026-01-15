@@ -1651,7 +1651,7 @@ impl AgentFsDaemon {
         self.core
             .lock()
             .unwrap()
-            .bind_process_to_branch_with_pid(branch_id, pid)
+            .bind_process_to_branch_for_interpose_with_pid(branch_id, pid)
             .map_err(|e| format!("branch_bind failed: {:?}", e))
     }
 
