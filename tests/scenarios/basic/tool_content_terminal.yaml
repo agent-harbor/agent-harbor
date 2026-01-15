@@ -1,0 +1,45 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tool_content_terminal
+tags: [acp, basic, tool_content, m4]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the test suite'
+        expectedResponse:
+          sessionId: 'tool-content-terminal'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-content-terminal'
+  - agentToolUse:
+      toolName: execute_command
+      toolCallId: run-tests
+      args:
+        cmd: 'npm test'
+        cwd: '/workspace'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 500
+            content: 'Running test suite...'
+          - type: stdout
+            timeMs: 5000
+            content: 'PASS tests/unit/utils.test.ts'
+          - type: stdout
+            timeMs: 8000
+            content: 'PASS tests/integration/api.test.ts'
+          - type: completion
+            timeMs: 10000
+            exitCode: 0
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 11000
+            content:
+              type: text
+              text: 'All tests passed successfully. The test suite completed without any failures.'
