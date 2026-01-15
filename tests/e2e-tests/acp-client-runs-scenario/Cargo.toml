@@ -77,6 +77,26 @@ name = "live_advanced"
 path = "tests/live_advanced.rs"
 harness = true
 
+[[test]]
+name = "agent_detection"
+path = "tests/agent_detection.rs"
+harness = true
+
+[[test]]
+name = "live_codex"
+path = "tests/live_codex.rs"
+harness = true
+
+[[test]]
+name = "live_claude_code"
+path = "tests/live_claude_code.rs"
+harness = true
+
+[[test]]
+name = "live_goose"
+path = "tests/live_goose.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -118,6 +138,9 @@ nix = { version = "0.29", features = ["signal"] }
 
 # Testing utilities
 tempfile = "3.8"
+
+# Binary detection
+which = "7.0"
 
 [dev-dependencies]
 # Additional test dependencies if needed
