@@ -31,3 +31,6 @@
 [submodule "vendor/opencode"]
 	path = vendor/opencode
 	url = https://github.com/anomalyco/opencode
+[submodule "vendor/codex-acp"]
+	path = vendor/codex-acp
+	url = https://github.com/zed-industries/codex-acp

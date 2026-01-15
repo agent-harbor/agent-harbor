@@ -1065,44 +1065,73 @@ impl ScenarioSession {
     }
 
     /// Extract content from the last user message
+    ///
+    /// This function handles both:
+    /// - OpenAI Chat Completions API format: `{"messages": [...]}`
+    /// - OpenAI Responses API format: `{"input": [...]}`
     fn extract_last_user_content(&self, request: &ProxyRequest) -> Result<String> {
-        let messages =
-            request.payload.get("messages").and_then(|m| m.as_array()).ok_or_else(|| {
-                Error::Scenario {
-                    message: "No messages found in request payload".to_string(),
-                }
+        // Try "messages" first (Chat Completions API), then "input" (Responses API)
+        let messages = request
+            .payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| request.payload.get("input").and_then(|m| m.as_array()))
+            .ok_or_else(|| Error::Scenario {
+                message: "No messages found in request payload".to_string(),
             })?;
 
         let last_message = messages.last().ok_or_else(|| Error::Scenario {
             message: "Empty messages array".to_string(),
         })?;
 
-        let role =
-            last_message
-                .get("role")
-                .and_then(|r| r.as_str())
+        // Responses API items have "type" field for item type (message, function_call_output, etc.)
+        // We need to find the last user message, which might not be the last item
+        let user_message = if request.client_format == crate::converters::ApiFormat::OpenAIResponses
+        {
+            // For Responses API, find the last "message" item with role "user"
+            messages
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.get("type").and_then(|t| t.as_str()) == Some("message")
+                        && item.get("role").and_then(|r| r.as_str()) == Some("user")
+                })
                 .ok_or_else(|| Error::Scenario {
+                    message: "No user message found in input".to_string(),
+                })?
+        } else {
+            // For Chat Completions, the last message should be a user message
+            let role = last_message.get("role").and_then(|r| r.as_str()).ok_or_else(|| {
+                Error::Scenario {
                     message: "Message missing role field".to_string(),
-                })?;
+                }
+            })?;
 
-        if role != "user" {
-            return Err(Error::Scenario {
-                message: format!("Expected user message, got: {}", role),
-            });
-        }
+            if role != "user" {
+                return Err(Error::Scenario {
+                    message: format!("Expected user message, got: {}", role),
+                });
+            }
+            last_message
+        };
 
-        let content = last_message.get("content").ok_or_else(|| Error::Scenario {
+        let content = user_message.get("content").ok_or_else(|| Error::Scenario {
             message: "User message missing content field".to_string(),
         })?;
 
         match content {
             serde_json::Value::String(text) => Ok(text.clone()),
             serde_json::Value::Array(blocks) => {
-                // Handle array content (e.g., Anthropic format)
+                // Handle array content (e.g., Anthropic format or Responses API format)
                 let mut text_parts = Vec::new();
                 for block in blocks {
+                    // Try "text" first (Chat Completions), then check for "input_text" type (Responses API)
                     if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
                         text_parts.push(text.to_string());
+                    } else if block.get("type").and_then(|t| t.as_str()) == Some("input_text") {
+                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                            text_parts.push(text.to_string());
+                        }
                     }
                 }
                 Ok(text_parts.join("\n"))
@@ -1114,18 +1143,47 @@ impl ScenarioSession {
     }
 
     /// Extract tool result content from the last tool message
+    ///
+    /// This function handles both:
+    /// - OpenAI Chat Completions API format: `{"messages": [{"role": "tool", "content": ...}]}`
+    /// - OpenAI Responses API format: `{"input": [{"type": "function_call_output", "output": ...}]}`
     fn extract_last_tool_content(&self, request: &ProxyRequest) -> Result<serde_json::Value> {
-        let messages =
-            request.payload.get("messages").and_then(|m| m.as_array()).ok_or_else(|| {
-                Error::Scenario {
-                    message: "No messages found in request payload".to_string(),
-                }
+        // Try "messages" first (Chat Completions API), then "input" (Responses API)
+        let messages = request
+            .payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| request.payload.get("input").and_then(|m| m.as_array()))
+            .ok_or_else(|| Error::Scenario {
+                message: "No messages found in request payload".to_string(),
             })?;
 
         let last_message = messages.last().ok_or_else(|| Error::Scenario {
             message: "Empty messages array".to_string(),
         })?;
 
+        // Handle Responses API format where tool results come as "function_call_output" items
+        if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
+            // For Responses API, find the last function_call_output item
+            let tool_item = messages
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.get("type").and_then(|t| t.as_str()) == Some("function_call_output")
+                })
+                .ok_or_else(|| Error::Scenario {
+                    message: "No function_call_output found in input".to_string(),
+                })?;
+
+            // Extract the output field
+            let output = tool_item.get("output").ok_or_else(|| Error::Scenario {
+                message: "function_call_output missing output field".to_string(),
+            })?;
+
+            return Ok(output.clone());
+        }
+
+        // Standard Chat Completions format
         let role =
             last_message
                 .get("role")
@@ -1256,13 +1314,19 @@ impl ScenarioSession {
     }
 
     /// Analyze conversation history to determine what the agent is currently expecting
+    ///
+    /// This function handles both:
+    /// - OpenAI Chat Completions API format: `{"messages": [...]}`
+    /// - OpenAI Responses API format: `{"input": [...]}`
     fn analyze_agent_expectation(&self, request: &ProxyRequest) -> Result<AgentExpectation> {
-        // Extract messages from request payload
-        let messages =
-            request.payload.get("messages").and_then(|m| m.as_array()).ok_or_else(|| {
-                Error::Scenario {
-                    message: "No messages found in request payload".to_string(),
-                }
+        // Try "messages" first (Chat Completions API), then "input" (Responses API)
+        let messages = request
+            .payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| request.payload.get("input").and_then(|m| m.as_array()))
+            .ok_or_else(|| Error::Scenario {
+                message: "No messages found in request payload".to_string(),
             })?;
 
         if messages.is_empty() {
@@ -1274,74 +1338,112 @@ impl ScenarioSession {
         // Get the last message
         let last_message = messages.last().unwrap();
 
-        // Determine expectation based on last message role and content
-        let role =
-            last_message
-                .get("role")
-                .and_then(|r| r.as_str())
-                .ok_or_else(|| Error::Scenario {
-                    message: "Message missing role field".to_string(),
-                })?;
-
-        match role {
-            "assistant" => {
-                // Check if assistant message has tool calls
-                if let Some(tool_calls) = last_message.get("tool_calls") {
-                    if tool_calls.is_array() && !tool_calls.as_array().unwrap().is_empty() {
-                        return Ok(AgentExpectation::ToolResults);
+        // Handle Responses API format where items have "type" field
+        if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
+            let item_type = last_message.get("type").and_then(|t| t.as_str());
+            match item_type {
+                Some("message") => {
+                    let role = last_message.get("role").and_then(|r| r.as_str());
+                    match role {
+                        Some("user") => Ok(AgentExpectation::AssistantResponse),
+                        Some("assistant") => {
+                            // Check if there are any function_call items in the input
+                            // (indicates tool calls were made)
+                            Ok(AgentExpectation::UserInput)
+                        }
+                        _ => Ok(AgentExpectation::AssistantResponse),
                     }
                 }
-                // Assistant message without tool calls - agent expects user input
-                Ok(AgentExpectation::UserInput)
+                Some("function_call_output") => {
+                    // Tool result - agent expects next response
+                    Ok(AgentExpectation::NextResponse)
+                }
+                Some("function_call") => {
+                    // Function call item - agent expects tool results
+                    Ok(AgentExpectation::ToolResults)
+                }
+                _ => {
+                    // Default to looking for user message
+                    Ok(AgentExpectation::AssistantResponse)
+                }
             }
-            "user" => {
-                // User message - agent expects assistant response
-                Ok(AgentExpectation::AssistantResponse)
+        } else {
+            // Standard Chat Completions format
+            let role = last_message.get("role").and_then(|r| r.as_str()).ok_or_else(|| {
+                Error::Scenario {
+                    message: "Message missing role field".to_string(),
+                }
+            })?;
+
+            match role {
+                "assistant" => {
+                    // Check if assistant message has tool calls
+                    if let Some(tool_calls) = last_message.get("tool_calls") {
+                        if tool_calls.is_array() && !tool_calls.as_array().unwrap().is_empty() {
+                            return Ok(AgentExpectation::ToolResults);
+                        }
+                    }
+                    // Assistant message without tool calls - agent expects user input
+                    Ok(AgentExpectation::UserInput)
+                }
+                "user" => {
+                    // User message - agent expects assistant response
+                    Ok(AgentExpectation::AssistantResponse)
+                }
+                "tool" => {
+                    // Tool result - agent expects next response (could be assistant or user input)
+                    Ok(AgentExpectation::NextResponse)
+                }
+                "system" => {
+                    // System message - shouldn't normally happen at the end, but treat as expecting assistant response
+                    Ok(AgentExpectation::AssistantResponse)
+                }
+                _ => Err(Error::Scenario {
+                    message: format!("Unknown message role: {}", role),
+                }),
             }
-            "tool" => {
-                // Tool result - agent expects next response (could be assistant or user input)
-                Ok(AgentExpectation::NextResponse)
-            }
-            "system" => {
-                // System message - shouldn't normally happen at the end, but treat as expecting assistant response
-                Ok(AgentExpectation::AssistantResponse)
-            }
-            _ => Err(Error::Scenario {
-                message: format!("Unknown message role: {}", role),
-            }),
         }
     }
 
     /// Check if a request contains meaningful content that should trigger scenario playback
+    ///
+    /// This function handles both:
+    /// - OpenAI Chat Completions API format: `{"messages": [...]}`
+    /// - OpenAI Responses API format: `{"input": [...]}`
     fn is_meaningful_request(&self, request: &ProxyRequest) -> bool {
-        // Check if the request payload contains messages with substantial content
-        if let Some(messages) = request.payload.get("messages") {
-            if let Some(messages_array) = messages.as_array() {
-                for message in messages_array {
-                    if let Some(content) = message.get("content") {
-                        match content {
-                            serde_json::Value::String(text) => {
-                                // Consider requests with more than 3 characters as meaningful
-                                // This filters out very short test requests like "count" but allows
-                                // legitimate short requests like "test"
-                                if text.len() > 3 {
-                                    return true;
-                                }
+        // Try "messages" first (Chat Completions API), then "input" (Responses API)
+        let messages = request
+            .payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| request.payload.get("input").and_then(|m| m.as_array()));
+
+        if let Some(messages_array) = messages {
+            for message in messages_array {
+                if let Some(content) = message.get("content") {
+                    match content {
+                        serde_json::Value::String(text) => {
+                            // Consider requests with more than 3 characters as meaningful
+                            // This filters out very short test requests like "count" but allows
+                            // legitimate short requests like "test"
+                            if text.len() > 3 {
+                                return true;
                             }
-                            serde_json::Value::Array(content_blocks) => {
-                                // Handle array content (for complex content blocks)
-                                for block in content_blocks {
-                                    if let Some(text) = block.get("text") {
-                                        if let Some(text_str) = text.as_str() {
-                                            if text_str.len() > 3 {
-                                                return true;
-                                            }
+                        }
+                        serde_json::Value::Array(content_blocks) => {
+                            // Handle array content (for complex content blocks)
+                            for block in content_blocks {
+                                // Check for "text" field (Chat Completions) or input_text type (Responses API)
+                                if let Some(text) = block.get("text") {
+                                    if let Some(text_str) = text.as_str() {
+                                        if text_str.len() > 3 {
+                                            return true;
                                         }
                                     }
                                 }
                             }
-                            _ => continue,
                         }
+                        _ => continue,
                     }
                 }
             }
@@ -2121,70 +2223,104 @@ impl ScenarioSession {
                 sse_events.push("data: [DONE]\n\n".to_string());
             }
             crate::converters::ApiFormat::OpenAIResponses => {
-                // Similar to OpenAI but with different structure
-                let output_item = serde_json::json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": []
-                });
+                // OpenAI Responses API uses a different SSE event format than Chat Completions.
+                // Each event has: `event: <event_type>\ndata: {"type":"<event_type>", ...}\n\n`
+                // See: https://platform.openai.com/docs/api-reference/responses-streaming
+                // And: vendor/codex/codex-rs/core/tests/cli_responses_fixture.sse
 
-                let response = serde_json::json!({
-                    "id": format!("resp-{}", uuid::Uuid::new_v4()),
-                    "object": "response",
-                    "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4o-mini",
-                    "status": "in_progress",
-                    "output": [output_item]
-                });
-                sse_events.push(format!("data: {}\n\n", response));
+                let response_id = format!("resp-{}", uuid::Uuid::new_v4());
 
-                // Content deltas (realistic chunking)
-                let chunks = self.chunk_text(&assistant_text, client_format);
-                for chunk_text in chunks {
-                    let output_item = serde_json::json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{
-                            "type": "output_text",
-                            "text": chunk_text
-                        }]
-                    });
-
-                    let response = serde_json::json!({
-                        "id": format!("resp-{}", uuid::Uuid::new_v4()),
-                        "object": "response",
-                        "created": chrono::Utc::now().timestamp(),
-                        "model": "gpt-4o-mini",
-                        "status": "in_progress",
-                        "output": [output_item]
-                    });
-                    sse_events.push(format!("data: {}\n\n", response));
-                }
-
-                // Final response
-                let output_item = serde_json::json!({
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": assistant_text
-                    }]
-                });
-
-                let response = serde_json::json!({
-                    "id": format!("resp-{}", uuid::Uuid::new_v4()),
-                    "object": "response",
-                    "created": chrono::Utc::now().timestamp(),
-                    "model": "gpt-4o-mini",
-                    "status": "completed",
-                    "output": [output_item],
-                    "usage": {
-                        "input_tokens": 100,
-                        "output_tokens": 50,
-                        "total_tokens": 150
+                // 1. response.created - Initial response creation event
+                let created_event = serde_json::json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": &response_id,
+                        "status": "in_progress"
                     }
                 });
-                sse_events.push(format!("data: {}\n\n", response));
+                sse_events.push(format!(
+                    "event: response.created\ndata: {}\n\n",
+                    created_event
+                ));
+
+                // 2. Stream text deltas if there's assistant text
+                // Use response.output_text.delta events for streaming chunks
+                if !assistant_text.is_empty() {
+                    let chunks = self.chunk_text(&assistant_text, client_format);
+                    for chunk_text in chunks {
+                        let delta_event = serde_json::json!({
+                            "type": "response.output_text.delta",
+                            "delta": chunk_text
+                        });
+                        sse_events.push(format!(
+                            "event: response.output_text.delta\ndata: {}\n\n",
+                            delta_event
+                        ));
+                    }
+                }
+
+                // 3. response.output_item.done - Emit completed message item
+                // This is the key event that Codex waits for - it contains the full message
+                if !assistant_text.is_empty() || tool_calls.is_empty() {
+                    let message_item = serde_json::json!({
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": assistant_text
+                            }]
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: response.output_item.done\ndata: {}\n\n",
+                        message_item
+                    ));
+                }
+
+                // 4. Emit tool calls as function_call items
+                for tool_call in &tool_calls {
+                    let function_call_item = serde_json::json!({
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "id": tool_call.id,
+                            "name": tool_call.name,
+                            "call_id": tool_call.id,
+                            "arguments": serde_json::to_string(&tool_call.args).unwrap_or_default()
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: response.output_item.done\ndata: {}\n\n",
+                        function_call_item
+                    ));
+                }
+
+                // 5. response.completed - Final completion event with usage stats
+                let completed_event = serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": &response_id,
+                        "status": "completed",
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 100,
+                            "input_tokens_details": {
+                                "cached_tokens": 0
+                            },
+                            "output_tokens": 50,
+                            "output_tokens_details": {
+                                "reasoning_tokens": 0
+                            },
+                            "total_tokens": 150
+                        }
+                    }
+                });
+                sse_events.push(format!(
+                    "event: response.completed\ndata: {}\n\n",
+                    completed_event
+                ));
             }
         }
 
