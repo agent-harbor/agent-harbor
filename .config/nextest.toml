@@ -23,6 +23,10 @@ global-timeout = "5m"
 # Filter syntax: https://nexte.st/book/filter-expressions
 [test-groups]
 agentfs = { max-threads = 1 }
+# Serialize tests that spawn access-point daemons to prevent resource contention
+# under high parallel test load. These tests create UDS sockets and spawn child
+# processes that can conflict when running concurrently.
+access-point-daemons = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # Match all tests that use AgentFS daemon infrastructure:
@@ -31,6 +35,31 @@ agentfs = { max-threads = 1 }
 # - Provider core behavior tests for AgentFS
 filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs)'
 test-group = 'agentfs'
+
+[[profile.default.overrides]]
+# Match tests that spawn access-point daemons and ACP proxies.
+# These tests compete for system resources (ports, processes, UDS sockets) and
+# fail unpredictably under high concurrent load. Serialize them to ensure stability.
+# Includes:
+# - ah-cli tests that spawn access-point daemons
+# - acp-client-runs-scenario E2E tests that spawn proxy + agent combinations:
+#   - e2e_live_* (live tests with mock LLM)
+#   - e2e_translation_* (API translation tests)
+#   - e2e_codex_* (Codex agent tests)
+#   - e2e_claude_code_* (Claude Code agent tests)
+#   - e2e_goose_* (Goose agent tests)
+filter = '''
+test(access_point_merges_models_with_prefixes)
+| test(acp_daemon_auto_spawns_and_routes)
+| test(acp_session_joining)
+| test(acp_full_relay)
+| package(acp-client-runs-scenario) & test(/^e2e_live_/)
+| package(acp-client-runs-scenario) & test(/^e2e_translation_/)
+| package(acp-client-runs-scenario) & test(/^e2e_codex_/)
+| package(acp-client-runs-scenario) & test(/^e2e_claude_code_/)
+| package(acp-client-runs-scenario) & test(/^e2e_goose_/)
+'''
+test-group = 'access-point-daemons'
 
 [profile.single]
 status-level = "fail"
