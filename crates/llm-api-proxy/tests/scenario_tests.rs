@@ -2116,9 +2116,17 @@ expect:
     assert!(!sse_data.is_empty());
 
     // Check that SSE data contains expected OpenAI Responses streaming format
-    assert!(sse_data.contains("data: {"));
-    assert!(sse_data.contains("\"object\":\"response\""));
+    // The new format follows the actual OpenAI Responses API specification with typed events:
+    // - event: response.created
+    // - event: response.output_text.delta (for streaming text)
+    // - event: response.output_item.done (for completed items)
+    // - event: response.completed
+    // See: https://platform.openai.com/docs/api-reference/responses-streaming
+    assert!(sse_data.contains("event: response.created"));
+    assert!(sse_data.contains("\"type\":\"response.created\""));
     assert!(sse_data.contains("\"status\":\"in_progress\""));
+    assert!(sse_data.contains("event: response.completed"));
+    assert!(sse_data.contains("\"type\":\"response.completed\""));
     assert!(sse_data.contains("\"status\":\"completed\""));
 
     // Check response headers
