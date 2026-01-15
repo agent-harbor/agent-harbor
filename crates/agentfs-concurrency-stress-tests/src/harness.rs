@@ -47,6 +47,9 @@ pub struct StressTestHarness {
     /// Managed daemon harness (if using auto-launch)
     /// This is kept alive to ensure the daemon doesn't terminate
     _daemon_harness: Option<Arc<DaemonHarness>>,
+
+    /// Daemon mode (Interpose or Fuse) - affects worker branch access
+    daemon_mode: DaemonMode,
 }
 
 impl StressTestHarness {
@@ -71,6 +74,7 @@ impl StressTestHarness {
             branches: Vec::new(),
             expected_state: ExpectedState::new(),
             _daemon_harness: None,
+            daemon_mode: DaemonMode::Auto,
         })
     }
 
@@ -118,12 +122,13 @@ impl StressTestHarness {
         );
 
         Ok(Self {
-            socket_path: setup.socket_path,
-            working_directory: setup.working_dir,
+            socket_path: setup.socket_path.clone(),
+            working_directory: setup.working_dir.clone(),
             config,
             branches: Vec::new(),
             expected_state: ExpectedState::new(),
             _daemon_harness: Some(Arc::new(daemon_harness)),
+            daemon_mode: setup.mode,
         })
     }
 
@@ -325,13 +330,26 @@ impl StressTestHarness {
                 None
             };
 
+            // Construct resolved branch path for FUSE mode
+            let resolved_branch_path = match self.daemon_mode {
+                DaemonMode::Fuse => {
+                    // FUSE mode: use /mount/branches/<id>
+                    Some(self.working_directory.join("branches").join(&branch_id))
+                }
+                DaemonMode::Interpose | DaemonMode::Auto => {
+                    // Interpose mode: no special path needed
+                    None
+                }
+            };
+
             let mut worker_config = WorkerConfig::new(
                 worker_id,
                 branch_id,
                 operations,
                 self.working_directory.clone(),
                 self.socket_path.clone(),
-            );
+            )
+            .with_mode(self.daemon_mode, resolved_branch_path);
 
             if let Some(delay) = op_delay {
                 worker_config = worker_config.with_op_delay(delay);

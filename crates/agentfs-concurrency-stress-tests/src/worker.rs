@@ -39,6 +39,13 @@ pub struct WorkerConfig {
 
     /// Optional delay between operations (for stress testing)
     pub op_delay: Option<Duration>,
+
+    /// Daemon mode (Interpose or Fuse) - determines branch access pattern
+    pub daemon_mode: crate::daemon_harness::DaemonMode,
+
+    /// Resolved branch path for FUSE mode (e.g., /mount/branches/<id>)
+    /// None for Interpose mode
+    pub resolved_branch_path: Option<PathBuf>,
 }
 
 impl WorkerConfig {
@@ -57,12 +64,25 @@ impl WorkerConfig {
             working_directory,
             socket_path,
             op_delay: None,
+            daemon_mode: crate::daemon_harness::DaemonMode::Auto,
+            resolved_branch_path: None,
         }
     }
 
     /// Set the delay between operations
     pub fn with_op_delay(mut self, delay: Duration) -> Self {
         self.op_delay = Some(delay);
+        self
+    }
+
+    /// Set the daemon mode and resolved branch path
+    pub fn with_mode(
+        mut self,
+        mode: crate::daemon_harness::DaemonMode,
+        resolved_branch_path: Option<PathBuf>,
+    ) -> Self {
+        self.daemon_mode = mode;
+        self.resolved_branch_path = resolved_branch_path;
         self
     }
 }
@@ -90,7 +110,8 @@ impl Worker {
     /// Execute all assigned operations and return the result.
     ///
     /// This is the main entry point for worker execution. It binds to the
-    /// specified branch, executes all operations, and returns aggregated results.
+    /// specified branch (for Interpose mode) or prepares the FUSE path,
+    /// executes all operations, and returns aggregated results.
     pub fn run(mut self) -> Result<WorkerResult> {
         let start = Instant::now();
 
@@ -98,13 +119,26 @@ impl Worker {
             worker_id = self.config.worker_id,
             branch_id = %self.config.branch_id,
             num_ops = self.config.operations.len(),
+            mode = ?self.config.daemon_mode,
             "Worker starting execution"
         );
 
-        // Bind to the branch using the client protocol
-        // This is necessary to set the AGENTFS_BRANCH_ID for the current process
-        // so that filesystem operations go to the correct branch
-        self.bind_to_branch()?;
+        // For Interpose mode, bind to the branch using the client protocol.
+        // For FUSE mode, we use path-based branching (/branches/<id>/path).
+        use crate::daemon_harness::DaemonMode;
+        match self.config.daemon_mode {
+            DaemonMode::Interpose | DaemonMode::Auto => {
+                // Interpose mode requires branch_bind() to associate PID with branch
+                self.bind_to_branch()?;
+            }
+            DaemonMode::Fuse => {
+                // FUSE mode uses path-based branching, no bind needed
+                debug!(
+                    worker_id = self.config.worker_id,
+                    "FUSE mode: using path-based branching"
+                );
+            }
+        }
 
         // Execute all operations
         for (idx, op) in self.config.operations.iter().enumerate() {
@@ -349,13 +383,21 @@ impl Worker {
 
     /// Resolve a relative path to an absolute path within the working directory.
     ///
+    /// For Interpose mode: paths are resolved relative to working_directory.
+    /// For FUSE mode: paths are resolved relative to resolved_branch_path
+    /// (e.g., /mount/branches/<id>/).
+    ///
     /// If the path is already absolute, it is returned as-is.
-    /// If it's relative, it's joined with the worker's working directory.
     fn resolve_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
         } else {
-            self.config.working_directory.join(path)
+            // Use resolved_branch_path for FUSE mode if available
+            if let Some(ref branch_path) = self.config.resolved_branch_path {
+                branch_path.join(path)
+            } else {
+                self.config.working_directory.join(path)
+            }
         }
     }
 
