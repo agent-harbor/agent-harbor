@@ -22,7 +22,10 @@
 //! - Thinking requires handling AgentThoughtChunk events
 
 use acp_client_runs_scenario::{
-    TestConfig, TestContext, client::TestAcpClient, orchestrator::TestOrchestrator,
+    TestConfig, TestContext,
+    agent_types::{AgentType, get_agent_behavior},
+    client::TestAcpClient,
+    orchestrator::TestOrchestrator,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -489,24 +492,44 @@ async fn e2e_live_cancellation() -> Result<()> {
                 prompt_response.stop_reason
             );
 
-            // Verify the prompt completed (either with Cancelled or EndTurn due to OpenCode limitation)
-            // Log whether cancellation was properly reported for debugging purposes
-            match prompt_response.stop_reason {
-                acp::StopReason::Cancelled => {
-                    info!("SUCCESS: Cancellation properly reported with StopReason::Cancelled");
-                    info!("This indicates OpenCode has been updated to support cancellation!");
+            // =============================================================
+            // Verify Cancellation Stop Reason with Agent-Aware Behavior
+            // =============================================================
+            // Different agents handle cancellation differently. Use the AgentBehavior
+            // trait to get the expected stop reason for the agent under test.
+
+            let agent_type = AgentType::default(); // Using default OpenCode agent
+            let behavior = get_agent_behavior(agent_type);
+            let expected_stop_reason = behavior.expected_cancellation_stop_reason();
+
+            info!("Agent type: {:?}", agent_type);
+            info!("Expected stop reason for cancellation: {:?}", expected_stop_reason);
+
+            // Log known quirks for this agent
+            let quirks = behavior.known_quirks();
+            if !quirks.is_empty() {
+                info!("Known agent quirks:");
+                for quirk in quirks {
+                    info!("  - {}", quirk);
                 }
-                acp::StopReason::EndTurn => {
-                    info!("LIMITATION: Received StopReason::EndTurn instead of Cancelled");
-                    info!("This is expected due to current OpenCode implementation (see test documentation)");
-                    info!("Cancellation protocol verified at messaging level");
+            }
+
+            // Verify the actual stop reason matches agent-specific expectations
+            if prompt_response.stop_reason == expected_stop_reason {
+                info!("SUCCESS: Received expected stop reason {:?} for agent {:?}",
+                      prompt_response.stop_reason, agent_type);
+
+                // If the agent returned Cancelled (spec-compliant), celebrate!
+                if prompt_response.stop_reason == acp::StopReason::Cancelled {
+                    info!("This agent properly implements the ACP cancellation spec!");
                 }
-                other => {
-                    anyhow::bail!(
-                        "Unexpected stop reason after cancellation: {:?}. Expected either Cancelled or EndTurn",
-                        other
-                    );
-                }
+            } else {
+                anyhow::bail!(
+                    "Unexpected stop reason after cancellation: {:?}. Expected {:?} for agent {:?}",
+                    prompt_response.stop_reason,
+                    expected_stop_reason,
+                    agent_type
+                );
             }
 
             info!("Cancellation test completed successfully!");
@@ -880,9 +903,25 @@ async fn e2e_live_mode_change() -> Result<()> {
             // a mode change, then verifies the agent accepts the request.
             //
             // According to ACP protocol, after a successful mode change, the agent
-            // should emit a CurrentModeUpdate notification. However, due to current
-            // OpenCode limitations (see test documentation above), we primarily
-            // verify that the method call succeeds.
+            // should emit a CurrentModeUpdate notification. However, different agents
+            // have different levels of support for this feature.
+
+            // Get agent-specific behavior expectations
+            let agent_type = AgentType::default(); // Using default OpenCode agent
+            let behavior = get_agent_behavior(agent_type);
+            let expects_mode_updates = behavior.emits_mode_updates();
+
+            info!("Agent type: {:?}", agent_type);
+            info!("Agent emits mode updates: {}", expects_mode_updates);
+
+            // Log known quirks for this agent
+            let quirks = behavior.known_quirks();
+            if !quirks.is_empty() {
+                info!("Known agent quirks:");
+                for quirk in quirks {
+                    info!("  - {}", quirk);
+                }
+            }
 
             // Step 1: Call set_session_mode to change to "code" mode
             info!("Calling session/set_mode to switch to 'code' mode...");
@@ -939,11 +978,11 @@ async fn e2e_live_mode_change() -> Result<()> {
             );
 
             // =============================================================
-            // Verify Mode Change Tracking
+            // Verify Mode Change Tracking with Agent-Aware Behavior
             // =============================================================
             // Check if any mode changes were tracked during the test.
             // We should have at least one from our client request.
-            // If OpenCode emits CurrentModeUpdate, we would see two entries.
+            // If the agent emits CurrentModeUpdate, we would see additional entries.
 
             let ctx = context.lock().await;
             let mode_change_count = ctx.mode_changes.len();
@@ -978,13 +1017,30 @@ async fn e2e_live_mode_change() -> Result<()> {
                     change.source == acp_client_runs_scenario::ModeChangeSource::SessionUpdate
                 });
 
-                if has_session_update {
-                    info!("SUCCESS: Agent emitted CurrentModeUpdate notification!");
-                    info!("This indicates OpenCode has been updated to support mode change notifications!");
+                // Verify mode update behavior matches agent expectations
+                if expects_mode_updates {
+                    // Agent should emit CurrentModeUpdate notifications
+                    if has_session_update {
+                        info!("SUCCESS: Agent emitted CurrentModeUpdate notification as expected!");
+                        info!("This agent properly implements mode change notifications!");
+                    } else {
+                        anyhow::bail!(
+                            "Expected CurrentModeUpdate notification from agent {:?}, but none received. \
+                             Agent claims to emit mode updates but didn't.",
+                            agent_type
+                        );
+                    }
                 } else {
-                    info!("LIMITATION: No CurrentModeUpdate notification received from agent");
-                    info!("This is expected due to current OpenCode implementation (see test documentation)");
-                    info!("Mode change protocol verified at request level");
+                    // Agent doesn't emit CurrentModeUpdate notifications
+                    if has_session_update {
+                        info!("UNEXPECTED: Agent emitted CurrentModeUpdate notification!");
+                        info!("This agent has been updated to support mode change notifications!");
+                        info!("Consider updating AgentBehavior to reflect this improvement.");
+                    } else {
+                        info!("Mode change request accepted without CurrentModeUpdate notification");
+                        info!("This is expected behavior for agent {:?}", agent_type);
+                        info!("Mode change protocol verified at request level");
+                    }
                 }
             } else {
                 anyhow::bail!("Expected at least one mode change to be tracked (client request)");
