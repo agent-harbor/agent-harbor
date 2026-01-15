@@ -6,4 +6,5 @@
 pub mod golden_tests;
 pub mod request_translation;
 pub mod response_translation;
+pub mod responses_translation;
 pub mod streaming_translation;

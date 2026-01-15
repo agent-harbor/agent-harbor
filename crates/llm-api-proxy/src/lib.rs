@@ -5,6 +5,7 @@ pub mod config;
 pub mod converters;
 pub mod error;
 pub mod metrics;
+pub mod openai_responses_types;
 pub mod proxy;
 pub mod routing;
 pub mod scenario;
