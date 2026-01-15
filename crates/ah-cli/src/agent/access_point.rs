@@ -623,7 +623,12 @@ impl SessionEntry {
         let entry = UnifiedSessionEntry::builder(&session_id)
             .workspace_dir(workspace_dir.clone())
             .session_socket_dir(session_socket_dir)
-            .sandbox_config(None) // TODO: Pass sandbox config from session config
+            // No sandbox config: Access Point sessions rely on workspace isolation
+            // via prepare_workspace_with_fallback() above. Terminal commands execute
+            // in isolated workspaces but are not sandboxed. For sandbox enforcement,
+            // run the agent itself under `ah agent sandbox` or configure sandbox
+            // settings in the agent's launch command.
+            .sandbox_config(None)
             .max_backlog(1000)
             .max_events(1000)
             .pty_cols(120)
