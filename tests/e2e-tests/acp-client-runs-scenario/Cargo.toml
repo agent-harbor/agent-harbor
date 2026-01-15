@@ -102,6 +102,31 @@ name = "performance"
 path = "tests/performance.rs"
 harness = true
 
+[[test]]
+name = "live_translation"
+path = "tests/live_translation.rs"
+harness = true
+
+[[test]]
+name = "live_access_point"
+path = "tests/live_access_point.rs"
+harness = true
+
+[[test]]
+name = "live_acp_client"
+path = "tests/live_acp_client.rs"
+harness = true
+
+[[test]]
+name = "live_full_stack"
+path = "tests/live_full_stack.rs"
+harness = true
+
+[[test]]
+name = "live_translation_matrix"
+path = "tests/live_translation_matrix.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
