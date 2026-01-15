@@ -340,7 +340,7 @@ pub unsafe extern "C" fn af_bind_process_to_branch(fs: AfFs, branch: AfBranchId)
 
     let branch_id = agentfs_core::BranchId(branch.id);
 
-    match core.bind_process_to_branch(branch_id) {
+    match core.bind_process_to_branch_for_interpose(branch_id) {
         Ok(()) => AfResult::AfOk,
         Err(e) => fs_error_to_af_result(&e),
     }

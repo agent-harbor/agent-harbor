@@ -1973,7 +1973,8 @@ fn m7_overlay_copy_up_on_write_then_snapshot() -> Result<(), Box<dyn std::error:
     let branch = core.branch_create_from_snapshot(snap, Some("test_branch")).unwrap();
 
     // Bind to branch and verify content is preserved
-    core.bind_process_to_branch_with_pid(branch, pid.as_u32()).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch, pid.as_u32())
+        .unwrap();
 
     let h = core.open(&pid, "/file.txt".as_ref(), &ro()).unwrap();
     let mut buf = [0u8; 5];
@@ -2050,7 +2051,8 @@ fn m7_branch_from_snapshot_clones_only_metadata() -> Result<(), Box<dyn std::err
     let branch = core.branch_create_from_snapshot(snap, Some("metadata_branch")).unwrap();
 
     // Switch to branch
-    core.bind_process_to_branch_with_pid(branch, pid.as_u32()).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch, pid.as_u32())
+        .unwrap();
 
     // Verify file exists and content is correct
     let h = core.open(&pid, "/large_file.txt".as_ref(), &ro()).unwrap();
@@ -2268,7 +2270,8 @@ fn m7_concurrent_writers_snapshot_read() -> Result<(), Box<dyn std::error::Error
     let branch = core.branch_create_from_snapshot(snap, Some("verify")).unwrap();
 
     // Bind to branch and verify all files
-    core.bind_process_to_branch_with_pid(branch, pid_main.as_u32()).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch, pid_main.as_u32())
+        .unwrap();
 
     for (filename, expected_content) in file_data {
         let h = core.open(&pid_main, filename.as_ref(), &ro()).unwrap();

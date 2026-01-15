@@ -168,7 +168,7 @@ async fn run_smoke_tests(config: FsKitConfig) -> Result<(), Box<dyn std::error::
 
     // Bind to the branch
     info!("Binding to branch...");
-    core.bind_process_to_branch(branch_id)?;
+    core.bind_process_to_branch_for_interpose(branch_id)?;
 
     // Test basic file operations
     info!("Testing file operations...");

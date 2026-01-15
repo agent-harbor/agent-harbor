@@ -505,7 +505,7 @@ mod tests {
         let branch = core.branch_create_from_snapshot(snap, Some("test")).unwrap();
 
         // Bind to the branch
-        core.bind_process_to_branch_with_pid(branch, pid.0).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(branch, pid.0).unwrap();
 
         // Modify the file in the branch
         let h = core.open(&pid, "/f".as_ref(), &rw()).unwrap();
@@ -523,7 +523,7 @@ mod tests {
         // Switch back to default branch and check that original content is preserved
         // (Note: In this simple implementation, the default branch shares the root,
         // so we need to create a separate test that reads from snapshot context)
-        core.unbind_process_with_pid(pid.0).unwrap();
+        core.unbind_process_for_interpose_with_pid(pid.0).unwrap();
 
         // For now, verify that snapshot was created and branch exists
         let snapshots = core.snapshot_list();
@@ -567,11 +567,11 @@ mod tests {
         assert_eq!(snapshots[0].1, Some("clean".to_string()));
 
         // Test binding to branches
-        core.bind_process_to_branch_with_pid(b1, pid.0).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(b1, pid.0).unwrap();
         // In current implementation, binding doesn't change visible state
         // since branches share the directory tree
 
-        core.unbind_process_with_pid(pid.0).unwrap();
+        core.unbind_process_for_interpose_with_pid(pid.0).unwrap();
 
         // Test snapshot deletion (should fail if branch depends on it)
         assert!(core.snapshot_delete(snap).is_err()); // b1 depends on it
@@ -612,10 +612,11 @@ mod tests {
         }
 
         // Bind process 1 to default branch (should see original content)
-        core.bind_process_to_branch_with_pid(BranchId::DEFAULT, pid1.0).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(BranchId::DEFAULT, pid1.0)
+            .unwrap();
 
         // Bind process 2 to the snapshot branch
-        core.bind_process_to_branch_with_pid(branch, pid2.0).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(branch, pid2.0).unwrap();
 
         // Test what process 1 sees
         {
@@ -686,7 +687,7 @@ mod tests {
         // Create a branch and bind to it
         let snap = core.snapshot_create(Some("base")).unwrap();
         let branch = core.branch_create_from_snapshot(snap, Some("test")).unwrap();
-        core.bind_process_to_branch_with_pid(branch, pid.0).unwrap();
+        core.bind_process_to_branch_for_interpose_with_pid(branch, pid.0).unwrap();
 
         // Modify the file through the first handle (this should trigger CoW)
         core.write(&pid, h, 0, b"modified").unwrap();

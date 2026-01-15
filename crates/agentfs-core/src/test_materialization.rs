@@ -237,7 +237,7 @@ fn test_materialization_eager_isolation_from_lower_creates() {
     let branch_id = core.branch_create_from_snapshot(snapshot_id, Some("eager-branch")).unwrap();
 
     // Bind to the branch
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
 
     // Now create a NEW file in the lower layer AFTER branch creation
     std::fs::write(lower_dir.join("new_after_branch.txt"), "new content").unwrap();
@@ -287,7 +287,7 @@ fn test_materialization_eager_isolation_from_lower_modifications() {
     let branch_id = core.branch_create_from_snapshot(snapshot_id, Some("eager-branch")).unwrap();
 
     // Bind to the branch
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
 
     // Now modify the file in the lower layer AFTER branch creation
     std::fs::write(&test_file, "modified").unwrap();
@@ -352,7 +352,7 @@ fn test_materialization_clone_eager_fallback_to_eager() {
     );
 
     // Files should be accessible
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
     for i in 0..file_count {
         let path_str = format!("/file_{}.txt", i);
         assert!(
@@ -442,7 +442,7 @@ fn test_materialization_lazy_lower_visibility() {
     let branch_id = core.branch_create_from_snapshot(snapshot_id, Some("lazy-branch")).unwrap();
 
     // Bind to the branch
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
 
     // Now create a NEW file in the lower layer AFTER branch creation
     std::fs::write(lower_dir.join("new_after_branch.txt"), "new content").unwrap();
@@ -670,7 +670,7 @@ fn test_materialization_eager_nested_directories() {
     let branch_id = core.branch_create_from_snapshot(snapshot_id, Some("eager-branch")).unwrap();
 
     // Bind to the branch
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
 
     // Verify all files are accessible
     assert!(
@@ -722,7 +722,7 @@ fn test_materialization_eager_symlinks() {
     let branch_id = core.branch_create_from_snapshot(snapshot_id, Some("eager-branch")).unwrap();
 
     // Bind to the branch
-    core.bind_process_to_branch_with_pid(branch_id, pid.0).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.0).unwrap();
 
     // Verify the target file is accessible
     assert!(

@@ -288,10 +288,7 @@ impl FsVolume {
             ResolvedPath::BranchesContainer => {
                 // "/branches" directory: list all branch IDs
                 let branches = self.adapter.core().branch_list();
-                Ok(branches
-                    .into_iter()
-                    .map(|b| (format!("{}", b.id), true))
-                    .collect())
+                Ok(branches.into_iter().map(|b| (format!("{}", b.id), true)).collect())
             }
             ResolvedPath::BranchRoot(branch_id) | ResolvedPath::BranchPath(branch_id, _) => {
                 // Branch directory: use opendir_in_branch + readdir_in_branch
@@ -302,18 +299,15 @@ impl FsVolume {
                 };
 
                 let pid = agentfs_core::PID::new(0);
-                let dir_handle = self.adapter.core().opendir_in_branch(branch_id, &pid, branch_path)?;
+                let dir_handle =
+                    self.adapter.core().opendir_in_branch(branch_id, &pid, branch_path)?;
 
                 // Read all directory entries
                 let mut entries = Vec::new();
                 let mut offset = 0;
                 loop {
                     let batch = self.adapter.core().readdir_in_branch(
-                        branch_id,
-                        &pid,
-                        dir_handle,
-                        offset,
-                        100, // batch size
+                        branch_id, &pid, dir_handle, offset, 100, // batch size
                     )?;
 
                     if batch.is_empty() {
