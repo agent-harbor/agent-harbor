@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M4 implementation - add FUSE adapter branch directories with path-based resolution
+  :next_steps: Begin M5 implementation - add FSKit adapter branch directories with path-based resolution
   :last_updated: 2026-01-15
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -276,7 +276,7 @@
 
 ** M4: FUSE Adapter Branch Directories
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    After this milestone, FUSE adapter uses path-based branching via _in_branch() APIs.
