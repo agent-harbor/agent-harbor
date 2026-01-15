@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M2 (Thinking Blocks) implementation with AgentThoughtChunk matching
+  :next_steps: Begin M3 (Single Tool Call) implementation with ToolCall and ToolCallUpdate matching
   :last_updated: 2026-01-15
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -235,37 +235,60 @@
 
 ** M2: Thinking Blocks
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify that thinking/reasoning blocks (=llmResponse.think=) are correctly delivered
    via =AgentThoughtChunk= events.
 
 *** Deliverables
-    - [ ] Create scenarios with thinking blocks
-    - [ ] Implement =AgentThoughtChunk= matching in =ScenarioAcpMatcher=
-    - [ ] Test thinking followed by assistant response
-    - [ ] Test interleaved thinking and response (if supported)
-    - [ ] Verify coalesceThinkingWithToolUse behavior (Anthropic-specific)
+    - [X] Create scenarios with thinking blocks
+    - [X] Implement =AgentThoughtChunk= matching in =ScenarioAcpMatcher=
+    - [X] Test thinking followed by assistant response
+    - [X] Test interleaved thinking and response (if supported)
+    - [X] Verify coalesceThinkingWithToolUse behavior (Anthropic-specific)
 
 *** Verification
     - test_name: e2e_thinking_block_simple
       description: Single thinking block delivered via AgentThoughtChunk
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
 
     - test_name: e2e_thinking_then_response
       description: Thinking block followed by assistant response in correct order
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
 
     - test_name: e2e_thinking_multiple_steps
       description: Multiple thinking steps with relative_time ordering
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
+
+    - test_name: e2e_thinking_interleaved
+      description: Thinking and response interleaved correctly
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Created four comprehensive thinking scenarios:
+    - thinking_simple.yaml - Single thinking block without response
+    - thinking_then_response.yaml - Thinking followed by assistant response
+    - thinking_multiple_steps.yaml - Multiple sequential thinking steps
+    - thinking_interleaved.yaml - Thinking and response interleaved
+
+    Extended ScenarioAcpMatcher to handle AgentThoughtChunk events:
+    - Added thought accumulation separate from response content
+    - Implemented thinking block matching with partial chunk support
+    - Added diagnostic output showing thought vs response lengths
+    - Added unit tests for thought accumulation and separation
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/thinking.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - AgentThoughtChunk matching
+    - tests/scenarios/basic/thinking_simple.yaml - Single thinking block
+    - tests/scenarios/basic/thinking_then_response.yaml - Thinking then response
+    - tests/scenarios/basic/thinking_multiple_steps.yaml - Multiple thinking steps
+    - tests/scenarios/basic/thinking_interleaved.yaml - Interleaved thinking and response
     - tests/scenarios/realistic/acp_realistic_session.yaml - Has thinking blocks
 
 ** M3: Single Tool Call
