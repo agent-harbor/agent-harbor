@@ -1,0 +1,17 @@
+{
+  "id": "msg_simple_abc123",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3.5-sonnet-20241022",
+  "content": [
+    {
+      "type": "text",
+      "text": "Hello! I'm doing great. How may I assist you today?"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+    "input_tokens": 20,
+    "output_tokens": 12
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "msg_thinking_xyz",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3.5-sonnet-20241022",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "Let me analyze this problem carefully. The user is asking about mathematics, so I need to compute the exact answer.",
+      "signature": ""
+    },
+    {
+      "type": "text",
+      "text": "The answer to your math question is 42."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+    "input_tokens": 18,
+    "output_tokens": 35
+  }
+}

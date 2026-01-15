@@ -1,0 +1,26 @@
+{
+  "id": "msg_tool_xyz789",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3.5-sonnet-20241022",
+  "content": [
+    {
+      "type": "text",
+      "text": "I'll get the current weather for you."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_weather_123",
+      "name": "get_weather",
+      "input": {
+        "location": "Boston, MA",
+        "units": "celsius"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "usage": {
+    "input_tokens": 35,
+    "output_tokens": 28
+  }
+}

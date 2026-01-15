@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-msg_thinking_xyz",
+  "object": "chat.completion",
+  "created": 1234567890,
+  "model": "gpt-4o",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The answer to your math question is 42."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 18,
+    "completion_tokens": 35,
+    "total_tokens": 53
+  }
+}
