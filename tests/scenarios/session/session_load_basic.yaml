@@ -1,0 +1,39 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: session_load_basic
+description: 'Basic session load scenario - demonstrates partition_by_session_start splitting timeline into historical and live events'
+tags: [session, loadSession, basic]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  # Historical events (before sessionStart boundary)
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'The answer is 4.'
+  # sessionStart is the boundary marker
+  - sessionStart:
+      sessionId: 'session-load-basic-001'
+      expectedPromptResponse:
+        sessionId: 'session-load-basic-001'
+        stopReason: end_turn
+  # Live events (after sessionStart boundary)
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 3+3?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'The answer is 6.'

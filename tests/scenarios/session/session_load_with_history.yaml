@@ -1,0 +1,67 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: session_load_with_history
+description: 'Session load with conversation history - verifies that loaded sessions maintain context from historical events'
+tags: [session, loadSession, history]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  # Historical conversation (pre-load)
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+  - userInputs:
+      - relativeTime: 0
+        input: 'I am working on a Python project.'
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User is working on Python. Note this context.'
+      - assistant:
+          - relativeTime: 100
+            content: 'Great! I can help you with your Python project. What do you need?'
+  - userInputs:
+      - relativeTime: 0
+        input: 'I need to write a function that calculates factorial.'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will create a factorial function for you.'
+  - agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'factorial.py'
+        content: 'def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)\n'
+      status: ok
+      result: 'File written successfully'
+  # Session load boundary - historical context should be available
+  - sessionStart:
+      sessionId: 'session-history-001'
+      expectedPromptResponse:
+        sessionId: 'session-history-001'
+        stopReason: end_turn
+  # Live conversation (post-load) - should have access to historical context
+  - userInputs:
+      - relativeTime: 0
+        input: 'Can you add type hints to the factorial function?'
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User wants type hints added to the factorial function we just created.'
+      - assistant:
+          - relativeTime: 100
+            content: 'I will add type hints to the factorial function.'
+  - agentToolUse:
+      toolName: editFile
+      args:
+        path: 'factorial.py'
+        old_content: 'def factorial(n):'
+        new_content: 'def factorial(n: int) -> int:'
+      status: ok
+      result: 'File edited successfully'
