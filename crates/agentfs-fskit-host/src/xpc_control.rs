@@ -79,7 +79,12 @@ impl XpcControlService {
             )
             .as_ssz_bytes()),
             Request::BranchCreate((_, req)) => self.handle_branch_create(req).await,
-            Request::BranchBind((_, req)) => self.handle_branch_bind(req).await,
+            // M5: BranchBind removed - use branch directories (/branches/<id>/...) instead
+            Request::BranchBind((_, _)) => Ok(Response::error(
+                "BranchBind is not supported by FSKit adapter. Use branch directories (/branches/<id>/...) instead.".into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
             Request::BranchUnbind(_) => todo!("BranchUnbind not implemented for XPC control"),
             Request::BranchDelete(_) => todo!("BranchDelete not implemented for XPC control"),
             Request::FdOpen(_) => todo!("FdOpen not implemented for XPC control"),
@@ -283,26 +288,8 @@ impl XpcControlService {
         }
     }
 
-    #[allow(dead_code)]
-    async fn handle_branch_bind(
-        &self,
-        request: BranchBindRequest,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let pid = request.pid.unwrap_or(std::process::id());
-        let branch_str = String::from_utf8_lossy(&request.branch).to_string();
-        let branch_id = branch_str.parse().map_err(|_| "Invalid branch ID")?;
-
-        match self.adapter.core().bind_process_to_branch_with_pid(branch_id, pid) {
-            Ok(()) => {
-                let response = Response::branch_bind(request.branch.clone(), pid);
-                Ok(response.as_ssz_bytes())
-            }
-            Err(e) => {
-                let response = Response::error(format!("{:?}", e), Some(self.map_error_code(&e)));
-                Ok(response.as_ssz_bytes())
-            }
-        }
-    }
+    // M5: handle_branch_bind removed - BranchBind is not supported in FSKit adapter.
+    // Use branch directories (/branches/<id>/...) instead.
 
     #[allow(dead_code)]
     fn map_error_code(&self, error: &agentfs_core::FsError) -> u32 {
