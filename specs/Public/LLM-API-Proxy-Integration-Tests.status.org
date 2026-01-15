@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M27 (Multi-Agent Support), M28 (Cross-Style Translation), M29 (Agent Quirks), M30 (Performance), M31 (Error Handling)
+  :next_steps: M27 (Multi-Agent Support + Quirks), M28 (Cross-Style Translation), M29 (Performance), M30 (Error Handling)
   :last_updated: 2026-01-15
   :current_milestone: M27
   :END:
@@ -1970,6 +1970,57 @@
     - [ ] Implement goose acp configuration generation
     - [ ] Create agent detection to verify which agents are available
     - [ ] Add =just test-llm-proxy-agent-{name}= targets per agent
+    - [ ] Document and handle quirks for each agent (required to pass tests)
+    - [ ] Create agent-specific test scenarios where needed
+
+*** Known Agent Quirks
+
+    Agent quirks must be handled as part of multi-agent support - tests cannot pass
+    without proper quirk handling.
+
+    *OpenCode*:
+    - Returns =end_turn= instead of =cancelled= when session cancelled
+    - Does not emit =CurrentModeUpdate= after =set_session_mode=
+    - Does not emit proactive permission requests (event-driven model)
+    - Uses =@ai-sdk/openai-compatible= or =@ai-sdk/anthropic= npm packages
+
+    *Codex*:
+    - TBD: Document quirks discovered during testing
+    - May have different tool call format expectations
+    - May have specific environment variable requirements
+
+    *Claude Code*:
+    - Native Anthropic API style (no translation needed for Anthropic backend)
+    - May emit extended thinking blocks differently
+    - May have specific handling for =tool_result= messages
+
+    *Goose*:
+    - TBD: Document quirks discovered during testing
+    - Configuration via config file vs environment variables
+    - May have specific session management behavior
+
+*** AgentBehavior Trait
+    #+BEGIN_SRC rust
+    pub trait AgentBehavior: Send + Sync {
+        /// Expected stop reason when session is cancelled
+        fn expected_cancellation_stop_reason(&self) -> StopReason;
+
+        /// Whether agent emits CurrentModeUpdate after set_session_mode
+        fn emits_mode_updates(&self) -> bool;
+
+        /// Whether agent emits proactive permission requests
+        fn emits_permission_requests_proactively(&self) -> bool;
+
+        /// List of known quirks for this agent
+        fn known_quirks(&self) -> Vec<AgentQuirk>;
+
+        /// Preferred API style for this agent
+        fn preferred_api_style(&self) -> ApiStyle;
+
+        /// Whether agent supports extended thinking
+        fn supports_extended_thinking(&self) -> bool;
+    }
+    #+END_SRC
 
 *** Agent Configuration Requirements
 
@@ -2023,12 +2074,30 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_detection.rs
 
+    - test_name: e2e_codex_quirks_handled
+      description: Codex quirks are handled correctly by test infrastructure
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs
+
+    - test_name: e2e_claude_code_quirks_handled
+      description: Claude Code quirks are handled correctly by test infrastructure
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs
+
+    - test_name: e2e_goose_quirks_handled
+      description: Goose quirks are handled correctly by test infrastructure
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs
+
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentType enum and behavior
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentType enum and AgentBehavior trait
     - tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs - Agent spawning (new)
     - crates/ah-domain-types/src/agent_software.rs - AgentSoftware enum
     - crates/ah-core/src/agent_catalog.rs - AcpLaunchCommand, default_catalog()
     - flake.nix - nix-ai-tools packages (lines 124-125)
+    - specs/Public/3rd-Party-Agents/Codex.md - Codex documentation (new)
+    - specs/Public/3rd-Party-Agents/Claude-Code.md - Claude Code documentation (new)
+    - specs/Public/3rd-Party-Agents/Goose.md - Goose documentation (new)
 
 ** M28: Cross-Style API Translation Testing
    :PROPERTIES:
@@ -2129,105 +2198,7 @@
     - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - Response translation
     - crates/llm-api-proxy/src/test_server.rs - Backend style configuration
 
-** M29: Agent-Specific Behavior Verification
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M27
-   :END:
-
-   Verify and document agent-specific behaviors, quirks, and ACP compliance differences.
-   This ensures the test infrastructure handles each agent's unique characteristics.
-
-*** Known Agent Quirks
-
-    *OpenCode*:
-    - Returns =end_turn= instead of =cancelled= when session cancelled
-    - Does not emit =CurrentModeUpdate= after =set_session_mode=
-    - Does not emit proactive permission requests (event-driven model)
-    - Uses =@ai-sdk/openai-compatible= or =@ai-sdk/anthropic= npm packages
-
-    *Codex*:
-    - TBD: Document quirks discovered during testing
-    - May have different tool call format expectations
-    - May have specific environment variable requirements
-
-    *Claude Code*:
-    - Native Anthropic API style (no translation needed for Anthropic backend)
-    - May emit extended thinking blocks differently
-    - May have specific handling for =tool_result= messages
-
-    *Goose*:
-    - TBD: Document quirks discovered during testing
-    - Configuration via config file vs environment variables
-    - May have specific session management behavior
-
-*** Deliverables
-    - [ ] Document OpenCode quirks comprehensively
-    - [ ] Test and document Codex quirks
-    - [ ] Test and document Claude Code quirks
-    - [ ] Test and document Goose quirks
-    - [ ] Implement =AgentBehavior= trait methods for each agent
-    - [ ] Create agent-specific test scenarios where needed
-    - [ ] Add quirk mitigation strategies to test infrastructure
-
-*** AgentBehavior Trait Methods
-    #+BEGIN_SRC rust
-    pub trait AgentBehavior: Send + Sync {
-        /// Expected stop reason when session is cancelled
-        fn expected_cancellation_stop_reason(&self) -> StopReason;
-
-        /// Whether agent emits CurrentModeUpdate after set_session_mode
-        fn emits_mode_updates(&self) -> bool;
-
-        /// Whether agent emits proactive permission requests
-        fn emits_permission_requests_proactively(&self) -> bool;
-
-        /// List of known quirks for this agent
-        fn known_quirks(&self) -> Vec<AgentQuirk>;
-
-        /// Preferred API style for this agent
-        fn preferred_api_style(&self) -> ApiStyle;
-
-        /// Whether agent supports extended thinking
-        fn supports_extended_thinking(&self) -> bool;
-    }
-    #+END_SRC
-
-*** Verification
-    - test_name: e2e_opencode_quirks_documented
-      description: OpenCode quirks are tested and handled correctly
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
-
-    - test_name: e2e_codex_quirks_documented
-      description: Codex quirks are tested and handled correctly
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
-
-    - test_name: e2e_claude_code_quirks_documented
-      description: Claude Code quirks are tested and handled correctly
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
-
-    - test_name: e2e_goose_quirks_documented
-      description: Goose quirks are tested and handled correctly
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
-
-    - test_name: e2e_agent_behavior_trait_coverage
-      description: AgentBehavior trait implemented for all agents
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
-
-*** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentBehavior trait
-    - tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs - Quirk tests (new)
-    - specs/Public/3rd-Party-Agents/OpenCode.md - OpenCode documentation
-    - specs/Public/3rd-Party-Agents/Codex.md - Codex documentation (new)
-    - specs/Public/3rd-Party-Agents/Claude-Code.md - Claude Code documentation (new)
-    - specs/Public/3rd-Party-Agents/Goose.md - Goose documentation (new)
-
-** M30: Performance and Stress Testing
+** M29: Performance and Stress Testing
    :PROPERTIES:
    :status: planned
    :depends_on: M28
@@ -2272,10 +2243,10 @@
     - tests/scenarios/perf/many_tool_calls.yaml - Many tools scenario
     - tests/scenarios/perf/concurrent_sessions.yaml - Concurrent sessions scenario
 
-** M31: Error Handling and Edge Cases
+** M30: Error Handling and Edge Cases
    :PROPERTIES:
    :status: planned
-   :depends_on: M29
+   :depends_on: M28
    :END:
 
    Verify the proxy and test infrastructure handle error conditions gracefully.
