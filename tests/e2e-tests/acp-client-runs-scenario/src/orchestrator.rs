@@ -39,6 +39,8 @@
 //! ```
 
 use crate::agent_handle::AgentHandle;
+use crate::agent_launcher::AgentLauncher;
+use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
 use anyhow::{Context, Result};
@@ -255,6 +257,89 @@ impl TestOrchestrator {
 
         self.agents.push(agent.clone());
         Ok(agent)
+    }
+
+    /// Spawn an agent by type
+    ///
+    /// This method uses the AgentLauncher to spawn any supported agent type.
+    /// Each agent is configured to point to the proxy with appropriate settings.
+    ///
+    /// # Arguments
+    /// * `agent_type` - The type of agent to spawn
+    /// * `proxy_port` - Port where the LLM API Proxy is listening
+    ///
+    /// # Returns
+    /// An `AgentHandle` for the spawned agent
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use acp_client_runs_scenario::agent_types::AgentType;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let agent = orchestrator.spawn_agent_by_type(AgentType::Codex, 18081).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_agent_by_type(
+        &mut self,
+        agent_type: AgentType,
+        proxy_port: u16,
+    ) -> Result<AgentHandle> {
+        info!("Spawning agent by type: {:?}", agent_type);
+
+        // Generate session ID for this agent
+        let session_id = uuid::Uuid::new_v4();
+        let session_id_str = session_id.to_string();
+
+        // Create agent launcher
+        let launcher = AgentLauncher::new(&self.working_dir);
+
+        // Check if agent is available
+        if !launcher.is_agent_available(agent_type) {
+            anyhow::bail!(
+                "Agent not available: {} (type: {:?}). Make sure the binary is in PATH.",
+                agent_type.binary_name(),
+                agent_type
+            );
+        }
+
+        // Spawn agent with timeout
+        let spawn_future = launcher.spawn_agent(agent_type, proxy_port, &session_id_str);
+        let agent = timeout(self.spawn_timeout, spawn_future)
+            .await
+            .context("Timeout spawning agent")??;
+
+        debug!(
+            "Agent {:?} spawned successfully, PID: {}",
+            agent_type,
+            agent.pid()
+        );
+
+        self.agents.push(agent.clone());
+        Ok(agent)
+    }
+
+    /// Detect which agents are available in the environment
+    ///
+    /// This method checks which agent binaries are present in PATH.
+    ///
+    /// # Returns
+    /// Vector of available agent types
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let orchestrator = TestOrchestrator::new();
+    /// let available = orchestrator.detect_available_agents();
+    /// println!("Available agents: {:?}", available);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn detect_available_agents(&self) -> Vec<AgentType> {
+        let launcher = AgentLauncher::new(&self.working_dir);
+        launcher.detect_available_agents()
     }
 
     /// Establish ACP connection to the spawned agent

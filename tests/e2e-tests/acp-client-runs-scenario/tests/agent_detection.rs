@@ -1,0 +1,192 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M27: Agent Detection Tests
+//!
+//! This module tests the agent detection functionality, verifying which
+//! ACP-capable agents are available in the test environment.
+
+use acp_client_runs_scenario::agent_launcher::AgentLauncher;
+use acp_client_runs_scenario::agent_types::AgentType;
+use anyhow::Result;
+use tempfile::TempDir;
+use tracing::info;
+
+/// Initialize logging for tests
+fn init_logging() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
+        )
+        .with_test_writer()
+        .try_init();
+}
+
+#[test]
+fn test_detect_available_agents() -> Result<()> {
+    init_logging();
+    info!("Test: test_detect_available_agents");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let available = launcher.detect_available_agents();
+
+    info!("Available agents in environment: {:?}", available);
+
+    // We can't assert specific agents are available because it depends
+    // on what's installed in the test environment. The method should always
+    // return a valid vector (even if empty).
+    // No assertion needed - if we got here without panicking, the method works.
+
+    Ok(())
+}
+
+#[test]
+fn test_check_opencode_available() -> Result<()> {
+    init_logging();
+    info!("Test: test_check_opencode_available");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let is_available = launcher.is_agent_available(AgentType::OpenCode);
+
+    info!(
+        "OpenCode agent available: {} (binary: {})",
+        is_available,
+        AgentType::OpenCode.binary_name()
+    );
+
+    // Don't assert - just verify the check doesn't panic
+    Ok(())
+}
+
+#[test]
+fn test_check_codex_available() -> Result<()> {
+    init_logging();
+    info!("Test: test_check_codex_available");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let is_available = launcher.is_agent_available(AgentType::Codex);
+
+    info!(
+        "Codex agent available: {} (binary: {})",
+        is_available,
+        AgentType::Codex.binary_name()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_check_claude_code_available() -> Result<()> {
+    init_logging();
+    info!("Test: test_check_claude_code_available");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let is_available = launcher.is_agent_available(AgentType::ClaudeCode);
+
+    info!(
+        "Claude Code agent available: {} (binary: {})",
+        is_available,
+        AgentType::ClaudeCode.binary_name()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_check_goose_available() -> Result<()> {
+    init_logging();
+    info!("Test: test_check_goose_available");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let is_available = launcher.is_agent_available(AgentType::Goose);
+
+    info!(
+        "Goose agent available: {} (binary: {})",
+        is_available,
+        AgentType::Goose.binary_name()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_agent_type_properties() {
+    init_logging();
+    info!("Test: test_agent_type_properties");
+
+    // Test OpenCode
+    assert_eq!(AgentType::OpenCode.binary_name(), "opencode-local");
+    assert_eq!(AgentType::OpenCode.acp_args(), vec!["acp"]);
+    assert_eq!(AgentType::OpenCode.proxy_agent_type(), "opencode");
+
+    // Test Codex
+    assert_eq!(AgentType::Codex.binary_name(), "codex-acp");
+    assert_eq!(AgentType::Codex.acp_args(), Vec::<&str>::new());
+    assert_eq!(AgentType::Codex.proxy_agent_type(), "codex");
+
+    // Test Claude Code
+    assert_eq!(AgentType::ClaudeCode.binary_name(), "claude-code-acp");
+    assert_eq!(AgentType::ClaudeCode.acp_args(), Vec::<&str>::new());
+    assert_eq!(AgentType::ClaudeCode.proxy_agent_type(), "claude-code");
+
+    // Test Goose
+    assert_eq!(AgentType::Goose.binary_name(), "goose");
+    assert_eq!(AgentType::Goose.acp_args(), vec!["acp"]);
+    assert_eq!(AgentType::Goose.proxy_agent_type(), "goose");
+
+    info!("All agent type properties verified");
+}
+
+#[test]
+fn test_agent_behavior_factory() {
+    use acp_client_runs_scenario::agent_types::get_agent_behavior;
+    use agent_client_protocol::StopReason;
+
+    init_logging();
+    info!("Test: test_agent_behavior_factory");
+
+    // Test OpenCode behavior (has known quirks)
+    let opencode_behavior = get_agent_behavior(AgentType::OpenCode);
+    assert_eq!(
+        opencode_behavior.expected_cancellation_stop_reason(),
+        StopReason::EndTurn
+    );
+    assert!(!opencode_behavior.emits_mode_updates());
+
+    // Test Codex behavior (assume spec-compliant for now)
+    let codex_behavior = get_agent_behavior(AgentType::Codex);
+    assert_eq!(
+        codex_behavior.expected_cancellation_stop_reason(),
+        StopReason::Cancelled
+    );
+    assert!(codex_behavior.emits_mode_updates());
+
+    // Test Claude Code behavior (assume spec-compliant for now)
+    let claude_behavior = get_agent_behavior(AgentType::ClaudeCode);
+    assert_eq!(
+        claude_behavior.expected_cancellation_stop_reason(),
+        StopReason::Cancelled
+    );
+    assert!(claude_behavior.emits_mode_updates());
+
+    // Test Goose behavior (assume spec-compliant for now)
+    let goose_behavior = get_agent_behavior(AgentType::Goose);
+    assert_eq!(
+        goose_behavior.expected_cancellation_stop_reason(),
+        StopReason::Cancelled
+    );
+    assert!(goose_behavior.emits_mode_updates());
+
+    info!("All agent behaviors verified");
+}

@@ -53,6 +53,24 @@ pub enum AgentType {
     #[default]
     OpenCode,
 
+    /// Codex agent with ACP support (from nix-ai-tools)
+    ///
+    /// OpenAI's Codex CLI agent accessed via the codex-acp wrapper.
+    /// Prefers OpenAI-compatible API style.
+    Codex,
+
+    /// Claude Code agent with ACP support (from nix-ai-tools)
+    ///
+    /// Anthropic's Claude Code agent accessed via the claude-code-acp wrapper.
+    /// Prefers Anthropic native API style.
+    ClaudeCode,
+
+    /// Goose agent with ACP support (from nix-ai-tools)
+    ///
+    /// Block's Goose agent with native ACP support via 'goose acp' subcommand.
+    /// Prefers OpenAI-compatible API style.
+    Goose,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -68,6 +86,9 @@ impl AgentType {
     pub fn binary_name(&self) -> &'static str {
         match self {
             AgentType::OpenCode => "opencode-local",
+            AgentType::Codex => "codex-acp",
+            AgentType::ClaudeCode => "claude-code-acp",
+            AgentType::Goose => "goose",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -79,6 +100,9 @@ impl AgentType {
     pub fn acp_args(&self) -> Vec<&'static str> {
         match self {
             AgentType::OpenCode => vec!["acp"],
+            AgentType::Codex => vec![], // codex-acp binary launches directly in ACP mode
+            AgentType::ClaudeCode => vec![], // claude-code-acp binary launches directly in ACP mode
+            AgentType::Goose => vec!["acp"],
             AgentType::MockAgent => vec!["--mode", "acp"],
         }
     }
@@ -93,7 +117,24 @@ impl AgentType {
     pub fn proxy_agent_type(&self) -> &'static str {
         match self {
             AgentType::OpenCode => "opencode",
+            AgentType::Codex => "codex",
+            AgentType::ClaudeCode => "claude-code",
+            AgentType::Goose => "goose",
             AgentType::MockAgent => "mock-agent",
+        }
+    }
+
+    /// Get the preferred API style for this agent type
+    ///
+    /// # Returns
+    /// The API style this agent prefers to use (OpenAI or Anthropic)
+    pub fn preferred_api_style(&self) -> crate::config_gen::ApiStyle {
+        match self {
+            AgentType::OpenCode => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::Codex => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::ClaudeCode => crate::config_gen::ApiStyle::Anthropic,
+            AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
+            AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
 }
@@ -176,6 +217,89 @@ impl AgentBehavior for OpenCodeBehavior {
     }
 }
 
+/// Behavior implementation for Codex agent
+///
+/// Codex is accessed via the codex-acp wrapper from nix-ai-tools.
+/// Quirks will be documented as discovered during testing.
+pub struct CodexBehavior;
+
+impl AgentBehavior for CodexBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        // Assume spec-compliant for now - will update if quirks discovered
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        // No known quirks yet - will document as discovered
+        vec![]
+    }
+}
+
+/// Behavior implementation for Claude Code agent
+///
+/// Claude Code is accessed via the claude-code-acp wrapper from nix-ai-tools.
+/// It uses Anthropic's native API style.
+pub struct ClaudeCodeBehavior;
+
+impl AgentBehavior for ClaudeCodeBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        // Assume spec-compliant for now - will update if quirks discovered
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        // No known quirks yet - will document as discovered
+        vec![]
+    }
+}
+
+/// Behavior implementation for Goose agent
+///
+/// Goose is Block's agent with native ACP support via 'goose acp' subcommand.
+pub struct GooseBehavior;
+
+impl AgentBehavior for GooseBehavior {
+    fn expected_cancellation_stop_reason(&self) -> StopReason {
+        // Assume spec-compliant for now - will update if quirks discovered
+        StopReason::Cancelled
+    }
+
+    fn emits_mode_updates(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn emits_permission_requests_proactively(&self) -> bool {
+        // Assume spec-compliant for now - will update if quirks discovered
+        true
+    }
+
+    fn known_quirks(&self) -> Vec<&'static str> {
+        // No known quirks yet - will document as discovered
+        vec![]
+    }
+}
+
 /// Behavior implementation for spec-compliant mock agent
 ///
 /// This represents the ideal ACP agent that follows all spec requirements.
@@ -224,6 +348,9 @@ impl AgentBehavior for MockAgentBehavior {
 pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
     match agent_type {
         AgentType::OpenCode => Box::new(OpenCodeBehavior),
+        AgentType::Codex => Box::new(CodexBehavior),
+        AgentType::ClaudeCode => Box::new(ClaudeCodeBehavior),
+        AgentType::Goose => Box::new(GooseBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }
