@@ -885,7 +885,8 @@ fn render_active_task_card(
         agent_strings.join(", ")
     };
 
-    let title_line = Line::from(vec![
+    // Build metadata line with workspace info if available
+    let mut title_spans = vec![
         Span::styled(
             "● ",
             Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
@@ -897,7 +898,23 @@ fn render_active_task_card(
         Span::styled(&agents_text, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
-    ]);
+    ];
+
+    // Add workspace info if available
+    if let (Some(mode), Some(provider)) = (
+        card.task.working_copy_mode.as_ref(),
+        card.task.fs_snapshot_provider.as_ref(),
+    ) {
+        // Format: "worktree:git" or "cow-overlay:zfs"
+        let workspace_badge = format!("{}:{}", mode, provider);
+        title_spans.push(Span::raw(" • "));
+        title_spans.push(Span::styled(
+            workspace_badge,
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let title_line = Line::from(title_spans);
 
     // Activity lines - display activity entries
     let activity_lines: Vec<Line> = if let TaskCardType::Active {
@@ -1145,7 +1162,7 @@ fn render_completed_task_card(
     // Calculate summary of changes
     let change_summary = calculate_change_summary(&card.task.activity);
 
-    let metadata_line = Line::from(vec![
+    let mut metadata_spans = vec![
         Span::styled(&card.metadata.repository, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.branch, Style::default().fg(theme.muted)),
@@ -1153,11 +1170,22 @@ fn render_completed_task_card(
         Span::styled(&agents_text, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
-        Span::raw(" • "),
-    ]);
+    ];
+
+    // Add workspace info if available
+    if let (Some(mode), Some(provider)) = (
+        card.task.working_copy_mode.as_ref(),
+        card.task.fs_snapshot_provider.as_ref(),
+    ) {
+        let workspace_badge = format!("{}:{}", mode, provider);
+        metadata_spans.push(Span::raw(" • "));
+        metadata_spans.push(Span::styled(
+            workspace_badge,
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     // Add delivery indicators
-    let mut metadata_spans = metadata_line.spans;
     if !delivery_spans.is_empty() {
         metadata_spans.push(Span::raw(" • "));
         metadata_spans.extend(delivery_spans);
