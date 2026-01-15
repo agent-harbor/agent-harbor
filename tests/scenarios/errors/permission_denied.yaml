@@ -1,0 +1,82 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M30: Error Handling - Permission Denied
+#
+# This scenario tests handling of permission errors during file operations.
+# The system should handle these gracefully with proper error messages
+# and continue processing.
+
+name: Permission Denied Error Handling
+description: Test handling of permission errors during file operations
+tags: [error, permissions, m30, edge_case]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User input that will trigger a permission error
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write to a protected file'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'error-permission'
+
+  # Assistant attempts to write to protected location
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will write the file for you.'
+
+  # Tool call fails due to permission error
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-protected-1
+      args:
+        file_path: '/etc/protected-file.conf'
+        content: 'test content'
+      result: 'Error: Permission denied: /etc/protected-file.conf'
+      status: error
+
+  # Assistant acknowledges the error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I encountered a permission error. The file /etc/protected-file.conf cannot be written due to insufficient permissions.'
+
+  # Test that system continues and can perform other operations
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'Let me try writing to a user-writable location instead.'
+
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-userspace-1
+      args:
+        file_path: '/tmp/test-file.txt'
+        content: 'test content'
+      result: 'File written successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: 'Successfully wrote to /tmp/test-file.txt. The system handled the permission error gracefully and recovered.'
+
+expect:
+  stopReason: end_turn
