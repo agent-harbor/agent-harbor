@@ -1,0 +1,25 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: ap_session_pooling
+tags: [access-point, pooling]
+acp:
+  capabilities:
+    loadSession: true
+    promptCapabilities:
+      image: false
+      audio: false
+      files: true
+      richText: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Session A prompt'
+
+  - sessionStart:
+      sessionId: 'session-a'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Response for Session A'

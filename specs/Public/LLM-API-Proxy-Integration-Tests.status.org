@@ -2737,3 +2737,872 @@
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs - Full stack tests (new)
     - tests/e2e-tests/acp-client-runs-scenario/src/full_stack_orchestrator.rs - Multi-process orchestrator (new)
     - crates/mock-agent/src/main.rs - Mock-agent with proxy integration
+
+** M34: Shared Translation Infrastructure & Unit Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M33
+   :END:
+
+   Build shared utilities for API format translation using a hybrid approach:
+   common types and helpers that can be selectively used by pair-specific translators,
+   without forcing everything through a rigid intermediate representation.
+
+*** Design Philosophy
+
+    Rather than a full IR (which adds complexity without proportional benefit),
+    we use a hybrid approach:
+    - Shared types for concepts with clear mappings (tools, stop reasons)
+    - Shared utility functions for common operations
+    - Pair-specific translators that can take shortcuts where formats are similar
+
+    This allows:
+    - Reuse where it genuinely reduces code
+    - Direct shortcuts for similar formats (e.g., OpenAI Chat ↔ Responses)
+    - No forced abstraction tax
+    - Each translator remains self-contained and testable
+
+*** Supported API Formats
+
+    | Format | Endpoint | Used By |
+    |--------|----------|---------|
+    | OpenAI Chat | /v1/chat/completions | OpenCode, most agents |
+    | OpenAI Responses | /v1/responses | Codex (GPT-5) |
+    | Anthropic Messages | /v1/messages | Claude Code |
+
+*** Translation Matrix
+
+    With 3 formats, we need 6 translation directions:
+    | From | To | Status | Notes |
+    |------|-----|--------|-------|
+    | OpenAI Chat | Anthropic | exists | Needs unit tests |
+    | Anthropic | OpenAI Chat | exists | Needs unit tests |
+    | OpenAI Chat | OpenAI Responses | new | Structural reshaping |
+    | OpenAI Responses | OpenAI Chat | new | Structural reshaping |
+    | Anthropic | OpenAI Responses | new | Cross-family |
+    | OpenAI Responses | Anthropic | new | Cross-family |
+
+*** Shared Types to Implement
+
+    #+BEGIN_SRC rust
+    // Common vocabulary - not a full IR, just shared types
+    mod translation_common {
+        /// Tool definition - universal across all formats
+        pub struct ToolDef {
+            pub name: String,
+            pub description: Option<String>,
+            pub parameters: serde_json::Value,  // JSON Schema
+        }
+
+        /// Tool call - agent requesting tool execution
+        pub struct ToolCall {
+            pub id: String,
+            pub name: String,
+            pub arguments: serde_json::Value,
+        }
+
+        /// Tool result - response to a tool call
+        pub struct ToolResult {
+            pub call_id: String,
+            pub output: String,
+            pub is_error: bool,
+        }
+
+        /// Stop reasons with mapping helpers
+        pub enum StopReason {
+            EndTurn,
+            MaxTokens,
+            ToolUse,
+            StopSequence(String),
+            ContentFilter,
+        }
+
+        /// Usage statistics
+        pub struct Usage {
+            pub input_tokens: u32,
+            pub output_tokens: u32,
+        }
+
+        // Mapping helpers
+        pub fn map_stop_reason(from: ApiFormat, to: ApiFormat, reason: &str) -> String;
+        pub fn map_model_name(from: ApiFormat, to: ApiFormat, model: &str) -> String;
+    }
+    #+END_SRC
+
+*** Shared Utility Functions
+
+    *Extraction helpers* (format → common types):
+    - =extract_tools_openai(payload) -> Vec<ToolDef>=
+    - =extract_tools_anthropic(payload) -> Vec<ToolDef>=
+    - =extract_tools_responses(payload) -> Vec<ToolDef>=
+    - =extract_system_prompt(payload, format) -> Option<String>=
+    - =extract_tool_calls(payload, format) -> Vec<ToolCall>=
+
+    *Emission helpers* (common types → format):
+    - =emit_tools_openai(tools) -> Value=
+    - =emit_tools_anthropic(tools) -> Value=
+    - =emit_tool_call_openai(call) -> Value=
+    - =emit_tool_call_anthropic(call) -> Value=
+
+    *Mapping tables*:
+    - Stop reason mappings (bidirectional)
+    - Model name mappings (configurable)
+    - Role mappings
+
+*** Deliverables
+
+    - [ ] Create =crates/llm-api-proxy/src/translation_common/= module
+    - [ ] Implement shared types (ToolDef, ToolCall, StopReason, etc.)
+    - [ ] Implement extraction helpers for all 3 formats
+    - [ ] Implement emission helpers for all 3 formats
+    - [ ] Implement mapping tables with bidirectional lookup
+    - [ ] Add comprehensive unit tests for each helper
+    - [ ] Document translation limitations and edge cases
+
+*** Unit Test Categories
+
+    *Type Conversion Tests*:
+    - ToolDef roundtrip: OpenAI → common → OpenAI
+    - ToolDef roundtrip: Anthropic → common → Anthropic
+    - ToolCall extraction from each format
+    - StopReason mapping all combinations
+
+    *Edge Case Tests*:
+    - Empty tool definitions
+    - Complex nested JSON Schema parameters
+    - Unicode in tool names/arguments
+    - Missing optional fields
+
+*** Verification
+
+    - test_name: unit_tool_def_extraction_openai
+      description: Extract tool definitions from OpenAI format
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+    - test_name: unit_tool_def_extraction_anthropic
+      description: Extract tool definitions from Anthropic format
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+    - test_name: unit_tool_def_extraction_responses
+      description: Extract tool definitions from Responses format
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+    - test_name: unit_tool_def_roundtrip_all_formats
+      description: Tool definitions survive roundtrip through all formats
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+    - test_name: unit_stop_reason_mapping_matrix
+      description: Stop reasons map correctly between all format pairs
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+    - test_name: unit_tool_call_extraction_all_formats
+      description: Tool calls extracted correctly from all formats
+      status: pending
+      file: crates/llm-api-proxy/src/translation_common/tests.rs
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/translation_common/mod.rs - Shared types (new)
+    - crates/llm-api-proxy/src/translation_common/types.rs - Common data structures (new)
+    - crates/llm-api-proxy/src/translation_common/extractors.rs - Extraction helpers (new)
+    - crates/llm-api-proxy/src/translation_common/emitters.rs - Emission helpers (new)
+    - crates/llm-api-proxy/src/translation_common/mappings.rs - Mapping tables (new)
+    - crates/llm-api-proxy/src/translation_common/tests.rs - Unit tests (new)
+
+*** Implementation References
+
+    *Existing Converter Implementations (study for patterns):*
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - Mature O→A converter
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - Mature A→O converter
+
+    *SDK Type Definitions:*
+    - async-openai crate: =async_openai::types::chat= - OpenAI Chat types
+    - anthropic-ai-sdk crate: =anthropic_ai_sdk::types::message= - Anthropic types
+    - OpenAI Responses types not in async-openai; see Codex implementation
+
+    *Agent Implementations (real-world usage):*
+    - vendor/codex/codex-rs/core/src/client.rs - Codex OpenAI Responses API client
+    - vendor/codex/codex-rs/core/src/chat_completions.rs - Chat Completions handling
+    - vendor/opencode/packages/opencode/src/provider/transform.ts - OpenCode format transforms
+    - vendor/opencode/packages/opencode/src/provider/provider.ts - Provider abstraction
+
+    *Captured Request Examples:*
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/ - Real Codex requests
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/opencode/ - Real OpenCode requests
+
+    *API Documentation:*
+    - OpenAI Chat: https://platform.openai.com/docs/api-reference/chat
+    - OpenAI Responses: https://platform.openai.com/docs/api-reference/responses
+    - Anthropic Messages: https://docs.anthropic.com/en/api/messages
+
+** M35: Request Translation Unit Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M34
+   :END:
+
+   Unit test request parsing and translation for all format pairs.
+   Focus on non-streaming requests first to establish correct structure translation.
+
+*** Request Structure Differences
+
+    | Aspect | OpenAI Chat | OpenAI Responses | Anthropic |
+    |--------|-------------|------------------|-----------|
+    | Messages | =messages= array | =input= array | =messages= array |
+    | System | In messages as role | =instructions= field | Separate =system= field |
+    | Tools | =tools= array | =tools= array | =tools= array |
+    | Tool choice | =tool_choice= | =tool_choice= | =tool_choice= |
+    | Max tokens | =max_tokens= | =max_output_tokens= | =max_tokens= (required) |
+    | Temperature | =temperature= | =temperature= | =temperature= |
+
+*** Message Structure Differences
+
+    *OpenAI Chat*:
+    #+BEGIN_SRC json
+    {"role": "user", "content": "Hello"}
+    {"role": "assistant", "content": "Hi", "tool_calls": [...]}
+    {"role": "tool", "tool_call_id": "...", "content": "result"}
+    #+END_SRC
+
+    *OpenAI Responses*:
+    #+BEGIN_SRC json
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hi"}]}
+    {"type": "function_call", "id": "...", "name": "...", "arguments": "..."}
+    {"type": "function_call_output", "call_id": "...", "output": "result"}
+    #+END_SRC
+
+    *Anthropic*:
+    #+BEGIN_SRC json
+    {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
+    {"role": "assistant", "content": [{"type": "text", "text": "Hi"}, {"type": "tool_use", ...}]}
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "...", "content": "result"}]}
+    #+END_SRC
+
+*** Golden File Test Approach
+
+    For each translation pair, create:
+    1. Input request in source format (=input.json=)
+    2. Expected output in target format (=expected.json=)
+    3. Test that translates input and compares to expected
+
+    Golden files location: =tests/golden/translation/requests/=
+
+*** Deliverables
+
+    - [ ] Implement request parser for OpenAI Chat format
+    - [ ] Implement request parser for OpenAI Responses format
+    - [ ] Implement request parser for Anthropic format
+    - [ ] Create golden file test infrastructure
+    - [ ] Create golden files for all 6 translation pairs
+    - [ ] Unit test each translation pair with multiple scenarios
+    - [ ] Test edge cases (empty messages, tool-only requests, etc.)
+
+*** Test Scenarios per Pair
+
+    For each of the 6 translation pairs, test:
+    1. Simple text message (user only)
+    2. Multi-turn conversation (user + assistant + user)
+    3. System prompt handling
+    4. Tool definitions
+    5. Tool calls in assistant message
+    6. Tool results
+    7. Complex nested content
+
+*** Verification
+
+    - test_name: unit_request_openai_to_anthropic_simple
+      description: Simple OpenAI request translates to Anthropic
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/request_translation.rs
+
+    - test_name: unit_request_openai_to_anthropic_tools
+      description: OpenAI request with tools translates correctly
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/request_translation.rs
+
+    - test_name: unit_request_openai_to_responses_simple
+      description: OpenAI Chat to Responses translation
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/request_translation.rs
+
+    - test_name: unit_request_responses_to_anthropic_simple
+      description: Responses to Anthropic translation
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/request_translation.rs
+
+    - test_name: unit_request_golden_files_all_pairs
+      description: All golden file tests pass for request translation
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/golden_tests.rs
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/request_parsers.rs - Format-specific parsers (new)
+    - crates/llm-api-proxy/src/converters/request_emitters.rs - Format-specific emitters (new)
+    - crates/llm-api-proxy/src/converters/tests/request_translation.rs - Unit tests (new)
+    - tests/golden/translation/requests/ - Golden files (new)
+
+*** Implementation References
+
+    *Existing Request Handling:*
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - =convert_request()= function
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - =convert_request()= function
+
+    *Request Structure Examples:*
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/unknown/request.json - Codex Responses API request
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/opencode/unknown/request.json - OpenCode Anthropic request
+    - tests/e2e-tests/acp-client-runs-scenario/scenarios/ - More request examples in scenario files
+
+    *Type Definitions for Parsing:*
+    - async-openai crate: =async_openai::types::CreateChatCompletionRequest=
+    - anthropic-ai-sdk crate: =anthropic_ai_sdk::types::CreateMessageRequest=
+    - vendor/codex/codex-rs/core/src/client.rs - Responses API request building
+
+    *API Request Documentation:*
+    - OpenAI Chat: https://platform.openai.com/docs/api-reference/chat/create
+    - OpenAI Responses: https://platform.openai.com/docs/api-reference/responses/create
+    - Anthropic Messages: https://docs.anthropic.com/en/api/messages
+
+** M36: Response Translation Unit Tests (Non-Streaming)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M35
+   :END:
+
+   Unit test non-streaming response generation and translation for all format pairs.
+   Establish correct response structure before tackling streaming complexity.
+
+*** Response Structure Differences
+
+    | Aspect | OpenAI Chat | OpenAI Responses | Anthropic |
+    |--------|-------------|------------------|-----------|
+    | ID prefix | =chatcmpl-= | =resp-= | =msg_= |
+    | Content | =choices[0].message.content= | =output[].content[]= | =content[]= |
+    | Tool calls | =choices[0].message.tool_calls= | =output[]= (type=function_call) | =content[]= (type=tool_use) |
+    | Stop reason | =finish_reason= | =status= | =stop_reason= |
+    | Usage | =usage.prompt_tokens= | =usage.input_tokens= | =usage.input_tokens= |
+
+*** Stop Reason Mapping
+
+    | Semantic | OpenAI Chat | OpenAI Responses | Anthropic |
+    |----------|-------------|------------------|-----------|
+    | Normal end | =stop= | =completed= | =end_turn= |
+    | Token limit | =length= | =incomplete= | =max_tokens= |
+    | Tool use | =tool_calls= | =completed= (with fn_call) | =tool_use= |
+    | Content filter | =content_filter= | =failed= | N/A |
+
+*** Deliverables
+
+    - [ ] Implement response generator for OpenAI Chat format
+    - [ ] Implement response generator for OpenAI Responses format
+    - [ ] Implement response generator for Anthropic format
+    - [ ] Create golden file tests for response generation
+    - [ ] Unit test response translation for all 6 pairs
+    - [ ] Test tool call response formatting per format
+    - [ ] Test thinking block handling (Anthropic-specific)
+
+*** Test Scenarios per Pair
+
+    1. Simple text response
+    2. Response with single tool call
+    3. Response with multiple tool calls
+    4. Response with thinking blocks (where supported)
+    5. Response at token limit (max_tokens stop reason)
+    6. Response with usage statistics
+
+*** Verification
+
+    - test_name: unit_response_openai_generation
+      description: Generate valid OpenAI Chat response
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/response_translation.rs
+
+    - test_name: unit_response_responses_generation
+      description: Generate valid OpenAI Responses response
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/response_translation.rs
+
+    - test_name: unit_response_anthropic_generation
+      description: Generate valid Anthropic response
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/response_translation.rs
+
+    - test_name: unit_response_tool_calls_all_formats
+      description: Tool calls formatted correctly in all formats
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/response_translation.rs
+
+    - test_name: unit_response_stop_reason_mapping
+      description: Stop reasons map correctly between formats
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/response_translation.rs
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/response_generators.rs - Format-specific generators (new)
+    - crates/llm-api-proxy/src/converters/tests/response_translation.rs - Unit tests (new)
+    - tests/golden/translation/responses/ - Golden files (new)
+
+*** Implementation References
+
+    *Existing Response Handling:*
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - =convert_response()= function
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - =convert_response()= function
+
+    *Response Structure Examples:*
+    - tests/e2e-tests/acp-client-runs-scenario/scenarios/ - Expected response formats in scenario files
+    - crates/llm-api-proxy/src/test_server/mock_responses.rs - Mock response generation
+
+    *Type Definitions for Response Generation:*
+    - async-openai crate: =async_openai::types::CreateChatCompletionResponse=
+    - anthropic-ai-sdk crate: =anthropic_ai_sdk::types::Message= (response type)
+    - vendor/codex/codex-rs/core/src/chat_completions.rs - Response handling
+
+    *Stop Reason Mappings:*
+    - OpenAI Chat: =finish_reason= in =choices[].finish_reason= (stop, length, tool_calls, content_filter)
+    - OpenAI Responses: =status= field (completed, incomplete, failed)
+    - Anthropic: =stop_reason= field (end_turn, max_tokens, tool_use, stop_sequence)
+
+    *API Response Documentation:*
+    - OpenAI Chat: https://platform.openai.com/docs/api-reference/chat/object
+    - OpenAI Responses: https://platform.openai.com/docs/api-reference/responses/object
+    - Anthropic Messages: https://docs.anthropic.com/en/api/messages#response
+
+** M37: Streaming Translation Unit Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M36
+   :END:
+
+   Unit test streaming event generation for all formats. This is the most complex
+   translation task due to fundamentally different event models between formats.
+
+*** Streaming Event Model Differences
+
+    *OpenAI Chat Streaming*:
+    #+BEGIN_SRC text
+    data: {"choices":[{"delta":{"role":"assistant"}}]}
+    data: {"choices":[{"delta":{"content":"Hello"}}]}
+    data: {"choices":[{"delta":{"content":" world"}}]}
+    data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+    data: [DONE]
+    #+END_SRC
+
+    *OpenAI Responses Streaming*:
+    #+BEGIN_SRC text
+    event: response.created
+    data: {"type":"response.created","response":{"id":"resp-...","status":"in_progress"}}
+
+    event: response.output_text.delta
+    data: {"type":"response.output_text.delta","delta":"Hello"}
+
+    event: response.output_text.delta
+    data: {"type":"response.output_text.delta","delta":" world"}
+
+    event: response.completed
+    data: {"type":"response.completed","response":{"status":"completed"}}
+    #+END_SRC
+
+    *Anthropic Streaming*:
+    #+BEGIN_SRC text
+    event: message_start
+    data: {"type":"message_start","message":{"id":"msg_..."}}
+
+    event: content_block_start
+    data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
+
+    event: content_block_delta
+    data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+    event: content_block_delta
+    data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}
+
+    event: content_block_stop
+    data: {"type":"content_block_stop","index":0}
+
+    event: message_stop
+    data: {"type":"message_stop"}
+    #+END_SRC
+
+*** Streaming Tool Calls
+
+    Tool call streaming is particularly complex:
+    - OpenAI: Streams function arguments incrementally in =delta.tool_calls[].function.arguments=
+    - Responses: =response.function_call_arguments.delta= events
+    - Anthropic: =content_block_delta= with =input_json_delta=
+
+    Translating requires:
+    - Buffering partial arguments
+    - Tracking tool call indices
+    - Synthesizing start/stop events when format doesn't have them
+
+*** Stateful Streaming Translator
+
+    #+BEGIN_SRC rust
+    /// Stateful translator for streaming events
+    trait StreamingTranslator {
+        /// Feed input event, get zero or more output events
+        fn translate(&mut self, event: &str) -> Result<Vec<String>>;
+
+        /// Signal end of stream, flush any buffered events
+        fn finish(&mut self) -> Result<Vec<String>>;
+    }
+
+    /// Per-format implementations track state
+    struct OpenAIToAnthropicStreaming {
+        current_content_index: u32,
+        tool_call_buffer: HashMap<u32, PartialToolCall>,
+        started: bool,
+    }
+    #+END_SRC
+
+*** Deliverables
+
+    - [ ] Implement streaming event generator for OpenAI Chat
+    - [ ] Implement streaming event generator for OpenAI Responses
+    - [ ] Implement streaming event generator for Anthropic
+    - [ ] Implement stateful streaming translator trait
+    - [ ] Unit test event sequences for simple text streaming
+    - [ ] Unit test event sequences for tool call streaming
+    - [ ] Test SSE formatting correctness per format
+    - [ ] Test event ordering and completeness
+
+*** Test Scenarios
+
+    1. Simple text streaming (verify delta accumulation)
+    2. Multi-chunk tool call arguments
+    3. Multiple tool calls in sequence
+    4. Mixed text and tool calls
+    5. Thinking block streaming (Anthropic)
+    6. Aborted stream (incomplete)
+
+*** Verification
+
+    - test_name: unit_streaming_openai_text
+      description: OpenAI Chat streaming generates correct events
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+    - test_name: unit_streaming_responses_text
+      description: OpenAI Responses streaming generates correct events
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+    - test_name: unit_streaming_anthropic_text
+      description: Anthropic streaming generates correct events
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+    - test_name: unit_streaming_tool_calls_all_formats
+      description: Tool call streaming works in all formats
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+    - test_name: unit_streaming_translator_openai_to_anthropic
+      description: Stateful translation OpenAI→Anthropic streaming
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+    - test_name: unit_streaming_translator_responses_to_anthropic
+      description: Stateful translation Responses→Anthropic streaming
+      status: pending
+      file: crates/llm-api-proxy/src/converters/tests/streaming_translation.rs
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/streaming_generators.rs - Event generators (new)
+    - crates/llm-api-proxy/src/converters/streaming_translators.rs - Stateful translators (new)
+    - crates/llm-api-proxy/src/converters/tests/streaming_translation.rs - Unit tests (new)
+
+*** Implementation References
+
+    *Existing Streaming Implementations:*
+    - crates/llm-api-proxy/src/proxy/sse.rs - SSE parsing and event handling
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - =convert_stream_chunk()=
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - =convert_stream_chunk()=
+
+    *Agent Streaming Clients (study event consumption):*
+    - vendor/codex/codex-rs/core/src/chat_completions.rs - OpenAI Chat streaming
+    - vendor/codex/codex-rs/core/src/client.rs - Responses API streaming (=ResponseEvent=)
+    - vendor/opencode/packages/opencode/src/provider/anthropic.ts - Anthropic streaming
+    - vendor/opencode/packages/opencode/src/provider/openai.ts - OpenAI streaming
+
+    *SSE Event Format Documentation:*
+    - OpenAI Chat: https://platform.openai.com/docs/api-reference/chat/create#chat-create-stream
+    - OpenAI Responses: https://platform.openai.com/docs/api-reference/responses/create#responses-create-stream
+    - Anthropic: https://docs.anthropic.com/en/api/messages-streaming
+
+    *Streaming Event Examples:*
+    - OpenAI Chat: =data: {"choices":[{"delta":{"content":"..."}}]}=
+    - OpenAI Responses: =event: response.output_text.delta= + =data: {...}=
+    - Anthropic: =event: content_block_delta= + =data: {"type":"content_block_delta",...}=
+
+    *Key Challenges (reference existing solutions):*
+    - Partial JSON buffering: See Codex =ResponseEvent= accumulator
+    - Content block tracking: See Anthropic =content_block_start/stop= handling
+    - Tool call argument streaming: Different chunking strategies per format
+
+** M38: OpenAI Responses API Translation Pairs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M37
+   :END:
+
+   Implement and test the 4 new translation pairs involving OpenAI Responses API.
+   The existing OpenAI Chat ↔ Anthropic translation is covered by M28.
+
+*** New Translation Pairs
+
+    | Pair | Complexity | Notes |
+    |------|------------|-------|
+    | OpenAI Chat → Responses | Low | Same family, structural reshaping |
+    | Responses → OpenAI Chat | Low | Same family, structural reshaping |
+    | Anthropic → Responses | Medium | Cross-family, different conventions |
+    | Responses → Anthropic | Medium | Cross-family, thinking blocks |
+
+*** OpenAI Family Translations (Chat ↔ Responses)
+
+    These are relatively straightforward since they're the same family:
+    - Message structure: =messages= ↔ =input= with type wrappers
+    - System prompt: role message ↔ =instructions= field
+    - Tool calls: =tool_calls= array ↔ =function_call= items
+    - Streaming: Different event names but similar semantics
+
+*** Cross-Family Translations (Responses ↔ Anthropic)
+
+    More complex due to different philosophies:
+    - Content structure: Typed items vs content blocks
+    - Tool results: =function_call_output= item vs =tool_result= in user message
+    - Thinking: =reasoning.encrypted_content= vs =thinking= blocks (lossy!)
+
+*** Deliverables
+
+    - [ ] Implement OpenAI Chat → Responses translator
+    - [ ] Implement Responses → OpenAI Chat translator
+    - [ ] Implement Anthropic → Responses translator
+    - [ ] Implement Responses → Anthropic translator
+    - [ ] Integration tests for each new pair (non-streaming)
+    - [ ] Integration tests for each new pair (streaming)
+    - [ ] Document translation limitations (thinking blocks, etc.)
+
+*** Verification
+
+    - test_name: e2e_translation_chat_to_responses_simple
+      description: OpenAI Chat request works with Responses backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+    - test_name: e2e_translation_responses_to_chat_simple
+      description: Responses request works with OpenAI Chat backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+    - test_name: e2e_translation_anthropic_to_responses_simple
+      description: Anthropic request works with Responses backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+    - test_name: e2e_translation_responses_to_anthropic_simple
+      description: Responses request works with Anthropic backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+    - test_name: e2e_translation_responses_pairs_tools
+      description: Tool calls work in all Responses translation pairs
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+    - test_name: e2e_translation_responses_pairs_streaming
+      description: Streaming works in all Responses translation pairs
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/converters/chat_to_responses.rs - Chat→Responses (new)
+    - crates/llm-api-proxy/src/converters/responses_to_chat.rs - Responses→Chat (new)
+    - crates/llm-api-proxy/src/converters/anthropic_to_responses.rs - Anthropic→Responses (new)
+    - crates/llm-api-proxy/src/converters/responses_to_anthropic.rs - Responses→Anthropic (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs - E2E tests (new)
+
+*** Implementation References
+
+    *OpenAI Responses API (Primary Reference):*
+    - vendor/codex/codex-rs/core/src/client.rs - Complete Responses API client implementation
+    - vendor/codex/codex-rs/core/src/types.rs - Responses API types (=ResponseEvent=, etc.)
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/ - Captured Codex requests
+
+    *OpenAI Family Translation (Chat ↔ Responses):*
+    - Key mapping: =messages= ↔ =input= array with type wrappers
+    - Key mapping: system role message ↔ =instructions= field
+    - Key mapping: =tool_calls= array ↔ separate =function_call= items in input
+
+    *Cross-Family Translation (Responses ↔ Anthropic):*
+    - tests/e2e-tests/acp-client-runs-scenario/agent-requests/opencode/ - OpenCode Anthropic requests
+    - vendor/opencode/packages/opencode/src/provider/anthropic.ts - Anthropic format reference
+    - Key challenge: =reasoning.encrypted_content= (Responses) has no Anthropic equivalent
+
+    *Thinking/Reasoning Block Handling:*
+    - Anthropic =thinking= blocks: vendor/opencode docs
+    - Responses =reasoning= field: vendor/codex/codex-rs/core/src/client.rs
+    - Translation is lossy - document in test expectations
+
+    *API Documentation for Responses Format:*
+    - Full spec: https://platform.openai.com/docs/api-reference/responses
+    - Streaming: https://platform.openai.com/docs/api-reference/responses/create#responses-create-stream
+    - Event types: response.created, response.output_text.delta, response.function_call_arguments.delta, etc.
+
+** M39: Complete Translation Matrix E2E Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M38
+   :END:
+
+   Comprehensive E2E testing of all 6 translation direction pairs with full feature
+   coverage: tool calls, streaming, thinking blocks, and edge cases.
+
+*** Full Translation Matrix
+
+    #+BEGIN_SRC text
+                        Target Format
+                   ┌─────────────────────────────────────┐
+                   │  OpenAI Chat  │  Responses  │ Anthropic │
+    ┌──────────────┼───────────────┼─────────────┼───────────┤
+    │ OpenAI Chat  │      -        │    M38      │    M28    │
+    │ Responses    │     M38       │      -      │    M38    │
+    │ Anthropic    │     M28       │    M38      │     -     │
+    └──────────────┴───────────────┴─────────────┴───────────┘
+    #+END_SRC
+
+*** Test Coverage Requirements
+
+    For EACH of the 6 translation pairs, verify:
+
+    *Basic Functionality*:
+    - [ ] Simple text message and response
+    - [ ] Multi-turn conversation context preserved
+    - [ ] System prompt translated correctly
+
+    *Tool Calls*:
+    - [ ] Tool definitions translated
+    - [ ] Tool calls in response translated
+    - [ ] Tool results in request translated
+    - [ ] Multiple tool calls handled
+
+    *Streaming*:
+    - [ ] Text streaming works
+    - [ ] Tool call streaming works
+    - [ ] Stop reason communicated correctly
+    - [ ] Usage statistics translated
+
+    *Edge Cases*:
+    - [ ] Empty messages handled
+    - [ ] Unicode content preserved
+    - [ ] Large payloads handled
+    - [ ] Concurrent requests don't interfere
+
+*** Thinking Block Matrix
+
+    | Source | Target | Behavior |
+    |--------|--------|----------|
+    | Anthropic (has thinking) | OpenAI Chat | Thinking dropped or converted to text |
+    | Anthropic (has thinking) | Responses | Thinking dropped (no equivalent) |
+    | Responses (has reasoning) | Anthropic | Reasoning dropped (encrypted) |
+    | Responses (has reasoning) | OpenAI Chat | Reasoning dropped |
+
+*** Performance Baseline
+
+    Establish baseline metrics for translation overhead:
+    - Request translation latency (p50, p95, p99)
+    - Response translation latency
+    - Streaming event translation latency
+    - Memory overhead per translation
+
+*** Deliverables
+
+    - [ ] Create comprehensive test scenarios for each pair
+    - [ ] Test all basic functionality combinations
+    - [ ] Test all tool call scenarios
+    - [ ] Test all streaming scenarios
+    - [ ] Document known limitations and lossy translations
+    - [ ] Establish performance baselines
+    - [ ] Create translation compatibility matrix documentation
+
+*** Verification
+
+    - test_name: e2e_matrix_all_pairs_simple
+      description: All 6 pairs handle simple requests
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+    - test_name: e2e_matrix_all_pairs_tools
+      description: All 6 pairs handle tool calls
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+    - test_name: e2e_matrix_all_pairs_streaming
+      description: All 6 pairs handle streaming
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+    - test_name: e2e_matrix_all_pairs_multi_turn
+      description: All 6 pairs preserve conversation context
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+    - test_name: e2e_matrix_thinking_blocks_handling
+      description: Thinking blocks handled appropriately per pair
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+    - test_name: e2e_matrix_concurrent_translations
+      description: Concurrent requests don't interfere
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_matrix.rs - Matrix tests (new)
+    - tests/scenarios/e2e/translation_matrix/ - Scenarios for each pair (new)
+    - docs/translation-compatibility-matrix.md - Documentation (new)
+
+*** Implementation References
+
+    *Translation Matrix Overview:*
+    #+BEGIN_SRC text
+    6 Translation Pairs:
+    1. OpenAI Chat → Anthropic (M28, existing)
+    2. Anthropic → OpenAI Chat (M28, existing)
+    3. OpenAI Chat → Responses (M38)
+    4. Responses → OpenAI Chat (M38)
+    5. Anthropic → Responses (M38)
+    6. Responses → Anthropic (M38)
+    #+END_SRC
+
+    *Existing E2E Test Patterns (follow for consistency):*
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_tests.rs - Live E2E test structure
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_basic.rs - Basic translation tests
+    - tests/e2e-tests/acp-client-runs-scenario/src/fixtures.rs - Test fixture setup
+    - tests/e2e-tests/acp-client-runs-scenario/src/mock_server.rs - Mock server utilities
+
+    *Feature Coverage Checklist per Pair:*
+    - Simple text: Use existing =simple_hello= scenarios as templates
+    - Multi-turn: Reference =multi_turn= scenarios
+    - Tool calls: Reference =tools= and =function_calling= scenarios
+    - Streaming: Reference =streaming= scenarios
+
+    *Known Lossy Translations (document in test assertions):*
+    - Anthropic thinking → OpenAI: Dropped or converted to text prefix
+    - Anthropic thinking → Responses: Dropped (no =reasoning= equivalent for plain thinking)
+    - Responses reasoning → Anthropic: Dropped (encrypted content can't be re-encrypted)
+    - Responses reasoning → OpenAI Chat: Dropped
+
+    *Performance Testing References:*
+    - Use =std::time::Instant= for latency measurements
+    - Consider =criterion= benchmarks if overhead is significant
+    - Baseline: translation should add <1ms to request/response latency
+
+    *API Documentation (Complete Set):*
+    - OpenAI Chat: https://platform.openai.com/docs/api-reference/chat
+    - OpenAI Responses: https://platform.openai.com/docs/api-reference/responses
+    - Anthropic Messages: https://docs.anthropic.com/en/api/messages

@@ -1,0 +1,27 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: ap_basic_roundtrip
+tags: [access-point, basic]
+acp:
+  capabilities:
+    loadSession: true
+    promptCapabilities:
+      image: false
+      audio: false
+      files: true
+      richText: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test access-point routing'
+
+  - sessionStart:
+      sessionId: 'ap-basic-test'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Access-point is routing messages correctly.'
+          - relativeTime: 50
+            content: ' Mock agent received the prompt and is responding.'
