@@ -92,6 +92,8 @@ dependencies = [
 name = "agentfs"
 version = "0.1.0"
 dependencies = [
+ "agentfs-client",
+ "agentfs-concurrency-stress-tests",
  "agentfs-core",
  "agentfs-proto",
  "ah-fs-snapshots-daemon",
