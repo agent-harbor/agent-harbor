@@ -1,0 +1,42 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Simple Text Response E2E - Long Content
+description: E2E test with long text for streaming verification
+tags: [e2e, live, streaming, m22]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Tell me about the history of computing'
+        expectedResponse:
+          sessionId: 'e2e-long'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-long'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'The history of computing is a fascinating journey that spans several millennia. '
+          - relativeTime: 50
+            content: 'Early computing devices include the abacus, which dates back to ancient times. '
+          - relativeTime: 100
+            content: 'In the 17th century, mechanical calculators were developed by pioneers like Blaise Pascal and Gottfried Wilhelm Leibniz. '
+          - relativeTime: 150
+            content: 'Charles Babbage designed the Analytical Engine in the 1830s, considered the first general-purpose computer design. '
+          - relativeTime: 200
+            content: 'Ada Lovelace, who worked with Babbage, is often credited as the first computer programmer. '
+          - relativeTime: 250
+            content: 'The 20th century saw rapid advancement with electronic computers like ENIAC, UNIVAC, and the development of transistors. '
+          - relativeTime: 300
+            content: 'The invention of the integrated circuit in the 1950s and the microprocessor in the 1970s revolutionized computing. '
+          - relativeTime: 350
+            content: 'Personal computers became mainstream in the 1980s with companies like Apple and IBM. '
+          - relativeTime: 400
+            content: 'The internet and World Wide Web transformed computing in the 1990s, connecting billions of devices worldwide. '
+          - relativeTime: 450
+            content: 'Today, computing encompasses cloud computing, artificial intelligence, quantum computing, and ubiquitous mobile devices.'
+expect:
+  stopReason: end_turn

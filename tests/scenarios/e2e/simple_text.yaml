@@ -1,0 +1,24 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Simple Text Response E2E
+description: First complete E2E test with proxy, OpenCode, and simple text scenario
+tags: [e2e, live, simple, m22]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Say hello'
+        expectedResponse:
+          sessionId: 'e2e-simple'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-simple'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! How can I help you today?'
+expect:
+  stopReason: end_turn
