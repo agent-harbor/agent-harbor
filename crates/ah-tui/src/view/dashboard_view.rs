@@ -55,7 +55,7 @@ use ah_domain_types::TaskState;
 use ah_domain_types::task::ToolStatus;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 // ============================================================================
 // CONTROL CONSTANTS
@@ -80,6 +80,13 @@ enum DisplayItem {
     Task(String), // Task ID
     FilterBar,
     Spacer,
+}
+
+/// Button areas returned from render_task_card for hit testing
+#[derive(Debug, Default)]
+struct TaskCardButtons {
+    pub copy_button: Option<Rect>,
+    pub stop_button: Option<Rect>,
 }
 
 /// Helper to draw a string at a specific position with color
@@ -356,7 +363,7 @@ pub fn render(
             DisplayItem::Task(id) => {
                 // Find and render the card using fast lookup
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    let (card_index, draft_layout) = match card_info.card_type {
+                    let (card_index, draft_layout, task_buttons) = match card_info.card_type {
                         TaskCardTypeEnum::Draft => {
                             let card = &view_model.draft_cards[card_info.index];
                             let is_selected = matches!(view_model.focus_element, DashboardFocusState::DraftTask(idx) if idx == card_info.index);
@@ -375,15 +382,24 @@ pub fn render(
 
                             // Store textarea area for autocomplete positioning
                             view_model.last_textarea_area = Some(layout.textarea);
-                            (0, Some(layout)) // Draft card is always at index 0
+                            (0, Some(layout), None) // Draft card is always at index 0
                         }
                         TaskCardTypeEnum::Task => {
                             if let Ok(card_guard) = view_model.task_cards[card_info.index].lock() {
                                 let is_selected = matches!(view_model.focus_element, DashboardFocusState::ExistingTask(idx) if idx == card_info.index);
-                                render_task_card(frame, rect, &card_guard, &theme, is_selected);
-                                (card_info.index + 1, None) // Task cards start at index 1 (after draft)
+                                let buttons = render_task_card(
+                                    frame,
+                                    rect,
+                                    &card_guard,
+                                    &theme,
+                                    is_selected,
+                                    hit_registry,
+                                    card_info.index,
+                                );
+
+                                (card_info.index + 1, None, Some(buttons)) // Task cards start at index 1 (after draft), return buttons for later registration
                             } else {
-                                (card_info.index + 1, None)
+                                (card_info.index + 1, None, None)
                             }
                         }
                     };
@@ -398,6 +414,26 @@ pub fn render(
                         if let Some(info_rect) = task_info_button_rect(rect) {
                             hit_registry
                                 .register(info_rect, MouseAction::OpenTaskInfo(card_info.index));
+                        }
+                    }
+
+                    // For task cards, register button hit areas AFTER SelectCard so they take precedence
+                    if let Some(buttons) = task_buttons {
+                        if let Some(copy_area) = buttons.copy_button {
+                            debug!(
+                                "Registering COPY button hit area for task {} AFTER SelectCard: {:?}",
+                                card_info.index, copy_area
+                            );
+                            hit_registry
+                                .register(copy_area, MouseAction::CopyTaskInfo(card_info.index));
+                        }
+                        if let Some(stop_area) = buttons.stop_button {
+                            debug!(
+                                "Registering STOP button hit area for task {} AFTER SelectCard: {:?}",
+                                card_info.index, stop_area
+                            );
+                            hit_registry
+                                .register(stop_area, MouseAction::StopTask(card_info.index));
                         }
                     }
 
@@ -578,7 +614,9 @@ fn render_task_card(
     card: &TaskExecutionViewModel,
     theme: &Theme,
     is_selected: bool,
-) {
+    _hit_registry: &mut HitTestRegistry<MouseAction>,
+    _task_index: usize,
+) -> TaskCardButtons {
     // Clear the area and set background
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
@@ -653,17 +691,24 @@ fn render_task_card(
             | TaskState::Stopped
     );
 
+    let mut buttons = TaskCardButtons::default();
+
     if is_active {
-        // Build Stop button control box
+        // Build Copy and Stop button control boxes
+        let copy_label = " Copy ";
+        let copy_width = copy_label.len();
+        let copy_box_width = copy_width + 2; // top/bottom: ╭──────╮
+
         let stop_label = " Stop ";
         let stop_width = stop_label.len();
         let stop_box_width = stop_width + 2; // top/bottom: ╭──────╮
 
-        // Calculate remaining space between title and Stop button
-        // Need space for: stop box (8) + connecting ─ (1) + closing corner ╮ (1)
+        // Calculate remaining space between title and buttons
+        // Need space for: copy box + stop box + connectors + closing corner
+        let total_buttons_width = copy_box_width + stop_box_width + 2; // +2 for connectors
         let total_remaining =
             (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
-        let separator_width = total_remaining.saturating_sub(stop_box_width + 1); // +1 for ─
+        let separator_width = total_remaining.saturating_sub(total_buttons_width);
 
         // Render separator
         draw_string_at(frame, x, top_y, &" ".repeat(separator_width), border_fg);
@@ -689,7 +734,51 @@ fn render_task_card(
             }
         }
 
+        // Render Copy button box (3 lines)
+        let copy_button_x = x;
+        let copy_style = if matches!(card.focus_element, TaskExecutionFocusState::CopyButton) {
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        };
+
+        // Top: ╭──────╮
+        let copy_top_cap = format!("╭{}╮", "─".repeat(copy_width));
+        draw_string_at(frame, x, top_y, &copy_top_cap, border_fg);
+
+        // Mid: ┤ Copy ├
+        draw_string_at(frame, x, main_y, "┤", border_fg);
+        // Render Copy label with styling
+        for (i, ch) in copy_label.chars().enumerate() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x + 1 + i as u16, main_y)) {
+                cell.set_char(ch);
+                cell.set_style(copy_style);
+            }
+        }
+        draw_string_at(frame, x + 1 + copy_width as u16, main_y, "├", border_fg);
+
+        // Bot: ╰──────╯
+        let copy_bot_cap = format!("╰{}╯", "─".repeat(copy_width));
+        draw_string_at(frame, x, bottom_y, &copy_bot_cap, border_fg);
+
+        // Store Copy button area for hit testing
+        let copy_rect = Rect {
+            x: copy_button_x,
+            y: top_y,
+            width: copy_box_width as u16,
+            height: 3,
+        };
+        debug!("Created COPY button rect: {:?}", copy_rect);
+        buttons.copy_button = Some(copy_rect);
+
+        x += copy_box_width as u16;
+
+        // Add connector between Copy and Stop buttons
+        draw_string_at(frame, x, main_y, "─", border_fg);
+        x += 1;
+
         // Render Stop button box (3 lines)
+        let stop_button_x = x;
         let stop_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
             Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD)
         } else {
@@ -714,6 +803,16 @@ fn render_task_card(
         // Bot: ╰──────╯
         let bot_cap = format!("╰{}╯", "─".repeat(stop_width));
         draw_string_at(frame, x, bottom_y, &bot_cap, border_fg);
+
+        // Store Stop button area for hit testing
+        let stop_rect = Rect {
+            x: stop_button_x,
+            y: top_y,
+            width: stop_box_width as u16,
+            height: 3,
+        };
+        debug!("Created STOP button rect: {:?}", stop_rect);
+        buttons.stop_button = Some(stop_rect);
 
         x += stop_box_width as u16;
 
@@ -795,6 +894,8 @@ fn render_task_card(
         border_fg,
     );
     draw_string_at(frame, area.x + area.width - 1, bottom_y, "╯", border_fg);
+
+    buttons
 }
 
 /// Render active task card content (metadata and activity)
