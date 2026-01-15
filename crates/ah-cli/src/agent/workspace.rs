@@ -160,6 +160,36 @@ impl WorkspacePrepareArgs {
                     );
                 }
             }
+            FsSnapshotsType::AgentfsFuse => {
+                #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                {
+                    tracing::debug!("Selected AgentFS FUSE provider");
+                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                }
+                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                {
+                    tracing::error!(
+                        "AgentFS FUSE provider not available - requires Linux with agentfs feature"
+                    );
+                    anyhow::bail!(
+                        "AgentFS FUSE is only available on Linux with the agentfs feature enabled"
+                    );
+                }
+            }
+            FsSnapshotsType::AgentfsInterpose => {
+                #[cfg(target_os = "macos")]
+                {
+                    tracing::error!("AgentFS Interpose provider not yet implemented for macOS");
+                    anyhow::bail!(
+                        "AgentFS Interpose is not yet implemented. Use 'agentfs' or 'auto' instead."
+                    );
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    tracing::error!("AgentFS Interpose is only available on macOS");
+                    anyhow::bail!("AgentFS Interpose is only available on macOS");
+                }
+            }
             FsSnapshotsType::Auto => {
                 tracing::debug!("Auto-detecting filesystem snapshot provider");
                 match ah_fs_snapshots::provider_for(&repo_path) {
@@ -177,8 +207,6 @@ impl WorkspacePrepareArgs {
                 tracing::error!("Filesystem snapshots are disabled");
                 anyhow::bail!("Filesystem snapshots are disabled");
             }
-            FsSnapshotsType::AgentfsFuse => todo!(),
-            FsSnapshotsType::AgentfsInterpose => todo!(),
         };
 
         // Prepare the isolated workspace
