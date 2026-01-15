@@ -1,0 +1,44 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M10: Session Cancellation - Cancel during streaming response
+#
+# This scenario tests the cancellation flow when a user cancels
+# during an ongoing streaming response. The expected behavior is:
+# 1. User sends a prompt
+# 2. Agent starts streaming a response
+# 3. User cancels the session
+# 4. Agent stops streaming and returns StopReason::Cancelled
+
+name: cancel_during_response
+tags: [acp, cancellation, M10, session]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'cancel-test-session'
+
+  # User sends a prompt
+  - userInputs:
+      - relativeTime: 0
+        input: 'Tell me a very long story about AI agents'
+        expectedResponse:
+          sessionId: 'cancel-test-session'
+          stopReason: 'Cancelled'
+
+  # Agent starts responding
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Once upon a time, in a digital realm far, far away, there lived an AI agent named Claude. Claude was a helpful assistant who...'
+
+  # User cancels the session while response is streaming
+  # Note: This triggers a session/cancel notification to the agent
+  - userCancelSession: true
+
+  # The PromptResponse should return with StopReason::Cancelled
+  # (This is validated in the expectedResponse above)

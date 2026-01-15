@@ -1,0 +1,45 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M10: Session Cancellation - Cancel during tool execution
+#
+# This scenario tests the cancellation flow when a user cancels
+# during an ongoing tool execution. The expected behavior is:
+# 1. User sends a prompt requesting tool execution
+# 2. Agent initiates a tool call (e.g., terminal command)
+# 3. Tool execution is in progress
+# 4. User cancels the session
+# 5. Agent aborts tool execution and returns StopReason::Cancelled
+
+name: cancel_during_tool
+tags: [acp, cancellation, M10, session, tools]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'cancel-tool-session'
+
+  # User sends a prompt requesting tool execution
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run a long-running command: sleep 60'
+        expectedResponse:
+          sessionId: 'cancel-tool-session'
+          stopReason: 'Cancelled'
+
+  # Agent initiates a tool call
+  - agentToolUse:
+      toolName: terminal_execute
+      toolCallId: tool-1
+      title: Execute sleep command
+      status: ok
+
+  # User cancels the session while tool is executing
+  - userCancelSession: true
+
+  # The tool execution should be aborted and PromptResponse
+  # should return with StopReason::Cancelled

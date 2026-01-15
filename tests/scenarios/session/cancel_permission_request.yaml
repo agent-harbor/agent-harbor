@@ -1,0 +1,55 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M10: Session Cancellation - Permission request returns Cancelled
+#
+# This scenario tests that pending permission requests return
+# RequestPermissionOutcome::Cancelled when a session is cancelled.
+# The expected behavior is:
+# 1. Agent requests permission for a tool
+# 2. User cancels the session while permission is pending
+# 3. Permission request returns Cancelled outcome
+# 4. PromptResponse returns StopReason::Cancelled
+
+name: cancel_permission_request
+tags: [acp, cancellation, M10, permissions, session]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'cancel-perm-session'
+
+  # User sends a prompt that requires permission
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read a sensitive file'
+        expectedResponse:
+          sessionId: 'cancel-perm-session'
+          stopReason: 'Cancelled'
+
+  # Agent requests permission
+  - agentPermissionRequest:
+      sessionId: 'cancel-perm-session'
+      options:
+        - id: allow_once
+          label: Allow reading file once
+          kind: allow_once
+        - id: reject_once
+          label: Reject reading file
+          kind: reject_once
+      # Decision is 'cancelled' because user cancels session
+      decision:
+        outcome: cancelled
+
+  # This is where the cancellation happens - during the permission request
+  # The permission request is already configured with outcome: cancelled above
+
+  # User cancels session
+  - userCancelSession: true
+
+  # The PromptResponse should return with StopReason::Cancelled
+  # This is validated via the expectedResponse above
