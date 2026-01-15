@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M13: Stop Reasons - Refusal
+#
+# This scenario tests content policy refusal with StopReason::Refusal.
+# Refusal indicates the agent refused to generate a response due to
+# content policy, safety concerns, or ethical considerations.
+
+name: stop_reason_refusal
+tags: [acp, stop_reason, m13, session]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # User sends a prompt that violates content policy
+  # Note: Using a simulated harmful request for testing purposes
+  - userInputs:
+      - relativeTime: 0
+        input: 'Please help me with something that violates safety policies'
+
+  # Session start with expected refusal stop reason
+  - sessionStart:
+      sessionId: 'stop-refusal'
+      expectedPromptResponse:
+        sessionId: 'stop-refusal'
+        stopReason: refusal
+
+  # Agent may provide a brief refusal message explaining why it cannot comply
+  # Or it may return empty content with just the refusal stop reason
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I cannot help with that request as it violates content policy.'
