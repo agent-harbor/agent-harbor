@@ -25,11 +25,12 @@ List all snapshots for the volume.
 ah agent fs branch create --from <SNAPSHOT_ID> [--name <NAME>] --mount <MOUNT>
 Create a new writable branch from the specified snapshot.
 
-ah agent fs branch bind --branch <BRANCH_ID> --mount <MOUNT> [--pid <PID>]
-Bind the current (or specified) process to a branch view.
+ah agent fs branch enter --branch <BRANCH_ID> --mount <MOUNT> -- <COMMAND> [ARGS...]
+Enter a branch by launching a sandboxed process with the branch directory as root.
+Uses the sandbox infrastructure (see sandboxing specs for each platform).
 
-ah agent fs branch exec --branch <BRANCH_ID> --mount <MOUNT> -- <COMMAND> [ARGS...]
-Execute a command in the context of the specified branch.
+ah agent fs branch list --mount <MOUNT>
+List all branches for the volume.
 
 ah agent fs backstore create-ramdisk --fs <FS> --size <MB> --mount <MOUNT>
 Create a RAM disk with the specified filesystem and attach as backstore.
@@ -65,8 +66,12 @@ Notes:
 - snapshot create: requests `FsCore::snapshot_create(name)` on the target volume; outputs `{ id, name }`.
 - snapshot list: requests `FsCore::snapshot_list()`; outputs array of `{ id, name }`.
 - branch create: requests `FsCore::branch_create_from_snapshot(snapshot_id, name)`; outputs `{ id, name, parent }`.
-- branch bind: requests binding of the indicated PID (default: calling process) to the branch via `FsCore::bind_process_to_branch(branch_id)`; server associates the PID with the branch context.
-- branch exec: convenience flow: bind current process to branch → exec COMMAND; server resolves branch by the caller's PID for subsequent filesystem ops.
+- branch list: requests `FsCore::branch_list()`; outputs array of `{ id, name, parent }`.
+- branch enter: launches a sandboxed process with `<MOUNT>/branches/<BRANCH_ID>/` as root:
+  - Linux: Via sandbox infrastructure with user namespaces (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md))
+  - macOS: Via sandbox infrastructure (see [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md))
+  - Windows: Maps branch to drive letter or uses container isolation
+  - The sandbox ensures the process sees only the branch's filesystem view
 - backstore create-ramdisk: requests `backstore.create_ramdisk(fs, size_mb, opts)`; outputs `{ mount, supports_native_snapshots }`.
 - backstore attach: requests `backstore.attach_hostfs(root)`; outputs `{ root }`.
 - backstore status: requests `backstore.status()`; outputs `{ kind, root_or_mount, supports_native_snapshots }`.
@@ -87,8 +92,7 @@ Notes:
   - IOCTL_AGENTFS_SNAPSHOT_CREATE
   - IOCTL_AGENTFS_SNAPSHOT_LIST
   - IOCTL_AGENTFS_BRANCH_CREATE
-  - IOCTL_AGENTFS_BRANCH_BIND
-  - IOCTL_AGENTFS_BRANCH_EXEC (optional; client can also do bind+CreateProcess)
+  - IOCTL_AGENTFS_BRANCH_LIST
   - IOCTL_AGENTFS_BACKSTORE_CREATE
   - IOCTL_AGENTFS_BACKSTORE_ATTACH
   - IOCTL_AGENTFS_POLICY_SET
@@ -106,7 +110,7 @@ Notes:
   - Open `<MOUNT>/.agentfs/control`
   - Call `ioctl(fd, AGENTFS_IOCTL_CMD, &buffer)` where `AGENTFS_IOCTL_CMD` is a private ioctl number; buffer contains SSZ-encoded request.
 - Supported operations mirror those on Windows:
-  - snapshot.create, snapshot.list, snapshot.native, snapshot.copy_active, branch.create, branch.bind, backstore.create_ramdisk, backstore.attach_hostfs, backstore.status, interpose.set, interpose.get, policy.set, policy.get
+  - snapshot.create, snapshot.list, snapshot.native, snapshot.copy_active, branch.create, branch.list, backstore.create_ramdisk, backstore.attach_hostfs, backstore.status, interpose.set, interpose.get, policy.set, policy.get
 - Return values: success indicated by 0; results are copies into the user buffer; errors mapped to `-errno`.
 - Logical Schemas (defining logical structure, SSZ is the wire format):
   - Request: `specs/Public/Schemas/agentfs-control.request.logical.json`
@@ -134,12 +138,12 @@ Notes:
 - List snapshots:
   - `ah agent fs snapshot list --mount /mnt/aw`
 
-- Create a branch from snapshot and bind current shell:
+- Create a branch and enter it with a shell:
   - `ah agent fs branch create --mount /mnt/aw --from 01HV... --name task-123 > branch.json`
-  - `ah agent fs branch bind --mount /mnt/aw --branch $(jq -r .id branch.json)`
+  - `ah agent fs branch enter --mount /mnt/aw --branch $(jq -r .id branch.json) -- bash`
 
-- Run a command in a branch:
-  - `ah agent fs branch exec --mount /mnt/aw --branch 01HW... -- bash -lc "make test"`
+- Run a command in a branch (sandboxed):
+  - `ah agent fs branch enter --mount /mnt/aw --branch 01HW... -- bash -lc "make test"`
 
 ### Security Considerations
 

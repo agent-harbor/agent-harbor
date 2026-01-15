@@ -79,16 +79,41 @@ Implement FSKit’s volume operations by delegating to `FsCore`. Concrete method
 - Default to case‑insensitive‑preserving; configure `FsConfig.case_sensitivity` accordingly.
 - FSKit presents names as `FSFileName`; adapter converts to UTF‑8 paths and calls core.
 
+### Branch Directory Model
+
+The FSKit adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):
+
+**Mount Layout:**
+
+```
+/Volumes/AgentFS/
+├── branches/
+│   ├── 0000000000000000/     # Default branch (BranchId as 16 hex chars)
+│   │   └── <overlaid content>
+│   └── <branch-id>/
+│       └── <overlaid content>
+└── .agentfs/
+    └── control               # Control plane endpoint
+```
+
+**Path Resolution:**
+
+1. All FSKit operations receive paths like `/branches/<branch-id>/path/to/file`
+2. Adapter parses the path prefix to extract `BranchId`
+3. Calls `FsCore::*_in_branch(branch_id, stripped_path, ...)` variants
+4. Returns synthesized FSItem entries for root and `/branches/` container
+
 ### Control Plane
 
-The FSKit adapter exposes an XPC service for control operations. The adapter implements an XPC service that external processes can connect to for performing AgentFS control operations like snapshot creation, branch management, and process binding.
+The FSKit adapter exposes an XPC service for control operations. The adapter implements an XPC service that external processes can connect to for performing AgentFS control operations.
 
 The XPC service name is `com.agentfs.AgentFSKitExtension.control` and implements the `AgentFSControlProtocol` with methods for:
 
 - Creating snapshots
 - Creating branches from snapshots
-- Binding processes to branches
 - Listing snapshots and branches
+
+**Note:** The `branch.bind` method does not exist in FSKit mode; branch resolution is path-based.
 
 External tools and the `ah agent fs` CLI connect to this XPC service to perform control operations on the mounted filesystem.
 

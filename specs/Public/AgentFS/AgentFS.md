@@ -31,18 +31,21 @@ AgentFS implements the necessary filesystem snapshot and per-process mounting ca
   - **Implementation details:** See [macOS-FS-Hooks.md](macOS-FS-Hooks.md) and [Windows-FS-Hooks.md](Windows-FS-Hooks.md) for complete hook specifications.
 - **Windows open-redirect (experimental)**: An optional **open-redirect** path may return STATUS_REPARSE to a backstore path for certain opens, handing the handle to NTFS. This bypasses adapter I/O but has caveats (handle-based rename/delete, share modes) and is disabled by default.
 
-### Per-Process Mounting
+### Per-Process Mounting (Branch Directory Model)
 
-- **Process-Scoped Views**: Each process can have its own isolated filesystem view (branch)
-- **Isolation**: Changes in one branch are invisible to processes in other branches
-- **Platform-Specific Integration**:
-  - **macOS**: Uses chroot with overlay mounting
-  - **Windows**: Implements drive letter or mount point isolation
-  - **Linux**: Leverages native mount namespaces (complementary to existing capabilities)
+- **Branch Directories**: Branches are exposed as directory subtrees under the mount root (`/branches/<branch-id>/`)
+- **Path-Based Resolution**: The adapter determines branch from path prefix, not PID lookup
+- **Process Isolation via Sandboxing**: Processes are confined to their branch through OS-native sandboxing:
+  - **Linux**: Via sandbox infrastructure with user namespaces (see [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md))
+  - **macOS**: Via sandbox infrastructure (see [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md))
+  - **Windows**: Drive letter mapping, container isolation, or junction points
+- **Kernel Cache Correctness**: Different branch paths have different inodes, avoiding VFS cache pollution
+
+See [Branch-Directory-Architecture.md](AgentFS/Branch-Directory-Architecture.md) for the complete specification.
 
 ## Implementation Architecture
 
-- **Core Library**: Rust-based filesystem logic with comprehensive operations support and per-process branch binding
+- **Core Library**: Rust-based filesystem logic with comprehensive operations support and branch directory routing
 - **Backstore Manager (NEW)**: a core subsystem that provisions and owns a backing filesystem (ramdisk or host FS directory) used by the overlay's **upper** layer. It provides opaque handles to adapters and supports snapshot/export primitives when the native FS offers them.
 - **LowerFS Provider Trait (Core/Adapter boundary)**:
   ```rust
@@ -62,7 +65,7 @@ AgentFS implements the necessary filesystem snapshot and per-process mounting ca
   - Windows: WinFsp integration with DeviceIoControl control plane
   - macOS: FSKit Unary File System extension with XPC control service
 - **Snapshot Model**: CoW mechanism ensuring efficient storage and fast snapshot creation
-- **Branch Isolation**: Per-process branch binding allows different processes to see different filesystem branches concurrently
+- **Branch Isolation**: Branch directory model allows different processes to see different filesystem branches concurrently via path-based routing
 
 ### Overlay & Pass-through (clarified)
 
@@ -162,7 +165,7 @@ Adapters consult these to choose optimal paths; correctness is invariant to capa
 
 ### Interpose
 
-`InterposeConfig` (optional component): handshake sockets, policy (allowlist of pids/bundles), default branch binding. Disabled by default.
+`InterposeConfig` (optional component): handshake sockets, policy (allowlist of pids/bundles), PID-to-branch binding for interpose mode. Disabled by default. Note: PID-based branch binding is only used in interpose mode; FUSE/FSKit/WinFsp modes use path-prefix branch resolution.
 
 ### Path Policies
 
@@ -180,12 +183,13 @@ Path policies are configured at session/branch creation time via `PathPolicyConf
 
 ## Current Implementation Approach
 
-Unlike traditional overlay filesystems or mount namespace simulation, AgentFS implements **per-process branch binding directly in the core filesystem logic**, and can operate **as an overlay** atop a host workspace using the LowerFS provider. This approach provides:
+AgentFS implements **branch isolation through the branch directory model**, and can operate **as an overlay** atop a host workspace using the LowerFS provider. This approach provides:
 
-- **Native Branch Isolation**: Each process can be bound to a specific filesystem branch at runtime
-- **Cross-Platform Consistency**: Same branch binding mechanism works across all supported platforms
-- **Efficient Resource Usage**: No need for multiple filesystem mounts or overlay layers
-- **Direct Control**: Branch binding is managed through platform-specific control interfaces (XPC/ioctl/DeviceIoControl)
+- **Branch Directories**: Each branch is exposed as a distinct directory subtree (`/branches/<branch-id>/`)
+- **Path-Based Resolution**: The adapter determines branch from path prefix, avoiding kernel cache pollution
+- **Cross-Platform Consistency**: Same branch directory layout works across all supported platforms
+- **Efficient Resource Usage**: Single mount point serves all branches; processes isolated via sandboxing
+- **Kernel Cache Correctness**: Different branch paths have different inodes, eliminating VFS cache issues
 
 ## Functional Requirements
 

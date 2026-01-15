@@ -56,13 +56,19 @@ The core library will implement a **Copy-on-Write (CoW) snapshot mechanism**. Wh
 
 - The system should support multiple snapshots and branches (e.g., NetApp allows up to 256, and ZFS/Btrfs essentially allow unlimited[\[3\]](https://lwn.net/Articles/331808/#:~:text=Netapp%20does%20writable%20snapshots%20of,I%20believe%20you%20get%20256)). We should define a reasonable limit if needed to avoid performance degradation.
 
-- **Accessing Snapshots:** The core library will provide APIs to list existing snapshots and to switch the active branch or mount a specific snapshot branch. While mounted, the FS presents one branch’s view at a time (the active branch). To access an old snapshot, one could either instruct the running FS to switch to that snapshot (effectively a rollback or fast-forward to a branch) or spin up a new instance of the FS on that snapshot ID (parallel mount). The exact mechanism (in-place branch switching vs. separate mount) can be decided during design; both should be possible with the core’s support.
+- **Accessing Snapshots:** The core library exposes branches via a **branch directory model** where all branches are simultaneously accessible as subdirectories (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):
+
+  ```
+  <MOUNT>/branches/<branch-id>/   # Each branch as a subdirectory
+  ```
+
+  Rather than switching a single mount between branches, processes access different branches by using different path prefixes. This enables concurrent access to multiple branches without mount switching, which is critical for avoiding kernel VFS caching issues. Process isolation to specific branches is achieved via sandbox infrastructure, not mount manipulation.
 
 - **Deleting Snapshots:** Requirements for removing a snapshot (to free space) should be defined. Removing a snapshot would mean cleaning up data blocks/metadata only that snapshot exclusively holds (others are reference-counted). The core must track reference counts of shared data due to CoW.
 
 - **Consistency:** Taking a snapshot must freeze a consistent state of the FS. The operation should quiesce ongoing modifications (e.g., use a global lock or transaction mechanism to ensure no partial modifications). From the moment of snapshot, that snapshot’s data is immutable (unless branched into a new writable branch). Active operations that complete after the snapshot creation belong to the post-snapshot state.
 
-- **Branch Isolation:** Changes in one branch (including the main line) must not affect other branches/snapshots. The core will need to isolate file handles and open states per branch. For instance, an open file handle in the current branch that was opened before a snapshot is taken may continue writing to the current branch’s version of the file; the snapshot retains the old version. Implementation may involve versioned identifiers for files/inodes per branch.
+- **Branch Isolation:** Changes in one branch (including the main line) must not affect other branches/snapshots. The branch directory model achieves isolation through path-prefix routing: operations to `/branches/<branch-A>/file` only affect branch A, while `/branches/<branch-B>/file` accesses branch B independently. The core routes operations via `*_in_branch()` API variants that accept an explicit `BranchId` parameter. File handles and open states are tracked per branch, with inodes incorporating `BranchId` to ensure kernel cache isolation. Process isolation to specific branches is achieved via sandbox infrastructure (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)).
 
 This snapshot and branching capability will be a **flagship feature** of our FS, enabling scenarios like instant checkpoints, branching experimentation on file sets, and quick rollbacks. We will draw inspiration from filesystems like **ZFS/Btrfs** which have similar features (ZFS uses logical sequence number-based snapshots; Btrfs uses copy-on-write and allows nested writable snapshots at some performance cost[\[3\]](https://lwn.net/Articles/331808/#:~:text=Netapp%20does%20writable%20snapshots%20of,I%20believe%20you%20get%20256)). Our design will incorporate best practices from these systems adapted to a user-space library context.
 
@@ -331,15 +337,24 @@ We will create a FUSE file system daemon (or use a Rust FUSE library) that mount
 
 - Symlinks: FUSE will call our readlink to get the target[\[24\]](https://libfuse.github.io/doxygen/structfuse__operations.html#:~:text=int%28,fi). We must ensure to not resolve it ourselves but just return the stored path.
 
-- **Snapshot Control:** We need a way to trigger snapshot creation from user context. Options:
+- **Snapshot Control and Branch Directory Model:** The FUSE adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) and [AgentFS-FUSE-Adapter.md](AgentFS-FUSE-Adapter.md)):
 
-- A special ioctl on the FUSE file descriptor. We could define an ioctl that the user (root or the process controlling FS) can call to instruct "snapshot now" or "switch branch". The FUSE ioctl callback would call core-\>snapshot_create.
+  ```
+  <MOUNT>/
+  ├── branches/
+  │   ├── 0000000000000000/   # Default branch (BranchId as 16 hex chars)
+  │   └── <branch-id>/
+  └── .agentfs/
+      └── control             # Control plane ioctl endpoint
+  ```
 
-- Alternatively, a special file in the FS (like a control file /.\_snapshot) where writing a name could create a snapshot, etc. But that approach can interfere with normal FS namespace.
+  Snapshot and branch management is exposed via ioctl on the `/.agentfs/control` endpoint. Available control operations include:
+  - `snapshot.create` - Create a new snapshot
+  - `snapshot.list` - List existing snapshots
+  - `branch.create` - Create a new branch from a snapshot
+  - `branch.list` - List existing branches
 
-- We lean towards an **out-of-band API** (not strictly part of FS ops) for snapshot operations, since this is an advanced control feature. For instance, the application using this FS can directly call the Rust library API to snapshot. But if the FS is running in its own process, an ioctl via FUSE could be the mechanism.
-
-- We will design an ioctl command (e.g., FSCTL or custom number) to create snapshot with a provided name, and one to list snapshots, maybe one to switch branch. This will be documented and implemented in glue.
+  See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for the complete control message schema.
 
 ### Windows Integration (WinFsp)
 
@@ -387,7 +402,18 @@ On Windows, we will create a user-mode file system using the WinFsp framework. T
 
 - **Mounting as Network or Disk:** WinFsp can present the FS as disk (removable) or network drive. For our purposes, disk-like is fine (unless we want the network semantics like certain caching differences or UNC path usage). We’ll likely use Disk mode (so it appears as a normal drive).
 
-- **Integration with Branching:** On Windows, how to trigger a snapshot? Possibly via an **FSCTL/DeviceIoControl** on the volume handle. Since WinFsp gives us a volume handle we could implement custom control codes. We can define an IOCTL like FSCTL_TAKE_SNAPSHOT that our FS recognizes. The user-space controlling program can call DeviceIoControl on the volume (WinFsp provides the handle for the volume when mounted). We will handle that in our dispatch (WinFsp likely delivers unrecognized FSCTLs to us). This is analogous to how for example some file systems allow volume snapshot via FSCTLs.
+- **Branch Directory Model and Control Plane:** The WinFsp adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) and [AgentFS-WinFsp-Adapter.md](AgentFS-WinFsp-Adapter.md)):
+
+  ```
+  X:\
+  ├── branches\
+  │   ├── 0000000000000000\   # Default branch (BranchId as 16 hex chars)
+  │   └── <branch-id>\
+  └── .agentfs\
+      └── control             # Control plane via DeviceIoControl
+  ```
+
+  Snapshot and branch operations are triggered via **FSCTL/DeviceIoControl** on the `\.agentfs\control` endpoint. Custom control codes provide operations like `snapshot.create`, `snapshot.list`, `branch.create`, and `branch.list`. See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for schemas. Windows-specific isolation can also be achieved by mounting each branch as a separate drive letter (e.g., `S:`, `T:`) or using junction points.
 
 - **Stability:** Must be rock-solid as a Windows FS. We aim to pass IfsTest and appear as close to NTFS semantics as possible[\[18\]](https://winfsp.dev/doc/WinFsp-Testing/#:~:text=WinFsp%20allows%20the%20creation%20of,properly%20on%20WinFsp%20file%20systems). This includes handling weird Windows behaviors: e.g., certain file flags (FILE_ATTRIBUTE_TEMPORARY might hint that we could keep data in memory, FILE_FLAG_WRITE_THROUGH vs caching – WinFsp might handle caching hints, but we should consider flush accordingly). Also, allow operations like renaming open files with appropriate sharing (NTFS prohibits by default without special flags).
 
@@ -423,15 +449,18 @@ Apple’s FSKit (available from macOS 14/15) allows implementing a user-space fi
 
 - **Volume Presentation:** The FSKit extension will register the file system with the system. We can specify a volume name, and it should appear in Finder as an external volume (likely with an icon). We ensure the volume flags (read/write, case sens.) are set appropriately.
 
-- **Integration of Snapshots:**
+- **Branch Directory Model and Control Plane:** The FSKit adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) and [AgentFS-FsKit-Adapter.md](AgentFS-FsKit-Adapter.md)):
 
-- APFS has native snapshots (for Time Machine), but our snapshots are separate. We will not integrate with APFS’s snapshot system (that’s different layer). Instead, we provide our own.
+  ```
+  /Volumes/AgentFS/
+  ├── branches/
+  │   ├── 0000000000000000/   # Default branch (BranchId as 16 hex chars)
+  │   └── <branch-id>/
+  └── .agentfs/
+      └── control             # Control plane endpoint
+  ```
 
-- To allow a Mac user to invoke snapshot, we could again use an ioctl-like mechanism. FSKit might have support for custom FS controls or we might expose snapshot operations via a command-line tool or an API call to our extension. Possibly we can have the Swift layer listen for a specific message (maybe using XPC between the extension and a controlling app).
-
-- Alternatively, since FSKit runs in user space (though in a system extension context), we might just call a Rust function to snapshot when a certain condition or external trigger happens. For admin use, perhaps a command-line utility that talks to the extension (FSKit might provide a communication channel).
-
-- We'll plan for an out-of-band mechanism, e.g., an IPC call to the extension (Apple's system extensions can communicate with a containing app via XPC) to command snapshot creation or branch switching.
+  APFS has native snapshots (for Time Machine), but our snapshots are separate and do not integrate with APFS's snapshot system. The FSKit adapter exposes an XPC service (`com.agentfs.AgentFSKitExtension.control`) for control operations including `snapshot.create`, `snapshot.list`, `branch.create`, and `branch.list`. The `ah agent fs` CLI connects to this XPC service to perform control operations. See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for message schemas.
 
 - **Stability and Performance:** Must ensure the extension doesn’t hang (macOS will kill if unresponsive). Keep operations quick and possibly implement any required callbacks like init and stop.
 
@@ -481,9 +510,9 @@ Below is a summary list of core requirements that the implementation team must s
 
 - **Branch Identification:** Each snapshot/branch must have an ID or name. The system should track parent-child relationships (to know which snapshots were branched from which).
 
-- **Switch Active Branch:** Provide a way to switch the mounted filesystem’s view to a different branch (or equivalently, mount a different branch). This should happen ideally without a full unmount/mount cycle – but if not possible, at least allow unmounting one branch and mounting another quickly using the saved snapshot.
+- **Concurrent Branch Access:** With the branch directory model, all branches are simultaneously accessible via path prefixes (`/branches/<branch-id>/`). There is no need to "switch" the mounted view—processes access branches by navigating to the appropriate subdirectory. Process isolation to a specific branch is achieved via sandbox infrastructure that confines a process's filesystem root to a particular branch directory.
 
-- **Isolation:** Changes in one branch do not affect others. For example, if file “A” is modified in branch B1, branch B2 (from an earlier snapshot) still sees the old content of “A” unless merged (note: merging is not in scope).
+- **Isolation:** Changes in one branch do not affect others. For example, if file "A" is modified in branch B1 (at `/branches/B1/A`), branch B2 (at `/branches/B2/A`) still sees the old content unless merged (note: merging is not in scope). The branch directory model ensures kernel VFS caches are properly isolated since each branch has distinct inodes.
 
 - **Snapshot Listing & Management:** Provide an interface to list all existing snapshots/branches, with metadata (creation time, possibly differences or tags). Also provide a way to delete a snapshot/branch (which frees associated data if not used by others).
 

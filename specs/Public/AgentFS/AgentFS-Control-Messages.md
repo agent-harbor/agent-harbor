@@ -9,7 +9,13 @@ AgentFS exposes a small control plane to manage snapshots and branches on a moun
 - snapshot.create — create a new snapshot (optional name)
 - snapshot.list — list existing snapshots
 - branch.create — create a writable branch from a snapshot (optional name)
-- branch.bind — bind the current (or specified) process to a branch view
+- branch.list — list existing branches
+
+**Branch Directory Model:**
+
+Branch resolution is determined by path prefix (`/branches/<branch-id>/...`), not PID binding. See [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md). Processes are isolated via the sandbox infrastructure (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)).
+
+**Note:** The `branch.bind` control message does not exist in FUSE, FSKit, or WinFsp modes. It is only implemented in interpose mode, where FD-forwarding requires PID-based branch lookup for performance reasons.
 
 Versioning is handled via a message prefix: `(version, length, ssz_bytes)`. Current version: `1`.
 
