@@ -1,0 +1,62 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: ACP assertion - stop reason
+# This scenario demonstrates checking the ACP session stop reason
+
+name: Assert ACP - Stop Reason
+tags:
+  - assertions
+  - acp
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks a simple question
+  - userInputs:
+      - relativeTime: 0
+        input: 'Hello, how are you?'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Agent responds normally
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'm doing well, thank you for asking! How can I help you today?"
+
+  # Assertion: check that session completed with end_turn
+  - assert:
+      acp:
+        session:
+          - stopReason: end_turn
+            usage:
+              inputTokens: 100
+              outputTokens: 50
+              totalTokens: 150
