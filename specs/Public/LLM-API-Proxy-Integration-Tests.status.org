@@ -3463,7 +3463,8 @@
 
 ** M39: Complete Translation Matrix E2E Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
    :depends_on: M38
    :END:
 
