@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M8 (Permission Requests) implementation with permission request handling
+  :next_steps: Begin M9 (Mode Changes) implementation with CurrentModeUpdate event handling
   :last_updated: 2026-01-15
   :current_milestone: M8
   :END:
@@ -620,41 +620,61 @@
 
 ** M8: Permission Requests
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify =session/request_permission= flow from =agentPermissionRequest= entries.
 
 *** Deliverables
-    - [ ] Implement =session/request_permission= handler in TestAcpClient
-    - [ ] Parse =PermissionOption= entries (AllowOnce, AllowAlways, RejectOnce, RejectAlways)
-    - [ ] Return =RequestPermissionOutcome= based on scenario =decision=
-    - [ ] Test allowed permission flow
-    - [ ] Test rejected permission flow
-    - [ ] Test cancelled permission flow
+    - [X] Implement =session/request_permission= handler in TestAcpClient
+    - [X] Parse =PermissionOption= entries (AllowOnce, AllowAlways, RejectOnce, RejectAlways)
+    - [X] Return =RequestPermissionOutcome= based on scenario =decision=
+    - [X] Test allowed permission flow
+    - [X] Test rejected permission flow
+    - [X] Test cancelled permission flow
 
 *** Verification
     - test_name: e2e_permission_request_allow
       description: Permission request with decision=allow_once returns Selected
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
 
     - test_name: e2e_permission_request_reject
       description: Permission request with decision=reject_once, tool fails gracefully
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
 
     - test_name: e2e_permission_request_cancelled
       description: Permission request returns Cancelled when session cancelled
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
 
     - test_name: e2e_permission_options_parsing
       description: PermissionOption kinds correctly parsed from scenario
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented request_permission handler in TestAcpClient with scenario-driven decision making
+    - Created PermissionDecision enum supporting AllowOnce, AllowAlways, RejectOnce, RejectAlways, Cancelled
+    - Permission decisions use agentPermissionRequest events from scenarios
+    - Maps PermissionOptionKind from scenario decision strings
+    - Returns appropriate RequestPermissionOutcome::Selected with chosen option index
+    - Supports Cancelled outcome for session cancellation flow
+    - All permission handlers implemented in TestAcpClient (src/client.rs)
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/permissions.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - request_permission handler
+    - tests/scenarios/permissions/permission_allow.yaml - Allow permission scenario
+    - tests/scenarios/permissions/permission_reject.yaml - Reject permission scenario
+    - tests/scenarios/permissions/permission_cancelled.yaml - Cancelled permission scenario
     - tests/scenarios/permissions/acp_permission_and_read.yaml - Permission request flow
 
 ** M9: Mode Changes

@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: permission_allow
+tags: [acp, permissions, M8]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Request permission and allow'
+  - agentPermissionRequest:
+      sessionId: 'allow-session'
+      options:
+        - id: allow_once
+          label: Allow once
+          kind: allow_once
+        - id: reject_once
+          label: Reject once
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+  - sessionStart:
+      sessionId: 'allow-session'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Permission granted, operation completed'
