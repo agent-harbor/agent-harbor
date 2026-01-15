@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0-M20 complete. Future work: integrate with live agents, expand agent catalog, add performance benchmarks
+  :next_steps: M21-M26 implement true E2E tests with live agents (proxy + OpenCode + ACP)
   :last_updated: 2026-01-15
-  :current_milestone: M20
+  :current_milestone: M21
   :END:
 
 * Introduction
@@ -1377,3 +1377,354 @@
 *** Outstanding Tasks
     - [ ] Evaluate which other agents have ACP support
     - [ ] Prioritize based on user demand and testing value
+
+** M21: Live Agent Test Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create the test orchestration infrastructure for spawning real agents and the LLM API Proxy
+   together, enabling true end-to-end testing.
+
+*** Deliverables
+    - [ ] Create =TestOrchestrator= that manages proxy and agent lifecycles
+    - [ ] Implement LLM API Proxy spawning in test-server mode
+    - [ ] Implement OpenCode ACP subprocess spawning with stdio connection
+    - [ ] Create =opencode.jsonc= template generation pointing to proxy
+    - [ ] Handle cleanup on test success and failure
+    - [ ] Add timeout handling for hung processes
+    - [ ] Create =just test-llm-proxy-e2e= target for running live tests
+
+*** Architecture
+    The test orchestrator manages the full test lifecycle:
+
+    #+BEGIN_SRC text
+    TestOrchestrator
+    ├── spawn_proxy(scenario_file, port) → ProxyHandle
+    │   └── llm-api-proxy test-server --port PORT --scenario-file SCENARIO
+    ├── spawn_agent(config_dir, proxy_port) → AgentHandle
+    │   └── opencode-local acp (with opencode.jsonc pointing to proxy)
+    ├── connect_acp(agent_handle) → AcpConnection
+    │   └── JSON-RPC 2.0 over stdin/stdout
+    └── cleanup()
+        └── Kill proxy and agent processes
+    #+END_SRC
+
+*** OpenCode Configuration Template
+    Generated =opencode.jsonc= pointing to test proxy:
+
+    #+BEGIN_SRC jsonc
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "provider": {
+        "test-proxy": {
+          "name": "Test LLM Proxy",
+          "npm": "@ai-sdk/openai-compatible",
+          "options": {
+            "baseURL": "http://localhost:{PORT}/v1",
+            "apiKey": "test-session-{SESSION_ID}"
+          },
+          "models": {
+            "test-model": {
+              "id": "gpt-4",
+              "tool_call": true,
+              "limit": { "context": 128000, "output": 4096 }
+            }
+          }
+        }
+      },
+      "model": "test-proxy/test-model",
+      "disabled_providers": ["anthropic", "openai", "google"]
+    }
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_orchestrator_spawn_proxy
+      description: Orchestrator can spawn LLM API Proxy in test-server mode
+      status: pending
+
+    - test_name: e2e_orchestrator_spawn_agent
+      description: Orchestrator can spawn OpenCode with custom config
+      status: pending
+
+    - test_name: e2e_orchestrator_connect_acp
+      description: Orchestrator establishes ACP connection to spawned agent
+      status: pending
+
+    - test_name: e2e_orchestrator_cleanup
+      description: Orchestrator cleans up processes on success and failure
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs - TestOrchestrator
+    - tests/e2e-tests/acp-client-runs-scenario/src/proxy_handle.rs - Proxy process management
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_handle.rs - Agent process management
+    - tests/e2e-tests/acp-client-runs-scenario/src/config_gen.rs - Config generation
+    - crates/llm-api-proxy/src/main.rs - test-server subcommand (lines 69-114)
+    - vendor/opencode/ - OpenCode source for reference
+
+** M22: First Live E2E Test - Simple Text Response
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M21
+   :END:
+
+   Run the first complete end-to-end test: spawn proxy with scenario, spawn OpenCode,
+   send prompt via ACP, receive response, validate against scenario.
+
+*** Deliverables
+    - [ ] Create simple text response scenario for E2E testing
+    - [ ] Implement full test flow: proxy → agent → ACP client → validation
+    - [ ] Verify AgentMessageChunk events match scenario's llmResponse.assistant
+    - [ ] Verify PromptResponse with correct StopReason
+    - [ ] Add comprehensive logging for debugging
+
+*** Test Flow
+    #+BEGIN_SRC text
+    1. Load scenario (tests/scenarios/e2e/simple_text.yaml)
+    2. Spawn LLM API Proxy: test-server --port 18081 --scenario-file ...
+    3. Generate opencode.jsonc pointing to localhost:18081
+    4. Spawn OpenCode: opencode-local acp
+    5. Connect ACP client to OpenCode's stdin/stdout
+    6. Send: initialize → session/new → session/prompt
+    7. Receive: AgentMessageChunk events (streaming response)
+    8. Receive: PromptResponse with StopReason::EndTurn
+    9. Validate: accumulated chunks match scenario's llmResponse.assistant
+    10. Cleanup: kill agent and proxy processes
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_live_simple_text_response
+      description: Complete E2E test with proxy, OpenCode, and simple text scenario
+      status: pending
+
+    - test_name: e2e_live_response_streaming
+      description: Verify AgentMessageChunk events stream correctly
+      status: pending
+
+    - test_name: e2e_live_stop_reason
+      description: Verify PromptResponse has correct StopReason
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs - Live E2E tests
+    - tests/scenarios/e2e/simple_text.yaml - Simple text scenario
+    - tests/scenarios/e2e/simple_text_long.yaml - Long text scenario
+
+** M23: Live E2E Tests with Tool Calls
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M22
+   :END:
+
+   Test tool call scenarios end-to-end: proxy returns tool_calls in response,
+   OpenCode issues ToolCall events, test harness handles terminal/filesystem requests.
+
+*** Deliverables
+    - [ ] Create tool call scenarios for E2E testing
+    - [ ] Verify ToolCall events match scenario's llmResponse.agentToolUse
+    - [ ] Handle terminal/create and terminal/output requests from agent
+    - [ ] Handle fs/read_text_file and fs/write_text_file requests
+    - [ ] Verify ToolCallUpdate events with correct status progression
+    - [ ] Test both successful and failed tool executions
+
+*** Tool Call Flow
+    #+BEGIN_SRC text
+    1. Proxy returns response with tool_calls array (OpenAI format)
+    2. OpenCode parses tool calls and emits ToolCall events
+    3. Test harness receives ToolCall via ACP
+    4. OpenCode requests terminal/create or fs/read_text_file
+    5. Test harness executes request using TerminalManager/FilesystemManager
+    6. OpenCode receives result and emits ToolCallUpdate
+    7. Test harness validates status: Pending → InProgress → Completed
+    8. Proxy receives tool result and returns next response
+    9. Cycle continues until EndTurn
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_live_tool_call_read
+      description: E2E test with file read tool call
+      status: pending
+
+    - test_name: e2e_live_tool_call_write
+      description: E2E test with file write tool call
+      status: pending
+
+    - test_name: e2e_live_tool_call_terminal
+      description: E2E test with terminal command execution
+      status: pending
+
+    - test_name: e2e_live_tool_call_failure
+      description: E2E test with failed tool call
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs - Live tool tests
+    - tests/scenarios/e2e/tool_read_file.yaml - File read scenario
+    - tests/scenarios/e2e/tool_write_file.yaml - File write scenario
+    - tests/scenarios/e2e/tool_terminal.yaml - Terminal execution scenario
+
+** M24: Live E2E Tests with API Style Selection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M22
+   :END:
+
+   Test that OpenCode works correctly with both OpenAI and Anthropic API styles,
+   verifying the proxy's bidirectional translation works in practice.
+
+*** Deliverables
+    - [ ] Configure OpenCode to use OpenAI-compatible provider (default)
+    - [ ] Configure OpenCode to use Anthropic provider
+    - [ ] Verify same scenario works with both API styles
+    - [ ] Test tool calls translate correctly in both directions
+    - [ ] Test thinking blocks appear correctly with Anthropic style
+    - [ ] Document any API style-specific quirks
+
+*** OpenCode Provider Configuration
+    OpenAI-compatible (default):
+    #+BEGIN_SRC jsonc
+    {
+      "provider": {
+        "test-proxy": {
+          "npm": "@ai-sdk/openai-compatible",
+          "options": { "baseURL": "http://localhost:18081/v1" }
+        }
+      }
+    }
+    #+END_SRC
+
+    Anthropic:
+    #+BEGIN_SRC jsonc
+    {
+      "provider": {
+        "test-proxy": {
+          "npm": "@ai-sdk/anthropic",
+          "options": { "baseURL": "http://localhost:18081" }
+        }
+      }
+    }
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_live_openai_api_style
+      description: E2E test using OpenAI API style
+      status: pending
+
+    - test_name: e2e_live_anthropic_api_style
+      description: E2E test using Anthropic API style
+      status: pending
+
+    - test_name: e2e_live_api_style_tool_translation
+      description: Tool calls work correctly with both API styles
+      status: pending
+
+    - test_name: e2e_live_anthropic_thinking_blocks
+      description: Thinking blocks appear correctly with Anthropic style
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs - API style tests
+    - tests/scenarios/e2e/api_style_openai.yaml - OpenAI-specific scenario
+    - tests/scenarios/e2e/api_style_anthropic.yaml - Anthropic-specific scenario
+
+** M25: Live E2E Tests with Multi-Turn Conversations
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M23
+   :END:
+
+   Test multi-turn conversations where the proxy maintains conversation state
+   and returns appropriate responses based on context.
+
+*** Deliverables
+    - [ ] Create multi-turn scenarios with conversation history
+    - [ ] Verify proxy matches requests to correct timeline position
+    - [ ] Test tool result → next response flow
+    - [ ] Test user follow-up → continuation response flow
+    - [ ] Verify session_id consistency across turns
+
+*** Multi-Turn Flow
+    #+BEGIN_SRC text
+    Turn 1:
+      User: "Create a file called test.txt"
+      → Proxy returns tool call for writeFile
+      → Agent executes, returns tool result
+      → Proxy returns "File created successfully"
+
+    Turn 2:
+      User: "Now read the file"
+      → Proxy matches to second userInputs in timeline
+      → Proxy returns tool call for readFile
+      → Agent executes, returns file content
+      → Proxy returns "The file contains: ..."
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_live_multi_turn_basic
+      description: Two-turn conversation with tool calls
+      status: pending
+
+    - test_name: e2e_live_multi_turn_context
+      description: Later turns reference earlier context correctly
+      status: pending
+
+    - test_name: e2e_live_session_persistence
+      description: Session ID consistent across multiple turns
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs - Multi-turn tests
+    - tests/scenarios/e2e/multi_turn_basic.yaml - Basic multi-turn scenario
+    - tests/scenarios/e2e/multi_turn_complex.yaml - Complex multi-turn scenario
+
+** M26: Live E2E Tests with Advanced Features
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M25
+   :END:
+
+   Test advanced ACP features end-to-end: session loading, cancellation, permission
+   requests, mode changes, and plans.
+
+*** Deliverables
+    - [ ] Test session/load with prior history
+    - [ ] Test session/cancel during streaming
+    - [ ] Test permission request flow with user decision
+    - [ ] Test mode changes (ask → code → architect)
+    - [ ] Test plan creation and updates
+    - [ ] Test thinking blocks interleaved with responses
+
+*** Verification
+    - test_name: e2e_live_session_load
+      description: Load existing session and continue conversation
+      status: pending
+
+    - test_name: e2e_live_cancellation
+      description: Cancel during streaming returns Cancelled stop reason
+      status: pending
+
+    - test_name: e2e_live_permission_request
+      description: Permission request flow with allow/reject
+      status: pending
+
+    - test_name: e2e_live_mode_change
+      description: Mode change via session/set_mode
+      status: pending
+
+    - test_name: e2e_live_plan_updates
+      description: Plan creation and updates via AgentPlan events
+      status: pending
+
+    - test_name: e2e_live_thinking_blocks
+      description: Thinking blocks stream correctly via AgentThoughtChunk
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs - Advanced tests
+    - tests/scenarios/e2e/session_load.yaml - Session loading scenario
+    - tests/scenarios/e2e/cancellation.yaml - Cancellation scenario
+    - tests/scenarios/e2e/permissions.yaml - Permission request scenario
+    - tests/scenarios/e2e/mode_change.yaml - Mode change scenario
+    - tests/scenarios/e2e/plans.yaml - Plan updates scenario
+    - tests/scenarios/e2e/thinking.yaml - Thinking blocks scenario
