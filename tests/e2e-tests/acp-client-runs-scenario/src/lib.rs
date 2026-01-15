@@ -182,6 +182,10 @@ pub struct TestContext {
     /// These represent the agent's internal reasoning process streamed via AgentThoughtChunk
     pub thought_chunks: Vec<ThoughtChunk>,
 
+    /// Agent message chunks received from the agent during the test
+    /// These represent the agent's assistant response being streamed via AgentMessageChunk
+    pub agent_message_chunks: Vec<AgentMessageChunk>,
+
     /// User message chunks received from the agent during the test
     /// These represent user input being echoed back via UserMessageChunk
     pub user_message_chunks: Vec<UserMessageChunk>,
@@ -293,6 +297,23 @@ pub struct ThoughtChunk {
     pub timestamp: std::time::Instant,
 }
 
+/// Record of an agent message chunk for validation
+///
+/// Agent message chunks are streamed via SessionUpdate::AgentMessageChunk
+/// and represent the agent's assistant response being sent to the client.
+/// These chunks are accumulated to form the complete assistant message.
+#[derive(Debug, Clone)]
+pub struct AgentMessageChunk {
+    /// Session ID
+    pub session_id: String,
+
+    /// The content of the agent message chunk
+    pub content: String,
+
+    /// Timestamp when the chunk was received
+    pub timestamp: std::time::Instant,
+}
+
 /// Record of a user message chunk for validation
 ///
 /// User message chunks are streamed via SessionUpdate::UserMessageChunk
@@ -384,6 +405,7 @@ impl TestContext {
             permission_requests: Vec::new(),
             mode_changes: Vec::new(),
             thought_chunks: Vec::new(),
+            agent_message_chunks: Vec::new(),
             user_message_chunks: Vec::new(),
             tool_call_updates: Vec::new(),
             available_commands_updates: Vec::new(),

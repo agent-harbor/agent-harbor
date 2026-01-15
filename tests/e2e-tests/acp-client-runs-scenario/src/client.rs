@@ -91,6 +91,37 @@ impl acp::Client for TestAcpClient {
             );
         }
 
+        // Track agent message chunk events (agent's assistant response)
+        if let agent_client_protocol_schema::SessionUpdate::AgentMessageChunk { content } =
+            &args.update
+        {
+            // Extract text content from the content block
+            let content_text = match content {
+                agent_client_protocol_schema::ContentBlock::Text(text_content) => {
+                    text_content.text.clone()
+                }
+                // For non-text content blocks, we'll use a debug representation
+                other => format!("{:?}", other),
+            };
+
+            debug!(
+                "Agent message chunk detected: session_id={}, content_length={} bytes",
+                args.session_id,
+                content_text.len()
+            );
+
+            ctx.agent_message_chunks.push(crate::AgentMessageChunk {
+                session_id: args.session_id.0.to_string(),
+                content: content_text,
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!(
+                "Recorded agent message chunk (total: {})",
+                ctx.agent_message_chunks.len()
+            );
+        }
+
         // Track user message chunk events (user input echo)
         if let agent_client_protocol_schema::SessionUpdate::UserMessageChunk { content } =
             &args.update
