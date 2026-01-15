@@ -2461,7 +2461,8 @@
 
 ** M32: Agent Harbor Daemon Mode Testing
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
    :depends_on: M31
    :END:
 
