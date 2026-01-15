@@ -148,6 +148,32 @@ impl acp::Client for TestAcpClient {
             );
         }
 
+        // Track available commands update events
+        if let agent_client_protocol_schema::SessionUpdate::AvailableCommandsUpdate {
+            available_commands,
+        } = &args.update
+        {
+            // Extract command names from the update
+            let command_names: Vec<String> =
+                available_commands.iter().map(|cmd| cmd.name.clone()).collect();
+
+            debug!(
+                "Available commands update detected: session_id={}, commands={:?}",
+                args.session_id, command_names
+            );
+
+            ctx.available_commands_updates.push(crate::AvailableCommandsUpdateRecord {
+                session_id: args.session_id.0.to_string(),
+                commands: command_names,
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!(
+                "Recorded available commands update (total: {})",
+                ctx.available_commands_updates.len()
+            );
+        }
+
         Ok(())
     }
 

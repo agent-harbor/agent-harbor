@@ -188,6 +188,10 @@ pub struct TestContext {
     /// Tool call updates received from the agent during the test
     /// These track the lifecycle of tool executions (status transitions, content updates)
     pub tool_call_updates: Vec<ToolCallUpdateRecord>,
+
+    /// Available commands updates received from the agent during the test
+    /// These track when the agent reports its available slash commands
+    pub available_commands_updates: Vec<AvailableCommandsUpdateRecord>,
 }
 
 impl std::fmt::Debug for TestContext {
@@ -344,6 +348,23 @@ pub struct ToolCallUpdateRecord {
     pub timestamp: std::time::Instant,
 }
 
+/// Record of an available commands update for validation
+///
+/// Available commands updates are sent by the agent via
+/// SessionUpdate::AvailableCommandsUpdate to inform the client
+/// about slash commands that can be executed.
+#[derive(Debug, Clone)]
+pub struct AvailableCommandsUpdateRecord {
+    /// Session ID
+    pub session_id: String,
+
+    /// List of available command names
+    pub commands: Vec<String>,
+
+    /// Timestamp when the update was received
+    pub timestamp: std::time::Instant,
+}
+
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
@@ -364,6 +385,7 @@ impl TestContext {
             thought_chunks: Vec::new(),
             user_message_chunks: Vec::new(),
             tool_call_updates: Vec::new(),
+            available_commands_updates: Vec::new(),
         }
     }
 
@@ -425,6 +447,29 @@ impl TestContext {
         ids.dedup();
         ids
     }
+
+    /// Get all available commands updates for a specific session
+    pub fn available_commands_for_session(
+        &self,
+        session_id: &str,
+    ) -> Vec<&AvailableCommandsUpdateRecord> {
+        self.available_commands_updates
+            .iter()
+            .filter(|u| u.session_id == session_id)
+            .collect()
+    }
+
+    /// Get all unique command names reported across all sessions
+    pub fn all_available_commands(&self) -> Vec<String> {
+        let mut commands: Vec<String> = self
+            .available_commands_updates
+            .iter()
+            .flat_map(|u| u.commands.iter().cloned())
+            .collect();
+        commands.sort();
+        commands.dedup();
+        commands
+    }
 }
 
 /// Initialize tracing for tests
@@ -457,5 +502,55 @@ mod tests {
         assert_eq!(config.agent_args, vec!["--verbose"]);
         assert_eq!(config.timeout_secs, 60);
         assert!(config.verbose);
+    }
+
+    #[test]
+    fn test_available_commands_tracking() {
+        // Create a minimal test context
+        let scenario = ah_scenario_format::Scenario {
+            name: "test".to_string(),
+            tags: vec![],
+            terminal_ref: None,
+            initial_prompt: None,
+            repo: None,
+            ah: None,
+            server: None,
+            acp: None,
+            rules: None,
+            timeline: vec![],
+            expect: None,
+        };
+        let config = TestConfig::new("test.yaml");
+        let mut ctx = TestContext::new(scenario, config);
+
+        // Add some available commands updates
+        ctx.available_commands_updates.push(AvailableCommandsUpdateRecord {
+            session_id: "session1".to_string(),
+            commands: vec!["help".to_string(), "run".to_string()],
+            timestamp: std::time::Instant::now(),
+        });
+
+        ctx.available_commands_updates.push(AvailableCommandsUpdateRecord {
+            session_id: "session1".to_string(),
+            commands: vec!["help".to_string(), "test".to_string()],
+            timestamp: std::time::Instant::now(),
+        });
+
+        ctx.available_commands_updates.push(AvailableCommandsUpdateRecord {
+            session_id: "session2".to_string(),
+            commands: vec!["deploy".to_string()],
+            timestamp: std::time::Instant::now(),
+        });
+
+        // Test session filtering
+        let session1_updates = ctx.available_commands_for_session("session1");
+        assert_eq!(session1_updates.len(), 2);
+
+        let session2_updates = ctx.available_commands_for_session("session2");
+        assert_eq!(session2_updates.len(), 1);
+
+        // Test all_available_commands (should deduplicate)
+        let all_commands = ctx.all_available_commands();
+        assert_eq!(all_commands, vec!["deploy", "help", "run", "test"]);
     }
 }
