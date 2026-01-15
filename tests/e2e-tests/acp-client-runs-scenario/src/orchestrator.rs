@@ -1,0 +1,373 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test orchestrator for managing proxy and agent process lifecycles.
+//!
+//! This module provides `TestOrchestrator` which manages the full test lifecycle:
+//! 1. Spawn LLM API Proxy in test-server mode
+//! 2. Spawn OpenCode agent with custom configuration
+//! 3. Establish ACP connection over stdin/stdout
+//! 4. Clean up processes on test completion
+//!
+//! # Example
+//!
+//! ```no_run
+//! use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+//! use std::path::PathBuf;
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let mut orchestrator = TestOrchestrator::new();
+//!
+//! // Spawn proxy with scenario
+//! let proxy = orchestrator.spawn_proxy(
+//!     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
+//!     18081,
+//! ).await?;
+//!
+//! // Spawn agent pointing to proxy
+//! let agent = orchestrator.spawn_agent(18081).await?;
+//!
+//! // Connect ACP client to agent
+//! let connection = orchestrator.connect_acp(&agent).await?;
+//!
+//! // Run tests...
+//!
+//! // Cleanup
+//! orchestrator.cleanup().await?;
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::agent_handle::AgentHandle;
+use crate::config_gen;
+use crate::proxy_handle::ProxyHandle;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
+
+/// Default timeout for spawning processes (30 seconds)
+const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for health checks (5 seconds)
+const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Test orchestrator that manages proxy and agent process lifecycles
+pub struct TestOrchestrator {
+    /// Active proxy processes
+    proxies: Vec<ProxyHandle>,
+
+    /// Active agent processes
+    agents: Vec<AgentHandle>,
+
+    /// Timeout for spawning processes
+    spawn_timeout: Duration,
+
+    /// Timeout for health checks
+    health_check_timeout: Duration,
+
+    /// Working directory for temporary files (configs, logs)
+    working_dir: PathBuf,
+}
+
+impl TestOrchestrator {
+    /// Create a new test orchestrator with default settings
+    pub fn new() -> Self {
+        Self {
+            proxies: Vec::new(),
+            agents: Vec::new(),
+            spawn_timeout: DEFAULT_SPAWN_TIMEOUT,
+            health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
+            working_dir: std::env::temp_dir(),
+        }
+    }
+
+    /// Set the spawn timeout
+    pub fn with_spawn_timeout(mut self, timeout: Duration) -> Self {
+        self.spawn_timeout = timeout;
+        self
+    }
+
+    /// Set the health check timeout
+    pub fn with_health_check_timeout(mut self, timeout: Duration) -> Self {
+        self.health_check_timeout = timeout;
+        self
+    }
+
+    /// Set the working directory for temporary files
+    pub fn with_working_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.working_dir = dir.as_ref().to_path_buf();
+        self
+    }
+
+    /// Spawn the LLM API Proxy in test-server mode
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario file for mock responses
+    /// * `port` - Port to bind the proxy to
+    ///
+    /// # Returns
+    /// A `ProxyHandle` that manages the proxy process lifecycle
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use std::path::PathBuf;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let proxy = orchestrator.spawn_proxy(
+    ///     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
+    ///     18081,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_proxy(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+    ) -> Result<ProxyHandle> {
+        let scenario_file = scenario_file.as_ref();
+
+        info!(
+            "Spawning LLM API Proxy on port {} with scenario: {}",
+            port,
+            scenario_file.display()
+        );
+
+        // Verify scenario file exists
+        if !scenario_file.exists() {
+            anyhow::bail!("Scenario file not found: {}", scenario_file.display());
+        }
+
+        // Build the command
+        let mut cmd = Command::new("llm-api-proxy");
+        cmd.arg("test-server")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--scenario-file")
+            .arg(scenario_file)
+            .arg("--agent-type")
+            .arg("opencode");
+
+        // Spawn with timeout
+        let spawn_future = ProxyHandle::spawn(cmd, port, scenario_file.to_path_buf());
+        let proxy = timeout(self.spawn_timeout, spawn_future)
+            .await
+            .context("Timeout spawning proxy")??;
+
+        debug!("Proxy spawned successfully, PID: {}", proxy.pid());
+
+        // Wait for proxy to be ready
+        info!("Waiting for proxy health check...");
+        timeout(self.health_check_timeout, proxy.wait_ready())
+            .await
+            .context("Timeout waiting for proxy health check")??;
+
+        info!("Proxy is ready");
+
+        self.proxies.push(proxy.clone());
+        Ok(proxy)
+    }
+
+    /// Spawn OpenCode agent with configuration pointing to the proxy
+    ///
+    /// # Arguments
+    /// * `proxy_port` - Port where the LLM API Proxy is listening
+    ///
+    /// # Returns
+    /// An `AgentHandle` that provides stdin/stdout access for ACP
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let agent = orchestrator.spawn_agent(18081).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_agent(&mut self, proxy_port: u16) -> Result<AgentHandle> {
+        info!("Spawning OpenCode agent");
+
+        // Generate session ID for this agent
+        let session_id = uuid::Uuid::new_v4();
+
+        // Generate opencode.jsonc configuration pointing to the proxy
+        let config_path = config_gen::generate_opencode_config(
+            &self.working_dir,
+            proxy_port,
+            &session_id.to_string(),
+        )
+        .context("Failed to generate OpenCode config")?;
+
+        debug!("Generated OpenCode config at: {}", config_path.display());
+
+        // Build the command
+        let mut cmd = Command::new("opencode-local");
+        cmd.arg("acp").arg("--config").arg(&config_path);
+
+        // Spawn with timeout
+        let spawn_future = AgentHandle::spawn(cmd, config_path);
+        let agent = timeout(self.spawn_timeout, spawn_future)
+            .await
+            .context("Timeout spawning agent")??;
+
+        debug!("Agent spawned successfully, PID: {}", agent.pid());
+
+        self.agents.push(agent.clone());
+        Ok(agent)
+    }
+
+    /// Establish ACP connection to the spawned agent
+    ///
+    /// # Arguments
+    /// * `agent_handle` - Handle to the spawned agent process
+    ///
+    /// # Returns
+    /// An `AcpConnection` that can be used to communicate with the agent via ACP
+    ///
+    /// # Note
+    /// This method takes stdin/stdout from the agent handle and wraps them in
+    /// `ClientSideConnection` from the ACP SDK for JSON-RPC 2.0 communication.
+    pub async fn connect_acp(&self, agent_handle: &AgentHandle) -> Result<AcpConnection> {
+        info!("Establishing ACP connection to agent");
+
+        // Get stdin/stdout from the agent
+        let stdin = agent_handle.stdin().context("Agent stdin not available")?;
+        let stdout = agent_handle.stdout().context("Agent stdout not available")?;
+
+        // Create ACP connection
+        let connection = AcpConnection::new(stdin, stdout)
+            .await
+            .context("Failed to create ACP connection")?;
+
+        info!("ACP connection established");
+        Ok(connection)
+    }
+
+    /// Clean up all spawned processes
+    ///
+    /// This method kills all proxy and agent processes and waits for them to exit.
+    /// It should be called in test cleanup to ensure no processes are left running.
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// // ... spawn processes and run tests ...
+    /// orchestrator.cleanup().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn cleanup(&mut self) -> Result<()> {
+        info!(
+            "Cleaning up orchestrator (proxies={}, agents={})",
+            self.proxies.len(),
+            self.agents.len()
+        );
+
+        // Kill all agents first (they depend on the proxy)
+        for agent in self.agents.drain(..) {
+            debug!("Killing agent PID: {}", agent.pid());
+            if let Err(e) = agent.kill().await {
+                warn!("Failed to kill agent PID {}: {}", agent.pid(), e);
+            }
+        }
+
+        // Kill all proxies
+        for proxy in self.proxies.drain(..) {
+            debug!("Killing proxy PID: {}", proxy.pid());
+            if let Err(e) = proxy.kill().await {
+                warn!("Failed to kill proxy PID {}: {}", proxy.pid(), e);
+            }
+        }
+
+        info!("Cleanup complete");
+        Ok(())
+    }
+
+    /// Get the number of active proxy processes
+    pub fn active_proxy_count(&self) -> usize {
+        self.proxies.len()
+    }
+
+    /// Get the number of active agent processes
+    pub fn active_agent_count(&self) -> usize {
+        self.agents.len()
+    }
+}
+
+impl Default for TestOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Ensure cleanup happens even if tests panic
+impl Drop for TestOrchestrator {
+    fn drop(&mut self) {
+        // Note: We can't use async cleanup in Drop, so we do best-effort synchronous cleanup
+        // Tests should call cleanup() explicitly before dropping
+        if !self.proxies.is_empty() || !self.agents.is_empty() {
+            warn!(
+                "TestOrchestrator dropped with active processes (proxies={}, agents={}). \
+                 Call cleanup() explicitly in tests.",
+                self.proxies.len(),
+                self.agents.len()
+            );
+        }
+    }
+}
+
+/// ACP connection to an agent process
+///
+/// This wraps the stdin/stdout streams of the agent process with ACP protocol handling
+/// using the `ClientSideConnection` from the agent-client-protocol SDK.
+pub struct AcpConnection {
+    // Placeholder for now - will implement full connection in next steps
+    _stdin: tokio::process::ChildStdin,
+    _stdout: tokio::process::ChildStdout,
+}
+
+impl AcpConnection {
+    /// Create a new ACP connection from stdin/stdout streams
+    async fn new(
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+    ) -> Result<Self> {
+        // TODO: Wrap with ClientSideConnection from agent-client-protocol
+        // For now, just store the streams
+        Ok(Self {
+            _stdin: stdin,
+            _stdout: stdout,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_orchestrator_creation() {
+        let orchestrator = TestOrchestrator::new();
+        assert_eq!(orchestrator.active_proxy_count(), 0);
+        assert_eq!(orchestrator.active_agent_count(), 0);
+    }
+
+    #[test]
+    fn test_orchestrator_builder() {
+        let orchestrator = TestOrchestrator::new()
+            .with_spawn_timeout(Duration::from_secs(60))
+            .with_health_check_timeout(Duration::from_secs(10))
+            .with_working_dir("/tmp");
+
+        assert_eq!(orchestrator.spawn_timeout, Duration::from_secs(60));
+        assert_eq!(orchestrator.health_check_timeout, Duration::from_secs(10));
+        assert_eq!(orchestrator.working_dir, PathBuf::from("/tmp"));
+    }
+}

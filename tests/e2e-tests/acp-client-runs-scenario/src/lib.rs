@@ -30,11 +30,25 @@
 //! 4. Connect via stdio using `ClientSideConnection`
 //! 5. Send prompts and validate responses match scenario expectations
 //! 6. Clean up agent process and temporary files
+//!
+//! ## Live E2E Testing (M21)
+//!
+//! The test orchestrator provides infrastructure for spawning real agents and the
+//! LLM API Proxy together for end-to-end testing:
+//!
+//! - `orchestrator`: Manages proxy and agent process lifecycles
+//! - `proxy_handle`: Process handle for the LLM API Proxy test server
+//! - `agent_handle`: Process handle for OpenCode agent with ACP support
+//! - `config_gen`: Generates OpenCode configuration pointing to the test proxy
 
+pub mod agent_handle;
 pub mod assertions;
 pub mod client;
+pub mod config_gen;
 pub mod filesystem;
 pub mod matcher;
+pub mod orchestrator;
+pub mod proxy_handle;
 pub mod terminal;
 
 use std::path::{Path, PathBuf};

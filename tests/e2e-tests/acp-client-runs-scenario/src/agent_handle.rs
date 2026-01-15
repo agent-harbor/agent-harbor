@@ -1,0 +1,279 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Process handle for OpenCode agent with ACP support.
+//!
+//! This module provides `AgentHandle` which manages the lifecycle of an OpenCode agent
+//! process. It provides access to stdin/stdout for ACP communication and handles
+//! cleanup when the process is no longer needed.
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+/// Handle to a running OpenCode agent process
+///
+/// This handle manages the lifecycle of the agent process and provides access to
+/// stdin/stdout for ACP communication. When dropped, it will attempt to kill the process.
+#[derive(Clone)]
+pub struct AgentHandle {
+    /// Shared state for the agent process
+    inner: Arc<Mutex<AgentHandleInner>>,
+
+    /// Path to the configuration file used
+    config_path: PathBuf,
+}
+
+struct AgentHandleInner {
+    /// The child process
+    child: Option<Child>,
+
+    /// Process ID (cached for logging)
+    pid: Option<u32>,
+
+    /// Whether stdin has been taken
+    stdin_taken: bool,
+
+    /// Whether stdout has been taken
+    stdout_taken: bool,
+}
+
+impl AgentHandle {
+    /// Spawn the OpenCode agent with ACP support
+    ///
+    /// # Arguments
+    /// * `command` - The configured command to spawn
+    /// * `config_path` - Path to the opencode.jsonc configuration file
+    ///
+    /// # Returns
+    /// An `AgentHandle` that manages the process lifecycle
+    pub async fn spawn(mut command: Command, config_path: PathBuf) -> Result<Self> {
+        debug!("Spawning agent process: {:?}", command);
+
+        // Configure stdin/stdout for ACP communication
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        // Spawn the process
+        let child = command.spawn().context("Failed to spawn agent process")?;
+
+        let pid = child.id();
+        debug!("Agent process spawned with PID: {:?}", pid);
+
+        let inner = Arc::new(Mutex::new(AgentHandleInner {
+            child: Some(child),
+            pid,
+            stdin_taken: false,
+            stdout_taken: false,
+        }));
+
+        Ok(Self { inner, config_path })
+    }
+
+    /// Get the process ID of the agent
+    pub fn pid(&self) -> u32 {
+        // This is safe because we cache the PID at spawn time
+        tokio::task::block_in_place(|| {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async { self.inner.lock().await.pid.unwrap_or(0) })
+        })
+    }
+
+    /// Get the path to the configuration file
+    pub fn config_path(&self) -> &PathBuf {
+        &self.config_path
+    }
+
+    /// Take stdin for ACP communication
+    ///
+    /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// # Returns
+    /// `Some(ChildStdin)` if stdin is available, `None` if it has already been taken
+    pub fn stdin(&self) -> Option<ChildStdin> {
+        tokio::task::block_in_place(|| {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async {
+                let mut inner = self.inner.lock().await;
+
+                if inner.stdin_taken {
+                    debug!("Stdin already taken");
+                    return None;
+                }
+
+                inner.stdin_taken = true;
+                if let Some(ref mut child) = inner.child {
+                    child.stdin.take()
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Take stdout for ACP communication
+    ///
+    /// This method can only be called once. Subsequent calls will return None.
+    ///
+    /// # Returns
+    /// `Some(ChildStdout)` if stdout is available, `None` if it has already been taken
+    pub fn stdout(&self) -> Option<ChildStdout> {
+        tokio::task::block_in_place(|| {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async {
+                let mut inner = self.inner.lock().await;
+
+                if inner.stdout_taken {
+                    debug!("Stdout already taken");
+                    return None;
+                }
+
+                inner.stdout_taken = true;
+                if let Some(ref mut child) = inner.child {
+                    child.stdout.take()
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Check if the agent process is still running
+    pub async fn is_running(&self) -> bool {
+        let mut inner = self.inner.lock().await;
+        if let Some(ref mut child) = inner.child {
+            child.try_wait().ok().and_then(|status| status).is_none()
+        } else {
+            false
+        }
+    }
+
+    /// Wait for the agent process to exit
+    ///
+    /// # Arguments
+    /// * `timeout_duration` - Maximum time to wait for the process to exit
+    ///
+    /// # Returns
+    /// The exit status if the process exits within the timeout, or an error
+    pub async fn wait_with_timeout(
+        &self,
+        timeout_duration: Duration,
+    ) -> Result<std::process::ExitStatus> {
+        let mut inner = self.inner.lock().await;
+
+        if let Some(mut child) = inner.child.take() {
+            let wait_result = timeout(timeout_duration, child.wait()).await;
+
+            match wait_result {
+                Ok(Ok(status)) => {
+                    debug!("Agent process exited with status: {:?}", status);
+                    Ok(status)
+                }
+                Ok(Err(e)) => {
+                    // Put the child back
+                    inner.child = Some(child);
+                    Err(e.into())
+                }
+                Err(_) => {
+                    // Put the child back
+                    inner.child = Some(child);
+                    anyhow::bail!("Timeout waiting for agent to exit")
+                }
+            }
+        } else {
+            anyhow::bail!("Agent process not available (already waited or killed)")
+        }
+    }
+
+    /// Kill the agent process
+    ///
+    /// This method sends a SIGTERM (or equivalent on Windows) to the process
+    /// and waits for it to exit.
+    pub async fn kill(&self) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+
+        if let Some(mut child) = inner.child.take() {
+            let pid = child.id();
+            debug!("Killing agent process PID: {:?}", pid);
+
+            // Try graceful shutdown first
+            #[cfg(unix)]
+            {
+                if let Some(pid) = pid {
+                    use nix::sys::signal::{Signal, kill};
+                    use nix::unistd::Pid;
+                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+                }
+            }
+
+            // Wait for process to exit (with timeout)
+            let wait_result = timeout(Duration::from_secs(5), child.wait()).await;
+
+            match wait_result {
+                Ok(Ok(status)) => {
+                    debug!("Agent process exited with status: {:?}", status);
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    warn!("Error waiting for agent process: {}", e);
+                    Err(e.into())
+                }
+                Err(_) => {
+                    warn!("Timeout waiting for agent to exit, sending SIGKILL");
+                    let _ = child.kill().await;
+                    Ok(())
+                }
+            }
+        } else {
+            debug!("Agent process already killed");
+            Ok(())
+        }
+    }
+}
+
+// Implement Drop to ensure cleanup
+impl Drop for AgentHandleInner {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            warn!("AgentHandle dropped without explicit cleanup, killing process");
+            // Best-effort synchronous kill
+            let _ = child.start_kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_agent_handle_construction() {
+        // We can't easily test actual process spawning in unit tests,
+        // but we can test the structure compiles
+        let config_path = PathBuf::from("/tmp/opencode.jsonc");
+
+        // Just verify the types are correct
+        let _path_ref: &PathBuf = &config_path;
+    }
+
+    #[tokio::test]
+    async fn test_agent_handle_inner_state() {
+        // Test the inner state structure
+        let inner = AgentHandleInner {
+            child: None,
+            pid: Some(12345),
+            stdin_taken: false,
+            stdout_taken: false,
+        };
+
+        assert_eq!(inner.pid, Some(12345));
+        assert!(!inner.stdin_taken);
+        assert!(!inner.stdout_taken);
+    }
+}

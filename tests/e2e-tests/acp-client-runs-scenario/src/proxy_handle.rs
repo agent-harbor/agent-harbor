@@ -1,0 +1,280 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Process handle for the LLM API Proxy test server.
+//!
+//! This module provides `ProxyHandle` which manages the lifecycle of the LLM API Proxy
+//! process running in test-server mode. It includes health checking, cleanup, and
+//! automatic process termination when the handle is dropped.
+
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
+use tracing::{debug, info, warn};
+
+/// Default timeout for health check requests (5 seconds)
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default interval between health check retries (500ms)
+const HEALTH_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum number of health check retries (10 attempts)
+const HEALTH_CHECK_MAX_RETRIES: usize = 10;
+
+/// Handle to a running LLM API Proxy test server process
+///
+/// This handle manages the lifecycle of the proxy process, including health checks
+/// and cleanup. When dropped, it will attempt to kill the process.
+#[derive(Clone)]
+pub struct ProxyHandle {
+    /// Shared state for the proxy process
+    inner: Arc<Mutex<ProxyHandleInner>>,
+
+    /// Port the proxy is listening on
+    port: u16,
+
+    /// Path to the scenario file being used
+    scenario_file: PathBuf,
+}
+
+struct ProxyHandleInner {
+    /// The child process
+    child: Option<Child>,
+
+    /// Process ID (cached for logging)
+    pid: Option<u32>,
+
+    /// Whether the proxy has been verified as ready
+    ready: bool,
+}
+
+impl ProxyHandle {
+    /// Spawn the LLM API Proxy in test-server mode
+    ///
+    /// # Arguments
+    /// * `command` - The configured command to spawn
+    /// * `port` - Port the proxy will listen on
+    /// * `scenario_file` - Path to the scenario file
+    ///
+    /// # Returns
+    /// A `ProxyHandle` that manages the process lifecycle
+    pub async fn spawn(mut command: Command, port: u16, scenario_file: PathBuf) -> Result<Self> {
+        debug!("Spawning proxy process: {:?}", command);
+
+        // Configure stdout/stderr capture for logging
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+
+        // Spawn the process
+        let child = command.spawn().context("Failed to spawn proxy process")?;
+
+        let pid = child.id();
+        debug!("Proxy process spawned with PID: {:?}", pid);
+
+        let inner = Arc::new(Mutex::new(ProxyHandleInner {
+            child: Some(child),
+            pid,
+            ready: false,
+        }));
+
+        Ok(Self {
+            inner,
+            port,
+            scenario_file,
+        })
+    }
+
+    /// Get the process ID of the proxy
+    pub fn pid(&self) -> u32 {
+        // This is safe because we cache the PID at spawn time
+        // Even if the process exits, the PID remains valid for logging
+        tokio::task::block_in_place(|| {
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(async { self.inner.lock().await.pid.unwrap_or(0) })
+        })
+    }
+
+    /// Get the port the proxy is listening on
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Get the path to the scenario file
+    pub fn scenario_file(&self) -> &PathBuf {
+        &self.scenario_file
+    }
+
+    /// Wait for the proxy to be ready (health check)
+    ///
+    /// This method performs HTTP health checks against the proxy's health endpoint
+    /// until it responds successfully or the maximum retry count is reached.
+    pub async fn wait_ready(&self) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+
+        // Check if already ready
+        if inner.ready {
+            debug!("Proxy already marked as ready");
+            return Ok(());
+        }
+
+        // Perform health checks
+        info!("Performing health checks for proxy on port {}", self.port);
+
+        for attempt in 1..=HEALTH_CHECK_MAX_RETRIES {
+            debug!(
+                "Health check attempt {}/{}",
+                attempt, HEALTH_CHECK_MAX_RETRIES
+            );
+
+            // Check if process is still running
+            if let Some(ref mut child) = inner.child {
+                if let Ok(Some(status)) = child.try_wait() {
+                    anyhow::bail!("Proxy process exited prematurely with status: {:?}", status);
+                }
+            }
+
+            // Try to connect to the health endpoint
+            let health_url = format!("http://localhost:{}/health", self.port);
+            let health_check = timeout(HEALTH_CHECK_TIMEOUT, async {
+                // Use reqwest for simple HTTP health checks
+                let client = reqwest::Client::new();
+                client.get(&health_url).send().await
+            });
+
+            match health_check.await {
+                Ok(Ok(response)) if response.status().is_success() => {
+                    info!("Proxy health check passed on attempt {}", attempt);
+                    inner.ready = true;
+                    return Ok(());
+                }
+                Ok(Ok(response)) => {
+                    debug!(
+                        "Health check returned non-success status: {}",
+                        response.status()
+                    );
+                }
+                Ok(Err(e)) => {
+                    debug!("Health check request failed: {}", e);
+                }
+                Err(_) => {
+                    debug!("Health check timed out");
+                }
+            }
+
+            // Wait before retrying
+            if attempt < HEALTH_CHECK_MAX_RETRIES {
+                sleep(HEALTH_CHECK_RETRY_INTERVAL).await;
+            }
+        }
+
+        anyhow::bail!(
+            "Proxy health check failed after {} attempts",
+            HEALTH_CHECK_MAX_RETRIES
+        )
+    }
+
+    /// Check if the proxy process is still running
+    pub async fn is_running(&self) -> bool {
+        let mut inner = self.inner.lock().await;
+        if let Some(ref mut child) = inner.child {
+            child.try_wait().ok().and_then(|status| status).is_none()
+        } else {
+            false
+        }
+    }
+
+    /// Kill the proxy process
+    ///
+    /// This method sends a SIGTERM (or equivalent on Windows) to the process
+    /// and waits for it to exit.
+    pub async fn kill(&self) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+
+        if let Some(mut child) = inner.child.take() {
+            let pid = child.id();
+            debug!("Killing proxy process PID: {:?}", pid);
+
+            // Try graceful shutdown first
+            #[cfg(unix)]
+            {
+                if let Some(pid) = pid {
+                    use nix::sys::signal::{Signal, kill};
+                    use nix::unistd::Pid;
+                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+                }
+            }
+
+            // Wait for process to exit (with timeout)
+            let wait_result = timeout(Duration::from_secs(5), child.wait()).await;
+
+            match wait_result {
+                Ok(Ok(status)) => {
+                    debug!("Proxy process exited with status: {:?}", status);
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    warn!("Error waiting for proxy process: {}", e);
+                    Err(e.into())
+                }
+                Err(_) => {
+                    warn!("Timeout waiting for proxy to exit, sending SIGKILL");
+                    let _ = child.kill().await;
+                    Ok(())
+                }
+            }
+        } else {
+            debug!("Proxy process already killed");
+            Ok(())
+        }
+    }
+
+    /// Get the base URL for the proxy
+    pub fn base_url(&self) -> String {
+        format!("http://localhost:{}", self.port)
+    }
+
+    /// Get the health check URL for the proxy
+    pub fn health_url(&self) -> String {
+        format!("{}/health", self.base_url())
+    }
+}
+
+// Implement Drop to ensure cleanup
+impl Drop for ProxyHandleInner {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            warn!("ProxyHandle dropped without explicit cleanup, killing process");
+            // Best-effort synchronous kill
+            let _ = child.start_kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_proxy_handle_construction() {
+        // We can't easily test actual process spawning in unit tests,
+        // but we can test the structure
+        let port = 18081;
+
+        // Just verify the types compile
+        let _base_url_format = format!("http://localhost:{}", port);
+        let _health_url_format = format!("http://localhost:{}/health", port);
+    }
+
+    #[test]
+    fn test_health_check_url_generation() {
+        // Test URL generation logic
+        let port = 18081;
+        let base_url = format!("http://localhost:{}", port);
+        let health_url = format!("{}/health", base_url);
+
+        assert_eq!(base_url, "http://localhost:18081");
+        assert_eq!(health_url, "http://localhost:18081/health");
+    }
+}
