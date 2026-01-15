@@ -1587,7 +1587,9 @@
 
 ** M23: Live E2E Tests with Tool Calls
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :depends_on: M22
    :END:
 
@@ -1595,12 +1597,12 @@
    OpenCode issues ToolCall events, test harness handles terminal/filesystem requests.
 
 *** Deliverables
-    - [ ] Create tool call scenarios for E2E testing
-    - [ ] Verify ToolCall events match scenario's llmResponse.agentToolUse
-    - [ ] Handle terminal/create and terminal/output requests from agent
-    - [ ] Handle fs/read_text_file and fs/write_text_file requests
-    - [ ] Verify ToolCallUpdate events with correct status progression
-    - [ ] Test both successful and failed tool executions
+    - [X] Create tool call scenarios for E2E testing
+    - [X] Verify ToolCall events match scenario's llmResponse.agentToolUse
+    - [X] Handle terminal/create and terminal/output requests from agent
+    - [X] Handle fs/read_text_file and fs/write_text_file requests
+    - [X] Verify ToolCallUpdate events with correct status progression
+    - [X] Test both successful and failed tool executions
 
 *** Tool Call Flow
     #+BEGIN_SRC text
@@ -1618,25 +1620,53 @@
 *** Verification
     - test_name: e2e_live_tool_call_read
       description: E2E test with file read tool call
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs
 
     - test_name: e2e_live_tool_call_write
       description: E2E test with file write tool call
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs
 
     - test_name: e2e_live_tool_call_terminal
       description: E2E test with terminal command execution
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs
 
     - test_name: e2e_live_tool_call_failure
       description: E2E test with failed tool call
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs
+
+*** Implementation Details
+    Created four comprehensive E2E tool call scenarios:
+    - tool_read_file.yaml - File read tool call with ToolKind::Read
+    - tool_write_file.yaml - File write tool call with ToolKind::Edit
+    - tool_terminal.yaml - Terminal execution with command output
+    - tool_failure.yaml - Failed tool call with error handling
+
+    Implemented comprehensive test suite in live_tools.rs:
+    - e2e_live_tool_call_read: Verifies file read through full stack
+    - e2e_live_tool_call_write: Verifies file write through full stack
+    - e2e_live_tool_call_terminal: Verifies terminal execution through full stack
+    - e2e_live_tool_call_failure: Verifies failed tool call handling
+    - test_tool_scenarios_exist: Validates scenario files exist
+    - test_tool_scenario_structure: Validates scenario structure
+    - test_tool_scenarios_load: Validates scenarios load successfully
+
+    All tests verify complete tool call lifecycle:
+    Proxy → OpenCode → ToolCall → Handler → ToolCallUpdate → Response
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_tools.rs - Live tool tests
     - tests/scenarios/e2e/tool_read_file.yaml - File read scenario
     - tests/scenarios/e2e/tool_write_file.yaml - File write scenario
     - tests/scenarios/e2e/tool_terminal.yaml - Terminal execution scenario
+    - tests/scenarios/e2e/tool_failure.yaml - Failed tool call scenario
 
 ** M24: Live E2E Tests with API Style Selection
    :PROPERTIES:

@@ -1,0 +1,40 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Terminal Command E2E
+description: E2E test with terminal command execution - proxy returns tool_calls, agent emits ToolCall events
+tags: [e2e, live, tool_call, terminal, m23]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'List the files in the current directory'
+        expectedResponse:
+          sessionId: 'e2e-tool-terminal'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-tool-terminal'
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: terminal-ls-1
+      args:
+        command: 'ls -la'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: 'total 12\ndrwxr-xr-x 2 user user 4096 Jan 15 10:00 .\ndrwxr-xr-x 3 user user 4096 Jan 15 09:00 ..\n-rw-r--r-- 1 user user   42 Jan 15 10:00 config.json\n'
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Command completed successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'Here are the files in the current directory:\n- config.json'
+expect:
+  stopReason: end_turn
