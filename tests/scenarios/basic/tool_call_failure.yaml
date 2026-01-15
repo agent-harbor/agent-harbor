@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tool_call_failure
+tags: [acp, basic, tool_call, m3, failure]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Try to read a non-existent file'
+        expectedResponse:
+          sessionId: 'tool-call-failure'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-call-failure'
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-fail-1
+      args:
+        path: '/nonexistent/file.txt'
+      progress:
+        - relativeTime: 0
+          message: 'attempting to read file'
+        - relativeTime: 200
+          message: 'file not found'
+      status: failed

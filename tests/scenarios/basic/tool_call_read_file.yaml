@@ -1,0 +1,23 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tool_call_read_file
+tags: [acp, basic, tool_call, m3]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the README.md file'
+        expectedResponse:
+          sessionId: 'tool-call-read'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-call-read'
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-1
+      args:
+        path: 'README.md'
+      status: ok
