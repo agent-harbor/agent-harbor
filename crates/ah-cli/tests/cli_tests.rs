@@ -75,15 +75,8 @@ fn test_cli_parsing_branch_create() {
 }
 
 #[test]
-fn test_cli_parsing_branch_bind() {
-    let args = vec![
-        "ah",
-        "agent",
-        "fs",
-        "branch",
-        "bind",
-        "01HXXXXXXXXXXXXXXXXXXXXX",
-    ];
+fn test_cli_parsing_branch_list() {
+    let args = vec!["ah", "agent", "fs", "branch", "list"];
 
     let cli = Cli::try_parse_from(args).unwrap();
     assert!(matches!(
@@ -99,13 +92,13 @@ fn test_cli_parsing_branch_bind() {
 }
 
 #[test]
-fn test_cli_parsing_branch_exec() {
+fn test_cli_parsing_branch_enter() {
     let args = vec![
         "ah",
         "agent",
         "fs",
         "branch",
-        "exec",
+        "enter",
         "01HXXXXXXXXXXXXXXXXXXXXX",
         "--",
         "echo",

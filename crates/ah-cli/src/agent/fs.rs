@@ -3,7 +3,7 @@
 
 #[cfg(feature = "agentfs")]
 use crate::transport::{
-    ControlTransport, build_branch_bind_request, build_branch_create_request,
+    ControlTransport, build_branch_create_request, build_branch_list_request,
     build_interpose_get_request, build_interpose_set_request, build_snapshot_list_request,
     send_control_request,
 };
@@ -126,23 +126,19 @@ pub enum BranchCommands {
         #[arg(long)]
         mount: Option<PathBuf>,
     },
-    /// Bind current process to a branch
-    Bind {
-        /// Branch ID to bind to
-        #[arg(value_name = "BRANCH_ID")]
-        branch_id: String,
-
-        /// Process ID to bind (defaults to current process)
-        #[arg(long)]
-        pid: Option<u32>,
-
+    /// List all branches
+    List {
         /// AgentFS mount point (defaults to $XDG_RUNTIME_DIR/agentfs)
         #[arg(long)]
         mount: Option<PathBuf>,
+
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
-    /// Execute command in branch context
-    Exec {
-        /// Branch ID to bind to
+    /// Enter a branch directory (execute command in branch context)
+    Enter {
+        /// Branch ID to enter
         #[arg(value_name = "BRANCH_ID")]
         branch_id: String,
 
@@ -226,16 +222,12 @@ impl AgentFsCommands {
                     name,
                     mount,
                 } => Self::branch_create(snapshot_id, name, mount).await,
-                BranchCommands::Bind {
-                    branch_id,
-                    pid,
-                    mount,
-                } => Self::branch_bind(branch_id, pid, mount).await,
-                BranchCommands::Exec {
+                BranchCommands::List { mount, json } => Self::branch_list(mount, json).await,
+                BranchCommands::Enter {
                     branch_id,
                     mount,
                     command,
-                } => Self::branch_exec(branch_id, mount, command).await,
+                } => Self::branch_enter(branch_id, mount, command).await,
             },
             #[cfg(feature = "agentfs")]
             AgentFsCommands::Interpose { subcommand } => match subcommand {
@@ -560,11 +552,7 @@ impl AgentFsCommands {
         }
     }
 
-    async fn branch_bind(
-        branch_id: String,
-        pid: Option<u32>,
-        mount: Option<PathBuf>,
-    ) -> Result<()> {
+    async fn branch_list(mount: Option<PathBuf>, json: bool) -> Result<()> {
         #[cfg(feature = "agentfs")]
         {
             let mount_point = Self::get_mount_point(mount);
@@ -577,22 +565,53 @@ impl AgentFsCommands {
                 ));
             }
 
-            // Use provided PID or default to current process
-            let target_pid = pid.unwrap_or_else(std::process::id);
-
             let transport = ControlTransport::new(mount_point.clone())?;
-            let request = build_branch_bind_request(branch_id.clone(), Some(target_pid));
+            let request = build_branch_list_request();
 
             match send_control_request(transport, request).await {
-                Ok(Response::BranchBind(resp)) => {
-                    tracing::info!(target: "ah-cli", "BRANCH_BIND_OK\tBRANCH={}\tPID={}",
-                        String::from_utf8_lossy(&resp.branch),
-                        resp.pid
-                    );
+                Ok(Response::BranchList(list)) => {
+                    if json {
+                        // JSON output
+                        let branches: Vec<serde_json::Value> = list
+                            .branches
+                            .iter()
+                            .map(|b| {
+                                let id = String::from_utf8_lossy(&b.id).into_owned();
+                                let name = b
+                                    .name
+                                    .as_ref()
+                                    .map(|n| String::from_utf8_lossy(n).into_owned());
+                                serde_json::json!({
+                                    "id": id,
+                                    "name": name
+                                })
+                            })
+                            .collect();
+                        #[allow(clippy::disallowed_methods)]
+                        {
+                            println!("{}", serde_json::to_string_pretty(&branches)?);
+                        }
+                    } else {
+                        // Human-readable output
+                        if list.branches.is_empty() {
+                            tracing::info!(target: "ah-cli", "No branches found");
+                        } else {
+                            tracing::info!(target: "ah-cli", "Branches:");
+                            for branch in &list.branches {
+                                let id = String::from_utf8_lossy(&branch.id);
+                                let name = branch
+                                    .name
+                                    .as_ref()
+                                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                                    .unwrap_or_else(|| "-".to_string());
+                                tracing::info!(target: "ah-cli", "  BRANCH\t{}\t{}", id, name);
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 Ok(Response::Error(err)) => Err(anyhow!(
-                    "branch_bind failed: {} (errno={})",
+                    "branch_list failed: {} (errno={})",
                     String::from_utf8_lossy(&err.error),
                     err.code.unwrap_or_default()
                 )),
@@ -603,14 +622,14 @@ impl AgentFsCommands {
 
         #[cfg(not(feature = "agentfs"))]
         {
-            let _ = (branch_id, pid, mount);
+            let _ = (mount, json);
             Err(anyhow::anyhow!(
                 "AgentFS support not compiled in; enable the 'agentfs' feature"
             ))
         }
     }
 
-    async fn branch_exec(
+    async fn branch_enter(
         branch_id: String,
         mount: Option<PathBuf>,
         command: Vec<String>,
@@ -633,35 +652,20 @@ impl AgentFsCommands {
                 ));
             }
 
-            // First, bind the current process to the branch
-            let transport = ControlTransport::new(mount_point.clone())?;
-            let current_pid = std::process::id();
-            let request = build_branch_bind_request(branch_id.clone(), Some(current_pid));
+            // M9: Use path-based access to the branch directory
+            // The branch directory is accessible at /mount/branches/<id>/
+            let branch_path = mount_point.join("branches").join(&branch_id);
 
-            match send_control_request(transport, request).await {
-                Ok(Response::BranchBind(_)) => {
-                    debug!(
-                        "Successfully bound PID {} to branch {}",
-                        current_pid, branch_id
-                    );
-                }
-                Ok(Response::Error(err)) => {
-                    return Err(anyhow!(
-                        "branch_bind failed: {} (errno={})",
-                        String::from_utf8_lossy(&err.error),
-                        err.code.unwrap_or_default()
-                    ));
-                }
-                Ok(other) => {
-                    return Err(anyhow!("unexpected response: {:?}", other));
-                }
-                Err(e) => {
-                    return Err(anyhow!("control request failed: {}", e));
-                }
+            if !branch_path.exists() {
+                return Err(anyhow!(
+                    "Branch directory not found at {:?}. Does branch '{}' exist?",
+                    branch_path,
+                    branch_id
+                ));
             }
 
-            // Execute the command
-            // The child process should inherit the branch binding
+            // Execute the command with the branch path as the current directory
+            // TODO(M12): Full sandbox integration for process isolation
             let program = &command[0];
             let args = if command.len() > 1 {
                 &command[1..]
@@ -669,10 +673,14 @@ impl AgentFsCommands {
                 &[]
             };
 
-            debug!("Executing command: {} {:?}", program, args);
+            debug!(
+                "Executing command in branch directory: {} {:?} (cwd: {:?})",
+                program, args, branch_path
+            );
 
             let status = Command::new(program)
                 .args(args)
+                .current_dir(&branch_path)
                 .status()
                 .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
 

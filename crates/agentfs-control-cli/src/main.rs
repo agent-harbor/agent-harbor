@@ -46,15 +46,8 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Bind a process ID to a branch
-    BranchBind {
-        /// Branch ID to bind to
-        #[arg(long)]
-        branch: String,
-        /// Target process ID
-        #[arg(long)]
-        pid: u32,
-    },
+    /// List all branches
+    BranchList,
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -142,15 +135,23 @@ fn main() -> Result<()> {
                 other => return Err(anyhow!("unexpected response: {:?}", other)),
             }
         }
-        Command::BranchBind { branch, pid } => {
-            let response = send_request(&mount, Request::branch_bind(branch, Some(pid)))?;
+        Command::BranchList => {
+            let response = send_request(&mount, Request::branch_list())?;
             match response {
-                Response::BranchBind(_) => {
-                    println!("BRANCH_BIND_OK");
+                Response::BranchList(list) => {
+                    for entry in list.branches {
+                        let id =
+                            String::from_utf8(entry.id).unwrap_or_else(|_| "<invalid>".to_string());
+                        let name = entry
+                            .name
+                            .map(|n| String::from_utf8(n).unwrap_or_else(|_| "<invalid>".into()))
+                            .unwrap_or_else(|| "-".into());
+                        println!("BRANCH\t{id}\t{name}");
+                    }
                 }
                 Response::Error(err) => {
                     return Err(anyhow!(
-                        "branch_bind failed: {} (errno={})",
+                        "branch_list failed: {} (errno={})",
                         String::from_utf8_lossy(&err.error),
                         err.code.unwrap_or_default()
                     ));
