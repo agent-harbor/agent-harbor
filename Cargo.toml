@@ -108,6 +108,7 @@ members = [
   "tests/e2e-shim-b",
   "tests/e2e-stackable-hooks",
   "tests/e2e-stackable-hooks-b",
+  "tests/e2e-tests/acp-client-runs-scenario",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",

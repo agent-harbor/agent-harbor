@@ -28,3 +28,6 @@
 [submodule "vendor/fuser"]
 	path = vendor/fuser
 	url = git@github.com:blocksense-network/fuser.git
+[submodule "vendor/opencode"]
+	path = vendor/opencode
+	url = https://github.com/anomalyco/opencode

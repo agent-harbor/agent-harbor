@@ -1,0 +1,273 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test harness for running ACP integration tests using scenario files.
+//!
+//! This crate implements a test ACP client that:
+//! 1. Loads scenarios via `ScenarioLoader` from `ah-scenario-format`
+//! 2. Spawns an ACP agent (like OpenCode) and connects via stdio
+//! 3. Maps scenario events to expected ACP protocol messages
+//! 4. Validates that the agent behaves according to the scenario
+//!
+//! # Architecture
+//!
+//! The test harness acts as an ACP client, implementing the `agent_client_protocol::Client`
+//! trait to handle file system operations, terminal management, and permission requests from
+//! the agent. It uses `ScenarioAcpMatcher` to validate that received ACP events match the
+//! expected events defined in the scenario timeline.
+//!
+//! ## Key Components
+//!
+//! - `TestAcpClient`: Implements the ACP Client trait for testing
+//! - `ScenarioAcpMatcher`: Maps scenario events to expected ACP messages
+//! - Terminal/filesystem handlers: Execute operations requested by the agent
+//!
+//! ## Testing Flow
+//!
+//! 1. Load scenario file with `ScenarioLoader`
+//! 2. Create `TestAcpClient` with the scenario
+//! 3. Spawn ACP agent process (e.g., `opencode-local`)
+//! 4. Connect via stdio using `ClientSideConnection`
+//! 5. Send prompts and validate responses match scenario expectations
+//! 6. Clean up agent process and temporary files
+
+pub mod client;
+pub mod filesystem;
+pub mod matcher;
+pub mod terminal;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tracing::{debug, info};
+
+/// Test harness error types
+#[derive(Debug, thiserror::Error)]
+pub enum TestError {
+    #[error("Scenario loading failed: {0}")]
+    ScenarioLoad(String),
+
+    #[error("ACP protocol error: {0}")]
+    Protocol(String),
+
+    #[error("Event mismatch: expected {expected}, got {actual}")]
+    EventMismatch { expected: String, actual: String },
+
+    #[error("Timeout waiting for event: {0}")]
+    Timeout(String),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Configuration for running an ACP test scenario
+#[derive(Debug, Clone)]
+pub struct TestConfig {
+    /// Path to the scenario file
+    pub scenario_path: PathBuf,
+
+    /// Command to launch the ACP agent (e.g., "opencode-local")
+    pub agent_command: String,
+
+    /// Arguments to pass to the agent
+    pub agent_args: Vec<String>,
+
+    /// Working directory for the test session
+    pub working_directory: PathBuf,
+
+    /// Timeout for operations in seconds
+    pub timeout_secs: u64,
+
+    /// Whether to enable verbose logging
+    pub verbose: bool,
+}
+
+impl Default for TestConfig {
+    fn default() -> Self {
+        Self {
+            scenario_path: PathBuf::new(),
+            agent_command: "opencode-local".to_string(),
+            agent_args: vec![],
+            working_directory: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            timeout_secs: 30,
+            verbose: false,
+        }
+    }
+}
+
+impl TestConfig {
+    /// Create a new test configuration
+    pub fn new(scenario_path: impl AsRef<Path>) -> Self {
+        Self {
+            scenario_path: scenario_path.as_ref().to_path_buf(),
+            ..Default::default()
+        }
+    }
+
+    /// Set the agent command
+    pub fn with_agent_command(mut self, command: impl Into<String>) -> Self {
+        self.agent_command = command.into();
+        self
+    }
+
+    /// Add an argument for the agent
+    pub fn with_agent_arg(mut self, arg: impl Into<String>) -> Self {
+        self.agent_args.push(arg.into());
+        self
+    }
+
+    /// Set the working directory
+    pub fn with_working_directory(mut self, dir: impl AsRef<Path>) -> Self {
+        self.working_directory = dir.as_ref().to_path_buf();
+        self
+    }
+
+    /// Set the timeout in seconds
+    pub fn with_timeout(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    /// Enable verbose logging
+    pub fn verbose(mut self) -> Self {
+        self.verbose = true;
+        self
+    }
+}
+
+/// Test execution context that tracks state across the test
+#[derive(Debug)]
+pub struct TestContext {
+    /// The loaded scenario
+    pub scenario: ah_scenario_format::Scenario,
+
+    /// Test configuration
+    pub config: TestConfig,
+
+    /// Current position in the scenario timeline
+    pub timeline_position: usize,
+
+    /// Accumulated test results and diagnostics
+    pub diagnostics: Vec<String>,
+
+    /// Mapping of terminal IDs to their state
+    pub terminals: HashMap<String, TerminalState>,
+
+    /// Files that have been read/written during the test
+    pub file_operations: Vec<FileOperation>,
+}
+
+/// State of a terminal session
+#[derive(Debug, Clone)]
+pub struct TerminalState {
+    /// Terminal ID
+    pub id: String,
+
+    /// Command being executed
+    pub command: String,
+
+    /// Working directory
+    pub cwd: Option<PathBuf>,
+
+    /// Whether the terminal has exited
+    pub exited: bool,
+
+    /// Exit code if available
+    pub exit_code: Option<i32>,
+
+    /// Accumulated output
+    pub output: Vec<u8>,
+}
+
+/// Record of a file operation for diagnostics
+#[derive(Debug, Clone)]
+pub struct FileOperation {
+    /// Type of operation (read, write)
+    pub operation: String,
+
+    /// File path
+    pub path: PathBuf,
+
+    /// Timestamp
+    pub timestamp: std::time::Instant,
+}
+
+impl TestContext {
+    /// Create a new test context from a scenario and config
+    pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
+        Self {
+            scenario,
+            config,
+            timeline_position: 0,
+            diagnostics: Vec::new(),
+            terminals: HashMap::new(),
+            file_operations: Vec::new(),
+        }
+    }
+
+    /// Add a diagnostic message
+    pub fn add_diagnostic(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        if self.config.verbose {
+            info!("DIAGNOSTIC: {}", msg);
+        }
+        self.diagnostics.push(msg);
+    }
+
+    /// Record a file operation
+    pub fn record_file_operation(&mut self, operation: impl Into<String>, path: impl AsRef<Path>) {
+        self.file_operations.push(FileOperation {
+            operation: operation.into(),
+            path: path.as_ref().to_path_buf(),
+            timestamp: std::time::Instant::now(),
+        });
+    }
+
+    /// Get the current timeline event
+    pub fn current_event(&self) -> Option<&ah_scenario_format::TimelineEvent> {
+        self.scenario.timeline.get(self.timeline_position)
+    }
+
+    /// Advance to the next timeline event
+    pub fn advance(&mut self) {
+        self.timeline_position += 1;
+        debug!("Advanced to timeline position {}", self.timeline_position);
+    }
+
+    /// Check if we've reached the end of the timeline
+    pub fn is_complete(&self) -> bool {
+        self.timeline_position >= self.scenario.timeline.len()
+    }
+}
+
+/// Initialize tracing for tests
+pub fn init_test_tracing() {
+    use tracing_subscriber::{EnvFilter, FmtSubscriber};
+
+    let subscriber = FmtSubscriber::builder()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug")),
+        )
+        .with_test_writer()
+        .finish();
+
+    let _ = tracing::subscriber::set_global_default(subscriber);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_builder() {
+        let config = TestConfig::new("test.yaml")
+            .with_agent_command("test-agent")
+            .with_agent_arg("--verbose")
+            .with_timeout(60)
+            .verbose();
+
+        assert_eq!(config.agent_command, "test-agent");
+        assert_eq!(config.agent_args, vec!["--verbose"]);
+        assert_eq!(config.timeout_secs, 60);
+        assert!(config.verbose);
+    }
+}
