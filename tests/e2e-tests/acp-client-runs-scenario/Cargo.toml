@@ -57,6 +57,11 @@ name = "live_simple"
 path = "tests/live_simple.rs"
 harness = true
 
+[[test]]
+name = "live_tools"
+path = "tests/live_tools.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }

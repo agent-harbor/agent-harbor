@@ -1,0 +1,32 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: File Write Tool E2E
+description: E2E test with file write tool call - proxy returns tool_calls, agent emits ToolCall events
+tags: [e2e, live, tool_call, file_write, m23]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called output.txt with the text "Hello, World!"'
+        expectedResponse:
+          sessionId: 'e2e-tool-write'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-tool-write'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-output-1
+      args:
+        file_path: 'output.txt'
+        content: 'Hello, World!'
+      result: 'File written successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'I have created the file output.txt with the content "Hello, World!"'
+expect:
+  stopReason: end_turn

@@ -1,0 +1,31 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Failed Tool Call E2E
+description: E2E test with failed tool call - verify error handling and status progression
+tags: [e2e, live, tool_call, failure, m23]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the file that does not exist'
+        expectedResponse:
+          sessionId: 'e2e-tool-failure'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-tool-failure'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-nonexistent-1
+      args:
+        file_path: 'nonexistent.txt'
+      result: 'Error: File not found: nonexistent.txt'
+      status: error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'I attempted to read the file, but it does not exist. The file nonexistent.txt was not found.'
+expect:
+  stopReason: end_turn
