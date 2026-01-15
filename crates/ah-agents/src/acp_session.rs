@@ -69,9 +69,6 @@ use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::TerminalCommandExecutor;
 use crate::terminal_interceptor::intercept_terminal_create;
 
-// Import translation functions from ah-acp-bridge
-use ah_acp_bridge::{acp_message_to_task_events, parse_acp_message};
-
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
 type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<TaskEvent>>>>>;
@@ -713,12 +710,8 @@ impl AcpAgentSession {
         let event_notify = self.event_notify.clone();
         let ended = self.ended.clone();
         let workspace_dir = self.config.workspace_dir.clone();
-        let raw_message_broadcast = self.entry.broadcast_sender();
-        let message_backlog = self.entry.backlog_handle();
-        let max_backlog_messages = self.entry.max_backlog_messages();
-        let translated_events_cache = self.entry.events_handle();
-        let max_translated_events = self.entry.max_translated_events();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
+        let entry = self.entry.clone();
 
         tokio::spawn(async move {
             // Take ownership of the receiver
@@ -748,11 +741,7 @@ impl AcpAgentSession {
                     &event_buffer,
                     &sinks,
                     &event_notify,
-                    &raw_message_broadcast,
-                    &message_backlog,
-                    max_backlog_messages,
-                    &translated_events_cache,
-                    max_translated_events,
+                    &entry,
                 )
                 .await;
             }
@@ -797,11 +786,7 @@ impl AcpAgentSession {
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
-        let raw_message_broadcast = self.entry.broadcast_sender();
-        let message_backlog = self.entry.backlog_handle();
-        let max_backlog_messages = self.entry.max_backlog_messages();
-        let translated_events_cache = self.entry.events_handle();
-        let max_translated_events = self.entry.max_translated_events();
+        let entry = self.entry.clone();
 
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
@@ -828,11 +813,7 @@ impl AcpAgentSession {
                     &event_buffer,
                     &sinks,
                     &event_notify,
-                    &raw_message_broadcast,
-                    &message_backlog,
-                    max_backlog_messages,
-                    &translated_events_cache,
-                    max_translated_events,
+                    &entry,
                 )
                 .await;
             }
@@ -905,27 +886,14 @@ impl AcpAgentSession {
         event_buffer: &Arc<Mutex<VecDeque<TaskEvent>>>,
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
-        raw_message_broadcast: &Option<broadcast::Sender<String>>,
-        message_backlog: &Arc<Mutex<VecDeque<String>>>,
-        max_backlog_messages: usize,
-        translated_events_cache: &Arc<Mutex<Vec<TaskEvent>>>,
-        max_translated_events: usize,
+        entry: &UnifiedSessionEntry,
     ) {
-        // Store raw JSON in backlog BEFORE any transformation (when broadcast enabled)
-        if max_backlog_messages > 0 {
-            let mut backlog = message_backlog.lock().await;
-            backlog.push_back(line.to_string());
-            // Trim backlog to max size
-            while backlog.len() > max_backlog_messages {
-                backlog.pop_front();
-            }
-        }
+        // Use the unified helper to add message to backlog and translate to TaskEvents
+        // This replaces the inline backlog + translation code that was here
+        let translated_events = entry.add_message_with_translation(line).await;
 
         // Broadcast raw JSON to subscribers (when broadcast enabled)
-        if let Some(tx) = raw_message_broadcast {
-            // Ignore send errors (no active receivers or lagging receivers)
-            let _ = tx.send(line.to_string());
-        }
+        entry.broadcast(line);
         // Parse as JSON-RPC message
         let mut val: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -1079,40 +1047,10 @@ impl AcpAgentSession {
 
         Self::emit_event_static(raw_event, event_buffer, sinks, event_notify, session_id).await;
 
-        // Translate ACP message to rich TaskEvents using ah-acp-bridge
-        // Parse the JSON value into a typed AcpMessage, then translate to TaskEvents
-        match parse_acp_message(&val) {
-            Ok(acp_msg) => {
-                // Get all translated events from this ACP message
-                let events = acp_message_to_task_events(&acp_msg);
-
-                // Emit each translated event
-                for event in events {
-                    // Store translated event in cache (when enabled)
-                    if max_translated_events > 0 {
-                        let mut cache = translated_events_cache.lock().await;
-                        cache.push(event.clone());
-                        // Trim cache to max size
-                        let cache_len = cache.len();
-                        if cache_len > max_translated_events {
-                            // Remove from the front to keep most recent events
-                            cache.drain(0..(cache_len - max_translated_events));
-                        }
-                    }
-
-                    Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id)
-                        .await;
-                }
-            }
-            Err(parse_err) => {
-                // If parsing fails, log the error but don't fail the session
-                // The RawAcpMessage event above ensures the message is still available
-                debug!(
-                    session_id = %session_id,
-                    error = %parse_err,
-                    "Failed to parse ACP message for translation"
-                );
-            }
+        // Emit translated events that were extracted by the helper method
+        // The helper already handled parsing, translation, and cache storage
+        for event in translated_events {
+            Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
         }
     }
 

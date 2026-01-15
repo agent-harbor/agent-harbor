@@ -13,8 +13,8 @@
 
 #![cfg(unix)]
 
-use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
-use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
+use ah_acp_bridge::parsing::is_terminal_create;
+use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
 use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task};
 use ah_agents::session_entry::UnifiedSessionEntry;
@@ -674,20 +674,9 @@ impl SessionEntry {
     }
 
     async fn add_to_backlog(&self, message: String) {
-        // Store raw JSON for client forwarding
-        self.entry.add_to_backlog(message.clone()).await;
-
-        // Translate message to TaskEvent(s) for semantic querying
-        // This is done on a best-effort basis - parsing/translation failures
-        // are silently ignored to maintain backward compatibility
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&message) {
-            if let Ok(acp_msg) = parse_acp_message(&json_val) {
-                let task_events = acp_message_to_task_events(&acp_msg);
-                for event in task_events {
-                    self.entry.add_event(event).await;
-                }
-            }
-        }
+        // Use the unified helper to store raw JSON and translate to TaskEvents
+        // This handles backlog addition, parsing, translation, and event caching
+        self.entry.add_message_with_translation(&message).await;
     }
 
     async fn get_backlog(&self) -> Vec<String> {
