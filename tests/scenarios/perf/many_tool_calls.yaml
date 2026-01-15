@@ -1,0 +1,492 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M29: Performance Testing - Many Sequential Tool Calls
+#
+# This scenario tests the proxy's ability to handle 20+ sequential tool calls
+# without degradation in performance. Each tool call represents a realistic
+# file operation or command execution.
+
+name: Many Sequential Tool Calls Performance
+description: Test 20+ sequential tool calls execute without degradation
+tags: [perf, tool_calls, m29, sequential]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User requests a series of operations that require many tool calls
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a complete React component library with 10 components, each in its own file, plus documentation and tests'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'perf-many-tools'
+
+  # Assistant response with first tool call
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will create a comprehensive React component library for you.'
+
+  # Tool 1: Create Button component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-button
+      args:
+        file_path: 'components/Button.tsx'
+        content: |
+          export interface ButtonProps {
+            children: React.ReactNode;
+            onClick: () => void;
+          }
+          export function Button({ children, onClick }: ButtonProps) {
+            return <button onClick={onClick}>{children}</button>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 2: Create Input component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-input
+      args:
+        file_path: 'components/Input.tsx'
+        content: |
+          export interface InputProps {
+            value: string;
+            onChange: (value: string) => void;
+            placeholder?: string;
+          }
+          export function Input({ value, onChange, placeholder }: InputProps) {
+            return <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 3: Create Card component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-card
+      args:
+        file_path: 'components/Card.tsx'
+        content: |
+          export interface CardProps {
+            title: string;
+            children: React.ReactNode;
+          }
+          export function Card({ title, children }: CardProps) {
+            return <div className="card"><h3>{title}</h3><div>{children}</div></div>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 4: Create Modal component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-modal
+      args:
+        file_path: 'components/Modal.tsx'
+        content: |
+          export interface ModalProps {
+            isOpen: boolean;
+            onClose: () => void;
+            children: React.ReactNode;
+          }
+          export function Modal({ isOpen, onClose, children }: ModalProps) {
+            if (!isOpen) return null;
+            return <div className="modal"><div className="modal-content">{children}<button onClick={onClose}>Close</button></div></div>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 5: Create Dropdown component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-dropdown
+      args:
+        file_path: 'components/Dropdown.tsx'
+        content: |
+          export interface DropdownProps {
+            options: string[];
+            value: string;
+            onChange: (value: string) => void;
+          }
+          export function Dropdown({ options, value, onChange }: DropdownProps) {
+            return <select value={value} onChange={(e) => onChange(e.target.value)}>{options.map(opt => <option key={opt} value={opt}>{opt}</option>)}</select>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 6: Create Checkbox component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-checkbox
+      args:
+        file_path: 'components/Checkbox.tsx'
+        content: |
+          export interface CheckboxProps {
+            checked: boolean;
+            onChange: (checked: boolean) => void;
+            label: string;
+          }
+          export function Checkbox({ checked, onChange, label }: CheckboxProps) {
+            return <label><input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />{label}</label>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 7: Create Spinner component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-spinner
+      args:
+        file_path: 'components/Spinner.tsx'
+        content: |
+          export interface SpinnerProps {
+            size?: 'small' | 'medium' | 'large';
+          }
+          export function Spinner({ size = 'medium' }: SpinnerProps) {
+            return <div className={`spinner spinner-${size}`}></div>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 8: Create Alert component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-alert
+      args:
+        file_path: 'components/Alert.tsx'
+        content: |
+          export interface AlertProps {
+            type: 'info' | 'success' | 'warning' | 'error';
+            message: string;
+          }
+          export function Alert({ type, message }: AlertProps) {
+            return <div className={`alert alert-${type}`}>{message}</div>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 9: Create Badge component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-badge
+      args:
+        file_path: 'components/Badge.tsx'
+        content: |
+          export interface BadgeProps {
+            text: string;
+            variant?: 'primary' | 'secondary' | 'success' | 'danger';
+          }
+          export function Badge({ text, variant = 'primary' }: BadgeProps) {
+            return <span className={`badge badge-${variant}`}>{text}</span>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 10: Create Tooltip component
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-tooltip
+      args:
+        file_path: 'components/Tooltip.tsx'
+        content: |
+          export interface TooltipProps {
+            text: string;
+            children: React.ReactNode;
+          }
+          export function Tooltip({ text, children }: TooltipProps) {
+            return <div className="tooltip-container">{children}<span className="tooltip-text">{text}</span></div>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 11: Create index file
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-index
+      args:
+        file_path: 'components/index.ts'
+        content: |
+          export { Button } from './Button';
+          export { Input } from './Input';
+          export { Card } from './Card';
+          export { Modal } from './Modal';
+          export { Dropdown } from './Dropdown';
+          export { Checkbox } from './Checkbox';
+          export { Spinner } from './Spinner';
+          export { Alert } from './Alert';
+          export { Badge } from './Badge';
+          export { Tooltip } from './Tooltip';
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 12: Create Button test
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-button-test
+      args:
+        file_path: 'components/__tests__/Button.test.tsx'
+        content: |
+          import { render, screen, fireEvent } from '@testing-library/react';
+          import { Button } from '../Button';
+
+          describe('Button', () => {
+            it('renders with children', () => {
+              render(<Button onClick={() => {}}>Click me</Button>);
+              expect(screen.getByText('Click me')).toBeInTheDocument();
+            });
+
+            it('calls onClick when clicked', () => {
+              const handleClick = jest.fn();
+              render(<Button onClick={handleClick}>Click me</Button>);
+              fireEvent.click(screen.getByText('Click me'));
+              expect(handleClick).toHaveBeenCalledTimes(1);
+            });
+          });
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 13: Create Input test
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-input-test
+      args:
+        file_path: 'components/__tests__/Input.test.tsx'
+        content: |
+          import { render, screen, fireEvent } from '@testing-library/react';
+          import { Input } from '../Input';
+
+          describe('Input', () => {
+            it('renders with value', () => {
+              render(<Input value="test" onChange={() => {}} />);
+              expect(screen.getByDisplayValue('test')).toBeInTheDocument();
+            });
+
+            it('calls onChange when value changes', () => {
+              const handleChange = jest.fn();
+              render(<Input value="" onChange={handleChange} />);
+              fireEvent.change(screen.getByRole('textbox'), { target: { value: 'new value' } });
+              expect(handleChange).toHaveBeenCalledWith('new value');
+            });
+          });
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 14: Create Card test
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-card-test
+      args:
+        file_path: 'components/__tests__/Card.test.tsx'
+        content: |
+          import { render, screen } from '@testing-library/react';
+          import { Card } from '../Card';
+
+          describe('Card', () => {
+            it('renders with title and children', () => {
+              render(<Card title="Test Card"><p>Content</p></Card>);
+              expect(screen.getByText('Test Card')).toBeInTheDocument();
+              expect(screen.getByText('Content')).toBeInTheDocument();
+            });
+          });
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 15: Create package.json
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-package
+      args:
+        file_path: 'package.json'
+        content: |
+          {
+            "name": "react-component-library",
+            "version": "1.0.0",
+            "description": "A comprehensive React component library",
+            "main": "dist/index.js",
+            "types": "dist/index.d.ts",
+            "scripts": {
+              "build": "tsc",
+              "test": "jest"
+            },
+            "peerDependencies": {
+              "react": "^18.0.0"
+            }
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 16: Create tsconfig.json
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-tsconfig
+      args:
+        file_path: 'tsconfig.json'
+        content: |
+          {
+            "compilerOptions": {
+              "target": "ES2020",
+              "module": "ESNext",
+              "lib": ["ES2020", "DOM"],
+              "jsx": "react",
+              "declaration": true,
+              "outDir": "./dist",
+              "strict": true,
+              "esModuleInterop": true
+            },
+            "include": ["components/**/*"],
+            "exclude": ["node_modules", "**/*.test.tsx"]
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 17: Create jest.config.js
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-jest
+      args:
+        file_path: 'jest.config.js'
+        content: |
+          module.exports = {
+            preset: 'ts-jest',
+            testEnvironment: 'jsdom',
+            testMatch: ['**/__tests__/**/*.test.tsx'],
+            collectCoverageFrom: ['components/**/*.tsx', '!components/**/*.test.tsx']
+          };
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 18: Create README.md
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-readme
+      args:
+        file_path: 'README.md'
+        content: |
+          # React Component Library
+
+          A comprehensive collection of reusable React components.
+
+          ## Installation
+
+          ```bash
+          npm install react-component-library
+          ```
+
+          ## Usage
+
+          ```tsx
+          import { Button, Input, Card } from 'react-component-library';
+
+          function App() {
+            return (
+              <Card title="Welcome">
+                <Input value={value} onChange={setValue} />
+                <Button onClick={handleSubmit}>Submit</Button>
+              </Card>
+            );
+          }
+          ```
+
+          ## Components
+
+          - Button - Clickable button with customizable styles
+          - Input - Text input with controlled value
+          - Card - Container with title and content
+          - Modal - Overlay dialog component
+          - Dropdown - Select dropdown menu
+          - Checkbox - Checkbox input with label
+          - Spinner - Loading spinner animation
+          - Alert - Alert message with different types
+          - Badge - Small label badge
+          - Tooltip - Hover tooltip component
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 19: Create .gitignore
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-gitignore
+      args:
+        file_path: '.gitignore'
+        content: |
+          node_modules
+          dist
+          coverage
+          .env
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 20: Create LICENSE
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-license
+      args:
+        file_path: 'LICENSE'
+        content: |
+          MIT License
+
+          Copyright (c) 2026 React Component Library
+
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+      result: 'File created successfully'
+      status: ok
+
+  # Tool 21: Create CHANGELOG.md
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-changelog
+      args:
+        file_path: 'CHANGELOG.md'
+        content: |
+          # Changelog
+
+          ## [1.0.0] - 2026-01-15
+
+          ### Added
+          - Initial release with 10 core components
+          - Button component with click handler
+          - Input component with controlled value
+          - Card component with title and content
+          - Modal component with open/close state
+          - Dropdown component with options
+          - Checkbox component with label
+          - Spinner component with size variants
+          - Alert component with type variants
+          - Badge component with color variants
+          - Tooltip component with hover text
+      result: 'File created successfully'
+      status: ok
+
+  # Final response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I have created a complete React component library with 10 components, tests, documentation, and configuration files. The library includes Button, Input, Card, Modal, Dropdown, Checkbox, Spinner, Alert, Badge, and Tooltip components, each in its own TypeScript file with proper type definitions. I also added tests for the core components, a comprehensive README, package.json, TypeScript configuration, Jest configuration, and other essential files.'
+
+expect:
+  stopReason: end_turn
