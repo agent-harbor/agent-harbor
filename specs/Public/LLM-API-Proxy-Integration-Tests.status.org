@@ -2298,21 +2298,66 @@
    =ah agent access-point= is started manually and mock-agent is used as downstream.
    This mode bypasses auto-daemonization for predictable test process management.
 
+*** CRITICAL: Process Management - No Auto-Daemonization
+
+    *DO NOT use =ah acp= command in these tests.* The =ah acp= command has auto-daemonization
+    which spawns background processes that won't be cleaned up when tests end.
+
+    Instead, tests MUST:
+    1. Start =ah agent access-point= directly as a child process
+    2. Connect to its UDS socket using raw tokio UnixStream (not =ah acp=)
+    3. Kill the access-point process explicitly in test cleanup
+
+    *Correct approach (test harness manages everything):*
+    #+BEGIN_SRC rust
+    // 1. Start access-point as managed child process
+    let mut access_point = Command::new("ah")
+        .args([
+            "agent", "access-point",
+            "--acp-uds", &socket_path,
+            "--acp-agent-cmd", &format!("mock-agent acp --scenario {}", scenario_path),
+            "--acp-standard-agents", "false",  // Disable auto-discovery
+        ])
+        .spawn()?;
+
+    // 2. Wait for socket to be ready
+    wait_for_socket(&socket_path).await?;
+
+    // 3. Connect directly via UnixStream (NOT via ah acp!)
+    let stream = UnixStream::connect(&socket_path).await?;
+
+    // 4. Send ACP JSON-RPC messages directly on the stream
+    send_json_rpc(&stream, initialize_request).await?;
+
+    // 5. Cleanup - kill the managed process
+    access_point.kill().await?;
+    #+END_SRC
+
+    *WRONG approach (DO NOT DO THIS):*
+    #+BEGIN_SRC rust
+    // WRONG: This spawns an unmanaged daemon!
+    let client = Command::new("ah")
+        .args(["acp", "--endpoint", &socket_path])  // May auto-spawn daemon!
+        .spawn()?;
+    #+END_SRC
+
 *** Architecture Overview
 
     In direct mode, the test harness manages all processes explicitly:
 
     #+BEGIN_SRC text
-    Test Harness
+    Test Harness (Rust test)
         │
-        ├─► ah agent access-point --acp-uds /tmp/test.sock \
-        │                          --acp-agent-cmd "mock-agent acp --scenario ..."
+        ├─► spawn: ah agent access-point --acp-uds /tmp/test.sock \
+        │                                 --acp-agent-cmd "mock-agent acp ..." \
+        │                                 --acp-standard-agents false
+        │   (child process, tracked by test harness)
         │
-        └─► Connect via Unix socket to /tmp/test.sock
+        └─► tokio::net::UnixStream::connect("/tmp/test.sock")
             │
-            └─► Send ACP protocol messages (initialize, session/new, prompt, etc.)
+            └─► Send raw ACP JSON-RPC messages (initialize, session/new, prompt)
                 │
-                └─► Receive routed responses from mock-agent via access-point
+                └─► Receive JSON-RPC responses from mock-agent via access-point
     #+END_SRC
 
     The access-point acts as a multiplexer:
@@ -2321,15 +2366,28 @@
     - Routes messages between client and agent with ID translation
     - Handles session lifecycle (create, load, cancel)
 
-*** Key CLI Options
+*** Exact CLI Parameters
 
-    =ah agent access-point= options for test configuration:
-    - =--acp-uds <PATH>=: Unix socket path for ACP client connections
-    - =--acp-agent-cmd <CMD>=: Downstream agent command (can be repeated for multi-agent)
-    - =--acp-standard-agents <BOOL>=: Auto-discover opencode/goose (disable for tests)
+    *Access-Point Launch Command:*
+    #+BEGIN_SRC bash
+    ah agent access-point \
+        --acp-uds /tmp/test-{uuid}.sock \
+        --acp-agent-cmd "mock-agent acp --scenario /path/to/scenario.yaml --cwd /tmp/workdir" \
+        --acp-standard-agents false
+    #+END_SRC
 
-    Mock-agent ACP mode:
-    - =mock-agent acp --scenario <PATH> --cwd <WORKDIR> --protocol-version 1=
+    Parameters explained:
+    - =--acp-uds=: Unix socket path (use temp dir with UUID to avoid conflicts)
+    - =--acp-agent-cmd=: Full command to spawn downstream agent (quoted string)
+    - =--acp-standard-agents false=: REQUIRED - disables auto-discovery of opencode/goose
+
+    *Mock-Agent Launch (via --acp-agent-cmd):*
+    #+BEGIN_SRC bash
+    mock-agent acp \
+        --scenario /path/to/scenario.yaml \
+        --cwd /tmp/workdir \
+        --protocol-version 1
+    #+END_SRC
 
 *** Deliverables
 
@@ -2406,142 +2464,178 @@
    :depends_on: M31
    :END:
 
-   Test Agent Harbor's ACP daemon mode where =ah acp= auto-spawns a daemon process.
-   Tests must manually manage daemon lifecycle to avoid orphaned processes.
+   Test Agent Harbor's =ah acp= client command which normally auto-spawns daemons.
+   This milestone tests the CLIENT behavior, NOT daemon spawning.
+
+*** CRITICAL: Process Management - Test Harness Manages Daemon
+
+    *NEVER rely on =ah acp --daemonize auto= in tests.* Auto-daemonization uses
+    =setsid()= to detach the daemon, making it impossible to reliably track and kill.
+
+    Instead, ALL tests MUST:
+    1. Start =ah agent access-point= directly as a managed child process (reuse M31 approach)
+    2. Use =ah acp --daemonize never= to connect clients (refuses to spawn daemon)
+    3. OR connect directly via UnixStream (even simpler)
+
+    *Correct approach - daemon managed by test harness:*
+    #+BEGIN_SRC rust
+    // 1. Start "daemon" as managed child process (same as M31)
+    let mut daemon = Command::new("ah")
+        .args([
+            "agent", "access-point",
+            "--acp-uds", &socket_path,
+            "--acp-agent-cmd", "mock-agent acp --scenario ...",
+            "--acp-standard-agents", "false",
+        ])
+        .spawn()?;
+
+    // 2. Wait for socket
+    wait_for_socket(&socket_path).await?;
+
+    // 3. Connect client with --daemonize never (REQUIRED!)
+    //    This tests the ah acp CLIENT without spawning new daemon
+    let mut client = Command::new("ah")
+        .args([
+            "acp",
+            "--endpoint", &socket_path,
+            "--daemonize", "never",  // CRITICAL: refuses to spawn daemon
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+
+    // 4. Interact via client's stdin/stdout (ACP protocol)
+    // 5. Cleanup - both processes are managed
+    client.kill().await?;
+    daemon.kill().await?;
+    #+END_SRC
+
+    *WRONG approach (DO NOT USE):*
+    #+BEGIN_SRC rust
+    // WRONG: --daemonize auto spawns detached daemon we can't track!
+    let client = Command::new("ah")
+        .args(["acp", "--endpoint", &socket_path, "--daemonize", "auto"])
+        .spawn()?;
+    // Daemon now orphaned - will persist after test ends!
+    #+END_SRC
+
+*** What M32 Actually Tests
+
+    With the daemon managed by test harness (as access-point), M32 tests:
+    - =ah acp --daemonize never=: Client connecting to existing daemon
+    - =ah acp --daemonize never= failure: Client fails if no daemon exists
+    - Multiple =ah acp= clients connecting to same daemon
+    - =ah acp= client behavior (stdin/stdout ACP forwarding)
+    - Session persistence visible across different =ah acp= client instances
 
 *** Architecture Overview
 
-    In daemon mode, =ah acp= auto-spawns a daemon on first connection:
-
     #+BEGIN_SRC text
-    Test Harness
+    Test Harness (Rust test)
         │
-        ├─► ah acp --endpoint /tmp/daemon.sock --daemonize auto
-        │       │
-        │       └─► [Socket doesn't exist]
-        │           └─► Spawns daemon process (setsid)
-        │               └─► Daemon listens on /tmp/daemon.sock
+        ├─► spawn: ah agent access-point --acp-uds /tmp/daemon.sock \
+        │          (managed child process, acts as "daemon")
         │
-        └─► Connect via /tmp/daemon.sock
-            └─► Daemon routes to downstream agent
+        ├─► spawn: ah acp --endpoint /tmp/daemon.sock --daemonize never
+        │          (client 1, stdin/stdout for ACP)
+        │
+        └─► spawn: ah acp --endpoint /tmp/daemon.sock --daemonize never
+                   (client 2, can join same session)
     #+END_SRC
 
-    Key differences from direct mode:
-    - Daemon spawned automatically on-demand
-    - Daemon persists after client disconnects (24h idle timeout)
-    - Multiple clients can connect to same daemon
-    - Requires explicit process cleanup in tests
+*** Exact CLI Parameters
 
-*** Daemonization Modes
-
-    =--daemonize= option controls behavior:
-    - =auto= (default): Spawn daemon if socket missing
-    - =never=: Fail if socket unavailable (for connecting to existing daemon)
-    - =disabled=: Error if socket missing (prevents accidental daemon spawn)
-
-*** Process Management for Tests
-
-    Tests MUST avoid auto-daemonization to ensure cleanup:
-
-    *Option A: Use daemonize=never with pre-started daemon*
-    #+BEGIN_SRC rust
-    // Start daemon explicitly
-    let daemon = Command::new("ah")
-        .args(["agent", "access-point", "--acp-uds", socket_path])
-        .spawn()?;
-
-    // Client connects with daemonize=never (won't spawn new daemon)
-    let client = Command::new("ah")
-        .args(["acp", "--endpoint", socket_path, "--daemonize", "never"])
-        .spawn()?;
+    *Daemon (test-managed access-point):*
+    #+BEGIN_SRC bash
+    ah agent access-point \
+        --acp-uds /tmp/test-daemon-{uuid}.sock \
+        --acp-agent-cmd "mock-agent acp --scenario /path/to/scenario.yaml" \
+        --acp-standard-agents false
     #+END_SRC
 
-    *Option B: Use daemonize=auto but track spawned daemon PID*
-    #+BEGIN_SRC rust
-    // Start client with auto (spawns daemon)
-    let client = Command::new("ah")
-        .args(["acp", "--endpoint", socket_path, "--daemonize", "auto"])
-        .spawn()?;
-
-    // Wait for socket creation
-    wait_for_socket(socket_path).await?;
-
-    // Find daemon PID via ps grep
-    let daemon_pid = find_daemon_pid(socket_path)?;
-
-    // Cleanup both
-    kill(daemon_pid)?;
-    client.kill()?;
+    *Client (ah acp with daemonize=never):*
+    #+BEGIN_SRC bash
+    ah acp \
+        --endpoint /tmp/test-daemon-{uuid}.sock \
+        --daemonize never
     #+END_SRC
+
+    Parameters explained:
+    - =--endpoint=: Socket path to connect to (must already exist)
+    - =--daemonize never=: REQUIRED - refuses to spawn daemon if socket missing
+
+*** Daemonization Modes Reference (for understanding, not for use)
+
+    =--daemonize= option controls =ah acp= behavior:
+    - =auto= (default): DANGEROUS in tests - spawns untracked daemon
+    - =never=: SAFE - fails if socket unavailable, never spawns daemon
+    - =disabled=: Similar to never - errors if socket missing
 
 *** Deliverables
 
-    - [ ] Create =DaemonHandle= for tracking and killing daemon processes
-    - [ ] Implement daemon PID detection (ps grep pattern)
-    - [ ] Test auto-daemonization flow
-    - [ ] Test daemon persistence across client reconnects
-    - [ ] Test daemon idle timeout behavior
-    - [ ] Verify clean daemon shutdown
+    - [ ] Reuse =AccessPointHandle= from M31 as daemon process manager
+    - [ ] Create =AcpClientHandle= for managing =ah acp= client processes
+    - [ ] Test =ah acp --daemonize never= connection to managed daemon
+    - [ ] Test =ah acp --daemonize never= failure when no daemon exists
+    - [ ] Test multiple =ah acp= clients connecting to same daemon
+    - [ ] Test session visibility across =ah acp= client reconnects
 
 *** Test Scenarios
 
-    *Scenario 1: Auto-Daemon Spawn*
-    - Start =ah acp= with non-existent socket (daemonize=auto)
-    - Verify socket created (daemon spawned)
-    - Send ACP messages through daemon
-    - Verify daemon PID trackable
-    - Kill daemon, verify socket gone
+    *Scenario 1: Single Client via ah acp*
+    - Start managed access-point (daemon)
+    - Start =ah acp --daemonize never= client
+    - Send ACP messages via client stdin
+    - Verify responses on client stdout
+    - Kill client, verify daemon still running
+    - Kill daemon
 
-    *Scenario 2: Daemon Persistence*
-    - Start daemon via auto-spawn
-    - Client A connects, sends messages, disconnects
-    - Client B connects to same socket
-    - Verify daemon still running, sessions preserved
-    - Kill daemon explicitly
+    *Scenario 2: Client Reconnect - Session Persistence*
+    - Start managed daemon with mock-agent
+    - Client A: =ah acp --daemonize never=, session/new, send prompt, disconnect
+    - Client B: =ah acp --daemonize never=, session/load same session_id
+    - Verify Client B receives message backlog (history)
+    - Kill daemon
 
-    *Scenario 3: Multiple Clients to Daemon*
-    - Start daemon
-    - Client A: session/new
-    - Client B: connects to daemon
-    - Client B: session/new (different session)
-    - Verify both sessions work independently
-    - Kill daemon, both clients affected
+    *Scenario 3: Multiple Concurrent Clients*
+    - Start managed daemon
+    - Client A: =ah acp --daemonize never=, session/new → session_id_A
+    - Client B: =ah acp --daemonize never=, session/new → session_id_B
+    - Both clients send prompts to their sessions
+    - Verify responses routed correctly (no cross-talk)
+    - Kill all
 
-    *Scenario 4: Daemonize=never Failure*
-    - No daemon running, socket doesn't exist
-    - Start =ah acp= with daemonize=never
-    - Verify immediate failure (not stuck waiting)
+    *Scenario 4: Daemonize=never Failure Mode*
+    - NO daemon running, socket doesn't exist
+    - Start =ah acp --endpoint /nonexistent.sock --daemonize never=
+    - Verify immediate failure with clear error message
+    - Verify no orphaned processes spawned
 
 *** Verification
-    - test_name: e2e_daemon_auto_spawn
-      description: Daemon auto-spawns when socket missing
+    - test_name: e2e_acp_client_single
+      description: Single ah acp client connects to managed daemon
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_acp_client.rs
 
-    - test_name: e2e_daemon_persistence
-      description: Daemon persists after client disconnect
+    - test_name: e2e_acp_client_session_persistence
+      description: Session persists across client reconnects
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_acp_client.rs
 
-    - test_name: e2e_daemon_multi_client
-      description: Multiple clients connect to same daemon
+    - test_name: e2e_acp_client_multi_concurrent
+      description: Multiple ah acp clients work independently
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_acp_client.rs
 
-    - test_name: e2e_daemon_never_mode_failure
+    - test_name: e2e_acp_client_daemonize_never_failure
       description: Daemonize=never fails without existing daemon
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
-
-    - test_name: e2e_daemon_cleanup
-      description: Daemon properly killed and socket removed
-      status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_acp_client.rs
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/daemon_handle.rs - Daemon process manager (new)
-    - tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs - Daemon tests (new)
-    - crates/ah-cli/src/acp.rs - ACP daemon spawning logic
+    - tests/e2e-tests/acp-client-runs-scenario/src/acp_client_handle.rs - ah acp client process manager (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_acp_client.rs - ACP client tests (new)
+    - crates/ah-cli/src/acp.rs - ACP client implementation
 
 ** M33: Agent Harbor + LLM Proxy Integration Testing
    :PROPERTIES:
