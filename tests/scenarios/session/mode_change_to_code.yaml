@@ -1,0 +1,25 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: mode_change_to_code
+tags: [acp, session, modes, m9]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Switch to code mode'
+        expectedResponse:
+          sessionId: 'mode-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'mode-test'
+  - setMode:
+      modeId: 'code'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content:
+              type: text
+              text: 'Switched to code mode. I can now help you write code.'

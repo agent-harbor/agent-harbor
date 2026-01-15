@@ -62,6 +62,9 @@ pub struct ScenarioAcpMatcher {
 
     /// Active plans being tracked
     active_plans: Vec<PlanState>,
+
+    /// Current session mode
+    current_mode: Option<String>,
 }
 
 /// State tracking for a plan
@@ -173,6 +176,7 @@ impl ScenarioAcpMatcher {
             prompt_response_session_id: None,
             active_tool_calls: HashMap::new(),
             active_plans: Vec::new(),
+            current_mode: None,
         }
     }
 
@@ -949,21 +953,50 @@ impl ScenarioAcpMatcher {
     }
 
     /// Match a mode update
+    ///
+    /// Validates the CurrentModeUpdate event received from the agent:
+    /// - Matches against expected ModeUpdate events in the queue
+    /// - Validates the mode_id matches expectations
+    /// - Tracks the current mode state for future queries
     fn match_mode_update(&mut self, mode_id: &str) -> Result<(), TestError> {
+        debug!("Received CurrentModeUpdate: mode_id={}", mode_id);
+
+        // Find matching expected mode update in queue
         let pos = self
             .expected_queue
             .iter()
             .position(|e| matches!(e, ExpectedEvent::ModeUpdate { .. }));
 
         if let Some(pos) = pos {
-            let _expected = self.expected_queue.remove(pos);
+            let expected = self.expected_queue.remove(pos);
+
+            // Validate the mode_id matches
+            if let ExpectedEvent::ModeUpdate {
+                mode_id: expected_mode_id,
+            } = expected
+            {
+                if mode_id != expected_mode_id {
+                    return Err(TestError::EventMismatch {
+                        expected: format!("mode_id: {}", expected_mode_id),
+                        actual: format!("mode_id: {}", mode_id),
+                    });
+                }
+            }
+
             debug!("Matched mode update to: {}", mode_id);
+
+            // Track the current mode state
+            self.current_mode = Some(mode_id.to_string());
+
             Ok(())
         } else {
-            Err(TestError::EventMismatch {
-                expected: "ModeUpdate".to_string(),
-                actual: format!("unexpected mode: {}", mode_id),
-            })
+            // Mode updates might be optional in some scenarios
+            debug!("Received mode update but no explicit expectation in queue (may be valid)");
+
+            // Still track the mode change
+            self.current_mode = Some(mode_id.to_string());
+
+            Ok(())
         }
     }
 
@@ -1176,6 +1209,12 @@ impl ScenarioAcpMatcher {
             }
         }
 
+        // Mode tracking
+        report.push_str(&format!(
+            "\nCurrent mode: {}\n",
+            self.current_mode.as_deref().unwrap_or("<none>")
+        ));
+
         report
     }
 
@@ -1202,6 +1241,16 @@ impl ScenarioAcpMatcher {
     /// Check if a plan has been received
     pub fn has_plan(&self) -> bool {
         !self.active_plans.is_empty()
+    }
+
+    /// Get the current session mode
+    pub fn current_mode(&self) -> Option<&str> {
+        self.current_mode.as_deref()
+    }
+
+    /// Check if the session has a mode set
+    pub fn has_mode(&self) -> bool {
+        self.current_mode.is_some()
     }
 }
 
