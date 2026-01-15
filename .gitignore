@@ -15,6 +15,10 @@ logs/
 test-runs/
 tests/logs/
 manual-tests/
+tmp/
+
+# Proof-of-concept experiments (not part of main codebase)
+PoC/
 
 # Debugger temp files
 .rdbgrc.breakpoints
