@@ -149,7 +149,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   New tests added to `crates/sandbox-core/src/tests.rs`:
   - `test_sandbox_process_is_pid_1` - verifies the process sees itself as PID 1/2
   - `test_sandbox_proc_shows_only_sandbox_pids` - verifies `/proc` shows isolated PIDs
-  - `test_sandbox_user_is_root_in_namespace` - verifies UID mapping works
+  - `test_sandbox_user_has_real_uid` - verifies real UID/GID mapping (devcontainer behavior)
   - `test_sandbox_basic_command_execution` - verifies basic sandbox functionality
   - `test_sandbox_environment_variables` - verifies env var passing
 

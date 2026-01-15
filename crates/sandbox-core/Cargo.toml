@@ -39,4 +39,5 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 ci-skip-tracker = { workspace = true }
+serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }
