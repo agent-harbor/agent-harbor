@@ -16,7 +16,7 @@
 use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
-use ah_agents::message_router::{MessageRoutingContext, route_message};
+use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task};
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
@@ -429,9 +429,12 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 /// This task reads all messages from the shared agent process stdout and demultiplexes
 /// them by sessionId, forwarding each message to the correct session's broadcast channel.
 /// It also tracks session state transitions based on message content.
+///
+/// Unlike the simpler `spawn_message_router_task`, this also handles process exit
+/// notifications and session cleanup.
 fn spawn_agent_message_router(
     agent_process: Arc<AgentProcess>,
-    mut agent_reader: FramedRead<ChildStdout, LinesCodec>,
+    agent_reader: FramedRead<ChildStdout, LinesCodec>,
     session_registry: SessionRegistry,
 ) {
     tokio::spawn(async move {
@@ -446,29 +449,12 @@ fn spawn_agent_message_router(
             agent_prefix: agent_prefix.clone(),
         };
 
-        while let Some(line_result) = agent_reader.next().await {
-            let line = match line_result {
-                Ok(line) => line,
-                Err(err) => {
-                    error!(agent = ?agent_name, prefix = %agent_prefix, "error reading from agent: {}", err);
-                    break;
-                }
-            };
+        // Use the shared message routing task helper
+        // It returns a JoinHandle that completes when stdout closes
+        let router_handle = spawn_message_router_task(routing_ctx, agent_reader);
 
-            // Route the message using the shared routing logic
-            // The routing context handles all access_point-specific logic (terminal interception,
-            // message rewriting, session state tracking, backlog management, broadcasting)
-            if let Err(err) = route_message(&routing_ctx, &line).await {
-                // Log non-JSON messages at warn level, others at debug
-                // (route_message returns errors for non-JSON, unknown sessions, etc.)
-                if err.to_string().contains("parse message as JSON") {
-                    warn!(agent = ?agent_name, prefix = %agent_prefix, "received non-JSON message from agent: {}", line);
-                } else {
-                    // Most routing errors are already logged by the routing context
-                    debug!(agent = ?agent_name, prefix = %agent_prefix, error = %err, "routing error");
-                }
-            }
-        }
+        // Wait for the router to finish (which happens when stdout closes)
+        let _ = router_handle.await;
 
         // Agent stdout closed - process has exited
         info!(agent = ?agent_name, prefix = %agent_prefix, "agent process stdout closed");

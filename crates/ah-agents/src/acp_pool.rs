@@ -53,21 +53,18 @@
 
 use crate::acp_session::{AcpAgentSession, AcpSessionConfig};
 use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
-use crate::message_router::{MessageRoutingContext, route_message};
+use crate::message_router::{MessageRoutingContext, spawn_message_router_task};
 use crate::process_pool::ProcessPool;
 use crate::shared_process::SharedAgentProcess;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource};
 use anyhow::{Context, Result};
-use futures::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::process::ChildStdout;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::Duration;
-use tokio_util::codec::{FramedRead, LinesCodec};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Pool of ACP agent processes that can handle multiple sessions.
 ///
@@ -251,11 +248,17 @@ impl AcpAgentPool {
 
         // Spawn message router task for this agent process
         // We pass stdout_reader directly since we've already consumed the initialize response
-        Self::spawn_process_message_router(
-            agent_process.clone(),
+        let routing_ctx = PoolMessageRoutingContext {
+            agent_process: agent_process.clone(),
+            session_channels: self.session_channels.clone(),
+            command_key: command_key.clone(),
+        };
+        // Spawn the router task (we don't need to wait for it in the pool architecture)
+        // Explicitly drop the JoinHandle to satisfy clippy::let_underscore_future
+        drop(spawn_message_router_task(
+            routing_ctx,
             init_result.stdout_reader,
-            self.session_channels.clone(),
-        );
+        ));
 
         // Store in the process pool using ProcessPool
         self.pool.insert(command_key.clone(), agent_process.clone()).await;
@@ -266,61 +269,6 @@ impl AcpAgentPool {
         );
 
         Ok(agent_process)
-    }
-
-    /// Spawn a background task that routes messages from a shared agent process.
-    ///
-    /// This task reads all messages from the agent's stdout and routes them
-    /// to the appropriate sessions based on sessionId extracted from the message.
-    ///
-    /// # Arguments
-    ///
-    /// * `agent_process` - The shared agent process
-    /// * `stdout_reader` - The stdout reader from the agent process
-    /// * `session_channels` - Shared map of session IDs to their message channels
-    fn spawn_process_message_router(
-        agent_process: Arc<SharedAgentProcess>,
-        mut stdout_reader: FramedRead<ChildStdout, LinesCodec>,
-        session_channels: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
-    ) {
-        tokio::spawn(async move {
-            let command_key = agent_process.command_key().to_string();
-
-            // Create routing context for this agent process
-            let routing_ctx = PoolMessageRoutingContext {
-                agent_process: agent_process.clone(),
-                session_channels: session_channels.clone(),
-                command_key: command_key.clone(),
-            };
-
-            while let Some(line_result) = stdout_reader.next().await {
-                let line = match line_result {
-                    Ok(line) => line,
-                    Err(err) => {
-                        error!(
-                            command_key = %command_key,
-                            error = %err,
-                            "Error reading from agent stdout"
-                        );
-                        break;
-                    }
-                };
-
-                // Route the message using the shared routing logic
-                if let Err(err) = route_message(&routing_ctx, &line).await {
-                    warn!(
-                        command_key = %command_key,
-                        error = %err,
-                        "Error routing message"
-                    );
-                }
-            }
-
-            info!(
-                command_key = %command_key,
-                "Agent process stdout closed"
-            );
-        });
     }
 
     /// Create a new session, potentially reusing an existing agent process.
