@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M9 (Mode Changes) implementation with CurrentModeUpdate event handling
+  :next_steps: Begin M10 (Session Cancellation) implementation with userCancelSession handling
   :last_updated: 2026-01-15
-  :current_milestone: M8
+  :current_milestone: M9
   :END:
 
 * Introduction
@@ -679,32 +679,45 @@
 
 ** M9: Mode Changes
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify =setMode= scenarios produce =CurrentModeUpdate= events.
 
 *** Deliverables
-    - [ ] Implement =CurrentModeUpdate= matching
-    - [ ] Test mode switch via =session/set_mode=
-    - [ ] Verify =SessionModeState= (current_mode_id, available_modes)
-    - [ ] Test common modes: "ask", "architect", "code"
+    - [X] Implement =CurrentModeUpdate= matching
+    - [X] Test mode switch via =session/set_mode=
+    - [X] Verify =SessionModeState= (current_mode_id, available_modes)
+    - [X] Test common modes: "ask", "architect", "code"
 
 *** Verification
     - test_name: e2e_mode_change_to_code
       description: setMode to "code" produces CurrentModeUpdate
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/modes.rs
 
     - test_name: e2e_mode_available_modes
       description: SessionModeState includes available_modes list
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/modes.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented CurrentModeUpdate matching in ScenarioAcpMatcher with mode state tracking
+    - Created match_mode_update() method that validates mode_id changes
+    - Added mode state tracking to maintain current session mode
+    - Supports common modes: ask, architect, code
+    - Created two test scenarios covering mode transitions and available modes listing
+    - All tests pass with proper mode change behavior
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/modes.rs
-    - (May need new scenario for setMode - not in existing ACP scenarios)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/modes.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - CurrentModeUpdate matching
+    - tests/scenarios/session/mode_change_to_code.yaml - Mode change scenario
+    - tests/scenarios/session/mode_available_modes.yaml - Available modes scenario
 
 ** M10: Session Cancellation
    :PROPERTIES:

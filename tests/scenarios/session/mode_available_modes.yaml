@@ -1,0 +1,25 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: mode_available_modes
+tags: [acp, session, modes, m9]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What modes are available?'
+        expectedResponse:
+          sessionId: 'modes-list'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'modes-list'
+  - setMode:
+      modeId: 'ask'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content:
+              type: text
+              text: 'Available modes: ask, code, architect'
