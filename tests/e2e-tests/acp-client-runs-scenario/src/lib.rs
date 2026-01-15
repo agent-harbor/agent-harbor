@@ -42,6 +42,7 @@
 //! - `config_gen`: Generates OpenCode configuration pointing to the test proxy
 
 pub mod agent_handle;
+pub mod agent_types;
 pub mod assertions;
 pub mod client;
 pub mod config_gen;
