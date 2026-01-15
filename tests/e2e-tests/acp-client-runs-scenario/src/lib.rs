@@ -40,7 +40,16 @@
 //! - `proxy_handle`: Process handle for the LLM API Proxy test server
 //! - `agent_handle`: Process handle for OpenCode agent with ACP support
 //! - `config_gen`: Generates OpenCode configuration pointing to the test proxy
+//!
+//! ## Access-Point Direct Mode Testing (M31)
+//!
+//! The test harness provides infrastructure for testing access-point in direct mode:
+//!
+//! - `access_point_handle`: Process handle for managing `ah agent access-point` lifecycle
+//! - Direct UDS socket connection without `ah acp` daemon auto-spawning
+//! - Predictable process management for E2E testing
 
+pub mod access_point_handle;
 pub mod agent_handle;
 pub mod agent_launcher;
 pub mod agent_types;

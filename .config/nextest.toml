@@ -48,6 +48,7 @@ test-group = 'agentfs'
 #   - e2e_codex_* (Codex agent tests)
 #   - e2e_claude_code_* (Claude Code agent tests)
 #   - e2e_goose_* (Goose agent tests)
+#   - e2e_access_point_* (direct access-point mode tests - M31)
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
@@ -58,6 +59,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_codex_/)
 | package(acp-client-runs-scenario) & test(/^e2e_claude_code_/)
 | package(acp-client-runs-scenario) & test(/^e2e_goose_/)
+| package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
 '''
 test-group = 'access-point-daemons'
 
