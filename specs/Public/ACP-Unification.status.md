@@ -3,7 +3,7 @@
 ## Document Properties
 
 - **Last Updated**: 2026-01-15
-- **Current Milestone**: M21 Complete (Project Complete)
+- **Current Milestone**: M23 Complete (Full TUI Migration)
 - **Project Status**: ACP Unification completed successfully
 
 ## Executive Summary
@@ -121,19 +121,24 @@ All three paths share robust common infrastructure (`UnifiedSessionEntry`, `Mess
 
 ### TUI ACP Client (`crates/ah-tui/src/acp_client.rs`)
 
-| Component               | LOC    | Responsibility                  |
-| ----------------------- | ------ | ------------------------------- |
-| TUI-specific ACP client | ~2,731 | SDK-based single-session client |
+| Component               | LOC    | Responsibility                            |
+| ----------------------- | ------ | ----------------------------------------- |
+| TUI-specific ACP client | ~1,164 | TuiAcpSession-based single-session client |
 
-**Note**: Uses vendored `agent_client_protocol` SDK, NOT `AcpAgentSession`.
+**Note**: Now uses `TuiAcpSession` from ah-agents, which wraps `AcpAgentSession`.
 
-**Rationale** (per M5 documentation):
+**Post-M23 Architecture**:
 
-- Single-session (no multiplexing needed)
-- Uses `LocalSet + spawn_local` for performance
-- SDK ensures protocol correctness
+- Uses shared `TuiAcpSession` for all ACP interactions
+- Terminal handling via shared `TerminalExecutor` and `terminal_interceptor`
+- Event translation via `task_event_to_activity_row()` function
+- SDK types (`ContentBlock`, `SessionUpdate`) still used for data structures
 
-**Trade-off**: Code duplication in message parsing and state management.
+**Benefits**:
+
+- Single code path (no deprecated UiClient)
+- ~1,434 LOC reduction from M23b cleanup
+- Consistent with Access Point and ACP Pool architectures
 
 ### Shared Infrastructure
 
@@ -370,32 +375,122 @@ All three paths share robust common infrastructure (`UnifiedSessionEntry`, `Mess
   - Adding new integration paths
 - All deliverables marked complete, project successfully concluded
 
+### M22: Address Remaining Duplication (~210 LOC) ✅ COMPLETE
+
+Post-M21 code review identified remaining duplication instances. Addressed in sub-milestones:
+
+#### M22a: Refactor Access Point to use SharedAgentProcess ✅ COMPLETE
+
+**Goal**: Replace Access Point's `AgentProcess` with shared `SharedAgentProcess`.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Created `AgentProcess` wrapper that pairs `AgentDescriptor` (for model routing) with `SharedAgentProcess`
+- Eliminated duplicate subprocess handling (~100 LOC)
+- Access Point now uses same process abstraction as ACP Pool
+
+#### M22b: Extract generic ProcessPool abstraction ✅ COMPLETE
+
+**Goal**: Create generic `ProcessPool<K,V>` to replace duplicate pooling logic.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Created `ProcessPool<K,V>` in `ah-agents/src/process_pool.rs`
+- Both Access Point and ACP Pool now use same pooling abstraction
+- Reduced pooling duplication by ~60 LOC
+
+#### M22c: Create spawn_message_router_task() helper ✅ COMPLETE
+
+**Goal**: Extract common tokio task spawning pattern for message routers.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Created `spawn_message_router_task()` helper function
+- Unified task spawning across Access Point and ACP Pool
+
+#### M22d: Document sandbox config design decision ✅ COMPLETE
+
+**Goal**: Document why sandbox config differs between architectures.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Added documentation explaining Access Point vs ACP Pool sandbox config differences
+- Access Point: external clients may pass sandbox config
+- ACP Pool: internal use with default sandbox config
+
+#### M22e: Add add_message_with_translation() helper ✅ COMPLETE
+
+**Goal**: Unify backlog + event translation pattern.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Created `add_message_with_translation()` helper on `UnifiedSessionEntry`
+- Unified backlog management and event translation in single method
+
+### M23: Complete TUI Migration (~1,500 LOC cleanup) ✅ COMPLETE
+
+Final cleanup to remove all deprecated TUI code paths.
+
+#### M23a: Verify TUI uses shared TerminalExecutor ✅ COMPLETE (via M19b)
+
+**Goal**: Ensure TUI uses shared terminal infrastructure.
+
+**Completed**: Already done in M19b
+**Implementation Notes**:
+
+- TUI already uses `TuiAcpSession` which wraps `AcpAgentSession`
+- `AcpAgentSession` uses `TerminalExecutor` for terminal operations
+- No additional changes needed
+
+#### M23b: Remove UiClient, LocalTerminalState and deprecated code ✅ COMPLETE
+
+**Goal**: Remove all deprecated code from TUI.
+
+**Completed**: 2026-01-15
+**Implementation Notes**:
+
+- Removed `UiClient` struct and `acp::Client` trait implementation (~800 LOC)
+- Removed `LocalTerminalState` output buffering struct (~7 LOC)
+- Removed helper functions only used by deprecated path (~120 LOC)
+- Removed deprecated tests (~400 LOC)
+- Cleaned up unused imports and macros
+- **Total reduction**: 1,434 LOC (55% of file)
+- Final file size: 1,164 LOC (down from 2,598 LOC)
+
 ---
 
 ## Summary
 
-| Metric              | Before M18     | After M21 (Final)   |
+| Metric              | Before M18     | After M23 (Final)   |
 | ------------------- | -------------- | ------------------- |
 | Duplicated LOC      | ~1,100         | ~0 (shared infra)   |
 | Architectural Paths | 2 (confused)   | 3 (well-documented) |
 | TUI Integration     | SDK (isolated) | Shared (unified)    |
+| TUI Client Size     | 2,731 LOC      | 1,164 LOC (-57%)    |
 | Maintenance Burden  | High           | Low                 |
 | Documentation       | Minimal        | Comprehensive       |
 
-**Total Actual Effort**: 4 days (M18a: 1d, M18b: 1d, M19a: 1d, M19b: 1d, M20: 1d, M21: 1d)
-**Total LOC Savings**: ~1,100 LOC
+**Total Actual Effort**: ~6 days (M18-M23)
+**Total LOC Removed**: ~2,500 LOC (1,100 duplication + 1,434 deprecated TUI code)
 **New Shared Infrastructure**: ~3,600 LOC (UnifiedSessionEntry, MessageRouter, AgentInit, etc.)
 
 ## Project Completion
 
-The ACP Unification project is now complete. All milestones (M18-M21) have been successfully implemented:
+The ACP Unification project is now complete. All milestones (M18-M23) have been successfully implemented:
 
 - **M18a**: Message router extraction (shared routing logic)
 - **M18b**: Agent initialization extraction (shared initialization)
 - **M19a**: TUI session wrapper (simplified TUI API)
-- **M19b**: TUI migration (removed SDK dependency)
+- **M19b**: TUI migration (TUI uses TuiAcpSession)
 - **M20**: Unified session entry (shared session state)
 - **M21**: Documentation (complete architecture guide)
+- **M22a-e**: Address remaining duplication (ProcessPool, SharedAgentProcess integration)
+- **M23a-b**: Complete TUI cleanup (removed 1,434 LOC of deprecated code)
 
 The codebase now has:
 
@@ -404,6 +499,7 @@ The codebase now has:
 - Comprehensive documentation with decision trees and examples
 - Migration guides for different use cases
 - Lower maintenance burden and clearer architecture
+- TUI reduced by 57% (from 2,731 to 1,164 LOC)
 
 Future work may focus on:
 
