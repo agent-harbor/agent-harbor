@@ -20,7 +20,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
-use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name = "llm-api-proxy")]
@@ -673,12 +672,20 @@ async fn handle_end_session(
     }
 }
 
-/// Handle OpenAI responses API requests
+/// Handle OpenAI Responses API requests
+///
+/// The OpenAI Responses API uses SSE streaming with typed events like:
+/// - response.created
+/// - response.output_text.delta
+/// - response.output_item.done
+/// - response.completed
+///
+/// See: https://platform.openai.com/docs/api-reference/responses-streaming
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    tracing::info!("Received OpenAI responses request");
+) -> Response {
+    tracing::info!("Received OpenAI Responses API request");
     let proxy_guard = proxy.read().await;
 
     // Determine mode based on proxy configuration
@@ -688,7 +695,8 @@ async fn handle_openai_responses(
         llm_api_proxy::proxy::ProxyMode::Live
     };
 
-    let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    // OpenAI Responses API always uses streaming
+    let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
@@ -698,54 +706,35 @@ async fn handle_openai_responses(
         streaming,
     };
 
-    let (events, keep_alive) = match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => {
-            let response_payload = response.payload;
-            let response_id = response_payload
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("resp-{}", Uuid::new_v4()));
-
-            let created_event = serde_json::json!({
-                "response": {
-                    "id": response_id,
-                    "status": "in_progress"
-                }
-            });
-
-            let completed_event = serde_json::json!({
-                "response": response_payload
-            });
-
-            (
-                stream::iter(vec![
-                    Ok(Event::default().event("response.created").data(created_event.to_string())),
-                    Ok(Event::default()
-                        .event("response.completed")
-                        .data(completed_event.to_string())),
-                ]),
-                KeepAlive::new().interval(Duration::from_secs(5)),
-            )
-        }
+    // Process through the proxy and return the response (including SSE data)
+    match proxy_guard.proxy_request(proxy_request).await {
+        Ok(response) => proxy_response_to_axum_response(response),
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
+            // Return error in OpenAI Responses API format
             let error_event = serde_json::json!({
-                "error": {
-                    "message": format!("Proxy error: {}", e),
-                    "type": "internal_error"
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "message": format!("Proxy error: {}", e),
+                        "type": "internal_error"
+                    }
                 }
             });
-            (
-                stream::iter(vec![Ok(Event::default()
-                    .event("response.error")
-                    .data(error_event.to_string()))]),
-                KeepAlive::new().interval(Duration::from_secs(5)),
-            )
+            // Return as SSE event stream
+            use axum::http::header;
+            Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(axum::body::Body::from(format!(
+                    "event: response.failed\ndata: {}\n\n",
+                    error_event
+                )))
+                .unwrap()
         }
-    };
-
-    Sse::new(events).keep_alive(keep_alive)
+    }
 }
 
 /// Handle OpenAI responses streaming endpoint with deterministic events

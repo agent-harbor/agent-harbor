@@ -164,12 +164,56 @@ impl TestOrchestrator {
         port: u16,
         backend_style: Option<&str>,
     ) -> Result<ProxyHandle> {
+        // Default to opencode for backward compatibility
+        self.spawn_proxy_for_agent(scenario_file, port, AgentType::OpenCode, backend_style)
+            .await
+    }
+
+    /// Spawn the LLM API Proxy in test-server mode for a specific agent type
+    ///
+    /// This method allows specifying the agent type so the proxy knows what
+    /// API format to expect (e.g., OpenAI Chat Completions vs Responses API).
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario file for mock responses
+    /// * `port` - Port to bind the proxy to
+    /// * `agent_type` - The type of agent that will connect to this proxy
+    /// * `backend_style` - Optional backend API style for cross-style translation testing
+    ///
+    /// # Returns
+    /// A `ProxyHandle` that manages the proxy process lifecycle
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use acp_client_runs_scenario::agent_types::AgentType;
+    /// # use std::path::PathBuf;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let proxy = orchestrator.spawn_proxy_for_agent(
+    ///     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
+    ///     18081,
+    ///     AgentType::Codex,
+    ///     None,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_proxy_for_agent(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+        agent_type: AgentType,
+        backend_style: Option<&str>,
+    ) -> Result<ProxyHandle> {
         let scenario_file = scenario_file.as_ref();
+        let agent_type_str = agent_type.proxy_agent_type();
 
         info!(
-            "Spawning LLM API Proxy on port {} with scenario: {} (backend_style: {:?})",
+            "Spawning LLM API Proxy on port {} with scenario: {} (agent_type: {}, backend_style: {:?})",
             port,
             scenario_file.display(),
+            agent_type_str,
             backend_style
         );
 
@@ -186,7 +230,7 @@ impl TestOrchestrator {
             .arg("--scenario-file")
             .arg(scenario_file)
             .arg("--agent-type")
-            .arg("opencode");
+            .arg(agent_type_str);
 
         // Add backend style if specified
         if let Some(style) = backend_style {

@@ -154,20 +154,23 @@ impl AgentLauncher {
     /// Spawn Codex agent with environment variables
     ///
     /// Codex uses environment variables for configuration:
-    /// - OPENAI_API_KEY: Set to the session ID for tracking
-    /// - OPENAI_BASE_URL: Set to the proxy URL
+    /// - CODEX_API_KEY: Set to provide API key authentication (bypasses OAuth)
+    /// - OPENAI_BASE_URL: Set to the proxy URL to override the default endpoint
     /// - HOME: Set to working directory to avoid using cached auth tokens
     ///
-    /// Note: Codex stores auth tokens in ~/.codex/auth.json. To prevent test
-    /// interference with the user's actual Codex login, we set HOME to a temp
-    /// directory, giving Codex a fresh config without cached credentials.
+    /// Note: Codex's `load_auth()` function in codex-core checks CODEX_API_KEY
+    /// (not OPENAI_API_KEY) from environment variables for API key mode.
+    /// OPENAI_BASE_URL is read in model_provider_info.rs to override the endpoint.
+    /// See: vendor/codex-acp and vendor/codex for implementation details.
     async fn spawn_codex_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
         let base_url = format!("http://localhost:{}/v1", proxy_port);
         let api_key = format!("test-session-{}", session_id);
 
         debug!(
-            "Spawning Codex with OPENAI_BASE_URL={}, OPENAI_API_KEY={}, HOME={}",
-            base_url, api_key, self.working_dir.display()
+            "Spawning Codex with OPENAI_BASE_URL={}, CODEX_API_KEY={}, HOME={}",
+            base_url,
+            api_key,
+            self.working_dir.display()
         );
 
         // Build command with environment variables
@@ -180,10 +183,11 @@ impl AgentLauncher {
         }
 
         // Set environment variables
-        // HOME is set to working_dir to prevent Codex from using cached auth
-        // tokens from ~/.codex/auth.json
+        // - CODEX_API_KEY: Enables API key mode (checked by load_auth() in codex-core)
+        // - OPENAI_BASE_URL: Overrides OpenAI endpoint to point to our proxy
+        // - HOME: Prevents Codex from using cached auth tokens from ~/.codex/auth.json
         cmd.env("OPENAI_BASE_URL", &base_url)
-            .env("OPENAI_API_KEY", &api_key)
+            .env("CODEX_API_KEY", &api_key)
             .env("HOME", &self.working_dir);
 
         // Set stdio for ACP communication

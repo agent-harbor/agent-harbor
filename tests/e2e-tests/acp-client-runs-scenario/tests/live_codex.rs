@@ -4,7 +4,23 @@
 //! M27: Live E2E Tests for Codex Agent
 //!
 //! This module tests the Codex agent accessed via the codex-acp wrapper.
-//! Codex uses environment variables for configuration and prefers OpenAI-compatible API style.
+//! Codex uses environment variables for configuration and the OpenAI Responses API.
+//!
+//! # Configuration
+//!
+//! Codex requires explicit authentication before creating sessions:
+//! - Set `CODEX_API_KEY` environment variable (read by `load_auth()` in codex-core)
+//! - Set `OPENAI_BASE_URL` to override the API endpoint
+//! - Call `authenticate` with method_id="codex-api-key" before `new_session`
+//!
+//! # OpenAI Responses API
+//!
+//! Codex uses the OpenAI Responses API (`/v1/responses`) which has a different
+//! streaming format than the Chat Completions API:
+//! - SSE events include: `response.created`, `response.output_text.delta`,
+//!   `response.output_item.done`, `response.completed`
+//! - Request uses `input` instead of `messages` for conversation history
+//! - See: <https://platform.openai.com/docs/api-reference/responses-streaming>
 
 use acp_client_runs_scenario::{
     TestContext, agent_launcher::AgentLauncher, agent_types::AgentType, client::TestAcpClient,
@@ -99,10 +115,10 @@ async fn e2e_codex_simple_text() -> Result<()> {
     let port = allocate_port().await.context("Failed to allocate port")?;
     info!("Allocated port: {}", port);
 
-    // Spawn proxy
+    // Spawn proxy configured for Codex agent type
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Codex, None)
         .await
         .context("Failed to spawn proxy")?;
     info!("Proxy spawned on port {}", proxy.port());
@@ -165,33 +181,30 @@ async fn e2e_codex_simple_text() -> Result<()> {
                 init_response.protocol_version
             );
 
+            // Authenticate using API key method
+            // Codex requires explicit authentication before creating sessions.
+            // The method_id "codex-api-key" tells Codex to read the CODEX_API_KEY
+            // environment variable and save it to auth.json.
+            info!("Authenticating with codex-api-key method...");
+            connection
+                .authenticate(acp::AuthenticateRequest {
+                    method_id: "codex-api-key".into(),
+                    meta: None,
+                })
+                .await
+                .context("Authentication failed")?;
+            info!("Authentication successful");
+
             // Create session
             info!("Creating new session...");
-            let session_result = connection
+            let session_response = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
                 })
-                .await;
-
-            // Check for authentication errors and skip gracefully
-            let session_response = match session_result {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let err_str = format!("{:?}", e);
-                    if err_str.contains("Authentication required")
-                        || err_str.contains("authentication")
-                        || err_str.contains("access token")
-                    {
-                        info!(
-                            "Skipping test - Codex requires OAuth authentication. Run 'codex login' first."
-                        );
-                        return Ok(());
-                    }
-                    return Err(e).context("Session new failed");
-                }
-            };
+                .await
+                .context("Session new failed")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
@@ -283,9 +296,9 @@ async fn e2e_codex_tool_call() -> Result<()> {
     let port = allocate_port().await.context("Failed to allocate port")?;
     info!("Allocated port: {}", port);
 
-    // Spawn proxy
+    // Spawn proxy configured for Codex agent type
     let _proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Codex, None)
         .await
         .context("Failed to spawn proxy")?;
 
@@ -327,7 +340,7 @@ async fn e2e_codex_tool_call() -> Result<()> {
                 }
             });
 
-            // Initialize and create session
+            // Initialize and authenticate
             let _init_response = connection
                 .initialize(acp::InitializeRequest {
                     protocol_version: acp::VERSION,
@@ -336,31 +349,24 @@ async fn e2e_codex_tool_call() -> Result<()> {
                 })
                 .await?;
 
-            let session_result = connection
+            // Authenticate using API key method
+            connection
+                .authenticate(acp::AuthenticateRequest {
+                    method_id: "codex-api-key".into(),
+                    meta: None,
+                })
+                .await
+                .context("Authentication failed")?;
+
+            // Create session
+            let session_response = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
                 })
-                .await;
-
-            // Check for authentication errors and skip gracefully
-            let session_response = match session_result {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let err_str = format!("{:?}", e);
-                    if err_str.contains("Authentication required")
-                        || err_str.contains("authentication")
-                        || err_str.contains("access token")
-                    {
-                        info!(
-                            "Skipping test - Codex requires OAuth authentication. Run 'codex login' first."
-                        );
-                        return Ok(());
-                    }
-                    return Err(e).context("Session new failed");
-                }
-            };
+                .await
+                .context("Session new failed")?;
             let session_id = session_response.session_id.clone();
 
             // Send prompt that triggers tool call
@@ -374,7 +380,8 @@ async fn e2e_codex_tool_call() -> Result<()> {
                     })],
                     meta: None,
                 })
-                .await?;
+                .await
+                .context("Session prompt failed")?;
 
             info!(
                 "Tool call prompt response: stop_reason={:?}",
