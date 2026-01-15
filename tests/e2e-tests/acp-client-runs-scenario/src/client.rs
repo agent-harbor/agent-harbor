@@ -39,6 +39,8 @@ impl acp::Client for TestAcpClient {
     async fn session_notification(&self, args: acp::SessionNotification) -> Result<(), acp::Error> {
         debug!("Received session notification: {:?}", args);
 
+        let mut ctx = self.context.lock().await;
+
         // Track mode change events
         if let agent_client_protocol_schema::SessionUpdate::CurrentModeUpdate { current_mode_id } =
             &args.update
@@ -48,7 +50,6 @@ impl acp::Client for TestAcpClient {
                 args.session_id, current_mode_id.0
             );
 
-            let mut ctx = self.context.lock().await;
             ctx.mode_changes.push(crate::ModeChange {
                 session_id: args.session_id.0.to_string(),
                 mode_id: current_mode_id.0.to_string(),
@@ -57,6 +58,37 @@ impl acp::Client for TestAcpClient {
             });
 
             debug!("Recorded mode change (total: {})", ctx.mode_changes.len());
+        }
+
+        // Track thought chunk events (agent's internal reasoning)
+        if let agent_client_protocol_schema::SessionUpdate::AgentThoughtChunk { content } =
+            &args.update
+        {
+            // Extract text content from the content block
+            let content_text = match content {
+                agent_client_protocol_schema::ContentBlock::Text(text_content) => {
+                    text_content.text.clone()
+                }
+                // For non-text content blocks, we'll use a debug representation
+                other => format!("{:?}", other),
+            };
+
+            debug!(
+                "Thought chunk detected: session_id={}, content_length={} bytes",
+                args.session_id,
+                content_text.len()
+            );
+
+            ctx.thought_chunks.push(crate::ThoughtChunk {
+                session_id: args.session_id.0.to_string(),
+                content: content_text,
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!(
+                "Recorded thought chunk (total: {})",
+                ctx.thought_chunks.len()
+            );
         }
 
         Ok(())
