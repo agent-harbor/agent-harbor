@@ -176,6 +176,10 @@ pub struct TestContext {
 
     /// Mode changes tracked during the test (both client-initiated and session updates)
     pub mode_changes: Vec<ModeChange>,
+
+    /// Thought chunks received from the agent during the test
+    /// These represent the agent's internal reasoning process streamed via AgentThoughtChunk
+    pub thought_chunks: Vec<ThoughtChunk>,
 }
 
 impl std::fmt::Debug for TestContext {
@@ -259,6 +263,23 @@ pub enum ModeChangeSource {
     SessionUpdate,
 }
 
+/// Record of a thought chunk for validation
+///
+/// Thinking blocks are streamed via SessionUpdate::AgentThoughtChunk
+/// and represent the agent's internal reasoning process before generating
+/// the final assistant response.
+#[derive(Debug, Clone)]
+pub struct ThoughtChunk {
+    /// Session ID
+    pub session_id: String,
+
+    /// The content of the thought chunk
+    pub content: String,
+
+    /// Timestamp when the chunk was received
+    pub timestamp: std::time::Instant,
+}
+
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
@@ -276,6 +297,7 @@ impl TestContext {
             file_operations: Vec::new(),
             permission_requests: Vec::new(),
             mode_changes: Vec::new(),
+            thought_chunks: Vec::new(),
         }
     }
 
