@@ -3,8 +3,8 @@
 ## Document Properties
 
 - **Last Updated**: 2026-01-15
-- **Current Milestone**: M18b Complete
-- **Next Steps**: Consider M19 (TUI Integration) or M20 (Unified Session Entry)
+- **Current Milestone**: M20 Complete
+- **Next Steps**: M21 (Documentation) or further unification work
 
 ## Executive Summary
 
@@ -309,18 +309,33 @@ Both implement nearly identical features using shared utilities (`SharedAgentPro
 - All tests pass (1853/1861), linter clean
 - Pre-existing failures: 4 kitty tests, 4 ah-cli acp_record tests (test environment issues, not related to this change)
 
-### M20: Unified Session Entry (~300 LOC savings)
+### M20: Unified Session Entry (~300 LOC savings) ✅ COMPLETE
 
 **Goal**: Single `SessionEntry` abstraction used by both architectures.
 
 **Deliverables**:
 
-- [ ] Create `ah-agents/src/session_entry.rs` (~150 LOC)
-- [ ] Unify backlog, events, state, rewriter, executor
-- [ ] Wrap in `AcpAgentSession` and access_point's `SessionEntry`
+- [x] Create `ah-agents/src/session_entry.rs` (~565 LOC including tests)
+- [x] Unify backlog, events, state, rewriter, executor
+- [x] Wrap in `AcpAgentSession` and access_point's `SessionEntry`
 
-**Estimated Effort**: 5-7 days
-**Risk**: Medium (core refactoring)
+**Completed**: 2026-01-15
+**Actual Effort**: 1 day
+**Implementation Notes**:
+
+- Created `UnifiedSessionEntry` struct consolidating common session management:
+  - Session state tracking (Created, Initializing, Active, etc.)
+  - Message rewriting for ID isolation via `MessageRewriter`
+  - Terminal command execution via `TerminalCommandExecutor`
+  - Message backlog for late joiners (bounded VecDeque)
+  - Translated events cache for semantic querying
+  - Broadcast channel for multi-client support
+- Implemented `UnifiedSessionEntryBuilder` for flexible configuration with fluent API
+- Both `AcpAgentSession` and access_point's `SessionEntry` now wrap `UnifiedSessionEntry`
+- Provides shared abstractions while maintaining architectural flexibility
+- Comprehensive test coverage for backlog bounding, broadcast mode, state management, activity tracking
+- All existing tests pass (1860/1868), linter clean
+- Pre-existing failures: 4 kitty tests (X11 display), 4 acp_record tests (environment issues)
 
 ### M21: Documentation
 

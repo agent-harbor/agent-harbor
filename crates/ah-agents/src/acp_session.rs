@@ -64,8 +64,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent_init::{AgentInitConfig, spawn_and_initialize};
 use crate::message_rewriter::MessageRewriter;
+use crate::session_entry::UnifiedSessionEntry;
 use crate::shared_process::SharedAgentProcess;
-use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use crate::terminal_executor::TerminalCommandExecutor;
 use crate::terminal_interceptor::intercept_terminal_create;
 
 // Import translation functions from ah-acp-bridge
@@ -149,25 +150,16 @@ struct SharedProcessHandle {
 ///
 /// - Event buffering for pull mode (when no sinks attached)
 /// - Event forwarding for push mode (when sinks are attached)
-/// - Message rewriting for ID isolation
-/// - Terminal command interception and execution
+/// - Message rewriting for ID isolation (via UnifiedSessionEntry)
+/// - Terminal command interception and execution (via UnifiedSessionEntry)
 /// - ACP protocol handling and event translation
-/// - Broadcast mode for multi-client access point scenarios
+/// - Broadcast mode for multi-client access point scenarios (via UnifiedSessionEntry)
 pub struct AcpAgentSession {
-    /// Unique session identifier
-    session_id: String,
+    /// Unified session entry (shared state with Access Point architecture)
+    entry: UnifiedSessionEntry,
 
     /// Session configuration
     config: AcpSessionConfig,
-
-    /// Current session state
-    state: Arc<Mutex<SessionState>>,
-
-    /// Message rewriter for ID isolation
-    message_rewriter: Arc<Mutex<MessageRewriter>>,
-
-    /// Terminal command executor for terminal/create interception
-    terminal_executor: Arc<Mutex<TerminalCommandExecutor>>,
 
     /// Event buffer for pull mode (when no sinks attached)
     event_buffer: Arc<Mutex<VecDeque<TaskEvent>>>,
@@ -186,25 +178,6 @@ pub struct AcpAgentSession {
 
     /// Whether the session has ended
     ended: Arc<Mutex<bool>>,
-
-    /// Agent's original session ID (if different from ours)
-    agent_session_id: Arc<Mutex<Option<String>>>,
-
-    /// Broadcast channel for raw JSON messages (for access point mode)
-    /// When Some, raw JSON messages are broadcast to all subscribers
-    raw_message_broadcast: Option<broadcast::Sender<String>>,
-
-    /// Message backlog for late joiners (bounded)
-    message_backlog: Arc<Mutex<VecDeque<String>>>,
-
-    /// Maximum backlog messages to keep
-    max_backlog_messages: usize,
-
-    /// Translated events cache for semantic querying
-    translated_events_cache: Arc<Mutex<Vec<TaskEvent>>>,
-
-    /// Maximum translated events to cache
-    max_translated_events: usize,
 
     /// Shared agent process (when using process pooling)
     /// When Some, this session shares a process with other sessions
@@ -227,52 +200,27 @@ impl AcpAgentSession {
     ///
     /// A new `AcpAgentSession` instance ready to be started.
     pub fn new(session_id: String, config: AcpSessionConfig) -> Result<Self> {
-        // Create message rewriter (agent_session_id will be set during handshake)
-        let message_rewriter = MessageRewriter::new(session_id.clone(), None);
-
-        // Create terminal executor
-        let terminal_config = TerminalExecConfig {
-            session_socket_dir: config.session_socket_dir.clone(),
-            sandbox_config: config.sandbox_config.clone(),
-            default_cwd: config.workspace_dir.clone(),
-            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
-            session_socket_grace_period: std::time::Duration::from_millis(
-                config.session_socket_grace_period_ms,
-            ),
-            pty_cols: config.pty_cols,
-            pty_rows: config.pty_rows,
-        };
-        let terminal_executor = TerminalCommandExecutor::new(terminal_config);
-
-        // Initialize broadcast mode based on config
-        let (raw_message_broadcast, max_backlog_messages, max_translated_events) =
-            if config.backlog_size > 0 || config.event_cache_size > 0 {
-                // Create broadcast channel with reasonable capacity (16 messages)
-                // Lagging receivers will miss messages if they fall behind
-                let (tx, _rx) = broadcast::channel(16);
-                (Some(tx), config.backlog_size, config.event_cache_size)
-            } else {
-                (None, 0, 0)
-            };
+        // Create unified session entry with builder
+        let entry = UnifiedSessionEntry::builder(&session_id)
+            .workspace_dir(config.workspace_dir.clone())
+            .session_socket_dir(config.session_socket_dir.clone())
+            .sandbox_config(config.sandbox_config.clone())
+            .max_backlog(config.backlog_size)
+            .max_events(config.event_cache_size)
+            .pty_cols(config.pty_cols)
+            .pty_rows(config.pty_rows)
+            .initial_state(SessionState::Created)
+            .build();
 
         Ok(Self {
-            session_id,
+            entry,
             config,
-            state: Arc::new(Mutex::new(SessionState::Created)),
-            message_rewriter: Arc::new(Mutex::new(message_rewriter)),
-            terminal_executor: Arc::new(Mutex::new(terminal_executor)),
             event_buffer: Arc::new(Mutex::new(VecDeque::new())),
             sinks: Arc::new(Mutex::new(Vec::new())),
             agent_process: Arc::new(Mutex::new(None)),
             shared_stdout_receiver: Arc::new(Mutex::new(None)),
             event_notify: Arc::new(Notify::new()),
             ended: Arc::new(Mutex::new(false)),
-            agent_session_id: Arc::new(Mutex::new(None)),
-            raw_message_broadcast,
-            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
-            max_backlog_messages,
-            translated_events_cache: Arc::new(Mutex::new(Vec::new())),
-            max_translated_events,
             shared_process: None,
         })
     }
@@ -297,33 +245,17 @@ impl AcpAgentSession {
         shared_process: Arc<SharedAgentProcess>,
         stdout_receiver: tokio::sync::mpsc::Receiver<String>,
     ) -> Result<Self> {
-        // Create message rewriter (agent_session_id will be set during handshake)
-        let message_rewriter = MessageRewriter::new(session_id.clone(), None);
-
-        // Create terminal executor
-        let terminal_config = TerminalExecConfig {
-            session_socket_dir: config.session_socket_dir.clone(),
-            sandbox_config: config.sandbox_config.clone(),
-            default_cwd: config.workspace_dir.clone(),
-            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
-            session_socket_grace_period: std::time::Duration::from_millis(
-                config.session_socket_grace_period_ms,
-            ),
-            pty_cols: config.pty_cols,
-            pty_rows: config.pty_rows,
-        };
-        let terminal_executor = TerminalCommandExecutor::new(terminal_config);
-
-        // Initialize broadcast mode based on config
-        let (raw_message_broadcast, max_backlog_messages, max_translated_events) =
-            if config.backlog_size > 0 || config.event_cache_size > 0 {
-                // Create broadcast channel with reasonable capacity (16 messages)
-                // Lagging receivers will miss messages if they fall behind
-                let (tx, _rx) = broadcast::channel(16);
-                (Some(tx), config.backlog_size, config.event_cache_size)
-            } else {
-                (None, 0, 0)
-            };
+        // Create unified session entry with builder
+        let entry = UnifiedSessionEntry::builder(&session_id)
+            .workspace_dir(config.workspace_dir.clone())
+            .session_socket_dir(config.session_socket_dir.clone())
+            .sandbox_config(config.sandbox_config.clone())
+            .max_backlog(config.backlog_size)
+            .max_events(config.event_cache_size)
+            .pty_cols(config.pty_cols)
+            .pty_rows(config.pty_rows)
+            .initial_state(SessionState::Created)
+            .build();
 
         // Register this session with the shared process
         let session_id_clone = session_id.clone();
@@ -333,11 +265,8 @@ impl AcpAgentSession {
         });
 
         Ok(Self {
-            session_id,
+            entry,
             config,
-            state: Arc::new(Mutex::new(SessionState::Created)),
-            message_rewriter: Arc::new(Mutex::new(message_rewriter)),
-            terminal_executor: Arc::new(Mutex::new(terminal_executor)),
             event_buffer: Arc::new(Mutex::new(VecDeque::new())),
             sinks: Arc::new(Mutex::new(Vec::new())),
             agent_process: Arc::new(Mutex::new(None)),
@@ -346,12 +275,6 @@ impl AcpAgentSession {
             }))),
             event_notify: Arc::new(Notify::new()),
             ended: Arc::new(Mutex::new(false)),
-            agent_session_id: Arc::new(Mutex::new(None)),
-            raw_message_broadcast,
-            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
-            max_backlog_messages,
-            translated_events_cache: Arc::new(Mutex::new(Vec::new())),
-            max_translated_events,
             shared_process: Some(shared_process),
         })
     }
@@ -377,7 +300,7 @@ impl AcpAgentSession {
     /// - The session/new request fails
     pub async fn start(&mut self) -> Result<()> {
         // Update state to Initializing
-        *self.state.lock().await = SessionState::Initializing;
+        self.entry.set_state(SessionState::Initializing).await;
         self.emit_event(TaskEvent::Status {
             status: ah_domain_types::TaskState::Running,
             ts: Utc::now(),
@@ -388,7 +311,7 @@ impl AcpAgentSession {
         if let Some(ref shared_process) = self.shared_process {
             // Shared process mode: skip subprocess spawning and initialize
             debug!(
-                session_id = %self.session_id,
+                session_id = %self.entry.session_id(),
                 "Starting ACP agent session in shared process mode"
             );
 
@@ -406,7 +329,7 @@ impl AcpAgentSession {
                             .to_string()),
                     "mcpServers": [],
                     "_meta": {
-                        "sessionId": &self.session_id
+                        "sessionId": self.entry.session_id()
                     }
                 }
             });
@@ -417,12 +340,12 @@ impl AcpAgentSession {
                 .context("Failed to send session/new request to shared process")?;
 
             debug!(
-                session_id = %self.session_id,
+                session_id = %self.entry.session_id(),
                 "Sent session/new request to shared process"
             );
 
             // Update state to Active
-            *self.state.lock().await = SessionState::Active;
+            self.entry.set_state(SessionState::Active).await;
 
             // Spawn background task to process routed messages from shared process
             self.spawn_shared_output_processor().await;
@@ -433,14 +356,14 @@ impl AcpAgentSession {
                 self.send_prompt(&prompt).await?;
             }
 
-            info!(session_id = %self.session_id, "ACP agent session started in shared mode");
+            info!(session_id = %self.entry.session_id(), "ACP agent session started in shared mode");
 
             return Ok(());
         }
 
         // Standalone mode: spawn agent subprocess using shared initialization logic
         debug!(
-            session_id = %self.session_id,
+            session_id = %self.entry.session_id(),
             command = ?self.config.agent_command,
             "Spawning ACP agent subprocess"
         );
@@ -459,7 +382,7 @@ impl AcpAgentSession {
             .context("Failed to spawn and initialize ACP agent subprocess")?;
 
         debug!(
-            session_id = %self.session_id,
+            session_id = %self.entry.session_id(),
             response_preview = %serde_json::to_string(&init_result.init_response)
                 .unwrap_or_else(|_| "invalid".to_string())
                 .chars().take(100).collect::<String>(),
@@ -480,7 +403,7 @@ impl AcpAgentSession {
                         .to_string()),
                 "mcpServers": [],
                 "_meta": {
-                    "sessionId": &self.session_id
+                    "sessionId": self.entry.session_id()
                 }
             }
         });
@@ -501,7 +424,7 @@ impl AcpAgentSession {
             .context("Failed to read session/new response")?;
 
         debug!(
-            session_id = %self.session_id,
+            session_id = %self.entry.session_id(),
             response = %session_new_response,
             "Received session/new response"
         );
@@ -510,19 +433,20 @@ impl AcpAgentSession {
         if let Ok(response_val) = serde_json::from_str::<Value>(&session_new_response) {
             if let Some(result) = response_val.get("result") {
                 if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
-                    if agent_sid != self.session_id {
+                    if agent_sid != self.entry.session_id() {
                         // Agent is using a different session ID
-                        *self.agent_session_id.lock().await = Some(agent_sid.to_string());
+                        self.entry.set_agent_session_id(Some(agent_sid.to_string())).await;
                         debug!(
-                            session_id = %self.session_id,
+                            session_id = %self.entry.session_id(),
                             agent_session_id = %agent_sid,
                             "Agent returned different session ID, will rewrite"
                         );
 
                         // Update message rewriter with agent session ID
-                        let mut rewriter = self.message_rewriter.lock().await;
+                        let rewriter_arc = self.entry.rewriter();
+                        let mut rewriter = rewriter_arc.lock().await;
                         *rewriter = MessageRewriter::new(
-                            self.session_id.clone(),
+                            self.entry.session_id().to_string(),
                             Some(agent_sid.to_string()),
                         );
                     }
@@ -537,7 +461,7 @@ impl AcpAgentSession {
         });
 
         // Update state to Active
-        *self.state.lock().await = SessionState::Active;
+        self.entry.set_state(SessionState::Active).await;
 
         // Spawn background task to process agent output
         self.spawn_output_processor(init_result.stdout_reader).await;
@@ -548,7 +472,7 @@ impl AcpAgentSession {
             self.send_prompt(&prompt).await?;
         }
 
-        info!(session_id = %self.session_id, "ACP agent session started");
+        info!(session_id = %self.entry.session_id(), "ACP agent session started");
 
         Ok(())
     }
@@ -606,7 +530,7 @@ impl AcpAgentSession {
             "jsonrpc": "2.0",
             "method": "session/prompt",
             "params": {
-                "sessionId": &self.session_id,
+                "sessionId": self.entry.session_id(),
                 "prompt": [prompt]
             }
         });
@@ -614,7 +538,7 @@ impl AcpAgentSession {
         self.send_to_agent(&prompt_request.to_string()).await?;
 
         debug!(
-            session_id = %self.session_id,
+            session_id = %self.entry.session_id(),
             prompt_len = prompt.len(),
             "Sent prompt to agent"
         );
@@ -644,7 +568,7 @@ impl AcpAgentSession {
         self.send_to_agent(&response.to_string()).await?;
 
         debug!(
-            session_id = %self.session_id,
+            session_id = %self.entry.session_id(),
             request_id = %request_id,
             allowed = allowed,
             "Sent permission response to agent"
@@ -663,14 +587,14 @@ impl AcpAgentSession {
     ///
     /// Returns an error if the agent fails to stop gracefully.
     pub async fn stop(&mut self) -> Result<()> {
-        debug!(session_id = %self.session_id, "Stopping ACP agent session");
+        debug!(session_id = %self.entry.session_id(), "Stopping ACP agent session");
 
         // Send cancel notification
         let cancel_notification = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
             "params": {
-                "sessionId": &self.session_id
+                "sessionId": self.entry.session_id()
             }
         });
 
@@ -680,9 +604,9 @@ impl AcpAgentSession {
         // Handle cleanup based on mode
         if let Some(ref shared_process) = self.shared_process {
             // Shared process mode: remove session from shared process
-            let is_last = shared_process.remove_session(&self.session_id).await;
+            let is_last = shared_process.remove_session(self.entry.session_id()).await;
             debug!(
-                session_id = %self.session_id,
+                session_id = %self.entry.session_id(),
                 is_last_session = is_last,
                 "Removed session from shared process"
             );
@@ -699,7 +623,7 @@ impl AcpAgentSession {
 
             if wait_result.is_err() {
                 warn!(
-                    session_id = %self.session_id,
+                    session_id = %self.entry.session_id(),
                     "Agent did not exit gracefully, killing"
                 );
                 if let Some(mut process) = self.agent_process.lock().await.take() {
@@ -710,10 +634,10 @@ impl AcpAgentSession {
         }
 
         *self.ended.lock().await = true;
-        *self.state.lock().await = SessionState::Completed;
+        self.entry.set_state(SessionState::Completed).await;
         self.event_notify.notify_waiters();
 
-        info!(session_id = %self.session_id, "ACP agent session stopped");
+        info!(session_id = %self.entry.session_id(), "ACP agent session stopped");
 
         Ok(())
     }
@@ -746,7 +670,7 @@ impl AcpAgentSession {
     /// * `Some(Receiver<String>)` - A receiver for raw JSON messages if broadcast is enabled
     /// * `None` - If broadcast mode is not enabled
     pub fn subscribe_raw(&self) -> Option<broadcast::Receiver<String>> {
-        self.raw_message_broadcast.as_ref().map(|tx| tx.subscribe())
+        self.entry.subscribe()
     }
 
     /// Get message backlog for late joiners.
@@ -758,7 +682,7 @@ impl AcpAgentSession {
     ///
     /// A vector of raw JSON message strings in chronological order.
     pub async fn get_backlog(&self) -> Vec<String> {
-        self.message_backlog.lock().await.iter().cloned().collect()
+        self.entry.get_backlog().await
     }
 
     /// Get translated events cache for semantic queries.
@@ -771,40 +695,7 @@ impl AcpAgentSession {
     ///
     /// A vector of TaskEvents in chronological order.
     pub async fn get_translated_events(&self) -> Vec<TaskEvent> {
-        self.translated_events_cache.lock().await.clone()
-    }
-
-    /// Enable broadcast mode with specified backlog size.
-    ///
-    /// This method allows dynamically enabling broadcast mode after session creation.
-    /// If broadcast mode is already enabled, this will update the backlog and cache sizes.
-    ///
-    /// # Arguments
-    ///
-    /// * `max_backlog` - Maximum number of raw JSON messages to keep in backlog
-    /// * `max_events` - Maximum number of translated TaskEvents to cache
-    ///
-    /// # Note
-    ///
-    /// This method is idempotent. If broadcast is already enabled, it updates the limits.
-    /// Existing backlog/cache will be trimmed if the new limits are smaller.
-    pub fn enable_broadcast_mode(&mut self, max_backlog: usize, max_events: usize) {
-        // Create broadcast channel if not already present
-        if self.raw_message_broadcast.is_none() {
-            let (tx, _rx) = broadcast::channel(16);
-            self.raw_message_broadcast = Some(tx);
-        }
-
-        // Update limits
-        self.max_backlog_messages = max_backlog;
-        self.max_translated_events = max_events;
-
-        debug!(
-            session_id = %self.session_id,
-            max_backlog = max_backlog,
-            max_events = max_events,
-            "Broadcast mode enabled"
-        );
+        self.entry.get_events().await
     }
 
     /// Spawn a background task to process routed messages from shared process.
@@ -813,20 +704,20 @@ impl AcpAgentSession {
     /// the stdout_receiver channel, parses ACP messages, intercepts terminal/create
     /// requests, and emits TaskEvents.
     async fn spawn_shared_output_processor(&self) {
-        let session_id = self.session_id.clone();
-        let state = self.state.clone();
-        let message_rewriter = self.message_rewriter.clone();
-        let terminal_executor = self.terminal_executor.clone();
+        let session_id = self.entry.session_id().to_string();
+        let state = self.entry.state_handle();
+        let message_rewriter = self.entry.rewriter();
+        let terminal_executor = self.entry.executor();
         let event_buffer = self.event_buffer.clone();
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let ended = self.ended.clone();
         let workspace_dir = self.config.workspace_dir.clone();
-        let raw_message_broadcast = self.raw_message_broadcast.clone();
-        let message_backlog = self.message_backlog.clone();
-        let max_backlog_messages = self.max_backlog_messages;
-        let translated_events_cache = self.translated_events_cache.clone();
-        let max_translated_events = self.max_translated_events;
+        let raw_message_broadcast = self.entry.broadcast_sender();
+        let message_backlog = self.entry.backlog_handle();
+        let max_backlog_messages = self.entry.max_backlog_messages();
+        let translated_events_cache = self.entry.events_handle();
+        let max_translated_events = self.entry.max_translated_events();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
 
         tokio::spawn(async move {
@@ -896,21 +787,21 @@ impl AcpAgentSession {
         &self,
         mut stdout_reader: FramedRead<tokio::process::ChildStdout, LinesCodec>,
     ) {
-        let session_id = self.session_id.clone();
-        let state = self.state.clone();
-        let message_rewriter = self.message_rewriter.clone();
-        let terminal_executor = self.terminal_executor.clone();
+        let session_id = self.entry.session_id().to_string();
+        let state = self.entry.state_handle();
+        let message_rewriter = self.entry.rewriter();
+        let terminal_executor = self.entry.executor();
         let event_buffer = self.event_buffer.clone();
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
-        let raw_message_broadcast = self.raw_message_broadcast.clone();
-        let message_backlog = self.message_backlog.clone();
-        let max_backlog_messages = self.max_backlog_messages;
-        let translated_events_cache = self.translated_events_cache.clone();
-        let max_translated_events = self.max_translated_events;
+        let raw_message_broadcast = self.entry.broadcast_sender();
+        let message_backlog = self.entry.backlog_handle();
+        let max_backlog_messages = self.entry.max_backlog_messages();
+        let translated_events_cache = self.entry.events_handle();
+        let max_translated_events = self.entry.max_translated_events();
 
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
@@ -1134,7 +1025,7 @@ impl AcpAgentSession {
                             &event_buffer_clone,
                             &sinks_clone,
                             &event_notify_clone,
-                            &session_id_clone,
+                            session_id_clone.as_str(),
                         )
                         .await;
 
@@ -1232,7 +1123,7 @@ impl AcpAgentSession {
             &self.event_buffer,
             &self.sinks,
             &self.event_notify,
-            &self.session_id,
+            self.entry.session_id(),
         )
         .await;
     }
@@ -1276,7 +1167,7 @@ impl Drop for AcpAgentSession {
         if let Some(ref shared_process) = self.shared_process {
             // Remove session from shared process
             // We spawn a task because Drop cannot be async
-            let session_id = self.session_id.clone();
+            let session_id = self.entry.session_id().to_string();
             let shared_process = shared_process.clone();
             tokio::spawn(async move {
                 let is_last = shared_process.remove_session(&session_id).await;
@@ -1292,13 +1183,17 @@ impl Drop for AcpAgentSession {
 
 impl AgentActivitySource<TaskEvent> for AcpAgentSession {
     fn session_id(&self) -> &str {
-        &self.session_id
+        self.entry.session_id()
     }
 
     fn state(&self) -> SessionState {
         // Use try_lock for non-async context
         // This is safe because state is only updated from the output processor task
-        self.state.try_lock().map(|g| *g).unwrap_or(SessionState::Created)
+        self.entry
+            .state_handle()
+            .try_lock()
+            .map(|g| *g)
+            .unwrap_or(SessionState::Created)
     }
 
     fn wait_for_events(&self) -> impl std::future::Future<Output = bool> + Send {

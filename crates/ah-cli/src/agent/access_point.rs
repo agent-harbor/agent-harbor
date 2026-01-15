@@ -16,10 +16,9 @@
 use ah_acp_bridge::parsing::{is_terminal_create, parse_acp_message};
 use ah_acp_bridge::{acp_message_to_task_events, default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
-use ah_agents::message_rewriter::MessageRewriter;
 use ah_agents::message_router::{MessageRoutingContext, route_message};
 use ah_agents::pending_request::PendingRequestTracker;
-use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, SessionState};
@@ -30,8 +29,9 @@ use futures_util::{SinkExt, future::try_join};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use serde_json::{Value, json};
+use std::time::Instant;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
@@ -41,7 +41,7 @@ use tokio::{
     net::UnixListener,
     process::{Child, ChildStdin, ChildStdout},
     sync::{Mutex, RwLock, broadcast},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
@@ -321,8 +321,8 @@ impl MessageRoutingContext for AccessPointRoutingContext {
         if is_terminal_create_msg {
             debug!(
                 session_id = %session_id,
-                workspace = ?session_entry.workspace_dir,
-                socket_dir = ?session_entry.session_socket_dir,
+                workspace = ?session_entry.entry.workspace_dir(),
+                socket_dir = ?session_entry.entry.session_socket_dir(),
                 "Received terminal/create for session"
             );
         }
@@ -345,8 +345,9 @@ impl MessageRoutingContext for AccessPointRoutingContext {
         if is_terminal_create_msg {
             // Get the working directory for this session
             let working_dir = session_entry
-                .workspace_dir
-                .clone()
+                .entry
+                .workspace_dir()
+                .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("/"));
 
@@ -354,7 +355,8 @@ impl MessageRoutingContext for AccessPointRoutingContext {
             let mut handler = AccessPointHandler::new();
 
             // Use the shared terminal interception logic
-            let mut executor = session_entry.terminal_executor.lock().await;
+            let executor_arc = session_entry.entry.executor();
+            let mut executor = executor_arc.lock().await;
             if let Some(intercept_result) = intercept_terminal_create_with_handler(
                 &modified_val,
                 &mut executor,
@@ -409,7 +411,8 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 
         // Use MessageRewriter to handle agent->client message rewriting
         // This handles both sessionId rewriting and request ID translation
-        let mut rewriter = session_entry.message_rewriter.lock().await;
+        let rewriter_arc = session_entry.entry.rewriter();
+        let mut rewriter = rewriter_arc.lock().await;
         let rewritten = rewriter.rewrite_agent_message(&mut modified_val);
         if rewritten {
             needs_serialization = true;
@@ -610,8 +613,8 @@ impl SessionRegistry {
 
 /// Entry for a single agent session with potentially multiple attached clients
 struct SessionEntry {
-    /// Unique session identifier (UUID)
-    session_id: String,
+    /// Unified session entry (shared state with ACP Pool architecture)
+    entry: UnifiedSessionEntry,
 
     /// Shared agent process (multiple sessions may use the same agent)
     agent_process: Arc<AgentProcess>,
@@ -623,41 +626,9 @@ struct SessionEntry {
     /// Agent descriptor (for model prefixing)
     agent: AgentDescriptor,
 
-    /// Workspace directory prepared for this session
-    workspace_dir: Option<PathBuf>,
-
-    /// Message history for late joiners (backlog)
-    /// Stores all messages from agent (notifications and responses)
-    message_backlog: Arc<Mutex<VecDeque<String>>>,
-    max_backlog_messages: usize,
-
-    /// Translated events for semantic querying and filtering
-    /// Each message in the backlog can be optionally translated to TaskEvent(s)
-    /// for richer querying capabilities. This is stored separately from the
-    /// raw JSON to maintain backward compatibility with client forwarding.
-    translated_events: Arc<Mutex<Vec<TaskEvent>>>,
-    max_translated_events: usize,
-
-    /// Current state of the session
-    state: Arc<Mutex<SessionState>>,
-
     /// Creation timestamp
     #[allow(dead_code)]
     created_at: Instant,
-
-    /// Last activity timestamp (for cleanup)
-    last_activity: Arc<Mutex<Instant>>,
-
-    /// Message rewriter for ID translation and terminal/create detection
-    /// Handles request ID rewriting and session ID rewriting
-    message_rewriter: Arc<Mutex<MessageRewriter>>,
-
-    /// Terminal command executor for handling terminal/create requests
-    /// Spawns PassthroughRecorder instances for command execution
-    terminal_executor: Arc<Mutex<TerminalCommandExecutor>>,
-
-    /// Directory for session socket files
-    session_socket_dir: Option<PathBuf>,
 }
 
 impl SessionEntry {
@@ -681,88 +652,63 @@ impl SessionEntry {
             let runtime_base = get_runtime_dir();
             let dir = runtime_base.join("ah-sess").join(short_session_id);
             let _ = std::fs::create_dir_all(&dir);
-            Some(dir)
+            dir
         } else {
-            None
+            PathBuf::from("/tmp/agent-harbor-sessions")
         };
 
-        // Create MessageRewriter for ID translation
-        let message_rewriter = MessageRewriter::new(session_id.clone(), agent_session_id);
-
-        // Create TerminalCommandExecutor for handling terminal/create requests
-        let terminal_executor_config = TerminalExecConfig {
-            session_socket_dir: session_socket_dir.clone().unwrap_or_else(|| {
-                workspace_dir
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("/tmp/agent-harbor-sessions"))
-            }),
-            sandbox_config: None, // TODO: Pass sandbox config from session config
-            default_cwd: workspace_dir.clone(),
-            output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
-            session_socket_grace_period: Duration::from_secs(30),
-            pty_cols: 120,
-            pty_rows: 40,
-        };
-        let terminal_executor = TerminalCommandExecutor::new(terminal_executor_config);
+        // Create unified session entry
+        let entry = UnifiedSessionEntry::builder(&session_id)
+            .workspace_dir(workspace_dir.clone())
+            .session_socket_dir(session_socket_dir)
+            .sandbox_config(None) // TODO: Pass sandbox config from session config
+            .max_backlog(1000)
+            .max_events(1000)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .agent_session_id(agent_session_id)
+            .build();
 
         Self {
-            session_id,
+            entry,
             agent_process,
             agent_broadcast: broadcast_tx,
             agent,
-            workspace_dir,
-            message_backlog: Arc::new(Mutex::new(VecDeque::new())),
-            max_backlog_messages: 1000,
-            translated_events: Arc::new(Mutex::new(Vec::new())),
-            max_translated_events: 1000,
-            state: Arc::new(Mutex::new(SessionState::Active)),
             created_at: Instant::now(),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
-            message_rewriter: Arc::new(Mutex::new(message_rewriter)),
-            terminal_executor: Arc::new(Mutex::new(terminal_executor)),
-            session_socket_dir,
         }
     }
 
     async fn update_activity(&self) {
-        *self.last_activity.lock().await = Instant::now();
+        self.entry.update_activity().await;
     }
 
     async fn get_state(&self) -> SessionState {
-        *self.state.lock().await
+        self.entry.state().await
     }
 
     /// Check if the agent is using a different sessionId than ours
     /// Returns the agent's session ID if it differs from our session ID
     async fn get_agent_session_id(&self) -> Option<String> {
-        // The MessageRewriter stores the agent_session_id if it differs from ours
-        // We need to access the private field through the rewriter's context
-        // For now, we'll just return None since the agent should be using our sessionId
-        // (we inject it via meta in session/new)
-        None
+        self.entry.get_agent_session_id().await
     }
 
     async fn set_state(&self, new_state: SessionState) {
-        let mut state = self.state.lock().await;
-        if *state != new_state {
+        let old_state = self.entry.state().await;
+        if old_state != new_state {
             info!(
-                session_id = %self.session_id,
-                old_state = ?*state,
+                session_id = %self.entry.session_id(),
+                old_state = ?old_state,
                 new_state = ?new_state,
                 "session state transition"
             );
-            *state = new_state;
+            self.entry.set_state(new_state).await;
         }
     }
 
     async fn add_to_backlog(&self, message: String) {
         // Store raw JSON for client forwarding
-        let mut backlog = self.message_backlog.lock().await;
-        backlog.push_back(message.clone());
-        if backlog.len() > self.max_backlog_messages {
-            backlog.pop_front();
-        }
-        drop(backlog);
+        self.entry.add_to_backlog(message.clone()).await;
 
         // Translate message to TaskEvent(s) for semantic querying
         // This is done on a best-effort basis - parsing/translation failures
@@ -770,22 +716,15 @@ impl SessionEntry {
         if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&message) {
             if let Ok(acp_msg) = parse_acp_message(&json_val) {
                 let task_events = acp_message_to_task_events(&acp_msg);
-                if !task_events.is_empty() {
-                    let mut translated = self.translated_events.lock().await;
-                    translated.extend(task_events);
-                    // Trim translated events to max size
-                    if translated.len() > self.max_translated_events {
-                        let excess = translated.len() - self.max_translated_events;
-                        translated.drain(0..excess);
-                    }
+                for event in task_events {
+                    self.entry.add_event(event).await;
                 }
             }
         }
     }
 
     async fn get_backlog(&self) -> Vec<String> {
-        let backlog = self.message_backlog.lock().await;
-        backlog.iter().cloned().collect()
+        self.entry.get_backlog().await
     }
 
     /// Get translated TaskEvent representations of backlog messages for semantic querying
@@ -801,8 +740,7 @@ impl SessionEntry {
     /// - Build session statistics and summaries
     #[allow(dead_code)]
     async fn get_translated_events(&self) -> Vec<TaskEvent> {
-        let translated = self.translated_events.lock().await;
-        translated.clone()
+        self.entry.get_events().await
     }
 }
 
@@ -1283,7 +1221,8 @@ async fn create_new_session(
             // Parse message and handle bidirectional request ID rewriting using MessageRewriter
             let mut rewritten_line = line.clone();
             if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let mut rewriter = session_entry.message_rewriter.lock().await;
+                let rewriter_arc = session_entry.entry.rewriter();
+                let mut rewriter = rewriter_arc.lock().await;
 
                 // Check if this is a client request that needs ID rewriting
                 if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
@@ -1387,7 +1326,7 @@ async fn join_existing_session(
                 SessionState::Failed => "failed",
             },
             "_ah": {
-                "workspaceDir": session_entry.workspace_dir,
+                "workspaceDir": session_entry.entry.workspace_dir(),
             }
         }
     });
@@ -1434,7 +1373,8 @@ async fn join_existing_session(
             // Parse message and handle bidirectional request ID rewriting using MessageRewriter
             let mut rewritten_line = line.clone();
             if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let mut rewriter = session_entry.message_rewriter.lock().await;
+                let rewriter_arc = session_entry.entry.rewriter();
+                let mut rewriter = rewriter_arc.lock().await;
 
                 // Check if this is a client request that needs ID rewriting
                 if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
@@ -1536,7 +1476,7 @@ async fn cleanup_stale_sessions(registry: SessionRegistry) {
         let mut stale_session_ids = Vec::new();
 
         for (session_id, entry) in sessions.iter() {
-            let last_activity = *entry.last_activity.lock().await;
+            let last_activity = entry.entry.last_activity().await;
             let idle_duration = Instant::now().saturating_duration_since(last_activity);
 
             if idle_duration > registry.idle_timeout {
