@@ -50,7 +50,10 @@
 
 use ah_acp_bridge::parsing::extract_session_id;
 use anyhow::{Context, Result};
+use futures::StreamExt;
 use serde_json::Value;
+use tokio::process::ChildStdout;
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::debug;
 
 /// Context trait for message routing operations.
@@ -268,6 +271,53 @@ pub async fn route_message<C: MessageRoutingContext>(ctx: &C, line: &str) -> Res
             Err(e)
         }
     }
+}
+
+/// Spawns a background task that reads messages from agent stdout and routes them.
+///
+/// This is a generic helper that works with any `MessageRoutingContext` implementation.
+/// The task runs until the stdout stream closes or an error occurs.
+///
+/// # Arguments
+/// * `context` - The routing context implementing `MessageRoutingContext`
+/// * `stdout_reader` - Framed reader for the agent's stdout
+///
+/// # Returns
+///
+/// A `JoinHandle` for the spawned task. Await this handle if you need to wait for
+/// the routing task to complete (e.g., to perform cleanup after stdout closes).
+///
+/// # Example
+/// ```ignore
+/// let context = MyRoutingContext::new(...);
+/// let stdout_reader = FramedRead::new(child.stdout.take().unwrap(), LinesCodec::new());
+/// let handle = spawn_message_router_task(context, stdout_reader);
+/// // Optionally wait for completion:
+/// handle.await.ok();
+/// ```
+pub fn spawn_message_router_task<C>(
+    context: C,
+    mut stdout_reader: FramedRead<ChildStdout, LinesCodec>,
+) -> tokio::task::JoinHandle<()>
+where
+    C: MessageRoutingContext + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(line_result) = stdout_reader.next().await {
+            match line_result {
+                Ok(line) => {
+                    if let Err(e) = route_message(&context, &line).await {
+                        tracing::warn!(error = %e, "message routing error");
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "stdout read error");
+                    break;
+                }
+            }
+        }
+        tracing::debug!("message router task exiting");
+    })
 }
 
 #[cfg(test)]
