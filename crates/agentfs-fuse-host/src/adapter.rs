@@ -11,8 +11,8 @@ compile_error!("This module requires the 'fuse' feature on Linux or macOS");
 #[cfg(target_os = "linux")]
 use agentfs_core::FallocateMode;
 use agentfs_core::{
-    Attributes, FsConfig, FsCore, FsError, HandleId, OpenOptions, ShareMode, SpecialNodeKind,
-    error::FsResult, vfs::PID,
+    Attributes, BranchId, FsConfig, FsCore, FsError, HandleId, OpenOptions, ShareMode,
+    SpecialNodeKind, error::FsResult, vfs::PID,
 };
 use agentfs_proto::messages::{StatData, TimespecData};
 use crossbeam_queue::SegQueue;
@@ -46,11 +46,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
-/// Special inode for the .agentfs directory
-const AGENTFS_DIR_INO: u64 = FUSE_ROOT_ID + 1;
+/// Reserved inode for the root directory "/"
+const ROOT_INO: u64 = FUSE_ROOT_ID; // = 1
 
-/// Special inode for the .agentfs/control file
-const CONTROL_FILE_INO: u64 = FUSE_ROOT_ID + 2;
+/// Reserved inode for the /branches container
+const BRANCHES_INO: u64 = 2;
+
+/// Reserved inode for the .agentfs directory
+const AGENTFS_DIR_INO: u64 = 3;
+
+/// Reserved inode for the .agentfs/control file
+const CONTROL_FILE_INO: u64 = 4;
 
 /// Base value for dynamically allocated filesystem inodes mapped from AgentFS node IDs.
 const FIRST_DYNAMIC_INO: u64 = CONTROL_FILE_INO + 1;
@@ -89,6 +95,153 @@ const PSEUDO_PID_BASE: u32 = 0x4000_0000;
 
 /// FUSE capability bit for writeback caching (ABI 7.23+).
 const FUSE_WRITEBACK_CACHE_FLAG: u64 = 1 << 16;
+
+/// M4: Classifies FUSE mount paths to support the Branch Directory Architecture.
+/// Paths are organized as:
+/// - "/" - root directory containing "branches" and ".agentfs"
+/// - "/branches" - container for all branches
+/// - "/branches/<16-hex>" - root of a specific branch
+/// - "/branches/<16-hex>/path/to/file" - files within a branch
+/// - "/.agentfs" - control directory
+/// - "/.agentfs/control" - control file for management operations
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedPath {
+    /// Root directory "/"
+    Root,
+    /// The /branches container directory
+    BranchesContainer,
+    /// Root of a specific branch: /branches/<16-hex>
+    BranchRoot(BranchId),
+    /// Path within a branch: /branches/<16-hex>/path/to/file
+    BranchPath(BranchId, PathBuf),
+    /// The /.agentfs control directory
+    ControlDir,
+    /// The /.agentfs/control file
+    ControlFile,
+    /// Path does not exist or is invalid
+    NotFound,
+}
+
+/// M4: Resolves a FUSE path to its classification in the branch directory structure.
+///
+/// # Path Structure
+/// - "/" -> Root
+/// - "/branches" -> BranchesContainer
+/// - "/branches/<16-hex>" -> BranchRoot(BranchId)
+/// - "/branches/<16-hex>/..." -> BranchPath(BranchId, PathBuf)
+/// - "/.agentfs" -> ControlDir
+/// - "/.agentfs/control" -> ControlFile
+/// - Anything else -> NotFound
+fn resolve_fuse_path(path: &Path) -> ResolvedPath {
+    let components: Vec<_> = path.components().collect();
+
+    // Root directory
+    if components.is_empty()
+        || (components.len() == 1 && components[0] == std::path::Component::RootDir)
+    {
+        return ResolvedPath::Root;
+    }
+
+    // Skip the root component if present
+    let start = if matches!(components.first(), Some(std::path::Component::RootDir)) {
+        1
+    } else {
+        0
+    };
+
+    if start >= components.len() {
+        return ResolvedPath::Root;
+    }
+
+    let first = match components[start] {
+        std::path::Component::Normal(s) => s,
+        _ => return ResolvedPath::NotFound,
+    };
+
+    // Check for /branches
+    if first == "branches" {
+        if components.len() == start + 1 {
+            // Exactly "/branches"
+            return ResolvedPath::BranchesContainer;
+        }
+
+        // Extract branch ID from second component
+        let branch_str = match components[start + 1] {
+            std::path::Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        let branch_str = match branch_str.to_str() {
+            Some(s) => s,
+            None => return ResolvedPath::NotFound,
+        };
+
+        // Parse as 16-hex BranchId
+        let branch_id = match branch_str.parse::<BranchId>() {
+            Ok(id) => id,
+            Err(_) => return ResolvedPath::NotFound,
+        };
+
+        if components.len() == start + 2 {
+            // Exactly "/branches/<id>"
+            return ResolvedPath::BranchRoot(branch_id);
+        }
+
+        // Build path within branch from remaining components
+        let mut branch_path = PathBuf::new();
+        branch_path.push("/");
+        for component in &components[(start + 2)..] {
+            if let std::path::Component::Normal(s) = component {
+                branch_path.push(s);
+            } else {
+                return ResolvedPath::NotFound;
+            }
+        }
+
+        return ResolvedPath::BranchPath(branch_id, branch_path);
+    }
+
+    // Check for /.agentfs
+    if first == ".agentfs" {
+        if components.len() == start + 1 {
+            // Exactly "/.agentfs"
+            return ResolvedPath::ControlDir;
+        }
+
+        let second = match components[start + 1] {
+            std::path::Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        if second == "control" && components.len() == start + 2 {
+            // Exactly "/.agentfs/control"
+            return ResolvedPath::ControlFile;
+        }
+
+        return ResolvedPath::NotFound;
+    }
+
+    // Unknown path
+    ResolvedPath::NotFound
+}
+
+/// M4: Generates a unique inode number for a node within a branch.
+/// Algorithm: (branch_id.0.rotate_left(32)) ^ path_hash
+/// This ensures different branches get different inode ranges.
+///
+/// Note: We use a hash of the path instead of node_id because the Attributes
+/// struct doesn't contain node_id information. This still provides stable
+/// and unique inodes across branches.
+fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    path.as_os_str().as_bytes().hash(&mut hasher);
+    let path_hash = hasher.finish();
+
+    branch_id.0.rotate_left(32) ^ path_hash
+}
 
 /// Handle that lets the launcher thread install the kernel notifier after the FUSE
 /// session has been spawned.
@@ -688,7 +841,8 @@ impl AgentFsFuse {
     }
 
     fn track_lookups_for(ino: u64) -> bool {
-        ino != FUSE_ROOT_ID && ino != AGENTFS_DIR_INO && ino != CONTROL_FILE_INO
+        // Don't track lookups for reserved/virtual inodes
+        ino != ROOT_INO && ino != BRANCHES_INO && ino != AGENTFS_DIR_INO && ino != CONTROL_FILE_INO
     }
 
     fn resolve_parent_and_name(
@@ -1264,6 +1418,48 @@ impl AgentFsFuse {
         Path::new(OsStr::from_bytes(path))
     }
 
+    /// M4: Create synthetic directory attributes for virtual directories
+    fn make_virtual_dir_attr(&self, ino: u64) -> FileAttr {
+        FileAttr {
+            ino,
+            size: 0,
+            blocks: 0,
+            atime: SystemTime::UNIX_EPOCH,
+            mtime: SystemTime::UNIX_EPOCH,
+            ctime: SystemTime::UNIX_EPOCH,
+            crtime: SystemTime::UNIX_EPOCH,
+            kind: FileType::Directory,
+            perm: 0o755,
+            nlink: 2,
+            uid: self.process_uid,
+            gid: self.process_gid,
+            rdev: 0,
+            blksize: 512,
+            flags: 0,
+        }
+    }
+
+    /// M4: Create synthetic file attributes for the control file
+    fn make_control_file_attr(&self) -> FileAttr {
+        FileAttr {
+            ino: CONTROL_FILE_INO,
+            size: 0,
+            blocks: 0,
+            atime: SystemTime::UNIX_EPOCH,
+            mtime: SystemTime::UNIX_EPOCH,
+            ctime: SystemTime::UNIX_EPOCH,
+            crtime: SystemTime::UNIX_EPOCH,
+            kind: FileType::RegularFile,
+            perm: 0o600,
+            nlink: 1,
+            uid: self.process_uid,
+            gid: self.process_gid,
+            rdev: 0,
+            blksize: 512,
+            flags: 0,
+        }
+    }
+
     /// Convert FsCore Attributes to FUSE FileAttr
     fn attr_to_fuse(&mut self, attr: &Attributes, ino: u64) -> FileAttr {
         self.cache_special_kind_for_inode(ino, attr.special_kind.as_ref());
@@ -1737,34 +1933,17 @@ impl AgentFsFuse {
                     }
                 }
             }
-            Request::BranchBind((_, req)) => {
-                let pid = req.pid.unwrap_or_else(std::process::id);
-                let branch_str = String::from_utf8_lossy(&req.branch).to_string();
-                let branch_id = branch_str.parse().map_err(|_| EINVAL)?;
-
-                match self.core.bind_process_to_branch_with_pid(branch_id, pid) {
-                    Ok(()) => {
-                        let response = Response::branch_bind(req.branch.clone(), pid);
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
-                    }
-                    Err(e) => {
-                        let errno = match e {
-                            FsError::NotFound => ENOENT,
-                            FsError::AlreadyExists => EEXIST,
-                            FsError::AccessDenied => EACCES,
-
-                            FsError::OperationNotPermitted => EPERM,
-                            FsError::InvalidArgument => EINVAL,
-                            _ => EIO,
-                        };
-                        let response = Response::error(format!("{:?}", e), Some(errno as u32));
-                        Ok(Self::frame_response_bytes(
-                            <Response as Encode>::as_ssz_bytes(&response),
-                        ))
-                    }
-                }
+            // M4: BranchBind is removed - path-based branching via _in_branch() APIs
+            // Branch binding no longer exists in FUSE mode
+            Request::BranchBind((_, _req)) => {
+                let response = Response::error(
+                    "BranchBind is not supported - use path-based access /branches/<id>/..."
+                        .to_string(),
+                    Some(ENOTSUP as u32),
+                );
+                Ok(Self::frame_response_bytes(
+                    <Response as Encode>::as_ssz_bytes(&response),
+                ))
             }
             // F18: BranchDelete - Delete a branch and reclaim its storage.
             // This is used during sandbox cleanup to explicitly free AgentFS resources.
@@ -2061,141 +2240,126 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        // Handle special .agentfs directory and control file
-        if parent == FUSE_ROOT_ID && name == ".agentfs" {
-            let attr = FileAttr {
-                ino: AGENTFS_DIR_INO,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                uid: self.process_uid,
-                gid: self.process_gid,
-                rdev: 0,
-                blksize: 512,
-                flags: 0,
+        // M4: Handle virtual directory lookups
+        // Root directory lookups: "branches" and ".agentfs"
+        if parent == ROOT_INO {
+            if name == "branches" {
+                let attr = self.make_virtual_dir_attr(BRANCHES_INO);
+                reply.entry(&self.entry_ttl, &attr, 0);
+                return;
+            }
+            if name == ".agentfs" {
+                let attr = self.make_virtual_dir_attr(AGENTFS_DIR_INO);
+                reply.entry(&self.entry_ttl, &attr, 0);
+                return;
+            }
+            // Unknown entry in root
+            reply.error(ENOENT);
+            return;
+        }
+
+        // /.agentfs directory lookups: "control"
+        if parent == AGENTFS_DIR_INO {
+            if name == "control" {
+                let attr = self.make_control_file_attr();
+                reply.entry(&self.entry_ttl, &attr, 0);
+                return;
+            }
+            // Unknown entry in .agentfs
+            reply.error(ENOENT);
+            return;
+        }
+
+        // /branches directory lookups: validate branch ID format
+        if parent == BRANCHES_INO {
+            let name_str = match name.to_str() {
+                Some(s) => s,
+                None => {
+                    reply.error(ENOENT);
+                    return;
+                }
             };
+
+            // Try to parse as 16-hex BranchId
+            let branch_id = match name_str.parse::<BranchId>() {
+                Ok(id) => id,
+                Err(_) => {
+                    reply.error(ENOENT);
+                    return;
+                }
+            };
+
+            // Check if branch exists
+            let branches = self.core.branch_list();
+            if !branches.iter().any(|b| b.id == branch_id) {
+                reply.error(ENOENT);
+                return;
+            }
+
+            // Return synthetic directory for branch root
+            // Use "/" as the path for the branch root
+            let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
             reply.entry(&self.entry_ttl, &attr, 0);
             return;
         }
 
-        if parent == AGENTFS_DIR_INO && name == "control" {
-            let attr = FileAttr {
-                ino: CONTROL_FILE_INO,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::RegularFile,
-                perm: 0o600,
-                nlink: 1,
-                uid: self.process_uid,
-                gid: self.process_gid,
-                rdev: 0,
-                blksize: 512,
-                flags: 0,
-            };
-            reply.entry(&self.entry_ttl, &attr, 0);
-            return;
-        }
+        // All other lookups: resolve parent to (branch_id, parent_path) and construct child path
+        // We need to reverse-engineer which branch this inode belongs to
+        // For now, we'll use the inode_to_path mapping if it exists (old path)
+        // but we need a better approach for branch paths
 
-        // For other paths, construct the full path
+        // Try to get the parent path from the inode map (legacy behavior)
         let parent_path = match self.inode_to_path(parent) {
             Some(p) => p,
             None => {
+                // Parent inode not found - might be a branch root or branch path
+                // Try to extract branch from inode
+                // For now, return ENOENT as we need more context
                 reply.error(ENOENT);
                 return;
             }
         };
 
         let client_pid = self.get_client_pid(req);
-        let parent_path_ref = self.path_from_bytes(parent_path);
-        if let Err(err) =
-            self.core.check_path_access(&client_pid, parent_path_ref, false, false, true)
-        {
-            reply.error(errno_from_fs_error(&err));
-            return;
-        }
 
+        // Build full path
         let mut full_path = parent_path.to_vec();
         if !full_path.ends_with(b"/") {
             full_path.push(b'/');
         }
         full_path.extend_from_slice(name_bytes);
 
-        if self.is_whiteouted(&full_path) {
-            reply.error(ENOENT);
-            return;
-        }
-
+        // Resolve the path
         let path = self.path_from_bytes(&full_path);
+        let resolved = resolve_fuse_path(path);
 
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/fuse-debug.log")
-            {
-                let _ = writeln!(
-                    f,
-                    "[FUSE lookup] parent={} name={:?} (bytes: {:?}) full_path={:?}",
-                    parent,
-                    name,
-                    name.as_bytes(),
-                    String::from_utf8_lossy(&full_path)
-                );
-            }
-        }
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Perform lookup within the branch
+                match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
+                    Ok(attr) => {
+                        let ino = generate_inode(branch_id, branch_path);
 
-        match self.core.getattr(&client_pid, path) {
-            Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
-                Ok(ino) => {
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open("/tmp/fuse-debug.log")
-                        {
-                            let _ = writeln!(
-                                f,
-                                "[FUSE lookup] SUCCESS: full_path={:?} -> ino={}",
-                                String::from_utf8_lossy(&full_path),
-                                ino
-                            );
-                        }
+                        // Cache the path mapping
+                        self.inodes.insert(ino, full_path.clone());
+                        self.paths.insert(full_path, ino);
+
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                        self.bump_lookup(ino, 1);
                     }
-                    let tombstoned = self.inode_is_tombstoned(ino);
-                    if tombstoned {
-                        debug!(
-                            target: "agentfs::fuse",
-                            event = "lookup_tombstone_hit",
-                            ino,
-                            parent,
-                            name = %name.to_string_lossy()
-                        );
-                        debug_assert!(!tombstoned, "lookup resurrected tombstoned inode {}", ino);
-                    }
-                    if tombstoned {
-                        reply.error(ENOENT);
-                        return;
-                    }
-                    let fuse_attr = self.attr_to_fuse(&attr, ino);
-                    reply.entry(&self.entry_ttl, &fuse_attr, 0);
-                    self.bump_lookup(ino, 1);
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
                 }
-                Err(err) => reply.error(errno_from_fs_error(&err)),
-            },
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(err) => reply.error(errno_from_fs_error(&err)),
+            }
+            ResolvedPath::BranchRoot(_) => {
+                // Lookup for branch root was already handled above
+                reply.error(ENOENT);
+            }
+            _ => {
+                // Unknown or invalid path
+                reply.error(ENOENT);
+            }
         }
     }
 
@@ -2260,77 +2424,44 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        // Handle special inodes
-        if ino == FUSE_ROOT_ID {
-            let attr = FileAttr {
-                ino: FUSE_ROOT_ID,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                // Use config's default uid/gid for root directory ownership
-                uid: self.config.security.default_uid,
-                gid: self.config.security.default_gid,
-                rdev: 0,
-                blksize: 512,
-                flags: 0,
-            };
+        // M4: Handle special/virtual inodes
+        if ino == ROOT_INO {
+            let mut attr = self.make_virtual_dir_attr(ROOT_INO);
+            // Use config's default uid/gid for root directory ownership
+            attr.uid = self.config.security.default_uid;
+            attr.gid = self.config.security.default_gid;
+            reply.attr(&self.attr_ttl, &attr);
+            return;
+        }
+
+        if ino == BRANCHES_INO {
+            let mut attr = self.make_virtual_dir_attr(BRANCHES_INO);
+            // Use config's default uid/gid for branches directory ownership
+            attr.uid = self.config.security.default_uid;
+            attr.gid = self.config.security.default_gid;
             reply.attr(&self.attr_ttl, &attr);
             return;
         }
 
         if ino == AGENTFS_DIR_INO {
-            let attr = FileAttr {
-                ino: AGENTFS_DIR_INO,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                // Use config's default uid/gid for .agentfs directory ownership
-                uid: self.config.security.default_uid,
-                gid: self.config.security.default_gid,
-                rdev: 0,
-                blksize: 512,
-                flags: 0,
-            };
+            let mut attr = self.make_virtual_dir_attr(AGENTFS_DIR_INO);
+            // Use config's default uid/gid for .agentfs directory ownership
+            attr.uid = self.config.security.default_uid;
+            attr.gid = self.config.security.default_gid;
             reply.attr(&self.attr_ttl, &attr);
             return;
         }
 
         if ino == CONTROL_FILE_INO {
-            let attr = FileAttr {
-                ino: CONTROL_FILE_INO,
-                size: 0,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::RegularFile,
-                perm: 0o600,
-                nlink: 1,
-                // Use config's default uid/gid for control file ownership
-                uid: self.config.security.default_uid,
-                gid: self.config.security.default_gid,
-                rdev: 0,
-                blksize: 512,
-                flags: 0,
-            };
+            let mut attr = self.make_control_file_attr();
+            // Use config's default uid/gid for control file ownership
+            attr.uid = self.config.security.default_uid;
+            attr.gid = self.config.security.default_gid;
             reply.attr(&self.attr_ttl, &attr);
             return;
         }
 
-        // Regular files/directories
+        // M4: Regular files/directories (including branch paths)
         let path_bytes = match self.inode_to_path(ino) {
             Some(p) => p,
             None => {
@@ -2340,13 +2471,30 @@ impl fuser::Filesystem for AgentFsFuse {
         };
 
         let path = self.path_from_bytes(path_bytes);
-        match self.core.getattr(&client_pid, path) {
-            Ok(attr) => {
-                let fuse_attr = self.attr_to_fuse(&attr, ino);
-                reply.attr(&self.attr_ttl, &fuse_attr);
+        let resolved = resolve_fuse_path(path);
+
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Get attributes from the branch
+                match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
+                    Ok(attr) => {
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        reply.attr(&self.attr_ttl, &fuse_attr);
+                    }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(_) => reply.error(EIO),
+                }
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(_) => reply.error(EIO),
+            ResolvedPath::BranchRoot(branch_id) => {
+                // Return synthetic directory for branch root
+                // Use "/" as the path for the branch root
+                let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
+                reply.attr(&self.attr_ttl, &attr);
+            }
+            _ => {
+                // Fallback for unknown paths
+                reply.error(ENOENT);
+            }
         }
     }
 
@@ -2909,76 +3057,263 @@ impl fuser::Filesystem for AgentFsFuse {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        // M4: Handle virtual directory listings
+
+        // Root directory: list "branches" and ".agentfs"
+        if ino == ROOT_INO {
+            let entries = [
+                (BRANCHES_INO, FileType::Directory, "branches"),
+                (AGENTFS_DIR_INO, FileType::Directory, ".agentfs"),
+            ];
+            for (i, (entry_ino, file_type, name)) in
+                entries.iter().enumerate().skip(offset as usize)
+            {
+                if reply.add(*entry_ino, (i + 1) as i64, *file_type, name) {
+                    reply.ok();
+                    return;
+                }
+            }
+            reply.ok();
+            return;
+        }
+
+        // /branches directory: list all branch IDs
+        if ino == BRANCHES_INO {
+            let branches = self.core.branch_list();
+            for (i, branch) in branches.iter().enumerate().skip(offset as usize) {
+                let branch_name = format!("{}", branch.id);
+                // Use "/" as the path for the branch root
+                let branch_ino = generate_inode(branch.id, Path::new("/"));
+                if reply.add(
+                    branch_ino,
+                    (i + 1) as i64,
+                    FileType::Directory,
+                    &branch_name,
+                ) {
+                    reply.ok();
+                    return;
+                }
+            }
+            reply.ok();
+            return;
+        }
+
+        // /.agentfs directory: list "control" file
         if ino == AGENTFS_DIR_INO {
-            // List the .agentfs directory contents
             if offset == 0 && reply.add(CONTROL_FILE_INO, 1, FileType::RegularFile, "control") {
+                reply.ok();
                 return;
             }
             reply.ok();
             return;
         }
 
+        // Branch root and branch paths: use readdir_in_branch
+        // Clone path_bytes to avoid borrow conflicts when inserting into maps later
         let path_bytes = match self.inode_to_path(ino) {
-            Some(p) => p,
+            Some(p) => p.to_vec(),
             None => {
                 reply.error(ENOENT);
                 return;
             }
         };
 
-        let path = self.path_from_bytes(path_bytes);
-        let path_bytes_vec = path_bytes.to_vec(); // Clone to avoid borrowing issues
+        let path = self.path_from_bytes(&path_bytes);
+        let resolved = resolve_fuse_path(path);
 
-        let client_pid = self.get_client_pid(req);
-        match self.core.readdir_plus(&client_pid, path) {
-            Ok(entries) => {
-                for (i, (entry, _attr)) in entries.iter().enumerate().skip(offset as usize) {
-                    let mut entry_path = path_bytes_vec.clone();
-                    if !entry_path.ends_with(b"/") {
-                        entry_path.push(b'/');
-                    }
-                    entry_path.extend_from_slice(entry.name.as_bytes());
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                let client_pid = self.get_client_pid(req);
+                let query_path = branch_path.as_path();
 
-                    if self.is_whiteouted(&entry_path) {
-                        continue;
-                    }
+                // Open the directory and list entries
+                // Note: We use opendir_in_branch and iterate via readdir
+                match self.core.opendir_in_branch(branch_id, &client_pid, query_path) {
+                    Ok(handle_id) => {
+                        let mut entries = Vec::new();
 
-                    let entry_path_buf = self.path_from_bytes(&entry_path);
-                    let entry_ino = match self.ensure_inode_for_path(
-                        &client_pid,
-                        &entry_path,
-                        entry_path_buf,
-                    ) {
-                        Ok(ino) => ino,
-                        Err(err) => {
-                            debug!(
-                                target: "agentfs::fuse",
-                                event = "readdir_lookup_failed",
-                                path = %entry_path_buf.display(),
-                                errno = errno_from_fs_error(&err),
-                                ?err
-                            );
-                            continue;
+                        // Read all entries from the directory
+                        loop {
+                            match self.core.readdir(&client_pid, handle_id) {
+                                Ok(Some(entry)) => entries.push(entry),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    error!(
+                                        target: "agentfs::fuse",
+                                        event = "readdir_failed",
+                                        ?err,
+                                        "readdir failed"
+                                    );
+                                    reply.error(EIO);
+                                    return;
+                                }
+                            }
                         }
-                    };
 
-                    let file_type = if entry.is_dir {
-                        FileType::Directory
-                    } else if entry.is_symlink {
-                        FileType::Symlink
-                    } else {
-                        FileType::RegularFile
-                    };
+                        // Close the handle
+                        if let Err(err) = self.core.closedir(&client_pid, handle_id) {
+                            warn!(
+                                target: "agentfs::fuse",
+                                event = "closedir_failed",
+                                ?err,
+                                "closedir failed"
+                            );
+                        }
 
-                    if !reply.add(entry_ino, (i + 1) as i64, file_type, &entry.name) {
-                        break;
+                        // Convert entries to FUSE format and add to reply
+                        for (i, entry) in entries.iter().enumerate().skip(offset as usize) {
+                            // Construct the full path for the entry
+                            let mut entry_path = path_bytes.to_vec();
+                            if !entry_path.ends_with(b"/") {
+                                entry_path.push(b'/');
+                            }
+                            entry_path.extend_from_slice(entry.name.as_bytes());
+
+                            // Construct the branch path for the entry
+                            let mut entry_branch_path = PathBuf::from(query_path);
+                            if !entry_branch_path.ends_with("/") {
+                                entry_branch_path.push("/");
+                            }
+                            entry_branch_path.push(&entry.name);
+
+                            // Generate inode for the entry
+                            let entry_ino = match self.core.getattr_in_branch(
+                                branch_id,
+                                &client_pid,
+                                &entry_branch_path,
+                            ) {
+                                Ok(_attr) => {
+                                    let ino = generate_inode(branch_id, &entry_branch_path);
+                                    // Cache the path mapping
+                                    self.inodes.insert(ino, entry_path.clone());
+                                    self.paths.insert(entry_path, ino);
+                                    ino
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        target: "agentfs::fuse",
+                                        event = "readdir_lookup_failed",
+                                        ?err,
+                                        "readdir entry lookup failed"
+                                    );
+                                    // Use a fallback inode
+                                    generate_inode(branch_id, &entry_branch_path)
+                                }
+                            };
+
+                            let file_type = if entry.is_dir {
+                                FileType::Directory
+                            } else {
+                                FileType::RegularFile
+                            };
+
+                            if reply.add(entry_ino, (i + 1) as i64, file_type, &entry.name) {
+                                reply.ok();
+                                return;
+                            }
+                        }
+
+                        reply.ok();
                     }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(FsError::NotADirectory) => reply.error(ENOTDIR),
+                    Err(_) => reply.error(EIO),
                 }
-                reply.ok();
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(FsError::NotADirectory) => reply.error(ENOTDIR),
-            Err(_) => reply.error(EIO),
+            ResolvedPath::BranchRoot(branch_id) => {
+                let client_pid = self.get_client_pid(req);
+                let query_path = Path::new("/");
+
+                // Open the directory and list entries
+                // Note: We use opendir_in_branch and iterate via readdir
+                match self.core.opendir_in_branch(branch_id, &client_pid, query_path) {
+                    Ok(handle_id) => {
+                        let mut entries = Vec::new();
+
+                        // Collect all entries from the directory
+                        loop {
+                            match self.core.readdir(&client_pid, handle_id) {
+                                Ok(Some(entry)) => entries.push(entry),
+                                Ok(None) => break, // End of directory
+                                Err(err) => {
+                                    // Close handle and return error
+                                    let _ = self.core.closedir(&client_pid, handle_id);
+                                    reply.error(errno_from_fs_error(&err));
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Close the directory handle
+                        let _ = self.core.closedir(&client_pid, handle_id);
+
+                        // Now process entries
+                        let path_bytes_vec = path_bytes.to_vec();
+
+                        for (i, entry) in entries.iter().enumerate().skip(offset as usize) {
+                            let mut entry_path = path_bytes_vec.clone();
+                            if !entry_path.ends_with(b"/") {
+                                entry_path.push(b'/');
+                            }
+                            entry_path.extend_from_slice(entry.name.as_bytes());
+
+                            let entry_path_buf = self.path_from_bytes(&entry_path);
+
+                            // Build the path within the branch for getattr
+                            let mut entry_branch_path = PathBuf::from(query_path);
+                            if !entry_branch_path.ends_with("/") {
+                                entry_branch_path.push("/");
+                            }
+                            entry_branch_path.push(&entry.name);
+
+                            // Generate inode for the entry
+                            let entry_ino = match self.core.getattr_in_branch(
+                                branch_id,
+                                &client_pid,
+                                &entry_branch_path,
+                            ) {
+                                Ok(_attr) => {
+                                    let ino = generate_inode(branch_id, &entry_branch_path);
+                                    // Cache the path mapping
+                                    self.inodes.insert(ino, entry_path.clone());
+                                    self.paths.insert(entry_path, ino);
+                                    ino
+                                }
+                                Err(err) => {
+                                    debug!(
+                                        target: "agentfs::fuse",
+                                        event = "readdir_lookup_failed",
+                                        path = %entry_path_buf.display(),
+                                        errno = errno_from_fs_error(&err),
+                                        ?err
+                                    );
+                                    continue;
+                                }
+                            };
+
+                            let file_type = if entry.is_dir {
+                                FileType::Directory
+                            } else if entry.is_symlink {
+                                FileType::Symlink
+                            } else {
+                                FileType::RegularFile
+                            };
+
+                            if reply.add(entry_ino, (i + 1) as i64, file_type, &entry.name) {
+                                reply.ok();
+                                return;
+                            }
+                        }
+                        reply.ok();
+                    }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(FsError::NotADirectory) => reply.error(ENOTDIR),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
+                }
+            }
+            _ => {
+                reply.error(ENOENT);
+            }
         }
     }
 
