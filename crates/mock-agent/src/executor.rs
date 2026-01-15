@@ -275,16 +275,39 @@ impl ScenarioAgent {
     }
 
     /// Helper to stream a vector of notifications to the notifier (if attached).
-    async fn stream_notifications(&self, updates: Vec<SessionNotification>) {
+    /// Returns true if streaming was cancelled mid-flight, false otherwise.
+    async fn stream_notifications(
+        &self,
+        updates: Vec<SessionNotification>,
+        session_id: &str,
+    ) -> bool {
         if let Some(tx) = &*self.notifier.lock().await {
-            for note in updates {
+            for (idx, note) in updates.into_iter().enumerate() {
+                // Add delay before each notification to simulate realistic streaming
+                // (skip delay for first notification to avoid initial lag)
+                if idx > 0 {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                // Check for cancellation between notifications
+                if self.get_cancel_flag(session_id).await {
+                    return true;
+                }
                 let _ = tx.send(note);
             }
-            return;
+            return false;
         }
 
         if let Some(conn) = &*self.client_conn.lock().await {
-            for note in updates {
+            for (idx, note) in updates.into_iter().enumerate() {
+                // Add delay before each notification to simulate realistic streaming
+                // (skip delay for first notification to avoid initial lag)
+                if idx > 0 {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                // Check for cancellation between notifications
+                if self.get_cancel_flag(session_id).await {
+                    return true;
+                }
                 let _ = conn.notify(
                     CLIENT_METHOD_NAMES.session_update,
                     Some(
@@ -293,6 +316,7 @@ impl ScenarioAgent {
                 );
             }
         }
+        false
     }
 
     /// Get the cancel flag for a session
@@ -419,7 +443,9 @@ impl Agent for ScenarioAgent {
         // Only replay historical on session/new when loadSession is not advertised.
         if !load_cap {
             self.replay_side_effects_for_session(&session_id).await;
-            self.stream_notifications(transcript.historical.clone()).await;
+            // Note: For new_session, we don't need to check cancellation return value
+            // since cancellation is only relevant during prompt streaming
+            let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
         }
 
         // Return response with the sessionId we're using
@@ -433,17 +459,18 @@ impl Agent for ScenarioAgent {
         args: PromptRequest,
     ) -> Result<PromptResponse, agent_client_protocol_schema::Error> {
         let session_id = args.session_id.0.to_string();
-        let cancel = self.get_cancel_flag(&session_id).await;
+        let mut cancelled = self.get_cancel_flag(&session_id).await;
 
-        if !cancel {
+        if !cancelled {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
                 self.replay_side_effects_for_session(&session_id).await;
-                self.stream_notifications(transcript.live.clone()).await;
+                // Stream notifications and check if cancellation occurred mid-flight
+                cancelled = self.stream_notifications(transcript.live.clone(), &session_id).await;
             }
         }
 
         Ok(PromptResponse {
-            stop_reason: if cancel {
+            stop_reason: if cancelled {
                 StopReason::Cancelled
             } else {
                 StopReason::EndTurn
@@ -470,7 +497,9 @@ impl Agent for ScenarioAgent {
         if !self.is_load_replayed(&session_id).await {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
                 self.replay_side_effects_for_session(&session_id).await;
-                self.stream_notifications(transcript.historical.clone()).await;
+                // Note: For load_session, we don't need to check cancellation return value
+                // since cancellation is only relevant during prompt streaming
+                let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
             }
             self.set_load_replayed(&session_id).await;
         }
