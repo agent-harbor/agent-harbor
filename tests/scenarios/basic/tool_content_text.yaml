@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tool_content_text
+tags: [acp, basic, tool_content, m4]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read and summarize the config.json file'
+        expectedResponse:
+          sessionId: 'tool-content-text'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-content-text'
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-config
+      args:
+        path: 'config.json'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 1000
+            content:
+              type: text
+              text: 'The configuration file contains application settings including database connection details and API endpoints.'

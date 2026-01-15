@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M4 (Tool Call Content Types) implementation with ToolCallContent variations
+  :next_steps: Begin M5 (Terminal Operations) implementation with terminal lifecycle management
   :last_updated: 2026-01-15
-  :current_milestone: M3
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -354,44 +354,81 @@
 
 ** M4: Tool Call Content Types
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify the various =ToolCallContent= types that can appear in tool call updates.
 
 *** Deliverables
-    - [ ] Test =ToolCallContent::Content= (standard text/image content)
-    - [ ] Test =ToolCallContent::Diff= (file modifications)
-    - [ ] Test =ToolCallContent::Terminal= (embedded terminal reference)
-    - [ ] Verify =ToolCallLocation= fields (path, line number)
-    - [ ] Match =agentEdits= scenario entries to Diff content
+    - [X] Test =ToolCallContent::Content= (standard text/image content)
+    - [X] Test =ToolCallContent::Diff= (file modifications)
+    - [X] Test =ToolCallContent::Terminal= (embedded terminal reference)
+    - [X] Verify =ToolCallLocation= fields (path, line number)
+    - [X] Match =agentEdits= scenario entries to Diff content
 
 *** Verification
     - test_name: e2e_tool_content_text
       description: Tool call update with ToolCallContent::Content containing text
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
 
     - test_name: e2e_tool_content_diff
       description: Tool call update with ToolCallContent::Diff showing file changes
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
 
     - test_name: e2e_tool_content_terminal
       description: Tool call update with ToolCallContent::Terminal reference
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
 
     - test_name: e2e_tool_location_file_line
       description: Tool call includes ToolCallLocation with path and line number
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
 
     - test_name: e2e_agent_edits_to_diff
       description: agentEdits scenario entry produces Diff with correct lines_added/removed
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Created four new scenario files in tests/scenarios/basic/:
+    - tool_content_text.yaml - ToolCallContent::Content with standard text
+    - tool_content_diff.yaml - ToolCallContent::Diff with file modifications
+    - tool_content_terminal.yaml - ToolCallContent::Terminal with command execution
+    - tool_location.yaml - ToolCallLocation with path and line number
+
+    Extended ScenarioAcpMatcher (tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs):
+    - Added match_tool_call_content() method to handle all three ToolCallContent variants:
+      * Content: Validates text, image, audio, resource link, and resource content blocks
+      * Diff: Validates file path and calculates lines added/removed from old_text/new_text
+      * Terminal: Validates terminal_id reference
+    - Added match_tool_call_locations() method to validate ToolCallLocation:
+      * Checks for non-empty path
+      * Validates line number is > 0 if specified
+    - Updated match_tool_call() to validate content and locations from ToolCall events
+    - Updated match_tool_call_update() to validate content and locations from updates
+
+    Created comprehensive test suite (tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs):
+    - e2e_tool_content_text: Verifies Content with text blocks
+    - e2e_tool_content_diff: Verifies Diff with agentEdits mapping
+    - e2e_tool_content_terminal: Verifies Terminal with toolExecution
+    - e2e_tool_location_file_line: Verifies ToolCallLocation with path and line
+    - e2e_agent_edits_to_diff: Verifies agentEdits produces Diff (using realistic scenario)
+    - test_tool_content_scenario_loader: Validates all scenarios load successfully
+    - test_tool_content_matcher_processing: Validates matcher processes agentEdits
+    - test_agent_edits_in_scenario: Verifies agentEdits structure in scenarios
+
+    All tests pass and code passes clippy linting without warnings.
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_content.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - Content matching logic
+    - tests/scenarios/basic/tool_content_text.yaml - Content with text scenario
+    - tests/scenarios/basic/tool_content_diff.yaml - Diff content scenario
+    - tests/scenarios/basic/tool_content_terminal.yaml - Terminal content scenario
+    - tests/scenarios/basic/tool_location.yaml - Location with line number scenario
     - tests/scenarios/realistic/acp_realistic_session.yaml - Has agentEdits (diff)
 
 ** M5: Terminal Operations

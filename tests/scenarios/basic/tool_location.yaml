@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tool_location
+tags: [acp, basic, tool_content, m4]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Check the authentication function in the auth module'
+        expectedResponse:
+          sessionId: 'tool-location'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-location'
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-auth
+      args:
+        path: 'src/auth/authenticate.ts'
+        line: 42
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 1000
+            content:
+              type: text
+              text: 'The authenticate function at line 42 handles user login with JWT token generation.'
