@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones M0-M30 completed. Future work: additional agents, extended stress testing
+  :next_steps: M31 (Access-Point Direct Mode), M32 (Daemon Mode), M33 (Full Stack Integration)
   :last_updated: 2026-01-15
-  :current_milestone: M30
+  :current_milestone: M31
   :END:
 
 * Introduction
@@ -2287,3 +2287,359 @@
     - tests/scenarios/errors/proxy_restart.yaml - Proxy restart scenario
     - tests/scenarios/errors/malformed_response.yaml - Malformed response scenario
     - tests/scenarios/errors/timeout.yaml - Timeout scenario
+
+** M31: Agent Harbor Access-Point Direct Mode Testing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M30
+   :END:
+
+   Test Agent Harbor's ACP hybrid mode in direct/single-process configuration where
+   =ah agent access-point= is started manually and mock-agent is used as downstream.
+   This mode bypasses auto-daemonization for predictable test process management.
+
+*** Architecture Overview
+
+    In direct mode, the test harness manages all processes explicitly:
+
+    #+BEGIN_SRC text
+    Test Harness
+        │
+        ├─► ah agent access-point --acp-uds /tmp/test.sock \
+        │                          --acp-agent-cmd "mock-agent acp --scenario ..."
+        │
+        └─► Connect via Unix socket to /tmp/test.sock
+            │
+            └─► Send ACP protocol messages (initialize, session/new, prompt, etc.)
+                │
+                └─► Receive routed responses from mock-agent via access-point
+    #+END_SRC
+
+    The access-point acts as a multiplexer:
+    - Receives ACP requests from test client via UDS
+    - Spawns/manages downstream agent (mock-agent)
+    - Routes messages between client and agent with ID translation
+    - Handles session lifecycle (create, load, cancel)
+
+*** Key CLI Options
+
+    =ah agent access-point= options for test configuration:
+    - =--acp-uds <PATH>=: Unix socket path for ACP client connections
+    - =--acp-agent-cmd <CMD>=: Downstream agent command (can be repeated for multi-agent)
+    - =--acp-standard-agents <BOOL>=: Auto-discover opencode/goose (disable for tests)
+
+    Mock-agent ACP mode:
+    - =mock-agent acp --scenario <PATH> --cwd <WORKDIR> --protocol-version 1=
+
+*** Deliverables
+
+    - [ ] Create =AccessPointHandle= for managing access-point process lifecycle
+    - [ ] Implement UDS client connection to access-point
+    - [ ] Create test scenarios for access-point routing
+    - [ ] Implement session create/load/cancel through access-point
+    - [ ] Test ID translation (request/response correlation)
+    - [ ] Verify message backlog for session join
+    - [ ] Test terminal/create interception
+
+*** Test Scenarios
+
+    *Scenario 1: Basic Access-Point Round-Trip*
+    - Start access-point with mock-agent as downstream
+    - Connect client via UDS
+    - Send initialize → session/new → prompt
+    - Verify mock-agent scenario responses routed correctly
+
+    *Scenario 2: Session Pooling (Single Agent, Multiple Sessions)*
+    - Start access-point with mock-agent (multi-session capable)
+    - Create Session A: send prompt, get response
+    - Create Session B: send different prompt, get response
+    - Verify both sessions route to same agent process
+    - Verify ID translation prevents collisions
+
+    *Scenario 3: Multi-Client Session Join*
+    - Client A: session/new → gets session_id
+    - Client B: session/load with same session_id
+    - Client B receives message backlog (history)
+    - Client A sends message → Client B receives broadcast
+    - Verify both clients see live updates
+
+    *Scenario 4: Terminal Command Interception*
+    - Send prompt that triggers terminal/create
+    - Verify access-point intercepts and spawns PassthroughRecorder
+    - Verify client receives rewritten command for follower attachment
+
+*** Verification
+    - test_name: e2e_access_point_basic_roundtrip
+      description: Basic request/response through access-point
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs
+
+    - test_name: e2e_access_point_session_pooling
+      description: Multiple sessions share single agent process
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs
+
+    - test_name: e2e_access_point_multi_client_join
+      description: Multiple clients can join same session
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs
+
+    - test_name: e2e_access_point_id_translation
+      description: Request/response IDs translated correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs
+
+    - test_name: e2e_access_point_message_backlog
+      description: Late-joining clients receive history
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/access_point_handle.rs - Access-point process manager (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_access_point.rs - Access-point tests (new)
+    - crates/ah-cli/src/agent/access_point.rs - Access-point implementation
+    - crates/mock-agent/src/main.rs - Mock-agent ACP mode
+
+** M32: Agent Harbor Daemon Mode Testing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M31
+   :END:
+
+   Test Agent Harbor's ACP daemon mode where =ah acp= auto-spawns a daemon process.
+   Tests must manually manage daemon lifecycle to avoid orphaned processes.
+
+*** Architecture Overview
+
+    In daemon mode, =ah acp= auto-spawns a daemon on first connection:
+
+    #+BEGIN_SRC text
+    Test Harness
+        │
+        ├─► ah acp --endpoint /tmp/daemon.sock --daemonize auto
+        │       │
+        │       └─► [Socket doesn't exist]
+        │           └─► Spawns daemon process (setsid)
+        │               └─► Daemon listens on /tmp/daemon.sock
+        │
+        └─► Connect via /tmp/daemon.sock
+            └─► Daemon routes to downstream agent
+    #+END_SRC
+
+    Key differences from direct mode:
+    - Daemon spawned automatically on-demand
+    - Daemon persists after client disconnects (24h idle timeout)
+    - Multiple clients can connect to same daemon
+    - Requires explicit process cleanup in tests
+
+*** Daemonization Modes
+
+    =--daemonize= option controls behavior:
+    - =auto= (default): Spawn daemon if socket missing
+    - =never=: Fail if socket unavailable (for connecting to existing daemon)
+    - =disabled=: Error if socket missing (prevents accidental daemon spawn)
+
+*** Process Management for Tests
+
+    Tests MUST avoid auto-daemonization to ensure cleanup:
+
+    *Option A: Use daemonize=never with pre-started daemon*
+    #+BEGIN_SRC rust
+    // Start daemon explicitly
+    let daemon = Command::new("ah")
+        .args(["agent", "access-point", "--acp-uds", socket_path])
+        .spawn()?;
+
+    // Client connects with daemonize=never (won't spawn new daemon)
+    let client = Command::new("ah")
+        .args(["acp", "--endpoint", socket_path, "--daemonize", "never"])
+        .spawn()?;
+    #+END_SRC
+
+    *Option B: Use daemonize=auto but track spawned daemon PID*
+    #+BEGIN_SRC rust
+    // Start client with auto (spawns daemon)
+    let client = Command::new("ah")
+        .args(["acp", "--endpoint", socket_path, "--daemonize", "auto"])
+        .spawn()?;
+
+    // Wait for socket creation
+    wait_for_socket(socket_path).await?;
+
+    // Find daemon PID via ps grep
+    let daemon_pid = find_daemon_pid(socket_path)?;
+
+    // Cleanup both
+    kill(daemon_pid)?;
+    client.kill()?;
+    #+END_SRC
+
+*** Deliverables
+
+    - [ ] Create =DaemonHandle= for tracking and killing daemon processes
+    - [ ] Implement daemon PID detection (ps grep pattern)
+    - [ ] Test auto-daemonization flow
+    - [ ] Test daemon persistence across client reconnects
+    - [ ] Test daemon idle timeout behavior
+    - [ ] Verify clean daemon shutdown
+
+*** Test Scenarios
+
+    *Scenario 1: Auto-Daemon Spawn*
+    - Start =ah acp= with non-existent socket (daemonize=auto)
+    - Verify socket created (daemon spawned)
+    - Send ACP messages through daemon
+    - Verify daemon PID trackable
+    - Kill daemon, verify socket gone
+
+    *Scenario 2: Daemon Persistence*
+    - Start daemon via auto-spawn
+    - Client A connects, sends messages, disconnects
+    - Client B connects to same socket
+    - Verify daemon still running, sessions preserved
+    - Kill daemon explicitly
+
+    *Scenario 3: Multiple Clients to Daemon*
+    - Start daemon
+    - Client A: session/new
+    - Client B: connects to daemon
+    - Client B: session/new (different session)
+    - Verify both sessions work independently
+    - Kill daemon, both clients affected
+
+    *Scenario 4: Daemonize=never Failure*
+    - No daemon running, socket doesn't exist
+    - Start =ah acp= with daemonize=never
+    - Verify immediate failure (not stuck waiting)
+
+*** Verification
+    - test_name: e2e_daemon_auto_spawn
+      description: Daemon auto-spawns when socket missing
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+
+    - test_name: e2e_daemon_persistence
+      description: Daemon persists after client disconnect
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+
+    - test_name: e2e_daemon_multi_client
+      description: Multiple clients connect to same daemon
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+
+    - test_name: e2e_daemon_never_mode_failure
+      description: Daemonize=never fails without existing daemon
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+
+    - test_name: e2e_daemon_cleanup
+      description: Daemon properly killed and socket removed
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/daemon_handle.rs - Daemon process manager (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_daemon.rs - Daemon tests (new)
+    - crates/ah-cli/src/acp.rs - ACP daemon spawning logic
+
+** M33: Agent Harbor + LLM Proxy Integration Testing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M32
+   :END:
+
+   Test the full integration: Agent Harbor access-point with mock-agent as downstream,
+   where mock-agent is configured to use the LLM API Proxy for its backend.
+   This creates a complete E2E test of the proxy through the Agent Harbor stack.
+
+*** Architecture Overview
+
+    Full integration stack:
+
+    #+BEGIN_SRC text
+    Test Client (ACP over UDS)
+        │
+        └─► Agent Harbor Access-Point
+            │
+            └─► Mock-Agent (downstream ACP agent)
+                │
+                └─► LLM API Proxy (test-server mode)
+                    │
+                    └─► Scenario-based mock responses
+    #+END_SRC
+
+    This tests:
+    - ACP routing through Agent Harbor
+    - Mock-agent ACP protocol compliance
+    - LLM API Proxy translation and response generation
+    - End-to-end message flow
+
+*** Test Configuration
+
+    Process startup order:
+    1. Start LLM API Proxy in test-server mode
+    2. Start Access-Point with mock-agent configured to use proxy
+    3. Connect test client to access-point
+    4. Send ACP messages, verify full round-trip
+
+    Mock-agent configuration for proxy:
+    #+BEGIN_SRC bash
+    mock-agent acp \
+      --scenario /path/to/scenario.yaml \
+      --llm-endpoint http://localhost:18500/v1 \
+      --api-key test-session-uuid
+    #+END_SRC
+
+*** Deliverables
+
+    - [ ] Create integrated test that starts all 3 components
+    - [ ] Implement proper startup ordering (proxy → access-point → client)
+    - [ ] Test full message flow through stack
+    - [ ] Verify cross-style translation works through Agent Harbor
+    - [ ] Test error propagation through stack
+
+*** Test Scenarios
+
+    *Scenario 1: Full Stack Simple Response*
+    - Start proxy with simple_text scenario
+    - Start access-point with mock-agent pointing to proxy
+    - Client sends prompt via ACP
+    - Verify response flows through entire stack
+
+    *Scenario 2: Tool Calls Through Stack*
+    - Start proxy with tool_call scenario
+    - Send prompt that triggers tool call
+    - Verify tool call routed correctly through access-point
+    - Verify tool result returned through stack
+
+    *Scenario 3: Cross-Style Through Agent Harbor*
+    - Configure mock-agent for OpenAI style
+    - Configure proxy backend for Anthropic style
+    - Verify translation works end-to-end through Agent Harbor
+
+*** Verification
+    - test_name: e2e_full_stack_simple_response
+      description: Simple response flows through entire stack
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs
+
+    - test_name: e2e_full_stack_tool_calls
+      description: Tool calls work through Agent Harbor stack
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs
+
+    - test_name: e2e_full_stack_cross_style
+      description: API translation works through Agent Harbor
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs
+
+    - test_name: e2e_full_stack_error_propagation
+      description: Errors propagate correctly through stack
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_full_stack.rs - Full stack tests (new)
+    - tests/e2e-tests/acp-client-runs-scenario/src/full_stack_orchestrator.rs - Multi-process orchestrator (new)
+    - crates/mock-agent/src/main.rs - Mock-agent with proxy integration
