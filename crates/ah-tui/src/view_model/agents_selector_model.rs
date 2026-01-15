@@ -2433,8 +2433,8 @@ impl Default for AdvancedLaunchOptions {
     fn default() -> Self {
         Self {
             sandbox_profile: "disabled".to_string(),
-            working_copy_mode: "auto".to_string(), // Auto mode uses isolated workspaces (worktree/cow-overlay)
-            fs_snapshots: "auto".to_string(),
+            working_copy_mode: "in-place".to_string(), // In-place mode modifies current workspace directly
+            fs_snapshots: "disable".to_string(),
             devcontainer_path: "".to_string(),
             allow_egress: DEFAULT_ALLOW_NETWORK,
             allow_containers: false,
