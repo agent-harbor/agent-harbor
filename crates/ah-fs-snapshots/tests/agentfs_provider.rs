@@ -71,6 +71,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
 /// This test uses FuseHarness to prepare a workspace within the FUSE mount point
 /// and verifies the full snapshot/branch/cleanup lifecycle.
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     let harness = match agentfs::FuseHarness::new() {

@@ -188,6 +188,7 @@ fn provider_core_behavior_agentfs() {
 }
 
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[serial_test::file_serial(agentfs)]
 #[test]
 fn provider_core_behavior_agentfs() {
     let harness = match agentfs::FuseHarness::new() {

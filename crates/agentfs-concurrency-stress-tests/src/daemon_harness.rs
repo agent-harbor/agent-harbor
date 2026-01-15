@@ -330,6 +330,15 @@ impl DaemonHarness {
         use ah_fs_snapshots::{AgentFsMode, AgentFsProvider, FsSnapshotProvider};
         use ah_fs_snapshots_traits::WorkingCopyMode;
 
+        // Check if ah-fs-snapshots-daemon is running by looking for the default socket
+        let default_socket = ah_fs_snapshots_daemon::client::get_default_socket_path();
+        if !std::path::Path::new(&default_socket).exists() {
+            return Err(anyhow!(
+                "FUSE mode requires ah-fs-snapshots-daemon to be running. \
+                 Start it with: just start-ah-fs-snapshots-daemon"
+            ));
+        }
+
         // Create temp directory for test repo if not provided
         let working_dir = if let Some(dir) = &inner.config.working_dir {
             dir.clone()
