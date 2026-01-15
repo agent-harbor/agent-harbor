@@ -1,0 +1,111 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M30: Error Handling - Invalid Tool Call
+#
+# This scenario tests handling of tool calls with invalid arguments.
+# The proxy and test infrastructure should handle these gracefully:
+# - Invalid argument types (null where string expected)
+# - Missing required arguments
+# - Malformed argument structures
+# - Tool execution errors due to invalid inputs
+
+name: Invalid Tool Call Handling
+description: Test handling of tool calls with invalid arguments
+tags: [error, tool_call, invalid_args, m30, edge_case]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User input that will trigger an invalid tool call
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test invalid tool call handling'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'error-invalid-tool'
+
+  # Assistant indicates it will try to use a tool
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Let me try to read a file.'
+
+  # Simulate invalid tool call: missing file_path
+  # In a real scenario this tests:
+  # - Handling of tool calls with missing required arguments
+  # - Proper error propagation
+  # - System recovery after tool errors
+  - agentToolUse:
+      toolName: Read
+      toolCallId: invalid-read-1
+      args:
+        # Missing required 'file_path' argument
+        # or could have null value: file_path: null
+        invalid_arg: 'test'
+      result: 'Error: Invalid arguments - missing required field: file_path'
+      status: error
+
+  # Assistant recovers from the error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I encountered an error with invalid arguments. The file_path parameter is required for the Read tool.'
+
+  # Test another error case: invalid file path type
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'Let me try to write a file.'
+
+  - agentToolUse:
+      toolName: Write
+      toolCallId: invalid-write-1
+      args:
+        # Invalid: file_path is a number instead of string
+        file_path: 12345
+        content: 'test content'
+      result: 'Error: Invalid argument type - file_path must be a string'
+      status: error
+
+  # Assistant acknowledges the second error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: 'Another error occurred. The file_path must be a string, not a number. These examples demonstrate proper error handling for invalid tool arguments.'
+
+  # Test recovery with a valid tool call
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'Now let me demonstrate a valid tool call.'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: valid-bash-1
+      args:
+        command: 'echo "Error handling test complete"'
+      result: 'Error handling test complete'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 600
+            content: 'Successfully executed a valid tool call after the previous errors. The system handled the invalid arguments gracefully and recovered.'
+
+expect:
+  stopReason: end_turn

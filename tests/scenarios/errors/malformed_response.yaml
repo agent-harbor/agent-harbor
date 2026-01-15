@@ -1,0 +1,58 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M30: Error Handling - Malformed Response
+#
+# This scenario tests handling of malformed LLM responses with missing or
+# invalid required fields. The proxy and test infrastructure should handle
+# these gracefully without crashing.
+
+name: Malformed Response Handling
+description: Test handling of responses with missing required fields
+tags: [error, malformed, m30, edge_case]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User input that will trigger a malformed response
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test malformed response handling'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'error-malformed'
+
+  # Simulate malformed response: empty content that might be problematic
+  # In a real scenario, the proxy might encounter responses with:
+  # - Missing required fields
+  # - Invalid JSON structure
+  # - Null values where strings are expected
+  # - Empty content blocks
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            # Empty content to test edge case handling
+            content: ''
+
+  # Recovery: System should handle gracefully and continue
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'System recovered from empty response.'
+
+expect:
+  stopReason: end_turn

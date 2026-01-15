@@ -1,0 +1,69 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M30: Error Handling - Timeout
+#
+# This scenario tests handling of slow responses that might trigger timeouts.
+# The proxy should handle these gracefully, either by:
+# - Waiting appropriately for the delayed response
+# - Timing out gracefully with proper error handling
+# - Not crashing or leaving resources in invalid state
+
+name: Timeout Handling
+description: Test handling of slow responses at various stages
+tags: [error, timeout, m30, edge_case]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Initialize ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # User input that will trigger a slow response
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test timeout handling with delayed response'
+        expectedResponse:
+          stopReason: end_turn
+
+  # Session start
+  - sessionStart:
+      sessionId: 'error-timeout'
+
+  # Simulate slow initial response (but within reasonable test bounds)
+  # In a real scenario, this tests:
+  # - Handling of slow LLM response times
+  # - Proper timeout configuration
+  # - Graceful degradation
+  - llmResponse:
+      - assistant:
+          # Delayed response to test timeout handling
+          # Using 5 seconds as a reasonable test delay that's:
+          # - Long enough to test timeout logic
+          # - Short enough to not make tests too slow
+          # - Within typical LLM response time bounds
+          - relativeTime: 5000
+            content: 'This response was intentionally delayed to test timeout handling.'
+
+  # Test that system recovers and can handle subsequent requests
+  - userInputs:
+      - relativeTime: 0
+        input: 'Follow-up request after delay'
+        expectedResponse:
+          stopReason: end_turn
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'System recovered successfully. Handling follow-up request normally.'
+
+expect:
+  stopReason: end_turn
