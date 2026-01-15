@@ -1,0 +1,25 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: terminal_kill
+tags: [terminal, kill]
+acp:
+  capabilities:
+    loadSession: false
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Kill a running terminal command'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: term-kill-test
+      args:
+        cmd: 'sleep 1000'
+      toolExecution:
+        startTimeMs: 0
+        events: []
+      status: in_progress
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Terminal killed'

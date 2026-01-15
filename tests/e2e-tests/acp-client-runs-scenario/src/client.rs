@@ -78,9 +78,33 @@ impl acp::Client for TestAcpClient {
         &self,
         args: acp::CreateTerminalRequest,
     ) -> Result<acp::CreateTerminalResponse, acp::Error> {
-        debug!("Terminal creation requested: {}", args.command);
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+        debug!(
+            "Terminal creation requested: {} (args: {:?})",
+            args.command, args.args
+        );
+
+        let mut ctx = self.context.lock().await;
+
+        // For now, we don't map tool_call_id from the request
+        // In a full implementation, we'd need to track which terminal corresponds to which tool call
+        let terminal_id = ctx
+            .terminal_manager
+            .create_terminal(
+                args.command.clone(),
+                args.args.clone(),
+                args.cwd.clone(),
+                args.output_byte_limit,
+                None, // tool_call_id - would need to be tracked from context
+            )
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+
+        debug!("Created terminal: {}", terminal_id);
+
+        Ok(acp::CreateTerminalResponse {
+            terminal_id,
+            meta: None,
+        })
     }
 
     async fn terminal_output(
@@ -88,8 +112,29 @@ impl acp::Client for TestAcpClient {
         args: acp::TerminalOutputRequest,
     ) -> Result<acp::TerminalOutputResponse, acp::Error> {
         debug!("Terminal output requested for: {}", args.terminal_id);
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+
+        let mut ctx = self.context.lock().await;
+
+        let (output, truncated, exit_status) = ctx
+            .terminal_manager
+            .get_output(&args.terminal_id)
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+
+        debug!(
+            "Terminal {} output: {} bytes, truncated={}, exited={}",
+            args.terminal_id,
+            output.len(),
+            truncated,
+            exit_status.is_some()
+        );
+
+        Ok(acp::TerminalOutputResponse {
+            output,
+            truncated,
+            exit_status,
+            meta: None,
+        })
     }
 
     async fn wait_for_terminal_exit(
@@ -97,8 +142,24 @@ impl acp::Client for TestAcpClient {
         args: acp::WaitForTerminalExitRequest,
     ) -> Result<acp::WaitForTerminalExitResponse, acp::Error> {
         debug!("Wait for terminal exit requested: {}", args.terminal_id);
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+
+        let mut ctx = self.context.lock().await;
+
+        let exit_status = ctx
+            .terminal_manager
+            .wait_for_exit(&args.terminal_id)
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+
+        debug!(
+            "Terminal {} exited with code={:?}, signal={:?}",
+            args.terminal_id, exit_status.exit_code, exit_status.signal
+        );
+
+        Ok(acp::WaitForTerminalExitResponse {
+            exit_status,
+            meta: None,
+        })
     }
 
     async fn kill_terminal_command(
@@ -106,8 +167,17 @@ impl acp::Client for TestAcpClient {
         args: acp::KillTerminalCommandRequest,
     ) -> Result<acp::KillTerminalCommandResponse, acp::Error> {
         debug!("Terminal kill requested: {}", args.terminal_id);
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+
+        let mut ctx = self.context.lock().await;
+
+        ctx.terminal_manager
+            .kill_terminal(&args.terminal_id)
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+
+        debug!("Killed terminal: {}", args.terminal_id);
+
+        Ok(acp::KillTerminalCommandResponse { meta: None })
     }
 
     async fn release_terminal(
@@ -115,8 +185,17 @@ impl acp::Client for TestAcpClient {
         args: acp::ReleaseTerminalRequest,
     ) -> Result<acp::ReleaseTerminalResponse, acp::Error> {
         debug!("Terminal release requested: {}", args.terminal_id);
-        // Stub implementation
-        Err(acp::Error::method_not_found())
+
+        let mut ctx = self.context.lock().await;
+
+        ctx.terminal_manager
+            .release_terminal(&args.terminal_id)
+            .await
+            .map_err(|_| acp::Error::internal_error())?;
+
+        debug!("Released terminal: {}", args.terminal_id);
+
+        Ok(acp::ReleaseTerminalResponse { meta: None })
     }
 
     async fn ext_method(&self, _args: acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {

@@ -1,0 +1,31 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: terminal_truncation
+tags: [terminal, truncation]
+acp:
+  capabilities:
+    loadSession: false
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test output byte limit and truncation'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: term-truncate-test
+      args:
+        cmd: "printf '%s' 'This is a very long output that should be truncated to respect the byte limit specified in the terminal creation request'"
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10
+            content: 'This is a very long output that should be truncated to respect the byte limit specified in the terminal creation request'
+          - type: completion
+            timeMs: 20
+            exitCode: 0
+      status: completed
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Output truncated correctly'

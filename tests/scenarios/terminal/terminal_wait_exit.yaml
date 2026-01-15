@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: terminal_wait_exit
+tags: [terminal, exit]
+acp:
+  capabilities:
+    loadSession: false
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Wait for terminal to exit with specific code'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: term-exit-test
+      args:
+        cmd: 'exit 42'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: completion
+            timeMs: 50
+            exitCode: 42
+      status: completed
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Terminal exited with code 42'
