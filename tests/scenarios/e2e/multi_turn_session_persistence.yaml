@@ -1,0 +1,49 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Multi-Turn Session Persistence E2E
+description: Verify session ID remains consistent across multiple turns
+tags: [e2e, live, multi_turn, session, m25]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  # Turn 1: First interaction
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2 + 2?'
+        expectedResponse:
+          sessionId: 'e2e-session-persist'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-session-persist'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: '2 + 2 equals 4.'
+
+  # Turn 2: Second interaction (same session)
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 5 + 3?'
+        expectedResponse:
+          sessionId: 'e2e-session-persist'
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: '5 + 3 equals 8.'
+
+  # Turn 3: Third interaction (still same session)
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 10 - 3?'
+        expectedResponse:
+          sessionId: 'e2e-session-persist'
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: '10 - 3 equals 7.'
+expect:
+  stopReason: end_turn
