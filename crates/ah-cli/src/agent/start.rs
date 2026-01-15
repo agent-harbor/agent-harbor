@@ -292,11 +292,12 @@ impl AgentStartArgs {
         );
 
         // Convert the output back to PreparedWorkspace struct
+        // Note: working_copy field uses kebab-case strings to match WorkingCopyMode::as_str()
         let working_copy = match workspace_output.working_copy.as_str() {
             "auto" => WorkingCopyMode::Auto,
-            "cow_overlay" => WorkingCopyMode::CowOverlay,
+            "cow-overlay" => WorkingCopyMode::CowOverlay,
             "worktree" => WorkingCopyMode::Worktree,
-            "in_place" => WorkingCopyMode::InPlace,
+            "in-place" => WorkingCopyMode::InPlace,
             _ => {
                 tracing::warn!(
                     "Unknown working copy mode '{}', defaulting to Auto",
@@ -374,8 +375,6 @@ impl AgentStartArgs {
             self.build_agent_config(agent_software.clone())?
         };
 
-        tracing::error!("SDASDASDAD {:?}", prepared_workspace);
-
         // Override working directory if we prepared an isolated workspace
         if let Some(ref workspace) = prepared_workspace {
             tracing::info!(
@@ -386,8 +385,6 @@ impl AgentStartArgs {
             );
             config = config.working_dir(workspace.exec_path.clone());
         }
-
-        tracing::error!("ASDFASFAS {:?}", config);
 
         // Execute the agent (replace current process)
         if self.sandbox {
