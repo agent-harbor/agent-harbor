@@ -81,14 +81,18 @@ timeline: []
     let mut ap_child = ap.spawn()?;
     defer! { let _ = ap_child.start_kill(); }
 
-    // Wait for socket
-    for _ in 0..30 {
+    // Wait for socket - longer timeout for concurrent test scenarios
+    // Under high parallel test load, daemon startup can be significantly slower
+    for _ in 0..100 {
         if uds_path.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(uds_path.exists(), "access-point socket not created");
+    assert!(
+        uds_path.exists(),
+        "access-point socket not created (waited 10s)"
+    );
 
     // Spawn ah acp connected to that socket
     let mut ah = Command::new("ah");
