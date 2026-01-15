@@ -29,6 +29,7 @@ ah-scenario-format = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
+arboard = "3.4"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
