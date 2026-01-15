@@ -2,7 +2,7 @@
 
 ### Purpose and Scope
 
-- Provide a cross‑platform, in‑process filesystem core implementing snapshots, writable branches, and process‑scoped views (AgentFS) for macOS, Windows, and Linux.
+- Provide a cross‑platform, in‑process filesystem core implementing snapshots, writable branches, and branch-as-directory isolation (AgentFS) for macOS, Windows, and Linux. See [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) for the branch directory model.
 - Expose a clean Rust API to embed in glue layers (FUSE/libfuse on Linux, WinFsp on Windows, FSKit on macOS) and a C ABI for Swift/C++ integrations.
 - Ensure POSIX/NT semantics (configurable case sensitivity, xattrs/ADS, locking, share modes) with high concurrency and memory‑efficient CoW.
 
@@ -171,7 +171,7 @@ For interpose mode on filesystems supporting native block cloning (APFS `clonefi
 
 - Core modules (Rust crates/modules):
   - core: `FsCore`, primary entrypoint; orchestrates namespace, VFS, storage, locking, snapshots, events.
-  - namespace: branch and snapshot management (`BranchId`, `SnapshotId`, `BranchManager`, process‑scoped bindings).
+  - namespace: branch and snapshot management (`BranchId`, `SnapshotId`, `BranchManager`, branch directory routing).
   - vfs: virtual filesystem tree (directories, files, symlinks), filehandles, path resolution, metadata.
   - storage: content store with CoW, in‑memory primary storage plus disk spillover; pluggable `StorageBackend`.
   - metadata: attributes, times, permissions, optional ACL model.
@@ -401,21 +401,28 @@ pub enum LockKind { Shared, Exclusive }
 pub struct LockRange { pub offset: u64, pub len: u64, pub kind: LockKind }
 ```
 
-### Branching and Process‑Scoped Views
+### Branching and Branch Directory Model
 
 ```rust
 pub struct BranchInfo { pub id: BranchId, pub parent: Option<SnapshotId>, pub name: Option<String> }
 
 pub trait BranchManager: Send + Sync {
-    fn current_branch(&self) -> BranchId;
     fn create_branch(&self, from: impl Into<SnapshotRef>, name: Option<&str>) -> FsResult<BranchId>;
     fn list_branches(&self) -> Vec<BranchInfo>;
     fn delete_branch(&self, id: BranchId) -> FsResult<()>;
+    fn branch_exists(&self, id: BranchId) -> bool;
 }
 
-pub trait ProcessBinding: Send + Sync {
-    fn bind_current_process(&self, target: BranchId) -> FsResult<()>;  // used by glue before exec/attach
-    fn unbind_current_process(&self) -> FsResult<()>;
+/// Process identity registration for permission checks.
+/// Note: Branch resolution uses path prefixes (see Branch-Directory-Architecture.md),
+/// not PID-based lookup. This trait only handles permission identity (uid/gid/groups).
+pub trait ProcessIdentity: Send + Sync {
+    /// Register a process's identity for permission checks
+    fn register_process(&self, pid: u32, user: User) -> FsResult<()>;
+    /// Look up the User identity for a process (used for POSIX permission checks)
+    fn user_for_process(&self, pid: u32) -> Option<User>;
+    /// Unregister a process when it exits
+    fn unregister_process(&self, pid: u32);
 }
 ```
 
@@ -447,9 +454,27 @@ impl FsCore {
     pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)>;
     pub fn snapshot_delete(&self, snap: SnapshotId) -> FsResult<()>;
 
-    // Process‑scoped view control (library‑level)
-    pub fn bind_process_to_branch(&self, branch: BranchId) -> FsResult<()>;
-    pub fn unbind_process(&self) -> FsResult<()>;
+    // Branch directory model: operations take explicit branch parameter
+    // See Branch-Directory-Architecture.md for the path-prefix based model
+
+    // Branch-explicit operations for FUSE/FSKit/WinFsp adapters
+    // These are called after parsing `/branches/<branch-id>/...` path prefixes
+    pub fn open_in_branch(&self, branch: BranchId, path: &std::path::Path, opts: &OpenOptions) -> FsResult<HandleId>;
+    pub fn create_in_branch(&self, branch: BranchId, path: &std::path::Path, opts: &OpenOptions) -> FsResult<HandleId>;
+    pub fn getattr_in_branch(&self, branch: BranchId, path: &std::path::Path) -> FsResult<Attributes>;
+    pub fn mkdir_in_branch(&self, branch: BranchId, path: &std::path::Path, mode: u32) -> FsResult<()>;
+    pub fn readdir_in_branch(&self, branch: BranchId, path: &std::path::Path) -> FsResult<Vec<DirEntry>>;
+    // ... (all path-based operations have _in_branch variants)
+
+    // Process identity for permission checks (PID→User mapping)
+    pub fn register_process(&self, pid: u32, user: User) -> FsResult<()>;
+    pub fn user_for_process(&self, pid: u32) -> Option<User>;
+    pub fn unregister_process(&self, pid: u32);
+
+    // Legacy PID-based branch binding (interpose mode only)
+    // In FUSE/FSKit/WinFsp modes, branch is determined by path prefix, not PID
+    pub fn bind_process_to_branch_for_interpose(&self, pid: u32, branch: BranchId) -> FsResult<()>;
+    pub fn branch_for_process(&self, pid: u32) -> Option<BranchId>;
 
     // Files & directories (path‑based façade expected by glue layers)
     pub fn mkdir(&self, path: &std::path::Path, mode: u32) -> FsResult<()>;
@@ -559,7 +584,13 @@ AfResult af_fs_destroy(AfFs *fs);
 // Snapshots / branches
 AfResult af_snapshot_create(AfFs *fs, const char *name, AfSnapshotId *out_id);
 AfResult af_branch_create_from_snapshot(AfFs *fs, AfSnapshotId snap, const char *name, AfBranchId *out_id);
-AfResult af_bind_process_to_branch(AfFs *fs, AfBranchId branch);
+AfResult af_branch_exists(AfFs *fs, AfBranchId branch, bool *out_exists);
+
+// Process identity for permission checks (PID→User, not branch binding)
+AfResult af_register_process(AfFs *fs, uint32_t pid, uint32_t uid, uint32_t gid);
+
+// Interpose mode only: PID-based branch binding (not used by FUSE/FSKit/WinFsp)
+AfResult af_bind_process_to_branch_for_interpose(AfFs *fs, uint32_t pid, AfBranchId branch);
 
 // File ops (UTF‑8 paths)
 AfResult af_mkdir(AfFs *fs, const char *path, unsigned mode);
@@ -589,10 +620,14 @@ let core = FsCore::new(FsConfig {
 
 let snap = core.snapshot_create(Some("clean"))?;
 let b1 = core.branch_create_from_snapshot(snap, Some("task‑123"))?;
-core.bind_process_to_branch(b1)?; // glue calls this before launching agent
 
-core.mkdir("/project".as_ref(), 0o755)?;
-let h = core.create("/project/README.md".as_ref(), &OpenOptions{ read:true, write:true, create:true, truncate:true, append:false, share:vec![], stream:None })?;
+// Branch directory model: branch is specified explicitly via path prefix or parameter
+// The FUSE adapter parses /branches/<branch-id>/... and calls _in_branch variants
+// Agent processes are sandboxed with /mount/branches/<branch-id>/ as root
+
+// Direct _in_branch API usage (used by adapters after parsing path prefix):
+core.mkdir_in_branch(b1, "/project".as_ref(), 0o755)?;
+let h = core.create_in_branch(b1, "/project/README.md".as_ref(), &OpenOptions{ read:true, write:true, create:true, truncate:true, append:false, share:vec![], stream:None })?;
 core.write(h, 0, b"Hello AgentFS")?;
 core.close(h)?;
 ```

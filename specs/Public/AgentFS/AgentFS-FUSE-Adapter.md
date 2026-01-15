@@ -129,6 +129,44 @@ Implement a thin FUSE host that maps `struct fuse_operations` to AgentFS Core (`
   - `writeback_cache` and `direct_io` per core capability; ensure fsync correctness when writeback enabled.
   - When `auto_cache` is true, set to reflect changes immediately (passthrough guidance).
 
-### Branch Binding
+### Branch Directory Model
 
-- Use `fuse_context` pid to resolve per‑process branch via adapter map. Expose a control (ioctl or a special file under `.agentfs`) to set the branch for the current process/session.
+The FUSE adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):
+
+**Mount Layout:**
+
+```
+<MOUNT>/
+├── branches/
+│   ├── 0000000000000000/     # Default branch (BranchId as 16 hex chars)
+│   │   └── <overlaid content>
+│   └── <branch-id>/
+│       └── <overlaid content>
+└── .agentfs/
+    └── control               # Control plane ioctl endpoint
+```
+
+**Path Resolution:**
+
+1. All operations receive paths like `/branches/<branch-id>/path/to/file`
+2. Adapter parses the path prefix to extract `BranchId`
+3. Calls `FsCore::*_in_branch(branch_id, stripped_path, ...)` variants
+4. Returns synthesized directory entries for `/` and `/branches/` container
+
+**Process Identity (for permissions only):**
+
+- Use `fuse_context` pid to register process identity (uid/gid/groups) via `FsCore::register_process()`
+- This enables POSIX permission checks within the core
+- **Branch resolution is NOT PID-based**; it comes from the path prefix
+
+**Inode Generation:**
+
+- Inodes incorporate `BranchId` to ensure uniqueness across branches
+- Same file in different branches has different inodes (prevents kernel cache pollution)
+- See `generate_inode(branch_id, node_id)` in Branch-Directory-Architecture.md
+
+**Control Plane:**
+
+- Expose `/.agentfs/control` for ioctl-based snapshot/branch management
+- The `branch.bind` control message does not exist in FUSE mode (branch resolution is path-based)
+- See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for message schemas

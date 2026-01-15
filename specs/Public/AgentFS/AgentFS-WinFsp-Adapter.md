@@ -94,7 +94,8 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
   - Lookup single child and fill `FSP_FSCTL_DIR_INFO` via `getattr`.
 
 - Control(FileSystem, FileContext, ControlCode, ...)
-  - Provide FSCTL for AgentFS‑specific controls if needed (e.g., bind process to branch). Map to `FsCore::bind_process_to_branch` by interpreting InputBuffer.
+  - Provide FSCTL for AgentFS‑specific controls (snapshot/branch management). See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md).
+  - Note: `branch.bind` does not exist in WinFsp mode; branch resolution is path-based.
 
 - SetDelete(FileSystem, FileContext, FileName, DeleteFile)
   - Mark for delete‑on‑close (adapter flag). On cleanup of last handle, call `FsCore::unlink(path)` if not already hidden.
@@ -111,6 +112,37 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
 
 - For path `name:stream`, populate `OpenOptions.stream` and forward to core. Enumerate via `GetStreamInfo`.
 
-### Branch Binding
+### Branch Directory Model
 
-- Before launching an agent process, DeviceIoControl can pass a branch id; adapter calls `FsCore::bind_process_to_branch`. Each request uses calling PID to resolve branch context.
+The WinFsp adapter implements the branch directory architecture (see [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md)):
+
+**Mount Layout:**
+
+```
+X:\
+├── branches\
+│   ├── 0000000000000000\     # Default branch (BranchId as 16 hex chars)
+│   │   └── <overlaid content>
+│   └── <branch-id>\
+│       └── <overlaid content>
+└── .agentfs\
+    └── control               # Control plane via DeviceIoControl
+```
+
+**Path Resolution:**
+
+1. All operations receive paths like `\branches\<branch-id>\path\to\file`
+2. Adapter parses the path prefix to extract `BranchId`
+3. Calls `FsCore::*_in_branch(branch_id, stripped_path, ...)` variants
+4. Synthesizes directory entries for root and `\branches\` container
+
+**Process Identity (for permissions only):**
+
+- Extract caller identity from request context for permission checks
+- **Branch resolution is NOT PID-based**; it comes from the path prefix
+
+**Windows-Specific Isolation:**
+
+- Mount each branch as a separate drive letter (e.g., `S:`, `T:`) for strong isolation
+- Or use junction points / symbolic links to redirect paths to branch directories
+- See [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) for Windows platform integration details
