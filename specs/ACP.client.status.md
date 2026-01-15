@@ -503,10 +503,10 @@ The verification strategy for this milestone relies on two complementary testing
 
 **Implementation status (current)**
 
-- `crates/ah-agents/src/acp.rs` implements `AgentExecutor`, version detection, archive import/export, `parse_output` stub, and a helper to attach the ACP SDK over stdio.
+- `crates/ah-agents/src/acp.rs` implements `AgentExecutor`, version detection, archive import/export, and `parse_output` for TaskEvent translation.
 - CLI wiring (`--acp-agent-cmd`) and typed `AcpLaunchCommand` live in `crates/ah-cli/src/agent/start.rs` and `crates/ah-agents/src/traits.rs`; the Harbor entrypoint dispatches to `ah tui acp-client`.
 - Agent catalogs expose the ACP entry and launch metadata; tests cover constructor, version parsing (including subcommand-style binaries), and CLI flag parsing.
-- `ah tui acp-client` (in `crates/ah-tui/src/acp_client.rs`) provides the only UI/IO bridge today, targeting the Agent Activity TUI; SessionViewer remains the minimal native-output view and will only be augmented with snapshot markers and any later shim-derived summaries when specified.
+- `ah tui acp-client` (in `crates/ah-tui/src/acp_client.rs`) now uses `TuiAcpSession` from `ah-agents` shared infrastructure, which provides `TaskEvent` directly via the `AgentActivitySource` trait. The client maps events to `AgentActivityRow` via `task_event_to_activity_row()` for TUI rendering. SDK types (`ContentBlock`, `SessionUpdate`) are used only for data structures, not the main code path.
 
 #### Key Source Files
 
@@ -568,15 +568,16 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Key Source Files
 
-- `crates/ah-tui/src/acp_client.rs` (client-side SDK wiring).
-- `crates/ah-agents/src/acp.rs` (`attach_stdio_client` helper).
+- `crates/ah-tui/src/acp_client.rs` (client-side TuiAcpSession integration).
+- `crates/ah-agents/src/acp.rs` (ACP agent executor).
 - `crates/ah-agents/src/acp_session.rs` (ACP session management).
+- `crates/ah-agents/src/tui_session.rs` (TUI-specific session wrapper).
 - `crates/ah-agents/src/message_rewriter.rs` (ID rewriting for multi-tenant isolation).
 - `crates/ah-agents/src/terminal_executor.rs` (terminal command execution).
 
 #### Verification
 
-- [x] `acp_client` — duplex SDK wiring smoke; basic RPC dispatch.
+- [x] `acp_client` — TuiAcpSession integration smoke; basic RPC dispatch.
 - [ ] `acp_stdio_transport` — connects to mock agent over stdio and exchanges initialize/new_session/prompt (TODO).
 - [ ] `acp_capability_negotiation` — asserts advertised client capabilities are sent and respected (TODO).
 - [ ] `acp_reconnect_recovers_stream` — reconnect after child crash resumes updates without duplication (TODO).
@@ -695,12 +696,12 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Deliverables
 
-- [x] Implement ACP extension methods for Harbor-specific features
-- [x] Add support for multimodal inputs (images, files) if agent supports them
-- [x] Implement session pause/resume functionality
-- [x] Add agent plan support and mode switching
-- [x] Create extension method tests and integration validation
-- [x] Add support for MCP server connections
+- [ ] Implement ACP extension methods for Harbor-specific features
+- [ ] Add support for multimodal inputs (images, files) if agent supports them
+- [ ] Implement session pause/resume functionality
+- [ ] Add agent plan support and mode switching
+- [ ] Create extension method tests and integration validation
+- [ ] Add support for MCP server connections
 
 #### Implementation Details
 
@@ -731,12 +732,12 @@ The verification strategy for this milestone relies on two complementary testing
 
 #### Deliverables
 
-- [x] Add connection pooling and request batching optimizations
-- [x] Implement retry logic and circuit breaker patterns
-- [x] Add comprehensive error handling and recovery
-- [x] Optimize memory usage for large file operations
-- [x] Add performance monitoring and metrics
-- [x] Create stress tests and performance benchmarks
+- [ ] Add connection pooling and request batching optimizations
+- [ ] Implement retry logic and circuit breaker patterns
+- [ ] Add comprehensive error handling and recovery
+- [ ] Optimize memory usage for large file operations
+- [ ] Add performance monitoring and metrics
+- [ ] Create stress tests and performance benchmarks
 
 #### Implementation Details
 

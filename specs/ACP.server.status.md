@@ -310,11 +310,11 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
   - Motivation: allow the same access-point session to be observed and driven by multiple ACP clients concurrently.
   - See `specs/Research/General/How-to-daemonize-a-process.md` for platform-specific approaches (systemd --user / LaunchAgents / Task Scheduler; POSIX double-fork and Windows detached process fallbacks).
   - Session sharing relies on standard ACP: multiple clients can `session/load` the same session and receive identical `session/update` streams (including echoes of their own actions). No Harbor-specific roles/policies are required.
-- Existing mapping touchpoints to unify (factor into the shared module):
-  - `crates/ah-tui/src/acp_client.rs`: maps ACP `SessionUpdate` → `TaskEvent` (see `emit_task_event`, `emit_tool_use_event`, `emit_file_edit_event`) and `TaskEvent` → `SessionEvent` for recorder sockets via `task_event_to_session_event`.
+- Existing mapping touchpoints (now unified via shared infrastructure):
+  - `crates/ah-tui/src/acp_client.rs`: Uses `TuiAcpSession` from `ah-agents` which provides `TaskEvent` directly via `AgentActivitySource` trait; maps `TaskEvent` → `AgentActivityRow` via `task_event_to_activity_row()` for TUI rendering, and `TaskEvent` → `SessionEvent` for recorder sockets via `task_event_to_session_event()`.
   - `crates/ah-rest-server/src/acp/transport.rs::session_update_from_json`: maps TaskManager/SessionEvent-like JSON to ACP `SessionUpdate` for WebSocket/stdio transports (includes terminal follow/detach helpers).
   - `crates/ah-agents/src/acp.rs::task_event_to_agent_events`: converts `TaskEvent` streams back into `AgentEvent` for CLI output parsing.
-    The milestone should extract these into a shared ACP translation module (bidirectional ACP ↔ TaskEvent ↔ SessionEvent) and have both the access-point bridge and REST bridge call it.
+  - **Note**: The shared ACP translation module is now implemented in `ah-acp-bridge` crate; the TUI client, access-point bridge, and REST bridge all use shared infrastructure (see `crates/ah-agents/README.md`).
 - Ensure `ah agent access-point` can multiplex both transports at once without double-dispatch: stdin/stdout (legacy), Unix socket, and WebSocket share the same dispatcher/runtime.
 - Document the access-point discovery rules, new CLI flags, and how IDEs/agents should connect in hybrid mode.
 
