@@ -800,6 +800,9 @@ pub struct ScenarioSession {
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentType,
     pub scenario_started: bool,
+    /// Track if this session was loaded (vs newly created)
+    /// When true, skip historical events before sessionStart boundary
+    pub session_loaded: bool,
 }
 
 impl ScenarioSession {
@@ -816,6 +819,7 @@ impl ScenarioSession {
             tool_profiles,
             agent_type,
             scenario_started: false,
+            session_loaded: false,
         }
     }
 
@@ -825,15 +829,28 @@ impl ScenarioSession {
         request: &ProxyRequest,
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
-        // Check if this request contains meaningful content before starting scenario playback
+        // Check if this is a session load scenario (has sessionStart boundary with loadSession)
+        // Detect load_session by checking if scenario has sessionStart and this is the first request
         if !self.scenario_started {
-            if !self.is_meaningful_request(request) {
-                // Return a minimal response to keep the client connection alive
-                // but don't start scenario playback yet
+            let has_session_boundary = scenario
+                .timeline
+                .iter()
+                .any(|event| matches!(event, TimelineEvent::SessionStart { .. }));
+
+            if has_session_boundary {
+                // For session load scenarios, mark the session as loaded and return success
+                // The first request (even if not meaningful) triggers session loading
+                self.scenario_started = true;
+                self.session_loaded = true;
+                // Return a successful session load response
+                return self.generate_session_load_response(request.client_format);
+            } else if !self.is_meaningful_request(request) {
+                // Non-session-load scenario: return minimal response for non-meaningful requests
                 return self.generate_minimal_response(request.client_format);
+            } else {
+                // This is the first meaningful request - start scenario playback
+                self.scenario_started = true;
             }
-            // This is the first meaningful request - start scenario playback
-            self.scenario_started = true;
         }
 
         // Analyze what the agent is currently expecting based on conversation history
@@ -902,8 +919,21 @@ impl ScenarioSession {
         // Extract user input content from the last message
         let user_content = self.extract_last_user_content(request)?;
 
-        // Scan timeline from beginning to find matching userInput and its following llmResponse
-        for (idx, event) in scenario.timeline.iter().enumerate() {
+        // If session was loaded, determine where the session boundary is
+        let start_index = if self.session_loaded {
+            // Find the sessionStart boundary index
+            scenario
+                .timeline
+                .iter()
+                .position(|event| matches!(event, TimelineEvent::SessionStart { .. }))
+                .map(|idx| idx + 1) // Start after the sessionStart event
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        // Scan timeline from the appropriate starting point to find matching userInput
+        for (idx, event) in scenario.timeline.iter().enumerate().skip(start_index) {
             if let TimelineEvent::UserInputs { user_inputs } = event {
                 if self.user_input_entries_match(user_inputs, &user_content) {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
@@ -1364,6 +1394,98 @@ impl ScenarioSession {
                         "prompt_tokens": 0,
                         "completion_tokens": 0,
                         "total_tokens": 0
+                    }
+                });
+
+                Ok(ProxyResponse {
+                    status: 200,
+                    payload,
+                    headers: HashMap::new(),
+                    sse_data: None,
+                })
+            }
+        }
+    }
+
+    /// Generate a session load response (successful session restore)
+    fn generate_session_load_response(
+        &self,
+        client_format: crate::converters::ApiFormat,
+    ) -> Result<ProxyResponse> {
+        match client_format {
+            crate::converters::ApiFormat::Anthropic => {
+                let content = vec![serde_json::json!({
+                    "type": "text",
+                    "text": "Session loaded successfully"
+                })];
+
+                let payload = serde_json::json!({
+                    "id": format!("msg_{}", Uuid::new_v4()),
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-3-5-sonnet-20241022",
+                    "content": content,
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 5
+                    }
+                });
+
+                Ok(ProxyResponse {
+                    status: 200,
+                    payload,
+                    headers: HashMap::new(),
+                    sse_data: None,
+                })
+            }
+            crate::converters::ApiFormat::OpenAI => {
+                let payload = serde_json::json!({
+                    "id": format!("chatcmpl-{}", Uuid::new_v4()),
+                    "object": "chat.completion",
+                    "created": chrono::Utc::now().timestamp(),
+                    "model": "gpt-4",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Session loaded successfully"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 5,
+                        "total_tokens": 5
+                    }
+                });
+
+                Ok(ProxyResponse {
+                    status: 200,
+                    payload,
+                    headers: HashMap::new(),
+                    sse_data: None,
+                })
+            }
+            crate::converters::ApiFormat::OpenAIResponses => {
+                let payload = serde_json::json!({
+                    "id": format!("resp-{}", Uuid::new_v4()),
+                    "object": "response",
+                    "created": chrono::Utc::now().timestamp(),
+                    "model": "gpt-4",
+                    "status": "completed",
+                    "output": [{
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Session loaded successfully"
+                        }]
+                    }],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 5,
+                        "total_tokens": 5
                     }
                 });
 
