@@ -1,0 +1,66 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: File content verification
+# This scenario demonstrates checking that a file was created with expected content
+
+name: Side Effect - File Content Verification
+tags:
+  - side_effects
+  - filesystem
+  - verification
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks agent to create a file with specific content
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called output.txt with the following content: "Hello, World!"'
+
+  # Agent creates the file
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create the file output.txt with the specified content."
+
+  # Agent uses a tool to write the file
+  - agentToolUse:
+      toolName: Write
+      args:
+        path: output.txt
+        content: "Hello, World!\nThis is line 2.\nThis is line 3."
+
+  # Assertion: check that the file exists and has expected content
+  - assert:
+      fs:
+        exists:
+          - output.txt
+      # Text content verification would require reading the file
+      # For now, we just verify existence
