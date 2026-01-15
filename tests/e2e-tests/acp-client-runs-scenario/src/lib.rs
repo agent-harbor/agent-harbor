@@ -170,6 +170,9 @@ pub struct TestContext {
 
     /// Files that have been read/written during the test
     pub file_operations: Vec<FileOperation>,
+
+    /// Permission requests received from the agent during the test
+    pub permission_requests: Vec<PermissionRequest>,
 }
 
 impl std::fmt::Debug for TestContext {
@@ -197,6 +200,37 @@ pub struct FileOperation {
     pub timestamp: std::time::Instant,
 }
 
+/// Record of a permission request for validation
+#[derive(Debug, Clone)]
+pub struct PermissionRequest {
+    /// Session ID
+    pub session_id: String,
+
+    /// Tool call ID
+    pub tool_call_id: String,
+
+    /// Tool call title
+    pub title: String,
+
+    /// Number of options presented
+    pub num_options: usize,
+
+    /// The outcome returned to the agent
+    pub outcome: PermissionOutcome,
+
+    /// Timestamp
+    pub timestamp: std::time::Instant,
+}
+
+/// Outcome of a permission request
+#[derive(Debug, Clone)]
+pub enum PermissionOutcome {
+    /// User selected an option
+    Selected { option_id: String },
+    /// User cancelled the request
+    Cancelled,
+}
+
 impl TestContext {
     /// Create a new test context from a scenario and config
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
@@ -212,6 +246,7 @@ impl TestContext {
             terminal_manager: terminal::TerminalManager::new(),
             filesystem_manager,
             file_operations: Vec::new(),
+            permission_requests: Vec::new(),
         }
     }
 
