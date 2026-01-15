@@ -205,3 +205,154 @@ How to produce session files (recommended procedure):
 - Follow-up: "Append a second line and show the file again."
 - After activity, run: `opencode export` (or `opencode export <sessionID>`) to write JSON to stdout; save it to a file.
 - Then back up and trim mid‑array using `trim_json_array_midpoint()`.
+
+## ACP Mode for Integration Testing
+
+OpenCode supports the Agent Client Protocol (ACP) for programmatic agent-client communication.
+This is the recommended mode for automated integration testing with the LLM API Proxy.
+
+### Launching OpenCode in ACP Mode
+
+```bash
+# Basic ACP mode (uses stdin/stdout for JSON-RPC 2.0)
+opencode acp
+
+# With specific working directory
+opencode acp --cwd /path/to/project
+
+# With network options (for remote connections)
+opencode acp --port 8000 --hostname 127.0.0.1
+```
+
+**Source Reference**: `vendor/opencode/packages/opencode/src/cli/cmd/acp.ts`
+
+### ACP Protocol Details
+
+OpenCode implements the Agent Client Protocol with JSON-RPC 2.0 over stdin/stdout:
+
+| ACP Method        | Support | Description                                                 |
+| ----------------- | ------- | ----------------------------------------------------------- |
+| `initialize`      | ✓       | Protocol negotiation with capability exchange               |
+| `session/new`     | ✓       | Create new session, returns session_id and available models |
+| `session/load`    | ✓       | Load existing session with history replay                   |
+| `session/prompt`  | ✓       | Send user message, receive streaming response               |
+| `session/cancel`  | ✓       | Abort current operation                                     |
+| `setSessionModel` | ✓       | Change model for session                                    |
+| `setSessionMode`  | ✓       | Switch operational mode (ask, code, architect)              |
+
+**SessionUpdate Events**: OpenCode streams updates via `sessionUpdate` notifications:
+
+- `agent_message_chunk` - Assistant response text chunks
+- `agent_thought_chunk` - Thinking/reasoning blocks
+- `tool_call` - Tool invocation with status (Pending → InProgress → Completed/Failed)
+- `tool_call_update` - Tool execution progress and results
+- `plan` - Todo list / plan entries
+
+**Source Reference**: `vendor/opencode/packages/opencode/src/acp/agent.ts`
+
+### Configuring OpenCode to Use LLM API Proxy
+
+OpenCode's provider system allows pointing to a custom LLM endpoint. Create an `opencode.jsonc`
+file in the project directory:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "test-proxy": {
+      "name": "LLM API Proxy",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://localhost:18081/v1",
+        "apiKey": "test-session-key",
+      },
+      "models": {
+        "test-model": {
+          "name": "Test Model",
+          "id": "gpt-4",
+          "tool_call": true,
+          "limit": {
+            "context": 128000,
+            "output": 4096,
+          },
+        },
+      },
+    },
+  },
+  "model": "test-proxy/test-model",
+  "disabled_providers": ["anthropic", "openai", "google"],
+}
+```
+
+**Key Configuration Points**:
+
+1. **baseURL**: Must include `/v1` path (e.g., `http://localhost:18081/v1`)
+2. **apiKey**: Used for session isolation in the proxy (can be dummy for testing)
+3. **npm**: Use `@ai-sdk/openai-compatible` for OpenAI-style API or `@ai-sdk/anthropic` for Anthropic
+4. **disabled_providers**: Prevents OpenCode from using real LLM providers
+5. **model**: Format is `{provider-id}/{model-id}` (e.g., `test-proxy/test-model`)
+
+**Source References**:
+
+- Provider configuration: `vendor/opencode/packages/opencode/src/provider/provider.ts`
+- Config loading: `vendor/opencode/packages/opencode/src/config/config.ts`
+
+### Configuration Precedence
+
+OpenCode loads configuration in this order (later overrides earlier):
+
+1. Remote well-known configs (lowest priority)
+2. Global user config (`~/.opencode/opencode.jsonc`)
+3. Custom config via `--config` flag
+4. Project config (`./opencode.jsonc` in working directory)
+5. Inline config via `OPENCODE_CONFIG_CONTENT` env var (highest priority)
+
+### Using Anthropic API Style
+
+For testing with Anthropic API format:
+
+```jsonc
+{
+  "provider": {
+    "test-proxy-anthropic": {
+      "name": "LLM API Proxy (Anthropic)",
+      "npm": "@ai-sdk/anthropic",
+      "options": {
+        "baseURL": "http://localhost:18081",
+        "apiKey": "test-session-key",
+      },
+      "models": {
+        "claude": {
+          "id": "claude-3-5-sonnet-20241022",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 8192 },
+        },
+      },
+    },
+  },
+  "model": "test-proxy-anthropic/claude",
+}
+```
+
+**Note**: Anthropic baseURL does NOT include `/v1` (endpoint is `/v1/messages`).
+
+### Local OpenCode Build
+
+A local build of OpenCode is available in the nix dev shell as `opencode-local`, built from
+the git submodule at `vendor/opencode`. This allows:
+
+- Pinning to a specific version for reproducible testing
+- Adding debugging hooks or test-specific patches
+- Fixing ACP protocol mismatches without waiting for upstream
+
+```bash
+# Use local build
+opencode-local acp
+
+# Modify source and rebuild
+cd vendor/opencode
+vim packages/opencode/src/acp/agent.ts
+git add -A && git commit --no-gpg-sign -m "fix: ACP compatibility"
+cd ../..
+nix flake update opencode-local
+```
