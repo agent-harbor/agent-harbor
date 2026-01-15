@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_content_image
+tags: [acp, multimodal, m12, image]
+acp:
+  capabilities:
+    loadSession: true
+    promptCapabilities:
+      image: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input:
+          - type: text
+            text: 'Describe the image'
+          - type: image
+            data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/wIAAgMBApT9swAAAABJRU5ErkJggg=='
+            mimeType: image/png
+  - sessionStart:
+      sessionId: 'rich-image'
+      expectedPromptResponse:
+        sessionId: 'rich-image'
+        stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Received image.'

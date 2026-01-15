@@ -1,0 +1,26 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_content_annotations
+tags: [acp, multimodal, m12, annotations]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input:
+          - type: text
+            text: 'Important message'
+            annotations:
+              - audience: [assistant]
+                priority: 1.0
+        expectedResponse:
+          sessionId: 'rich-annotations'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'rich-annotations'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Received high-priority message.'
