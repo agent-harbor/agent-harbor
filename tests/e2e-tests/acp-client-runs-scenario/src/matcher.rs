@@ -38,6 +38,17 @@ pub struct ScenarioAcpMatcher {
 
     /// Expected events queue (for events that may arrive out of order)
     expected_queue: Vec<ExpectedEvent>,
+
+    /// Accumulated text from AgentMessageChunk events (for validation)
+    accumulated_response: String,
+
+    /// Expected complete response text (from scenario)
+    expected_complete_response: Option<String>,
+
+    /// Prompt response validation state
+    prompt_response_received: bool,
+    prompt_response_stop_reason: Option<String>,
+    prompt_response_session_id: Option<String>,
 }
 
 /// An expected ACP event based on scenario timeline
@@ -98,6 +109,11 @@ impl ScenarioAcpMatcher {
             scenario,
             position: 0,
             expected_queue: Vec::new(),
+            accumulated_response: String::new(),
+            expected_complete_response: None,
+            prompt_response_received: false,
+            prompt_response_stop_reason: None,
+            prompt_response_session_id: None,
         }
     }
 
@@ -156,6 +172,8 @@ impl ScenarioAcpMatcher {
 
             TimelineEvent::LlmResponse { llm_response, .. } => {
                 // Process response elements
+                let mut complete_response = String::new();
+
                 for element in llm_response {
                     match element {
                         ah_scenario_format::ResponseElement::Think { think } => {
@@ -174,6 +192,10 @@ impl ScenarioAcpMatcher {
                                         &chunk.content,
                                     )
                                     .unwrap_or_default();
+
+                                // Accumulate the complete expected response
+                                complete_response.push_str(&content_str);
+
                                 expected.push(ExpectedEvent::AgentMessage {
                                     content: content_str,
                                 });
@@ -183,6 +205,11 @@ impl ScenarioAcpMatcher {
                             // Handle other response elements if needed
                         }
                     }
+                }
+
+                // Store the complete expected response for validation
+                if !complete_response.is_empty() {
+                    self.expected_complete_response = Some(complete_response);
                 }
             }
 
@@ -314,8 +341,39 @@ impl ScenarioAcpMatcher {
     }
 
     /// Match an agent message chunk
-    fn match_message_chunk(&mut self, _content: &acp::ContentBlock) -> Result<(), TestError> {
+    fn match_message_chunk(&mut self, content: &acp::ContentBlock) -> Result<(), TestError> {
+        // Extract text from the content block
+        let text = match content {
+            acp::ContentBlock::Text(t) => t.text.clone(),
+            acp::ContentBlock::Image(_) => {
+                debug!("Received image content block in message chunk");
+                return Ok(()); // Images are valid but not text to accumulate
+            }
+            acp::ContentBlock::Audio(_) => {
+                debug!("Received audio content block in message chunk");
+                return Ok(()); // Audio is valid but not text to accumulate
+            }
+            acp::ContentBlock::ResourceLink(link) => {
+                debug!("Received resource link in message chunk: {}", link.uri);
+                return Ok(()); // Resource links are valid but not text to accumulate
+            }
+            acp::ContentBlock::Resource(_) => {
+                debug!("Received embedded resource in message chunk");
+                return Ok(()); // Resources are valid but not text to accumulate
+            }
+        };
+
+        // Accumulate the text content
+        self.accumulated_response.push_str(&text);
+        debug!(
+            "Accumulated message chunk ({}): {:?}",
+            text.len(),
+            &text[..text.len().min(50)]
+        );
+
         // Find matching expected message in queue
+        // Note: We're lenient here - we match any expected message chunk
+        // The final validation happens when we compare the complete accumulated text
         let pos = self
             .expected_queue
             .iter()
@@ -326,10 +384,11 @@ impl ScenarioAcpMatcher {
             debug!("Matched agent message chunk");
             Ok(())
         } else {
-            Err(TestError::EventMismatch {
-                expected: "AgentMessage".to_string(),
-                actual: "no matching event in queue".to_string(),
-            })
+            // It's possible to receive more chunks than expected if the agent
+            // splits the response differently - this is acceptable as long as
+            // the final text matches
+            debug!("Received message chunk but no explicit expectation in queue (may be valid)");
+            Ok(())
         }
     }
 
@@ -424,6 +483,99 @@ impl ScenarioAcpMatcher {
         }
     }
 
+    /// Validate that the accumulated response matches the expected complete response
+    pub fn validate_final_response(&self) -> Result<(), TestError> {
+        if let Some(expected) = &self.expected_complete_response {
+            if &self.accumulated_response != expected {
+                return Err(TestError::EventMismatch {
+                    expected: format!("Complete response: {:?}", expected),
+                    actual: format!("Accumulated: {:?}", self.accumulated_response),
+                });
+            }
+            debug!("Final response validation passed");
+        }
+        Ok(())
+    }
+
+    /// Get the accumulated response text
+    pub fn accumulated_response(&self) -> &str {
+        &self.accumulated_response
+    }
+
+    /// Reset accumulated response (e.g., for a new prompt/response cycle)
+    pub fn reset_accumulated_response(&mut self) {
+        self.accumulated_response.clear();
+        self.expected_complete_response = None;
+    }
+
+    /// Handle a PromptResponse from the agent
+    ///
+    /// Note: session_id is passed separately as it's part of the prompt() call context,
+    /// not the PromptResponse itself
+    pub fn match_prompt_response(
+        &mut self,
+        response: &acp::PromptResponse,
+        session_id: Option<&str>,
+    ) -> Result<(), TestError> {
+        debug!(
+            "Received PromptResponse: stop_reason={:?}",
+            response.stop_reason
+        );
+
+        self.prompt_response_received = true;
+        self.prompt_response_session_id = session_id.map(|s| s.to_string());
+        self.prompt_response_stop_reason = Some(format!("{:?}", response.stop_reason));
+
+        // Look for expectedResponse in the current timeline to validate
+        for event in &self.scenario.timeline {
+            if let TimelineEvent::UserInputs { user_inputs, .. } = event {
+                for input in user_inputs {
+                    if let Some(expected) = &input.expected_response {
+                        // Validate session_id if specified and provided
+                        if let (Some(expected_session_id), Some(actual_session_id)) =
+                            (&expected.session_id, session_id)
+                        {
+                            if actual_session_id != expected_session_id {
+                                return Err(TestError::EventMismatch {
+                                    expected: format!("session_id: {}", expected_session_id),
+                                    actual: format!("session_id: {}", actual_session_id),
+                                });
+                            }
+                        }
+
+                        // Validate stop_reason if specified
+                        if let Some(expected_stop) = &expected.stop_reason {
+                            let actual_stop = format!("{:?}", response.stop_reason).to_lowercase();
+                            if !actual_stop.contains(&expected_stop.to_lowercase()) {
+                                return Err(TestError::EventMismatch {
+                                    expected: format!("stop_reason: {}", expected_stop),
+                                    actual: format!("stop_reason: {:?}", response.stop_reason),
+                                });
+                            }
+                        }
+
+                        debug!("PromptResponse validation passed");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // If no expectedResponse was specified, just accept the prompt response
+        debug!("No expectedResponse specified in scenario, accepting PromptResponse");
+        Ok(())
+    }
+
+    /// Check if a valid PromptResponse was received
+    pub fn has_prompt_response(&self) -> bool {
+        self.prompt_response_received
+    }
+
+    /// Get the stop reason from the received PromptResponse
+    pub fn prompt_response_stop_reason(&self) -> Option<&str> {
+        self.prompt_response_stop_reason.as_deref()
+    }
+
     /// Generate diagnostic report of matching status
     pub fn diagnostic_report(&self) -> String {
         let mut report = String::new();
@@ -442,6 +594,27 @@ impl ScenarioAcpMatcher {
             for (i, event) in self.expected_queue.iter().enumerate() {
                 report.push_str(&format!("  {}: {:?}\n", i + 1, event));
             }
+        }
+
+        report.push_str(&format!(
+            "\nAccumulated response length: {} chars\n",
+            self.accumulated_response.len()
+        ));
+
+        if let Some(expected) = &self.expected_complete_response {
+            report.push_str(&format!(
+                "Expected response length: {} chars\n",
+                expected.len()
+            ));
+        }
+
+        report.push_str(&format!(
+            "PromptResponse received: {}\n",
+            self.prompt_response_received
+        ));
+
+        if let Some(stop_reason) = &self.prompt_response_stop_reason {
+            report.push_str(&format!("Stop reason: {}\n", stop_reason));
         }
 
         report

@@ -1,0 +1,37 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: simple_text_unicode
+tags: [acp, basic, text, unicode, m1]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Say hello in different languages'
+        expectedResponse:
+          sessionId: 'simple-unicode'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'simple-unicode'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: |
+              Hello in different languages:
+
+              🇺🇸 English: Hello
+              🇪🇸 Spanish: Hola
+              🇫🇷 French: Bonjour
+              🇩🇪 German: Guten Tag
+              🇮🇹 Italian: Ciao
+              🇯🇵 Japanese: こんにちは (Konnichiwa)
+              🇨🇳 Chinese: 你好 (Nǐ hǎo)
+              🇰🇷 Korean: 안녕하세요 (Annyeonghaseyo)
+              🇷🇺 Russian: Здравствуйте (Zdravstvuyte)
+              🇦🇪 Arabic: مرحبا (Marhaba)
+              🇮🇳 Hindi: नमस्ते (Namaste)
+              🇬🇷 Greek: Γεια σας (Yia sas)
+
+              Each language has its own unique way of expressing greetings! 👋

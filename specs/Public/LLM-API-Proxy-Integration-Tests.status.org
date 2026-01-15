@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create test crate in tests/e2e-tests/acp-client-runs-scenario/; implement TestAcpClient with scenario-to-ACP mapping; start with handshake test
-  :last_updated: 2025-12-16
-  :current_milestone: M0
+  :next_steps: Begin M2 (Thinking Blocks) implementation with AgentThoughtChunk matching
+  :last_updated: 2026-01-15
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -49,6 +49,52 @@
   - Supports ACP for agent-client communication
   - Can use both OpenAI and Anthropic API styles
   - Is actively maintained
+
+** Local OpenCode Build (opencode-local)
+
+  A local build of OpenCode is available in the nix dev shell as =opencode-local=. This is built
+  from the git submodule at =vendor/opencode= (upstream: https://github.com/anomalyco/opencode).
+
+  Key benefits of the local build:
+  - *Reproducible testing*: Pin to a specific version that matches our test scenarios
+  - *Local modifications*: Add debugging hooks, logging, or test-specific patches
+  - *ACP compatibility fixes*: Patch any ACP protocol mismatches without waiting for upstream
+  - *Test instrumentation*: Add tracing or timing instrumentation for test diagnostics
+
+  Usage:
+  - =opencode= - nixpkgs version (may lag behind)
+  - =opencode-local= - local build from vendor submodule (latest upstream or with local patches)
+
+  To make local modifications:
+  #+BEGIN_SRC bash
+  # 1. Edit source files in the submodule
+  cd vendor/opencode
+  vim packages/opencode/src/cli/ui.ts  # or any other file
+
+  # 2. Commit changes (required - nix flake needs committed changes)
+  git add -A
+  git commit --no-gpg-sign -m "feat: add test instrumentation"
+
+  # 3. Update the flake to pick up the new commit
+  cd ../..
+  nix flake update opencode-local
+
+  # 4. Verify the change
+  nix develop --command opencode-local --help
+  #+END_SRC
+
+  Important notes:
+  - Changes MUST be committed in the submodule before =nix flake update= will see them
+  - Use =--no-gpg-sign= if GPG signing causes issues in non-interactive environments
+  - The submodule commit does NOT need to be pushed upstream for local testing
+  - To revert: =cd vendor/opencode && git reset --hard origin/dev=
+
+  Potential modifications for testing:
+  - Add =--verbose= or =--debug= flags for detailed ACP message logging
+  - Add environment variable to force specific API format (OpenAI vs Anthropic)
+  - Add hooks for deterministic timing in streaming responses
+  - Patch tool execution to use mock implementations
+  - Add test mode that disables real LLM API calls
 
   Scenario file locations (centralized under =tests/scenarios/=, organized by content type):
   - =tests/scenarios/auth/= - Authentication/handshake scenarios
@@ -129,43 +175,55 @@
     - crates/ah-scenario-format/src/lib.rs - Scenario loading
     - tests/scenarios/auth/initialize_and_auth.yaml - Existing handshake scenario
     - tests/scenarios/session/acp_loadsession_meta.yaml - Initialize with capabilities
+    - vendor/opencode/ - Local OpenCode source (git submodule, modifiable for testing)
+    - flake.nix - opencode-local flake input configuration
 
 *** Outstanding Tasks
     - [ ] Decide whether to extract terminal helpers into ah-acp-client-helpers crate
-    - [ ] Determine OpenCode's exact ACP binary invocation
+    - [X] Determine OpenCode's exact ACP binary invocation
+      - Binary: =opencode-local= (or =opencode= from nixpkgs)
+      - ACP mode: OpenCode supports ACP natively via stdio
+      - See "Local OpenCode Build" section in Introduction for details
     - [ ] Verify OpenCode version compatibility with our ACP SDK version
+      - Local build (opencode-local): v1.1.20
+      - nixpkgs version (opencode): v1.0.133
+      - Can patch local build if ACP incompatibilities are found
 
 ** M1: Simple Text Response
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify that simple LLM responses (text only, no tool calls) are correctly delivered
    via ACP. This tests the =AgentMessageChunk= streaming.
 
 *** Deliverables
-    - [ ] Create simple prompt/response scenario (text only)
-    - [ ] Implement =AgentMessageChunk= matching in =ScenarioAcpMatcher=
-    - [ ] Verify chunk streaming reassembles to expected response
-    - [ ] Handle =PromptResponse= with =StopReason::EndTurn=
-    - [ ] Create 2-3 test scenarios with varying response lengths
+    - [X] Create simple prompt/response scenario (text only)
+    - [X] Implement =AgentMessageChunk= matching in =ScenarioAcpMatcher=
+    - [X] Verify chunk streaming reassembles to expected response
+    - [X] Handle =PromptResponse= with =StopReason::EndTurn=
+    - [X] Create 2-3 test scenarios with varying response lengths
 
 *** Verification
     - test_name: e2e_simple_text_response_short
       description: Single short assistant response (~50 chars) streamed correctly
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/simple_text.rs
 
     - test_name: e2e_simple_text_response_long
       description: Long assistant response (~2000 chars) streamed in multiple chunks
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/simple_text.rs
 
     - test_name: e2e_simple_text_response_unicode
       description: Response with unicode characters (emoji, CJK) handled correctly
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/simple_text.rs
 
     - test_name: e2e_prompt_response_stop_reason_end_turn
       description: PromptResponse contains StopReason::EndTurn after completion
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/simple_text.rs
 
 *** Implementation Details
     (Populated when milestone work begins)

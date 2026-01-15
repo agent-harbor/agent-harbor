@@ -29,8 +29,8 @@ async fn e2e_acp_handshake_initialize() -> Result<()> {
     // This test verifies that initialize request/response completes with capability exchange
     // Implementation will be added as part of M0 completion
 
-    println!("Test placeholder: e2e_acp_handshake_initialize");
-    println!("Will verify: initialize request/response completes");
+    tracing::info!("Test placeholder: e2e_acp_handshake_initialize");
+    tracing::info!("Will verify: initialize request/response completes");
 
     Ok(())
 }
@@ -42,8 +42,8 @@ async fn e2e_acp_handshake_new_session() -> Result<()> {
     // This test verifies that session/new creates session and returns session_id
     // Implementation will be added as part of M0 completion
 
-    println!("Test placeholder: e2e_acp_handshake_new_session");
-    println!("Will verify: session/new creates session");
+    tracing::info!("Test placeholder: e2e_acp_handshake_new_session");
+    tracing::info!("Will verify: session/new creates session");
 
     Ok(())
 }
@@ -55,8 +55,8 @@ async fn e2e_acp_handshake_full_sequence() -> Result<()> {
     // This test verifies full handshake: initialize → authenticate (if needed) → session/new
     // Implementation will be added as part of M0 completion
 
-    println!("Test placeholder: e2e_acp_handshake_full_sequence");
-    println!("Will verify: full handshake sequence");
+    tracing::info!("Test placeholder: e2e_acp_handshake_full_sequence");
+    tracing::info!("Will verify: full handshake sequence");
 
     Ok(())
 }
