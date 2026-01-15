@@ -1,0 +1,21 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: simple_text_short
+tags: [acp, basic, text, m1]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+        expectedResponse:
+          sessionId: 'simple-short'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'simple-short'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'The answer is 4.'

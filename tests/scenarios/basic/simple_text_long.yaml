@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: simple_text_long
+tags: [acp, basic, text, m1]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Tell me about artificial intelligence in detail.'
+        expectedResponse:
+          sessionId: 'simple-long'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'simple-long'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: |
+              Artificial intelligence (AI) is a transformative field of computer science focused on creating systems capable of performing tasks that typically require human intelligence. These tasks include visual perception, speech recognition, decision-making, and language translation.
+
+              The history of AI dates back to the 1950s when pioneers like Alan Turing posed fundamental questions about machine intelligence. Since then, the field has experienced multiple waves of excitement and disappointment, often referred to as "AI winters" and "AI summers."
+
+              Modern AI systems rely heavily on machine learning, particularly deep learning techniques using neural networks. These systems can process vast amounts of data to identify patterns and make predictions. Notable applications include autonomous vehicles, medical diagnosis systems, natural language processing tools, and game-playing algorithms that have surpassed human performance.
+
+              The field continues to evolve rapidly, with ongoing research in areas like explainable AI, ethical AI development, and artificial general intelligence. As AI systems become more sophisticated and integrated into daily life, questions about their societal impact, bias, privacy, and safety become increasingly important.
+
+              Key challenges in AI include handling uncertainty, understanding context, exhibiting common sense reasoning, and achieving human-like adaptability across diverse tasks. Researchers work continuously to address these challenges while ensuring AI systems remain beneficial and aligned with human values.
+
+              Looking forward, AI is expected to play an increasingly central role in addressing global challenges, from climate change to healthcare, while raising important ethical and philosophical questions about the nature of intelligence, consciousness, and what it means to be human in an age of intelligent machines.
+          - relativeTime: 50
+            content: |
+
+              The development of AI also involves interdisciplinary collaboration among computer scientists, neuroscientists, psychologists, philosophers, and ethicists, each bringing unique perspectives to understanding and creating intelligent systems.
