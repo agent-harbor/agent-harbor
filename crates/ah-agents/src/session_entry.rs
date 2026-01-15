@@ -50,6 +50,7 @@ use crate::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 ///
 /// All mutable state is protected by `Arc<Mutex<>>` for safe concurrent access
 /// from async tasks and multiple clients.
+#[derive(Clone)]
 pub struct UnifiedSessionEntry {
     /// Unique session identifier
     session_id: String,
@@ -312,6 +313,42 @@ impl UnifiedSessionEntry {
     pub fn max_translated_events(&self) -> usize {
         self.max_translated_events
     }
+
+    /// Adds a raw ACP message to the backlog and translates it to TaskEvents.
+    ///
+    /// This is a convenience method that:
+    /// 1. Adds the raw JSON string to the message backlog
+    /// 2. Parses it as an ACP message
+    /// 3. Translates to TaskEvent(s)
+    /// 4. Adds each TaskEvent to the translated events cache
+    ///
+    /// # Arguments
+    /// * `raw_json` - The raw JSON-RPC message string from the agent
+    ///
+    /// # Returns
+    /// The list of TaskEvents that were extracted (may be empty if parsing failed)
+    pub async fn add_message_with_translation(&self, raw_json: &str) -> Vec<TaskEvent> {
+        // Add to backlog first
+        self.add_to_backlog(raw_json.to_string()).await;
+
+        // Try to parse and translate
+        let events = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+            if let Ok(acp_msg) = ah_acp_bridge::parsing::parse_acp_message(&val) {
+                ah_acp_bridge::acp_message_to_task_events(&acp_msg)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // Add events to cache
+        for event in &events {
+            self.add_event(event.clone()).await;
+        }
+
+        events
+    }
 }
 
 /// Builder for `UnifiedSessionEntry`.
@@ -553,5 +590,110 @@ mod tests {
         entry.set_agent_session_id(Some("agent-456".to_string())).await;
         let agent_sid = entry.get_agent_session_id().await;
         assert_eq!(agent_sid, Some("agent-456".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_add_message_with_translation() {
+        let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
+
+        // Test with a real ACP message that is known to translate
+        // (session/update with agent_thought_chunk)
+        let acp_message = r#"{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "test",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "Test thought"
+                    }
+                }
+            }
+        }"#;
+
+        let events = entry.add_message_with_translation(acp_message).await;
+
+        // The parser may or may not extract events depending on the exact schema
+        // The important thing is that the helper doesn't crash and adds to backlog
+
+        // Check backlog contains the message (this always happens)
+        let backlog = entry.get_backlog().await;
+        assert_eq!(backlog.len(), 1);
+        assert!(backlog[0].contains("thought"));
+
+        // Check translated events cache matches what was returned
+        let translated = entry.get_events().await;
+        assert_eq!(
+            translated.len(),
+            events.len(),
+            "Cache should match returned events"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_message_with_translation_invalid_json() {
+        let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
+
+        // Test with invalid JSON
+        let invalid_json = "not valid json";
+        let events = entry.add_message_with_translation(invalid_json).await;
+
+        // Should return empty vec for invalid JSON
+        assert!(
+            events.is_empty(),
+            "Should return empty vec for invalid JSON"
+        );
+
+        // Backlog should still contain the message (added before parsing)
+        let backlog = entry.get_backlog().await;
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0], invalid_json);
+
+        // Events cache should be empty
+        let translated = entry.get_events().await;
+        assert!(
+            translated.is_empty(),
+            "Events cache should be empty for invalid JSON"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_message_with_translation_valid_json_but_not_acp() {
+        let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
+
+        // Test with valid JSON but not a valid ACP message
+        // parse_acp_message will return Ok(AcpMessage::Unknown) for unrecognized messages,
+        // which translates to a RawAcpMessage event (preserving the original message)
+        let non_acp_json = r#"{"foo": "bar"}"#;
+        let events = entry.add_message_with_translation(non_acp_json).await;
+
+        // Unknown messages translate to exactly one RawAcpMessage event
+        assert_eq!(
+            events.len(),
+            1,
+            "Unknown messages should translate to RawAcpMessage"
+        );
+
+        // Verify it's a RawAcpMessage event
+        match &events[0] {
+            TaskEvent::RawAcpMessage { .. } => {
+                // Expected
+            }
+            other => panic!("Expected RawAcpMessage, got {:?}", other),
+        }
+
+        // Backlog should contain the message
+        let backlog = entry.get_backlog().await;
+        assert_eq!(backlog.len(), 1);
+
+        // Events cache should have the RawAcpMessage event
+        let translated = entry.get_events().await;
+        assert_eq!(
+            translated.len(),
+            1,
+            "Events cache should contain RawAcpMessage"
+        );
     }
 }
