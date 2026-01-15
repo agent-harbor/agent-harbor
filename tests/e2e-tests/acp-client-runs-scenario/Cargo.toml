@@ -32,6 +32,11 @@ name = "assertions"
 path = "tests/assertions.rs"
 harness = true
 
+[[test]]
+name = "api_styles"
+path = "tests/api_styles.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -39,6 +44,11 @@ agent-client-protocol-schema = { workspace = true }
 
 # Scenario format support
 ah-scenario-format = { workspace = true }
+
+# LLM API proxy support (for M15-M17 API style tests)
+anthropic-ai-sdk = "0.2"
+async-openai = "0.29"
+llm-api-proxy = { workspace = true }
 
 # Core dependencies
 anyhow = "1.0"
@@ -53,6 +63,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+
+# Time handling
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# UUID generation
+uuid = { version = "1.0", features = ["v4"] }
 
 # Testing utilities
 tempfile = "3.8"
