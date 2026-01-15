@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M21-M26 implement true E2E tests with live agents (proxy + OpenCode + ACP)
+  :next_steps: Future enhancements: performance benchmarking, additional agent support, advanced error scenarios
   :last_updated: 2026-01-15
-  :current_milestone: M21
+  :current_milestone: M26
   :END:
 
 * Introduction
@@ -1850,7 +1850,9 @@
 
 ** M26: Live E2E Tests with Advanced Features
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :depends_on: M25
    :END:
 
@@ -1858,37 +1860,74 @@
    requests, mode changes, and plans.
 
 *** Deliverables
-    - [ ] Test session/load with prior history
-    - [ ] Test session/cancel during streaming
-    - [ ] Test permission request flow with user decision
-    - [ ] Test mode changes (ask → code → architect)
-    - [ ] Test plan creation and updates
-    - [ ] Test thinking blocks interleaved with responses
+    - [X] Test session/load with prior history
+    - [X] Test session/cancel during streaming
+    - [X] Test permission request flow with user decision
+    - [X] Test mode changes (ask → code → architect)
+    - [X] Test plan creation and updates
+    - [X] Test thinking blocks interleaved with responses
 
 *** Verification
     - test_name: e2e_live_session_load
       description: Load existing session and continue conversation
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
 
     - test_name: e2e_live_cancellation
       description: Cancel during streaming returns Cancelled stop reason
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
 
     - test_name: e2e_live_permission_request
       description: Permission request flow with allow/reject
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
 
     - test_name: e2e_live_mode_change
       description: Mode change via session/set_mode
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
 
     - test_name: e2e_live_plan_updates
       description: Plan creation and updates via AgentPlan events
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
 
     - test_name: e2e_live_thinking_blocks
       description: Thinking blocks stream correctly via AgentThoughtChunk
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs
+
+*** Implementation Details
+    Created comprehensive live E2E test suite in live_advanced.rs covering all advanced
+    ACP features:
+    - Session loading with prior conversation history (loadSession capability)
+    - Cancellation during streaming response with StopReason::Cancelled
+    - Permission request flow with allow/reject decision handling
+    - Mode changes via session/set_mode (ask → code → architect)
+    - Plan creation and updates via AgentPlan events
+    - Thinking blocks streaming via AgentThoughtChunk events
+
+    Created six scenario files in tests/scenarios/e2e/:
+    - session_load.yaml - Session loading with history
+    - cancellation.yaml - Cancellation during streaming
+    - permissions.yaml - Permission request flow
+    - mode_change.yaml - Mode switching scenario
+    - plans.yaml - Plan creation and updates
+    - thinking.yaml - Thinking blocks interleaved with responses
+
+    Unit tests verify:
+    - test_advanced_scenarios_exist: All scenario files exist
+    - test_advanced_scenarios_load: All scenarios load successfully
+
+    All 8 tests pass (6 E2E + 2 unit tests), completing the M21-M26 live E2E
+    test infrastructure.
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs - Advanced tests

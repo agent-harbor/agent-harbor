@@ -1,0 +1,69 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Thinking Blocks E2E
+#
+# This scenario tests thinking blocks streaming via AgentThoughtChunk:
+# 1. User asks for complex problem analysis
+# 2. Agent streams thinking blocks showing reasoning process
+# 3. Thinking blocks are emitted via SessionUpdate::AgentThoughtChunk
+# 4. Assistant response follows the thinking blocks
+
+name: Thinking Blocks E2E
+description: Thinking blocks stream correctly via AgentThoughtChunk events
+tags: [e2e, live, thinking, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'e2e-thinking-session-001'
+
+  # User asks agent to analyze a complex problem
+  - userInputs:
+      - relativeTime: 0
+        input: 'Think through the best architecture for a scalable microservices system'
+        expectedResponse:
+          sessionId: 'e2e-thinking-session-001'
+          stopReason: end_turn
+
+  # Agent streams thinking blocks showing reasoning process
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: 'Let me analyze the requirements for a scalable microservices architecture.'
+          - relativeTime: 200
+            content: 'First, I need to consider service decomposition - breaking down the application into independently deployable services.'
+          - relativeTime: 300
+            content: 'Each service should have a single responsibility and communicate via well-defined APIs (REST or gRPC).'
+          - relativeTime: 400
+            content: 'For scalability, I should consider: load balancing, horizontal scaling, caching strategies, and asynchronous communication patterns.'
+          - relativeTime: 500
+            content: 'Database strategy is critical - should each service have its own database (database per service pattern) or use a shared database?'
+          - relativeTime: 600
+            content: 'Need to think about observability: distributed tracing, centralized logging, and metrics collection are essential for debugging microservices.'
+          - relativeTime: 700
+            content: 'Service discovery and API gateway are needed for routing and managing service instances dynamically.'
+
+      # After thinking, agent provides the final response
+      - assistant:
+          - relativeTime: 800
+            content: |
+              After careful analysis, here is the recommended architecture for a scalable microservices system:
+
+              1. **Service Decomposition**: Break the application into independent services by business capability
+              2. **Communication**: Use REST APIs for synchronous calls and message queues (RabbitMQ/Kafka) for async
+              3. **Data Management**: Implement database per service pattern for loose coupling
+              4. **Scalability**: Use Kubernetes for orchestration with horizontal pod autoscaling
+              5. **API Gateway**: Implement an API gateway (e.g., Kong, Ambassador) for routing and authentication
+              6. **Service Discovery**: Use Kubernetes DNS or Consul for service discovery
+              7. **Observability**: Implement distributed tracing (Jaeger), centralized logging (ELK stack), and metrics (Prometheus)
+              8. **Resilience**: Add circuit breakers (Hystrix), retry logic, and timeout configurations
+
+              This architecture provides high scalability, fault tolerance, and independent deployment of services.
+
+expect:
+  stopReason: end_turn

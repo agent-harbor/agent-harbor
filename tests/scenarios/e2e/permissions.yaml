@@ -1,0 +1,75 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Permission Request E2E
+#
+# This scenario tests the permission request flow:
+# 1. User asks agent to perform a sensitive operation
+# 2. Agent requests permission via agentPermissionRequest
+# 3. User makes a decision (allow/reject)
+# 4. Agent proceeds based on the decision
+
+name: Permission Request E2E
+description: Permission request flow with allow/reject decisions
+tags: [e2e, live, permissions, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'e2e-permission-session-001'
+
+  # User asks agent to delete temporary files
+  - userInputs:
+      - relativeTime: 0
+        input: 'Delete all temporary files in the temp directory'
+        expectedResponse:
+          sessionId: 'e2e-permission-session-001'
+          stopReason: end_turn
+
+  # Agent requests permission before proceeding with deletion
+  - agentPermissionRequest:
+      sessionId: 'e2e-permission-session-001'
+      title: 'Delete Files'
+      message: 'Allow deleting temporary files in the temp directory?'
+      options:
+        - id: allow_once
+          label: 'Allow Once'
+          kind: allow_once
+        - id: reject_once
+          label: 'Deny'
+          kind: reject_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+
+  # After user allows, agent proceeds with the operation
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User granted permission to delete temporary files. Proceeding with the operation.'
+      - assistant:
+          - relativeTime: 100
+            content: 'Permission granted. Deleting temporary files...'
+
+  # Agent executes the deletion
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: delete-temp-1
+      args:
+        command: 'rm -rf temp/*.tmp'
+        description: 'Delete temporary files'
+      result: 'Successfully deleted 5 temporary files'
+      status: ok
+
+  # Agent confirms completion
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Deleted the temporary files successfully. All .tmp files have been removed from the temp directory.'
+
+expect:
+  stopReason: end_turn

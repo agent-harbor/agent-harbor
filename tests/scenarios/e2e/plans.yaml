@@ -1,0 +1,113 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Plan Updates E2E
+#
+# This scenario tests plan creation and updates via AgentPlan events:
+# 1. User requests the agent to create a plan
+# 2. Agent creates a plan with multiple entries
+# 3. Plan is emitted via SessionUpdate::Plan
+# 4. Plan includes content, priority, and status for each entry
+
+name: Plan Updates E2E
+description: Plan creation and updates via AgentPlan events
+tags: [e2e, live, plans, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'e2e-plan-session-001'
+
+  # User asks agent to create a project plan
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a plan for building a REST API with authentication'
+        expectedResponse:
+          sessionId: 'e2e-plan-session-001'
+          stopReason: end_turn
+
+  # Agent thinks about the plan structure
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User wants a plan for building a REST API with authentication. Let me break this down into logical steps.'
+      - assistant:
+          - relativeTime: 100
+            content: 'I will create a comprehensive plan for building your REST API with authentication.'
+
+  # Agent creates a plan with multiple entries
+  - agentPlan:
+      entries:
+        - content: 'Setup project structure and dependencies (Express, TypeScript, database)'
+          priority: high
+          status: pending
+        - content: 'Implement database models for users and sessions'
+          priority: high
+          status: pending
+        - content: 'Create authentication middleware (JWT tokens, password hashing)'
+          priority: high
+          status: pending
+        - content: 'Build user registration and login endpoints'
+          priority: medium
+          status: pending
+        - content: 'Add protected routes that require authentication'
+          priority: medium
+          status: pending
+        - content: 'Write tests for authentication flow'
+          priority: medium
+          status: pending
+        - content: 'Document API endpoints and authentication flow'
+          priority: low
+          status: pending
+
+  # Agent confirms the plan
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I have created a 7-step plan for building your REST API with authentication. The plan covers project setup, database models, authentication middleware, API endpoints, testing, and documentation.'
+
+  # User can now ask about specific steps
+  - userInputs:
+      - relativeTime: 0
+        input: 'Start with the first step'
+        expectedResponse:
+          sessionId: 'e2e-plan-session-001'
+          stopReason: end_turn
+
+  # Agent updates the plan (marks first step as in_progress)
+  - agentPlan:
+      entries:
+        - content: 'Setup project structure and dependencies (Express, TypeScript, database)'
+          priority: high
+          status: in_progress
+        - content: 'Implement database models for users and sessions'
+          priority: high
+          status: pending
+        - content: 'Create authentication middleware (JWT tokens, password hashing)'
+          priority: high
+          status: pending
+        - content: 'Build user registration and login endpoints'
+          priority: medium
+          status: pending
+        - content: 'Add protected routes that require authentication'
+          priority: medium
+          status: pending
+        - content: 'Write tests for authentication flow'
+          priority: medium
+          status: pending
+        - content: 'Document API endpoints and authentication flow'
+          priority: low
+          status: pending
+
+  # Agent starts working on the first step
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Starting with project setup. I will create the initial project structure and install necessary dependencies.'
+
+expect:
+  stopReason: end_turn
