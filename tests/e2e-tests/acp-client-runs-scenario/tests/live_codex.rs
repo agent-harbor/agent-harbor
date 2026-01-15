@@ -52,6 +52,12 @@ fn check_codex_available() -> bool {
     launcher.is_agent_available(AgentType::Codex)
 }
 
+/// Note: Codex tests require OAuth authentication with OpenAI.
+/// These tests will be skipped if:
+/// 1. codex-acp binary is not available
+/// 2. Authentication fails (user not logged in to Codex)
+///
+/// To run these tests, first authenticate with `codex login`.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_codex_simple_text() -> Result<()> {
     init_logging();
@@ -62,6 +68,10 @@ async fn e2e_codex_simple_text() -> Result<()> {
         info!("Skipping test - codex-acp binary not available in PATH");
         return Ok(());
     }
+
+    // Note: This test requires Codex OAuth authentication.
+    // If you see "Authentication required" errors, run `codex login` first.
+    // For CI environments, consider using CODEX_API_KEY if supported.
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -157,14 +167,31 @@ async fn e2e_codex_simple_text() -> Result<()> {
 
             // Create session
             info!("Creating new session...");
-            let session_response = connection
+            let session_result = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
                 })
-                .await
-                .context("Session new failed")?;
+                .await;
+
+            // Check for authentication errors and skip gracefully
+            let session_response = match session_result {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    if err_str.contains("Authentication required")
+                        || err_str.contains("authentication")
+                        || err_str.contains("access token")
+                    {
+                        info!(
+                            "Skipping test - Codex requires OAuth authentication. Run 'codex login' first."
+                        );
+                        return Ok(());
+                    }
+                    return Err(e).context("Session new failed");
+                }
+            };
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
@@ -216,6 +243,8 @@ async fn e2e_codex_simple_text() -> Result<()> {
     Ok(())
 }
 
+/// Note: Codex tests require OAuth authentication with OpenAI.
+/// See e2e_codex_simple_text for details.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_codex_tool_call() -> Result<()> {
     init_logging();
@@ -307,13 +336,31 @@ async fn e2e_codex_tool_call() -> Result<()> {
                 })
                 .await?;
 
-            let session_response = connection
+            let session_result = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
                 })
-                .await?;
+                .await;
+
+            // Check for authentication errors and skip gracefully
+            let session_response = match session_result {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    if err_str.contains("Authentication required")
+                        || err_str.contains("authentication")
+                        || err_str.contains("access token")
+                    {
+                        info!(
+                            "Skipping test - Codex requires OAuth authentication. Run 'codex login' first."
+                        );
+                        return Ok(());
+                    }
+                    return Err(e).context("Session new failed");
+                }
+            };
             let session_id = session_response.session_id.clone();
 
             // Send prompt that triggers tool call
