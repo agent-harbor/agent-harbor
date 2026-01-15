@@ -144,6 +144,91 @@ not ok 9 - tried '-u 65534 -g 65534 symlink ...', expected 0, got EEXIST
 
 → Test: `just pjdfs-file symlink/05.t`
 
+## Testing Branch Directories (M13)
+
+With the Branch Directory Architecture, each branch is exposed as a separate directory under `/mount/branches/<branch-id>/`. You can run pjdfstest against specific branch directories to verify POSIX conformance for branch-isolated filesystems.
+
+### Running Tests on a Branch Directory
+
+#### 1. Mount AgentFS and Create a Branch
+
+```bash
+# Mount AgentFS
+just mount-fuse /tmp/agentfs
+
+# Create a branch using the control interface
+# This requires the ah-cli tool or agentfs-client
+ah agent fs snapshot create --name test-snapshot
+ah agent fs branch create --from test-snapshot --name test-branch
+
+# Note the branch ID returned (e.g., 0000000000000001)
+```
+
+#### 2. Run pjdfstest on the Branch Directory
+
+Once you have a branch, you can run pjdfstest on its directory:
+
+```bash
+# Run the full suite on a branch directory
+just run-pjdfstest /tmp/agentfs/branches/0000000000000001
+
+# Run a specific test category on a branch
+just run-pjdfstest /tmp/agentfs/branches/0000000000000001 chmod/
+
+# Run a specific test file on a branch
+just run-pjdfstest /tmp/agentfs/branches/0000000000000001 chmod/00.t
+```
+
+#### 3. Testing Branch Isolation
+
+To verify branch isolation, create multiple branches and run tests concurrently:
+
+```bash
+# Create two branches
+ah agent fs branch create --from test-snapshot --name branch-a
+ah agent fs branch create --from test-snapshot --name branch-b
+
+# Run tests on branch-a in one terminal
+just run-pjdfstest /tmp/agentfs/branches/0000000000000001 &
+
+# Run tests on branch-b in another terminal
+just run-pjdfstest /tmp/agentfs/branches/0000000000000002 &
+
+# Wait for both to complete
+wait
+
+# Verify no cross-branch interference occurred
+```
+
+### Branch-Specific Considerations
+
+When testing branch directories, be aware of:
+
+1. **Path Structure**: Tests execute within `/mount/branches/<branch-id>/`, not the mount root
+2. **Isolation**: Each branch has independent state - changes in one branch don't affect others
+3. **Snapshots**: Branches created from the same snapshot start with identical content
+4. **Kernel Caching**: Different branch paths have separate kernel cache entries (this is the core benefit of the Branch Directory Architecture)
+
+### Example: Verifying Inode Isolation
+
+Branch directories ensure different branches have different inodes for the same logical file:
+
+```bash
+# Create two branches from the same snapshot
+ah agent fs branch create --from snap1 --name branch-x
+ah agent fs branch create --from snap1 --name branch-y
+
+# Create the same file in both branches
+touch /tmp/agentfs/branches/0000000000000001/test.txt
+touch /tmp/agentfs/branches/0000000000000002/test.txt
+
+# Check inode numbers - they should be different
+stat -c "%i" /tmp/agentfs/branches/0000000000000001/test.txt
+stat -c "%i" /tmp/agentfs/branches/0000000000000002/test.txt
+
+# Different inodes confirm proper kernel cache isolation
+```
+
 ## Tips
 
 - Auto-mount commands (`pjdfs-*`) are most convenient for development
@@ -152,3 +237,4 @@ not ok 9 - tried '-u 65534 -g 65534 symlink ...', expected 0, got EEXIST
 - Test output shows TAP format results for easy parsing
 - Categories help isolate issues (permission vs. operations vs. errors)
 - All commands require root privileges (handled automatically via sudo)
+- **Branch testing**: Use `run-pjdfstest` with branch directory paths to test branch-isolated filesystems
