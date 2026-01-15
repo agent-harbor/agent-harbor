@@ -14,6 +14,9 @@
 pub mod anthropic_to_openai;
 pub mod openai_to_anthropic;
 
+#[cfg(test)]
+mod tests;
+
 use anthropic_ai_sdk::types as anthropic;
 use async_openai::types as openai;
 use serde::{Deserialize, Serialize};
