@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: multi_tool_sequential
+tags: [acp, basic, multi_tool, m11]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the file, then edit it, then execute a command'
+        expectedResponse:
+          sessionId: 'multi-tool-seq'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'multi-tool-seq'
+  - agentToolUse:
+      toolName: read_file
+      toolCallId: read-1
+      args:
+        path: 'example.txt'
+      status: ok
+  - agentToolUse:
+      toolName: edit_file
+      toolCallId: edit-1
+      args:
+        path: 'example.txt'
+        content: 'Updated content'
+      status: ok
+  - agentToolUse:
+      toolName: execute_command
+      toolCallId: exec-1
+      args:
+        command: 'echo done'
+      status: ok
