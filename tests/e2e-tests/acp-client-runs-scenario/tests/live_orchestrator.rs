@@ -13,7 +13,7 @@
 //! - `e2e_orchestrator_connect_acp`: Verifies ACP connection establishment
 //! - `e2e_orchestrator_cleanup`: Verifies process cleanup works correctly
 
-use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::{orchestrator::TestOrchestrator, port_allocator::allocate_port};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -68,8 +68,12 @@ async fn e2e_orchestrator_spawn_proxy() {
         scenario_file.display()
     );
 
+    // Allocate port dynamically
+    let port = allocate_port().await.expect("Failed to allocate port");
+    info!("Allocated port: {}", port);
+
     // Spawn the proxy
-    let result = orchestrator.spawn_proxy(&scenario_file, 18081).await;
+    let result = orchestrator.spawn_proxy(&scenario_file, port).await;
 
     match result {
         Ok(proxy) => {
@@ -77,7 +81,7 @@ async fn e2e_orchestrator_spawn_proxy() {
 
             // Verify proxy properties
             assert!(proxy.pid() > 0, "Proxy PID should be positive");
-            assert_eq!(proxy.port(), 18081, "Proxy port should match");
+            assert_eq!(proxy.port(), port, "Proxy port should match");
             assert_eq!(
                 proxy.scenario_file(),
                 &scenario_file,
@@ -90,7 +94,7 @@ async fn e2e_orchestrator_spawn_proxy() {
             // Verify health check URL
             assert_eq!(
                 proxy.health_url(),
-                "http://localhost:18081/health",
+                format!("http://localhost:{}/health", port),
                 "Health URL should be correct"
             );
 
@@ -157,8 +161,12 @@ async fn e2e_orchestrator_spawn_agent() {
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.expect("Failed to allocate port");
+    info!("Allocated port: {}", port);
+
     // Spawn the agent
-    let result = orchestrator.spawn_agent(18081).await;
+    let result = orchestrator.spawn_agent(port).await;
 
     match result {
         Ok(agent) => {
@@ -180,8 +188,9 @@ async fn e2e_orchestrator_spawn_agent() {
                 "Config should contain test-proxy provider"
             );
             assert!(
-                config_content.contains("localhost:18081"),
-                "Config should point to localhost:18081"
+                config_content.contains(&format!("localhost:{}", port)),
+                "Config should point to localhost:{}",
+                port
             );
 
             // Verify agent is running
@@ -250,8 +259,12 @@ async fn e2e_orchestrator_connect_acp() {
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.expect("Failed to allocate port");
+    info!("Allocated port: {}", port);
+
     // Spawn the agent
-    let agent_result = orchestrator.spawn_agent(18081).await;
+    let agent_result = orchestrator.spawn_agent(port).await;
 
     match agent_result {
         Ok(agent) => {
@@ -339,6 +352,10 @@ async fn e2e_orchestrator_cleanup() {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
+    // Allocate port dynamically
+    let port = allocate_port().await.expect("Failed to allocate port");
+    info!("Allocated port: {}", port);
+
     // Track whether we spawned anything
     let mut spawned_proxy = false;
     let mut spawned_agent = false;
@@ -346,14 +363,14 @@ async fn e2e_orchestrator_cleanup() {
     // Try to spawn proxy
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
     if scenario_file.exists() {
-        if let Ok(_proxy) = orchestrator.spawn_proxy(&scenario_file, 18082).await {
+        if let Ok(_proxy) = orchestrator.spawn_proxy(&scenario_file, port).await {
             info!("Proxy spawned for cleanup test");
             spawned_proxy = true;
         }
     }
 
     // Try to spawn agent
-    if let Ok(_agent) = orchestrator.spawn_agent(18082).await {
+    if let Ok(_agent) = orchestrator.spawn_agent(port).await {
         info!("Agent spawned for cleanup test");
         spawned_agent = true;
     }
