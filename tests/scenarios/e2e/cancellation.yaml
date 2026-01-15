@@ -1,0 +1,54 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Cancellation E2E
+#
+# This scenario tests cancellation during streaming:
+# 1. User sends a prompt
+# 2. Agent starts streaming a long response
+# 3. User cancels the session mid-stream
+# 4. Agent stops streaming and returns StopReason::Cancelled
+
+name: Cancellation E2E
+description: Cancel during streaming returns Cancelled stop reason
+tags: [e2e, live, cancellation, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start
+  - sessionStart:
+      sessionId: 'e2e-cancel-session-001'
+
+  # User sends a prompt that will trigger a long response
+  - userInputs:
+      - relativeTime: 0
+        input: 'Start a long task that involves multiple steps and takes a long time to complete'
+        expectedResponse:
+          sessionId: 'e2e-cancel-session-001'
+          stopReason: cancelled
+
+  # Agent starts responding with a lengthy explanation
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User wants a multi-step task. Let me plan this out step by step.'
+      - assistant:
+          - relativeTime: 100
+            content: 'I will start a comprehensive multi-step process. Step 1: Analyzing requirements...'
+          - relativeTime: 200
+            content: 'Step 2: Gathering dependencies and resources...'
+          - relativeTime: 300
+            content: 'Step 3: Beginning implementation phase...'
+
+  # User cancels the session while the response is still streaming
+  # This should trigger the agent to stop immediately
+  - userCancelSession: true
+
+  # The PromptResponse should return with StopReason::Cancelled
+  # (This is validated in the expectedResponse above in userInputs)
+
+expect:
+  stopReason: cancelled

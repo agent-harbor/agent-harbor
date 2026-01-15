@@ -1,0 +1,105 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Session Load E2E
+#
+# This scenario tests session loading with prior history:
+# 1. Historical events establish context (pre-load)
+# 2. Session load boundary with loadSession capability
+# 3. Live conversation continues from where it left off
+# 4. Agent has access to historical context
+
+name: Session Load E2E
+description: Load existing session and continue conversation with prior history
+tags: [e2e, live, session_load, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Historical conversation (pre-load)
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  # Turn 1: Establish project context
+  - userInputs:
+      - relativeTime: 0
+        input: 'I am building a web application with React'
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User is building a React web application. This is important context.'
+      - assistant:
+          - relativeTime: 100
+            content: 'Great! I can help you with your React application. What would you like to build?'
+
+  # Turn 2: Create a component
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a Button component'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will create a Button component for you.'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-button-1
+      args:
+        file_path: 'Button.jsx'
+        content: |
+          export function Button({ children, onClick }) {
+            return <button onClick={onClick}>{children}</button>;
+          }
+      result: 'File created successfully'
+      status: ok
+
+  # Session load boundary - historical context should be available
+  - sessionStart:
+      sessionId: 'e2e-session-load-001'
+      loadSession: true
+      expectedPromptResponse:
+        sessionId: 'e2e-session-load-001'
+        stopReason: end_turn
+
+  # Live conversation (post-load) - continues from prior history
+  - userInputs:
+      - relativeTime: 0
+        input: 'Now add TypeScript types to the Button component'
+        expectedResponse:
+          sessionId: 'e2e-session-load-001'
+          stopReason: end_turn
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User wants TypeScript types for the Button component we created earlier. I remember we created Button.jsx.'
+      - assistant:
+          - relativeTime: 100
+            content: 'I will convert the Button component to TypeScript with proper types.'
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-button-1
+      args:
+        file_path: 'Button.jsx'
+        old_string: 'export function Button({ children, onClick }) {'
+        new_string: |
+          interface ButtonProps {
+            children: React.ReactNode;
+            onClick: () => void;
+          }
+
+          export function Button({ children, onClick }: ButtonProps) {
+      result: 'File edited successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I have added TypeScript types to the Button component, including a ButtonProps interface.'
+
+expect:
+  stopReason: end_turn

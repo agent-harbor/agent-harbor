@@ -1,0 +1,80 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M26: Mode Change E2E
+#
+# This scenario tests mode changes via session/set_mode:
+# 1. User requests a mode change
+# 2. Agent switches mode via setMode event
+# 3. CurrentModeUpdate event is emitted
+# 4. Agent operates in the new mode
+
+name: Mode Change E2E
+description: Mode change via session/set_mode with CurrentModeUpdate events
+tags: [e2e, live, mode_change, m26, advanced]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # Session start in default "ask" mode
+  - sessionStart:
+      sessionId: 'e2e-mode-session-001'
+
+  # User requests to switch to code mode
+  - userInputs:
+      - relativeTime: 0
+        input: 'Switch to code mode so you can help me write some code'
+        expectedResponse:
+          sessionId: 'e2e-mode-session-001'
+          stopReason: end_turn
+
+  # Agent switches to code mode
+  - setMode:
+      modeId: 'code'
+
+  # Agent responds in code mode
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'User wants to switch to code mode. Updating mode and adjusting behavior for coding tasks.'
+      - assistant:
+          - relativeTime: 100
+            content: 'Switched to code mode. I am now optimized for writing and reviewing code. What would you like to build?'
+
+  # User now asks for code in the new mode
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write a function to calculate fibonacci numbers'
+        expectedResponse:
+          sessionId: 'e2e-mode-session-001'
+          stopReason: end_turn
+
+  # Agent responds with code (operating in code mode)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will create a fibonacci function for you.'
+
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-fib-1
+      args:
+        file_path: 'fibonacci.py'
+        content: |
+          def fibonacci(n: int) -> int:
+              """Calculate the nth Fibonacci number."""
+              if n <= 1:
+                  return n
+              return fibonacci(n - 1) + fibonacci(n - 2)
+      result: 'File created successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Created fibonacci.py with a recursive implementation of the Fibonacci sequence.'
+
+expect:
+  stopReason: end_turn
