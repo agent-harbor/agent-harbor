@@ -1294,8 +1294,8 @@ fn test_agent_settings_field_count() {
     .expect("write log");
 
     assert_eq!(
-        state.agent.field_count, 9,
-        "Agent settings should have 9 fields (sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output) (log: {log_hint})"
+        state.agent.field_count, 8,
+        "Agent settings should have 8 fields (sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path) (log: {log_hint})"
     );
 }
 
@@ -1336,8 +1336,8 @@ fn test_mcp_config_path_whitespace_handling() {
 
     // Navigate to Agent Settings tab
     state.active_tab = SettingsTab::AgentSettings;
-    // Select the MCP config path field (index 9)
-    state.agent.selected_field = 9;
+    // Select the MCP config path field (index 7)
+    state.agent.selected_field = 7;
 
     // Start editing the MCP config path field
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1729,5 +1729,106 @@ fn test_save_to_scope_persists_agent_settings_section() {
     assert!(
         contents.contains("record-sessions = false"),
         "Config should persist record-sessions flag (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_tab_navigation_to_config_path() {
+    let (mut log, log_path) = common::create_test_log("agent_tab_nav_config_path");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab
+    state.active_tab = SettingsTab::AgentSettings;
+
+    writeln!(
+        log,
+        "Initial selected field: {}",
+        state.agent.selected_field
+    )
+    .expect("write log");
+    assert_eq!(state.agent.selected_field, 0, "Should start at first field");
+
+    // Navigate through all fields in Agent Execution Settings section (fields 0-6)
+    for expected_field in 0..7 {
+        assert_eq!(
+            state.agent.selected_field, expected_field,
+            "Should be at field {} (log: {log_hint})",
+            expected_field
+        );
+        state.agent.next_field();
+    }
+
+    writeln!(
+        log,
+        "After navigating through Agent Execution Settings: field {}",
+        state.agent.selected_field
+    )
+    .expect("write log");
+
+    // Should now be at Config Path field (field 7)
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Should navigate to Config Path field (7) after Agent Execution Settings (log: {log_hint})"
+    );
+
+    // Verify we can navigate further (should wrap around)
+    state.agent.next_field();
+    assert_eq!(
+        state.agent.selected_field, 0,
+        "Should wrap around to first field (0) after Config Path (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_reverse_tab_navigation_from_config_path() {
+    let (mut log, log_path) = common::create_test_log("agent_reverse_tab_nav_config_path");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab and select Config Path field
+    state.active_tab = SettingsTab::AgentSettings;
+    state.agent.selected_field = 7; // Config Path field
+
+    writeln!(
+        log,
+        "Starting at Config Path field: {}",
+        state.agent.selected_field
+    )
+    .expect("write log");
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Should start at Config Path field"
+    );
+
+    // Navigate backward (Shift+Tab)
+    state.agent.previous_field();
+    writeln!(log, "After previous_field: {}", state.agent.selected_field).expect("write log");
+
+    // Should go to last field in Agent Execution Settings (Record Sessions, field 6)
+    assert_eq!(
+        state.agent.selected_field, 6,
+        "Should navigate back to Record Sessions field (6) from Config Path (log: {log_hint})"
+    );
+
+    // Verify we can continue navigating backward through Agent Execution Settings
+    for expected_field in (0..6).rev() {
+        state.agent.previous_field();
+        assert_eq!(
+            state.agent.selected_field, expected_field,
+            "Should navigate to field {} (log: {log_hint})",
+            expected_field
+        );
+    }
+
+    // Should wrap around to Config Path field
+    state.agent.previous_field();
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Should wrap around to Config Path field (7) (log: {log_hint})"
     );
 }

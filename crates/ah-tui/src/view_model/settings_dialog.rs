@@ -264,7 +264,7 @@ impl Default for AgentSettingsTabState {
     fn default() -> Self {
         Self {
             selected_field: 0,
-            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
+            field_count: 8, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
@@ -286,7 +286,7 @@ impl AgentSettingsTabState {
     pub fn from_settings(settings: &crate::Settings) -> Self {
         Self {
             selected_field: 0,
-            field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
+            field_count: 8, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path
             sandbox_profile: "local".to_string(),
             working_copy_mode: "auto".to_string(),
             fs_snapshots_provider: "auto".to_string(),
@@ -1463,8 +1463,8 @@ impl SettingsDialogState {
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                // For MCP config path field (field 9), enter edit mode
-                if self.agent.selected_field == 9 {
+                // For MCP config path field (field 7), enter edit mode
+                if self.agent.selected_field == 7 {
                     self.agent.mcp_config_path_editing = true;
                     self.agent.mcp_config_path_buffer =
                         self.agent.mcp_config_path.clone().unwrap_or_default();
@@ -1476,7 +1476,7 @@ impl SettingsDialogState {
             }
             KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
                 // Don't cycle for MCP config path field
-                if self.agent.selected_field == 9 {
+                if self.agent.selected_field == 7 {
                     return false;
                 }
                 // Cycle through enum values backward
