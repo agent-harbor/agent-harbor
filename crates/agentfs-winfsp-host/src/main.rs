@@ -9,7 +9,7 @@
 #[cfg(target_os = "windows")]
 use agentfs_core::{BranchId, FsCore, OpenOptions, ShareMode};
 #[cfg(target_os = "windows")]
-use agentfs_proto::{BranchBindRequest, BranchCreateRequest};
+use agentfs_proto::BranchCreateRequest;
 use anyhow::Result;
 use clap::Parser;
 #[cfg(target_os = "windows")]
@@ -37,6 +37,33 @@ struct Args {
     config: Option<PathBuf>,
 }
 
+/// M6: Classifies WinFsp mount paths to support the Branch Directory Architecture.
+/// Paths are organized as:
+/// - "\" - root directory containing "branches" and ".agentfs"
+/// - "\branches" - container for all branches
+/// - "\branches\<16-hex>" - root of a specific branch
+/// - "\branches\<16-hex>\path\to\file" - files within a branch
+/// - "\.agentfs" - control directory
+/// - "\.agentfs\control" - control file for management operations
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(target_os = "windows")]
+pub enum ResolvedPath {
+    /// Root directory "\"
+    Root,
+    /// The \branches container directory
+    BranchesContainer,
+    /// Root of a specific branch: \branches\<16-hex>
+    BranchRoot(BranchId),
+    /// Path within a branch: \branches\<16-hex>\path\to\file
+    BranchPath(BranchId, PathBuf),
+    /// The \.agentfs control directory
+    ControlDir,
+    /// The \.agentfs\control file
+    ControlFile,
+    /// Path does not exist or is invalid
+    NotFound,
+}
+
 /// File context stored in WinFsp's FileContext pointer
 #[derive(Clone)]
 #[cfg(target_os = "windows")]
@@ -54,6 +81,115 @@ struct AgentFsWinFsp {
     volume_label: Mutex<String>,
     #[cfg(target_os = "windows")]
     open_handles: Mutex<HashMap<winfsp::winfsp::FileContext, FileContext>>,
+}
+
+/// M6: Resolves a WinFsp path to its classification in the branch directory structure.
+///
+/// # Path Structure
+/// - "\" -> Root
+/// - "\branches" -> BranchesContainer
+/// - "\branches\<16-hex>" -> BranchRoot(BranchId)
+/// - "\branches\<16-hex>\..." -> BranchPath(BranchId, PathBuf)
+/// - "\.agentfs" -> ControlDir
+/// - "\.agentfs\control" -> ControlFile
+/// - Anything else -> NotFound
+#[cfg(target_os = "windows")]
+fn resolve_winfsp_path(path: &Path) -> ResolvedPath {
+    let components: Vec<_> = path.components().collect();
+
+    // Root directory
+    if components.is_empty()
+        || (components.len() == 1
+            && (components[0] == std::path::Component::RootDir
+                || matches!(components[0], std::path::Component::Prefix(_))))
+    {
+        return ResolvedPath::Root;
+    }
+
+    // Skip the root/prefix component if present
+    let start = if matches!(
+        components.first(),
+        Some(std::path::Component::RootDir) | Some(std::path::Component::Prefix(_))
+    ) {
+        1
+    } else {
+        0
+    };
+
+    if start >= components.len() {
+        return ResolvedPath::Root;
+    }
+
+    let first = match components[start] {
+        std::path::Component::Normal(s) => s,
+        _ => return ResolvedPath::NotFound,
+    };
+
+    // Check for \branches
+    if first == "branches" {
+        if components.len() == start + 1 {
+            // Exactly "\branches"
+            return ResolvedPath::BranchesContainer;
+        }
+
+        // Extract branch ID from second component
+        let branch_str = match components[start + 1] {
+            std::path::Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        let branch_str = match branch_str.to_str() {
+            Some(s) => s,
+            None => return ResolvedPath::NotFound,
+        };
+
+        // Parse as 16-hex BranchId
+        let branch_id = match branch_str.parse::<BranchId>() {
+            Ok(id) => id,
+            Err(_) => return ResolvedPath::NotFound,
+        };
+
+        if components.len() == start + 2 {
+            // Exactly "\branches\<id>"
+            return ResolvedPath::BranchRoot(branch_id);
+        }
+
+        // Build path within branch from remaining components
+        let mut branch_path = PathBuf::new();
+        branch_path.push("/");
+        for component in &components[(start + 2)..] {
+            if let std::path::Component::Normal(s) = component {
+                branch_path.push(s);
+            } else {
+                return ResolvedPath::NotFound;
+            }
+        }
+
+        return ResolvedPath::BranchPath(branch_id, branch_path);
+    }
+
+    // Check for \.agentfs
+    if first == ".agentfs" {
+        if components.len() == start + 1 {
+            // Exactly "\.agentfs"
+            return ResolvedPath::ControlDir;
+        }
+
+        let second = match components[start + 1] {
+            std::path::Component::Normal(s) => s,
+            _ => return ResolvedPath::NotFound,
+        };
+
+        if second == "control" && components.len() == start + 2 {
+            // Exactly "\.agentfs\control"
+            return ResolvedPath::ControlFile;
+        }
+
+        return ResolvedPath::NotFound;
+    }
+
+    // Unknown path
+    ResolvedPath::NotFound
 }
 
 #[cfg(target_os = "windows")]
@@ -82,12 +218,38 @@ impl AgentFsWinFsp {
         self.open_handles.lock().unwrap().remove(&file_context);
     }
 
+    /// M6: Gets the client PID for branch-aware operations.
+    /// Returns the current process ID as a placeholder.
+    #[cfg(target_os = "windows")]
+    fn get_client_pid(&self) -> u32 {
+        // TODO: Extract actual client PID from WinFsp request context
+        // For now, use current process ID
+        std::process::id()
+    }
+
     fn convert_path(&self, file_name: &CStr) -> Result<String> {
         let path_str = file_name.to_str()?;
         if path_str.is_empty() {
             Ok("/".to_string())
         } else {
             Ok(format!("/{}", path_str.replace('\\', "/")))
+        }
+    }
+
+    /// M6: Converts a WinFsp path (CStr) to a PathBuf for resolve_winfsp_path.
+    /// Windows paths use backslash as separator.
+    #[cfg(target_os = "windows")]
+    fn path_from_cstr(&self, file_name: &CStr) -> PathBuf {
+        let path_str = file_name.to_str().unwrap_or("");
+        if path_str.is_empty() {
+            PathBuf::from("\\")
+        } else {
+            // Ensure path starts with backslash for consistency
+            if path_str.starts_with('\\') {
+                PathBuf::from(path_str)
+            } else {
+                PathBuf::from(format!("\\{}", path_str))
+            }
         }
     }
 
@@ -196,12 +358,40 @@ impl FileSystem for AgentFsWinFsp {
         _p_file_attributes: Option<&mut FileAttributes>,
         _security_descriptor: Option<&mut SecurityDescriptor>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let path = self.convert_path(file_name)?;
-        let _attrs = self.core.getattr(path.as_ref())?;
+        // M6: Resolve path using branch directory structure
+        let path = self.path_from_cstr(file_name);
+        let resolved = resolve_winfsp_path(&path);
 
-        // For now, return success with minimal security descriptor
-        // TODO: Implement proper security descriptor mapping
-        Ok(())
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                // Virtual directories always exist
+                if let Some(attrs) = _p_file_attributes {
+                    *attrs = FileAttributes::DIRECTORY;
+                }
+                Ok(())
+            }
+            ResolvedPath::BranchRoot(_) => {
+                // Branch root directories exist if the branch exists
+                if let Some(attrs) = _p_file_attributes {
+                    *attrs = FileAttributes::DIRECTORY;
+                }
+                Ok(())
+            }
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Query the actual file in the branch
+                let client_pid = self.get_client_pid();
+                let _attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+                Ok(())
+            }
+            ResolvedPath::ControlFile => {
+                // Control file exists
+                if let Some(attrs) = _p_file_attributes {
+                    *attrs = FileAttributes::ARCHIVE;
+                }
+                Ok(())
+            }
+            ResolvedPath::NotFound => Err("Path not found".into()),
+        }
     }
 
     fn create(
@@ -215,46 +405,54 @@ impl FileSystem for AgentFsWinFsp {
         file_context: &mut winfsp::winfsp::FileContext,
         file_info: &mut FileInfo,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let path = self.convert_path(file_name)?;
-        let options = self.convert_open_options(create_options, granted_access);
+        // M6: Resolve path using branch directory structure
+        let path = self.path_from_cstr(file_name);
+        let resolved = resolve_winfsp_path(&path);
 
-        // Check if it's a directory creation
-        let is_dir = (create_options.create_options & winfsp::winfsp::FILE_DIRECTORY_FILE) != 0;
+        match resolved {
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile => {
+                // Cannot create virtual directories or control files
+                return Err("Cannot create virtual directory or control file".into());
+            }
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                let client_pid = self.get_client_pid();
+                let options = self.convert_open_options(create_options, granted_access);
 
-        let handle_id = if is_dir {
-            // Directory creation
-            self.core.mkdir(path.as_ref(), 0o755)?;
-            // For directories, we need to open a handle for readdir operations
-            self.core.open(
-                path.as_ref(),
-                &OpenOptions {
-                    read: true,
-                    write: false,
-                    create: false,
-                    truncate: false,
-                    append: false,
-                    share: vec![ShareMode::Read],
-                    stream: None,
-                },
-            )?
-        } else {
-            // File creation
-            self.core.create(path.as_ref(), &options)?
-        };
+                // Check if it's a directory creation
+                let is_dir =
+                    (create_options.create_options & winfsp::winfsp::FILE_DIRECTORY_FILE) != 0;
 
-        // Get attributes for file info
-        let attrs = self.core.getattr(path.as_ref())?;
-        *file_info = self.convert_file_info(&attrs);
+                let handle_id = if is_dir {
+                    // Directory creation within branch
+                    self.core.mkdir_in_branch(branch_id, &client_pid, branch_path, 0o755)?;
+                    // Open handle for readdir operations
+                    self.core.opendir_in_branch(branch_id, &client_pid, branch_path)?
+                } else {
+                    // File creation within branch
+                    self.core.create_in_branch(branch_id, &client_pid, branch_path, &options)?
+                };
 
-        // Store context
-        let context = FileContext {
-            handle_id,
-            branch_id: self.core.current_branch(),
-            pending_delete: false,
-        };
-        self.set_file_context(*file_context, context);
+                // Get attributes for file info
+                let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+                *file_info = self.convert_file_info(&attrs);
 
-        Ok(())
+                // Store context
+                let context = FileContext {
+                    handle_id,
+                    branch_id,
+                    path: file_name.to_str()?.to_string(),
+                    pending_delete: false,
+                };
+                self.set_file_context(*file_context, context);
+
+                Ok(())
+            }
+            ResolvedPath::NotFound => Err("Invalid path for create operation".into()),
+        }
     }
 
     fn open(
@@ -265,24 +463,86 @@ impl FileSystem for AgentFsWinFsp {
         file_context: &mut winfsp::winfsp::FileContext,
         file_info: &mut FileInfo,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let path = self.convert_path(file_name)?;
-        let options = self.convert_open_options(create_options, granted_access);
+        // M6: Resolve path using branch directory structure
+        let path = self.path_from_cstr(file_name);
+        let resolved = resolve_winfsp_path(&path);
 
-        let handle_id = self.core.open(path.as_ref(), &options)?;
+        match resolved {
+            ResolvedPath::Root | ResolvedPath::BranchesContainer | ResolvedPath::ControlDir => {
+                // Virtual directories - create synthetic directory handle
+                // Use a special handle ID (0) to indicate virtual directory
+                let context = FileContext {
+                    handle_id: agentfs_core::HandleId(0),
+                    branch_id: BranchId(ulid::Ulid::nil()),
+                    path: file_name.to_str()?.to_string(),
+                    pending_delete: false,
+                };
+                self.set_file_context(*file_context, context);
 
-        // Get attributes for file info
-        let attrs = self.core.getattr(path.as_ref())?;
-        *file_info = self.convert_file_info(&attrs);
+                // Set directory attributes
+                *file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::DIRECTORY;
+                Ok(())
+            }
+            ResolvedPath::BranchRoot(branch_id) => {
+                // Branch root directory - open the root of the branch
+                let client_pid = self.get_client_pid();
+                let branch_path = std::path::Path::new("/");
+                let handle_id = self.core.opendir_in_branch(branch_id, &client_pid, branch_path)?;
 
-        // Store context
-        let context = FileContext {
-            handle_id,
-            branch_id: self.core.current_branch(),
-            pending_delete: false,
-        };
-        self.set_file_context(*file_context, context);
+                let context = FileContext {
+                    handle_id,
+                    branch_id,
+                    path: file_name.to_str()?.to_string(),
+                    pending_delete: false,
+                };
+                self.set_file_context(*file_context, context);
 
-        Ok(())
+                // Set directory attributes
+                *file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::DIRECTORY;
+                Ok(())
+            }
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Open file or directory within branch
+                let client_pid = self.get_client_pid();
+                let options = self.convert_open_options(create_options, granted_access);
+
+                let handle_id =
+                    self.core.open_in_branch(branch_id, &client_pid, branch_path, &options)?;
+
+                // Get attributes for file info
+                let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+                *file_info = self.convert_file_info(&attrs);
+
+                // Store context
+                let context = FileContext {
+                    handle_id,
+                    branch_id,
+                    path: file_name.to_str()?.to_string(),
+                    pending_delete: false,
+                };
+                self.set_file_context(*file_context, context);
+
+                Ok(())
+            }
+            ResolvedPath::ControlFile => {
+                // Control file - create synthetic file handle
+                let context = FileContext {
+                    handle_id: agentfs_core::HandleId(1), // Special handle for control file
+                    branch_id: BranchId(ulid::Ulid::nil()),
+                    path: file_name.to_str()?.to_string(),
+                    pending_delete: false,
+                };
+                self.set_file_context(*file_context, context);
+
+                // Set file attributes
+                *file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::ARCHIVE;
+                Ok(())
+            }
+            ResolvedPath::NotFound => Err("Path not found".into()),
+        }
     }
 
     fn overwrite(
@@ -298,10 +558,15 @@ impl FileSystem for AgentFsWinFsp {
         // Truncate the file
         self.core.truncate(ctx.handle_id, 0)?;
 
-        // Update file info
-        let path = "/".to_string(); // TODO: Store path in context for proper getattr
-        let attrs = self.core.getattr(path.as_ref())?;
-        *file_info = self.convert_file_info(&attrs);
+        // M6: Update file info using stored path and branch context
+        let path = self.path_from_cstr(&std::ffi::CString::new(ctx.path.clone())?);
+        let resolved = resolve_winfsp_path(&path);
+
+        if let ResolvedPath::BranchPath(branch_id, ref branch_path) = resolved {
+            let client_pid = self.get_client_pid();
+            let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+            *file_info = self.convert_file_info(&attrs);
+        }
 
         Ok(())
     }
@@ -396,11 +661,15 @@ impl FileSystem for AgentFsWinFsp {
 
         let bytes_written = self.core.write(ctx.handle_id, offset, buffer)?;
 
-        // Update file info
-        // TODO: Get path from context for proper getattr
-        let path = "/".to_string();
-        let attrs = self.core.getattr(path.as_ref())?;
-        *file_info = self.convert_file_info(&attrs);
+        // M6: Update file info using stored path and branch context
+        let path = self.path_from_cstr(&std::ffi::CString::new(ctx.path.clone())?);
+        let resolved = resolve_winfsp_path(&path);
+
+        if let ResolvedPath::BranchPath(branch_id, ref branch_path) = resolved {
+            let client_pid = self.get_client_pid();
+            let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+            *file_info = self.convert_file_info(&attrs);
+        }
 
         Ok(bytes_written as u32)
     }
@@ -458,13 +727,18 @@ impl FileSystem for AgentFsWinFsp {
             birthtime_nsec: 0,
         };
 
-        // TODO: Need path to set times
-        let path = "/".to_string();
-        self.core.set_times(path.as_ref(), times)?;
+        // M6: Set times using stored path and branch context
+        let path = self.path_from_cstr(&std::ffi::CString::new(ctx.path.clone())?);
+        let resolved = resolve_winfsp_path(&path);
 
-        // Update file info
-        let attrs = self.core.getattr(path.as_ref())?;
-        *file_info = self.convert_file_info(&attrs);
+        if let ResolvedPath::BranchPath(branch_id, ref branch_path) = resolved {
+            let client_pid = self.get_client_pid();
+            self.core.set_times_in_branch(branch_id, &client_pid, branch_path, times)?;
+
+            // Update file info
+            let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+            *file_info = self.convert_file_info(&attrs);
+        }
 
         Ok(())
     }
@@ -490,18 +764,39 @@ impl FileSystem for AgentFsWinFsp {
         file_context: winfsp::winfsp::FileContext,
         file_name: &CStr,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let path = self.convert_path(file_name)?;
+        // M6: Resolve path using branch directory structure
+        let path = self.path_from_cstr(file_name);
+        let resolved = resolve_winfsp_path(&path);
 
-        // Check if it's a directory and if it's empty
-        let attrs = self.core.getattr(path.as_ref())?;
-        if attrs.is_dir {
-            let entries = self.core.readdir(path.as_ref())?;
-            if !entries.is_empty() {
-                return Err("Directory not empty".into());
+        match resolved {
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile => {
+                // Cannot delete virtual directories or control files
+                Err("Cannot delete virtual directory or control file".into())
             }
-        }
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Check if file/directory can be deleted within branch
+                let client_pid = self.get_client_pid();
+                let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
 
-        Ok(())
+                if attrs.is_dir {
+                    // For directories, check if empty by opening and reading
+                    let handle_id =
+                        self.core.opendir_in_branch(branch_id, &client_pid, branch_path)?;
+                    let has_entries = self.core.readdir(&client_pid, handle_id)?.is_some();
+                    self.core.close(handle_id)?;
+
+                    if has_entries {
+                        return Err("Directory not empty".into());
+                    }
+                }
+                Ok(())
+            }
+            ResolvedPath::NotFound => Err("Path not found".into()),
+        }
     }
 
     fn rename(
@@ -511,11 +806,34 @@ impl FileSystem for AgentFsWinFsp {
         new_file_name: &CStr,
         _replace_if_exists: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let old_path = self.convert_path(file_name)?;
-        let new_path = self.convert_path(new_file_name)?;
+        // M6: Resolve paths using branch directory structure
+        let old_path = self.path_from_cstr(file_name);
+        let new_path = self.path_from_cstr(new_file_name);
+        let old_resolved = resolve_winfsp_path(&old_path);
+        let new_resolved = resolve_winfsp_path(&new_path);
 
-        self.core.rename(old_path.as_ref(), new_path.as_ref(), _replace_if_exists)?;
-        Ok(())
+        match (old_resolved, new_resolved) {
+            (
+                ResolvedPath::BranchPath(old_branch_id, ref old_branch_path),
+                ResolvedPath::BranchPath(new_branch_id, ref new_branch_path),
+            ) => {
+                // Both paths must be in the same branch
+                if old_branch_id != new_branch_id {
+                    return Err("Cannot rename across branches".into());
+                }
+
+                let client_pid = self.get_client_pid();
+                self.core.rename_in_branch(
+                    old_branch_id,
+                    &client_pid,
+                    old_branch_path,
+                    new_branch_path,
+                    _replace_if_exists,
+                )?;
+                Ok(())
+            }
+            _ => Err("Invalid rename operation - can only rename within same branch".into()),
+        }
     }
 
     fn get_security(
@@ -545,24 +863,68 @@ impl FileSystem for AgentFsWinFsp {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ctx = self.get_file_context(file_context).ok_or("Invalid file context")?;
 
-        // TODO: Need to track path in context
-        let path = "/".to_string();
+        // M6: Resolve the directory path to determine what to list
+        let path = self.path_from_cstr(&std::ffi::CString::new(ctx.path.clone())?);
+        let resolved = resolve_winfsp_path(&path);
 
-        let entries = self.core.readdir(path.as_ref())?;
+        match resolved {
+            ResolvedPath::Root => {
+                // List virtual directories in root: "branches" and ".agentfs"
+                let mut file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::DIRECTORY;
 
-        for entry in entries {
-            let mut file_info = FileInfo::default();
-            file_info.file_attributes = if entry.is_dir {
-                FileAttributes::DIRECTORY
-            } else {
-                FileAttributes::ARCHIVE
-            };
-            file_info.file_size = entry.len;
+                buffer.add("branches", &file_info)?;
+                buffer.add(".agentfs", &file_info)?;
+                Ok(())
+            }
+            ResolvedPath::BranchesContainer => {
+                // List all branches
+                let client_pid = self.get_client_pid();
+                let branches = self.core.branch_list(&client_pid)?;
 
-            buffer.add(&entry.name, &file_info)?;
+                let mut file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::DIRECTORY;
+
+                for branch_info in branches {
+                    let branch_name = format!("{:016x}", branch_info.id.0);
+                    buffer.add(&branch_name, &file_info)?;
+                }
+                Ok(())
+            }
+            ResolvedPath::ControlDir => {
+                // List control file
+                let mut file_info = FileInfo::default();
+                file_info.file_attributes = FileAttributes::ARCHIVE;
+                buffer.add("control", &file_info)?;
+                Ok(())
+            }
+            ResolvedPath::BranchRoot(branch_id) | ResolvedPath::BranchPath(branch_id, _) => {
+                // List directory contents within branch
+                let client_pid = self.get_client_pid();
+
+                // Read all entries from the directory handle
+                loop {
+                    match self.core.readdir(&client_pid, ctx.handle_id) {
+                        Ok(Some(entry)) => {
+                            let mut file_info = FileInfo::default();
+                            file_info.file_attributes = if entry.is_dir {
+                                FileAttributes::DIRECTORY
+                            } else {
+                                FileAttributes::ARCHIVE
+                            };
+                            file_info.file_size = entry.len;
+
+                            buffer.add(&entry.name, &file_info)?;
+                        }
+                        Ok(None) => break,
+                        Err(err) => return Err(Box::new(err)),
+                    }
+                }
+                Ok(())
+            }
+            ResolvedPath::ControlFile => Err("Cannot read directory on control file".into()),
+            ResolvedPath::NotFound => Err("Directory not found".into()),
         }
-
-        Ok(())
     }
 
     fn get_dir_info_by_name(
@@ -571,10 +933,35 @@ impl FileSystem for AgentFsWinFsp {
         file_name: &CStr,
         dir_info: &mut FileInfo,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let path = self.convert_path(file_name)?;
-        let attrs = self.core.getattr(path.as_ref())?;
-        *dir_info = self.convert_file_info(&attrs);
-        Ok(())
+        // M6: Resolve path using branch directory structure
+        let path = self.path_from_cstr(file_name);
+        let resolved = resolve_winfsp_path(&path);
+
+        match resolved {
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::ControlDir
+            | ResolvedPath::BranchRoot(_) => {
+                // Virtual directories
+                *dir_info = FileInfo::default();
+                dir_info.file_attributes = FileAttributes::DIRECTORY;
+                Ok(())
+            }
+            ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                // Get attributes from branch
+                let client_pid = self.get_client_pid();
+                let attrs = self.core.getattr_in_branch(branch_id, &client_pid, branch_path)?;
+                *dir_info = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::ControlFile => {
+                // Control file
+                *dir_info = FileInfo::default();
+                dir_info.file_attributes = FileAttributes::ARCHIVE;
+                Ok(())
+            }
+            ResolvedPath::NotFound => Err("Path not found".into()),
+        }
     }
 
     fn control(
@@ -595,9 +982,12 @@ impl FileSystem for AgentFsWinFsp {
             0x80000002 => {
                 // AGENTFS_IOCTL_BRANCH_CREATE
                 let request: BranchCreateRequest = serde_json::from_slice(input_buffer)?;
-                let branch_id = self
-                    .core
-                    .branch_create_from_snapshot(request.from_snapshot, request.name.as_deref())?;
+                let client_pid = self.get_client_pid();
+                let branch_id = self.core.branch_create_from_snapshot(
+                    &client_pid,
+                    request.from_snapshot,
+                    request.name.as_deref(),
+                )?;
                 let response = agentfs_proto::BranchCreateResponse { branch_id };
                 let json = serde_json::to_string(&response)?;
                 let bytes = json.as_bytes();
@@ -606,11 +996,12 @@ impl FileSystem for AgentFsWinFsp {
                 Ok(copy_len as u32)
             }
             0x80000003 => {
-                // AGENTFS_IOCTL_BRANCH_BIND
-                let request: BranchBindRequest = serde_json::from_slice(input_buffer)?;
-                let pid = request.pid.unwrap_or_else(|| std::process::id());
-                self.core.bind_process_to_branch_with_pid(request.branch_id, pid)?;
-                Ok(0)
+                // M6: AGENTFS_IOCTL_BRANCH_BIND is removed - use path-based branching via \branches\<id>\...
+                // BranchBind no longer exists in WinFsp mode with branch directories
+                Err(
+                    "BranchBind is not supported - use path-based access \\branches\\<id>\\..."
+                        .into(),
+                )
             }
             _ => Err(format!("Unknown control code: {:#x}", control_code).into()),
         }

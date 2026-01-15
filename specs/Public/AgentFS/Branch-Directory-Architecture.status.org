@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M6 implementation - add WinFsp adapter branch directories with path-based resolution
+  :next_steps: Begin M7 implementation - rename bind_process_to_branch to bind_process_to_branch_for_interpose
   :last_updated: 2026-01-15
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -380,27 +380,27 @@
 *** Verification
     - test_name: test_fskit_path_resolution
       description: FSKit resolves branch path prefixes correctly
-      status: verified via linting (code compiles without errors)
+      status: pending
 
     - test_name: just test-rust
       description: All tests pass with new FSKit adapter
-      status: verified via linting (code compiles without errors on Linux)
+      status: pending
 
 *** Key Source Files
     - crates/agentfs-fskit-host/src/xpc_control.rs:82,287-308 - BranchBind (TO REMOVE)
 
 ** M6: WinFsp Adapter Branch Directories
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Add ResolvedPath enum (backslash paths: \branches\<id>\...)
-    - [ ] Implement resolve_winfsp_path() for Windows path parsing
-    - [ ] Update Create/Open to handle virtual directories
-    - [ ] Update ReadDirectory for root and \branches container
-    - [ ] Update all FSP_FILE_SYSTEM_INTERFACE operations to use _in_branch() variants
-    - [ ] REMOVE IOCTL_AGENTFS_BRANCH_BIND (0x80000003) handling
+    - [X] Add ResolvedPath enum (backslash paths: \branches\<id>\...)
+    - [X] Implement resolve_winfsp_path() for Windows path parsing
+    - [X] Update Create/Open to handle virtual directories
+    - [X] Update ReadDirectory for root and \branches container
+    - [X] Update all FSP_FILE_SYSTEM_INTERFACE operations to use _in_branch() variants
+    - [X] REMOVE IOCTL_AGENTFS_BRANCH_BIND (0x80000003) handling
           Current: Case at main.rs:608-613
           Target: Remove or return STATUS_NOT_SUPPORTED
 
