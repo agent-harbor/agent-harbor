@@ -330,8 +330,13 @@ pub unsafe extern "C" fn af_branch_create_from_snapshot(
     }
 }
 
+/// Bind a process to a branch (interpose mode only)
 #[no_mangle]
-pub unsafe extern "C" fn af_bind_process_to_branch(fs: AfFs, branch: AfBranchId) -> AfResult {
+pub unsafe extern "C" fn af_bind_process_to_branch_for_interpose(
+    fs: AfFs,
+    pid: u32,
+    branch: AfBranchId,
+) -> AfResult {
     let instances = FS_INSTANCES.lock().unwrap();
     let core = match instances.get(&fs) {
         Some(c) => c,
@@ -340,10 +345,84 @@ pub unsafe extern "C" fn af_bind_process_to_branch(fs: AfFs, branch: AfBranchId)
 
     let branch_id = agentfs_core::BranchId(branch.id);
 
-    match core.bind_process_to_branch_for_interpose(branch_id) {
+    match core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid) {
         Ok(()) => AfResult::AfOk,
         Err(e) => fs_error_to_af_result(&e),
     }
+}
+
+/// Check if a branch exists
+#[no_mangle]
+pub unsafe extern "C" fn af_branch_exists(
+    fs: AfFs,
+    branch: AfBranchId,
+    out_exists: *mut bool,
+) -> AfResult {
+    if out_exists.is_null() {
+        return AfResult::AfErrInval;
+    }
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    let branch_id = agentfs_core::BranchId(branch.id);
+    let exists = core.branch_exists(branch_id);
+    unsafe { *out_exists = exists };
+    AfResult::AfOk
+}
+
+/// List all branches (returns JSON array in the output buffer)
+/// Output format: JSON array of objects with id (hex string), name (optional), parent (hex string)
+#[no_mangle]
+pub unsafe extern "C" fn af_branch_list(
+    fs: AfFs,
+    out_buffer: *mut u8,
+    buffer_size: usize,
+) -> AfResult {
+    if out_buffer.is_null() || buffer_size == 0 {
+        return AfResult::AfErrInval;
+    }
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    let branches = core.branch_list();
+
+    // Convert to JSON array
+    let mut json_items = Vec::new();
+    for branch in branches {
+        let id_str = branch.id.to_string();
+        let parent_str = branch.parent.map(|p| p.to_string()).unwrap_or_else(|| "null".to_string());
+        let name_str =
+            branch.name.map(|n| format!("\"{}\"", n)).unwrap_or_else(|| "null".to_string());
+
+        let item = format!(
+            "{{\"id\":\"{}\",\"parent\":{},\"name\":{}}}",
+            id_str, parent_str, name_str
+        );
+        json_items.push(item);
+    }
+
+    let json_str = format!("[{}]", json_items.join(","));
+    let json_bytes = json_str.as_bytes();
+
+    if json_bytes.len() + 1 > buffer_size {
+        // Buffer too small
+        return AfResult::AfErrInval;
+    }
+
+    unsafe {
+        ptr::copy_nonoverlapping(json_bytes.as_ptr(), out_buffer, json_bytes.len());
+        *out_buffer.add(json_bytes.len()) = 0; // null terminator
+    }
+
+    AfResult::AfOk
 }
 
 /// File operations (minimal set)

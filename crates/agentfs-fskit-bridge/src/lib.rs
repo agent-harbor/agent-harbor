@@ -35,7 +35,11 @@ extern "C" {
         name: *const libc::c_char,
         out_id: *mut u8,
     ) -> i32;
-    fn af_bind_process_to_branch(fs: u64, branch: *const u8) -> i32;
+    fn af_bind_process_to_branch_for_interpose(fs: u64, pid: u32, branch: *const u8) -> i32;
+    #[allow(dead_code)]
+    fn af_branch_exists(fs: u64, branch: *const u8, out_exists: *mut bool) -> i32;
+    #[allow(dead_code)]
+    fn af_branch_list(fs: u64, out_buffer: *mut u8, buffer_size: usize) -> i32;
     fn af_open(
         fs: u64,
         path: *const libc::c_char,
@@ -244,12 +248,17 @@ impl FsCore {
         }
     }
 
-    /// Bind process to a branch
-    pub fn bind_process(&self, branch_id: &str) -> Result<()> {
+    /// Bind process to a branch (interpose mode only)
+    pub fn bind_process(&self, branch_id: &str, pid: u32) -> Result<()> {
         let c_branch_id = CString::new(branch_id).map_err(|_| BridgeError::InvalidUtf8)?;
 
-        let result =
-            unsafe { af_bind_process_to_branch(self.handle, c_branch_id.as_ptr() as *const u8) };
+        let result = unsafe {
+            af_bind_process_to_branch_for_interpose(
+                self.handle,
+                pid,
+                c_branch_id.as_ptr() as *const u8,
+            )
+        };
 
         if result == 0 {
             // AfResult::AfOk = 0
@@ -467,11 +476,12 @@ pub unsafe extern "C" fn agentfs_bridge_branch_create(
     }
 }
 
-/// Bind process to branch (Swift-callable)
+/// Bind process to branch (Swift-callable, interpose mode only)
 #[no_mangle]
 pub unsafe extern "C" fn agentfs_bridge_bind_process(
     core: *mut FsCore,
     branch_id: *const c_char,
+    pid: u32,
 ) -> i32 {
     if core.is_null() || branch_id.is_null() {
         return -1;
@@ -483,7 +493,7 @@ pub unsafe extern "C" fn agentfs_bridge_bind_process(
         Err(_) => return -1,
     };
 
-    match core_ref.bind_process(branch_str) {
+    match core_ref.bind_process(branch_str, pid) {
         Ok(()) => 0,
         Err(_) => -1,
     }

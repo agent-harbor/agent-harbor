@@ -19,6 +19,7 @@ pub use messages::{
     BranchDeleteRequest,
     BranchDeleteResponse,
     BranchInfo,
+    BranchListResponse,
     BranchUnbindRequest,
     BranchUnbindResponse,
     DaemonStateBackstoreRequest,

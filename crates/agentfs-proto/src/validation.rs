@@ -116,7 +116,7 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
             }
             Ok(())
         }
-        Request::SnapshotList(version) => {
+        Request::SnapshotList(version) | Request::BranchList(version) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -139,6 +139,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::SnapshotExport(_)
         | Response::SnapshotExportRelease(_)
         | Response::BranchCreate(_)
+        | Response::BranchList(_)
         | Response::BranchBind(_)
         | Response::BranchUnbind(_)
         | Response::BranchDelete(_)

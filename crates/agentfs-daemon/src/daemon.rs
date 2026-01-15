@@ -1647,6 +1647,18 @@ impl AgentFsDaemon {
         })
     }
 
+    pub fn handle_branch_list(&self) -> Vec<ProtoBranchInfo> {
+        let branches = self.core.lock().unwrap().branch_list();
+        branches
+            .into_iter()
+            .map(|b| ProtoBranchInfo {
+                id: branch_id_to_vec(b.id),
+                name: b.name.map(|s| s.into_bytes()),
+                parent: b.parent.map(snapshot_id_to_vec).unwrap_or_else(|| vec![0u8; 16]),
+            })
+            .collect()
+    }
+
     pub fn handle_branch_bind(&mut self, branch_id: BranchId, pid: u32) -> Result<(), String> {
         self.core
             .lock()
@@ -3016,7 +3028,13 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             }
                         }
                     }
+                    Request::BranchList(_version) => {
+                        let branch_infos = daemon.lock().unwrap().handle_branch_list();
+                        let response = Response::branch_list(branch_infos);
+                        send_response(&mut stream, &response);
+                    }
                     Request::BranchBind((_version, branch_req)) => {
+                        // Interpose mode only
                         let branch_id = match parse_branch_id_bytes(&branch_req.branch) {
                             Ok(id) => id,
                             Err(err) => {

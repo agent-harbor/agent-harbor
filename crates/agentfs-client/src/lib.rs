@@ -13,9 +13,9 @@ use agentfs_daemon::{
     encode_ssz_message,
 };
 use agentfs_proto::{
-    BranchCreateResponse, BranchInfo as ProtoBranchInfo, Request, Response, SnapshotCreateResponse,
-    SnapshotExportReleaseResponse, SnapshotExportResponse, SnapshotInfo as ProtoSnapshotInfo,
-    SnapshotListResponse,
+    BranchCreateResponse, BranchInfo as ProtoBranchInfo, BranchListResponse, Request, Response,
+    SnapshotCreateResponse, SnapshotExportReleaseResponse, SnapshotExportResponse,
+    SnapshotInfo as ProtoSnapshotInfo, SnapshotListResponse,
 };
 use anyhow::{Context, Result, anyhow};
 use std::fs;
@@ -486,7 +486,22 @@ impl AgentFsClient {
         }
     }
 
-    /// Bind a process to a branch.
+    /// List branches from the daemon.
+    pub fn branch_list(&mut self) -> Result<Vec<BranchRecord>> {
+        let response = self.send_request(Request::branch_list())?;
+        match response {
+            Response::BranchList(BranchListResponse { branches }) => {
+                Ok(branches.into_iter().map(BranchRecord::from_proto).collect())
+            }
+            Response::Error(err) => Err(anyhow!(
+                "AgentFS branch_list failed: {}",
+                String::from_utf8_lossy(&err.error)
+            )),
+            other => Err(anyhow!("unexpected response for branch_list: {:?}", other)),
+        }
+    }
+
+    /// Bind a process to a branch (interpose mode only).
     pub fn branch_bind(&mut self, branch: &str, pid: Option<u32>) -> Result<()> {
         let response = self.send_request(Request::branch_bind(branch.to_string(), pid))?;
         match response {
