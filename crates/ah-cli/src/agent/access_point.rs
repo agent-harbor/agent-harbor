@@ -135,12 +135,18 @@ impl AgentProcess {
 /// Manages agent process instances, allowing multiple sessions to share
 /// the same agent process. Each agent binary (e.g., opencode, goose) has
 /// at most one running process at a time.
+///
+/// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
+/// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
+/// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
-    /// Map of agent prefix to shared process
+    /// Map of agent prefix to agent process (descriptor + shared process)
     processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
 
     /// Idle timeout for agent processes with no active sessions
+    ///
+    /// This is stored for potential future cleanup logic.
     #[allow(dead_code)]
     idle_timeout: Duration,
 }
