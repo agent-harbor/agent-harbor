@@ -1010,6 +1010,26 @@
         "type": "github"
       }
     },
+    "opencode-local": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1768433684,
+        "narHash": "sha256-WhuVU2CJeSR++163RfaAGIHmEd7lFknc+smHhFiedJs=",
+        "ref": "refs/heads/dev",
+        "rev": "c8d83de79515090c52db9dcf1a4b08944f199b28",
+        "revCount": 7241,
+        "type": "git",
+        "url": "file:./vendor/opencode"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:./vendor/opencode"
+      }
+    },
     "pjdfstest-src": {
       "flake": false,
       "locked": {
@@ -1044,6 +1064,7 @@
           "nixos-modules",
           "nixpkgs-unstable"
         ],
+        "opencode-local": "opencode-local",
         "pjdfstest-src": "pjdfstest-src",
         "rust-overlay": "rust-overlay",
         "sosumi-docs-downloader": "sosumi-docs-downloader"

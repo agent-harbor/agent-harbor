@@ -1,0 +1,45 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "acp-client-runs-scenario"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+name = "acp_client_runs_scenario"
+path = "src/lib.rs"
+
+[[test]]
+name = "handshake"
+path = "tests/handshake.rs"
+harness = true
+
+[dependencies]
+# ACP protocol support
+agent-client-protocol = { workspace = true }
+agent-client-protocol-schema = { workspace = true }
+
+# Scenario format support
+ah-scenario-format = { workspace = true }
+
+# Core dependencies
+anyhow = "1.0"
+async-trait = "0.1"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Testing utilities
+tempfile = "3.8"
+
+[dev-dependencies]
+# Additional test dependencies if needed

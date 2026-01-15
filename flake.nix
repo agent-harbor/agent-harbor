@@ -47,6 +47,11 @@
       url = "github:metacraft-labs/codetracer-python-recorder?dir=nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Local opencode build from vendor submodule (supports local modifications)
+    opencode-local = {
+      url = "git+file:./vendor/opencode";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -60,6 +65,7 @@
       sosumi-docs-downloader,
       pjdfstest-src,
       codetracer-python-recorder,
+      opencode-local,
       flake-parts,
       ...
     }:
@@ -96,6 +102,10 @@
                   overlays = [ rust-overlay.overlays.default ];
                   config.allowUnfree = true;
                 };
+                # Wrapper for local opencode build from vendor submodule
+                opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
+                  exec ${opencode-local.packages.${system}.default}/bin/opencode "$@"
+                '';
               in
               [
                 pkgs.goose-cli
@@ -106,6 +116,7 @@
                 pkgs.cursor-cli
                 pkgs.windsurf
                 codex.packages.${system}.codex-rs
+                opencode-local-wrapper
                 nix-ai-tools.packages.${system}.copilot-cli
                 nix-ai-tools.packages.${system}.crush
                 # nix-ai-tools.packages.${system}.groq-code-cli
