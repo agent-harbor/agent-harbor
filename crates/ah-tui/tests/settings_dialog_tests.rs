@@ -1832,3 +1832,214 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
         "Should wrap around to Config Path field (7) (log: {log_hint})"
     );
 }
+
+#[test]
+fn test_agent_settings_down_arrow_navigation() {
+    let (mut log, log_path) = common::create_test_log("agent_down_arrow_nav");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab
+    state.active_tab = SettingsTab::AgentSettings;
+
+    writeln!(
+        log,
+        "Starting down arrow navigation from field: {}",
+        state.agent.selected_field
+    )
+    .expect("write log");
+
+    assert_eq!(state.agent.selected_field, 0, "Should start at first field");
+    assert!(
+        !state.scope_selector_focused,
+        "Scope selector should not be focused initially"
+    );
+
+    // Navigate down through all fields using Down arrow (navigate_down method)
+    for expected_field in 1..=7 {
+        state.navigate_down();
+        writeln!(
+            log,
+            "After navigate_down: field={}, scope_focused={}",
+            state.agent.selected_field, state.scope_selector_focused
+        )
+        .expect("write log");
+
+        assert_eq!(
+            state.agent.selected_field, expected_field,
+            "Down arrow should move to field {} (log: {log_hint})",
+            expected_field
+        );
+        assert!(
+            !state.scope_selector_focused,
+            "Scope selector should not be focused when navigating within fields (log: {log_hint})"
+        );
+    }
+
+    // One more down arrow should move focus to scope selector (not wrap around)
+    state.navigate_down();
+    writeln!(
+        log,
+        "After final navigate_down: field={}, scope_focused={}",
+        state.agent.selected_field, state.scope_selector_focused
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Field should remain at last field (7) (log: {log_hint})"
+    );
+    assert!(
+        state.scope_selector_focused,
+        "Scope selector should be focused after navigating past last field (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_up_arrow_navigation() {
+    let (mut log, log_path) = common::create_test_log("agent_up_arrow_nav");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab and start at last field
+    state.active_tab = SettingsTab::AgentSettings;
+    state.agent.selected_field = 7; // Start at Config Path field
+
+    writeln!(
+        log,
+        "Starting up arrow navigation from field: {}",
+        state.agent.selected_field
+    )
+    .expect("write log");
+
+    assert_eq!(state.agent.selected_field, 7, "Should start at last field");
+    assert!(
+        !state.scope_selector_focused,
+        "Scope selector should not be focused initially"
+    );
+
+    // Navigate up through all fields using Up arrow (navigate_up method)
+    for expected_field in (0..7).rev() {
+        state.navigate_up();
+        writeln!(
+            log,
+            "After navigate_up: field={}, scope_focused={}",
+            state.agent.selected_field, state.scope_selector_focused
+        )
+        .expect("write log");
+
+        assert_eq!(
+            state.agent.selected_field, expected_field,
+            "Up arrow should move to field {} (log: {log_hint})",
+            expected_field
+        );
+        assert!(
+            !state.scope_selector_focused,
+            "Scope selector should not be focused when navigating within fields (log: {log_hint})"
+        );
+    }
+
+    // One more up arrow should stay at first field (not wrap around or move focus)
+    state.navigate_up();
+    writeln!(
+        log,
+        "After final navigate_up: field={}, scope_focused={}",
+        state.agent.selected_field, state.scope_selector_focused
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.agent.selected_field, 0,
+        "Field should remain at first field (0) (log: {log_hint})"
+    );
+    assert!(
+        !state.scope_selector_focused,
+        "Scope selector should not be focused when at first field (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_scope_selector_focus_transitions() {
+    let (mut _log, log_path) = common::create_test_log("agent_scope_focus_transitions");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab
+    state.active_tab = SettingsTab::AgentSettings;
+
+    // Test transition from last field to scope selector
+    state.agent.selected_field = 7; // Config Path field
+    assert!(
+        !state.scope_selector_focused,
+        "Scope selector should not be focused"
+    );
+
+    state.navigate_down();
+    assert!(
+        state.scope_selector_focused,
+        "Down arrow from last field should focus scope selector (log: {log_hint})"
+    );
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Field should remain at last field when moving to scope selector (log: {log_hint})"
+    );
+
+    // Test transition from scope selector back to last field
+    state.navigate_up();
+    assert!(
+        !state.scope_selector_focused,
+        "Up arrow from scope selector should move focus back to fields (log: {log_hint})"
+    );
+    assert_eq!(
+        state.agent.selected_field, 7,
+        "Should return to last field (7) when moving focus back from scope selector (log: {log_hint})"
+    );
+}
+
+#[test]
+fn test_agent_settings_navigation_bounds_checking() {
+    let (mut _log, log_path) = common::create_test_log("agent_navigation_bounds");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Switch to Agent Settings tab
+    state.active_tab = SettingsTab::AgentSettings;
+
+    // Test that we can reach every field index from 0 to field_count-1
+    for start_field in 0..state.agent.field_count {
+        state.agent.selected_field = start_field;
+        assert_eq!(
+            state.agent.selected_field, start_field,
+            "Should be able to set field to {} (log: {log_hint})",
+            start_field
+        );
+    }
+
+    // Test navigation doesn't go out of bounds
+    state.agent.selected_field = 0;
+    state.navigate_up(); // Try to go up from first field
+    assert_eq!(
+        state.agent.selected_field, 0,
+        "Up arrow from first field should stay at first field (log: {log_hint})"
+    );
+
+    state.agent.selected_field = state.agent.field_count - 1; // Last field
+    state.navigate_down(); // This should move to scope selector
+    assert_eq!(
+        state.agent.selected_field,
+        state.agent.field_count - 1,
+        "Field should stay at last field when moving to scope selector (log: {log_hint})"
+    );
+    assert!(
+        state.scope_selector_focused,
+        "Scope selector should be focused after navigating down from last field (log: {log_hint})"
+    );
+}
