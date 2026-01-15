@@ -147,6 +147,9 @@ pub struct BranchIsolationTest {
 
     /// Expected state per branch
     expected_state: ExpectedState,
+
+    /// Daemon mode (Interpose or Fuse) - affects worker branch access
+    daemon_mode: crate::daemon_harness::DaemonMode,
 }
 
 impl BranchIsolationTest {
@@ -170,7 +173,14 @@ impl BranchIsolationTest {
             config,
             branches: Vec::new(),
             expected_state: ExpectedState::new(),
+            daemon_mode: crate::daemon_harness::DaemonMode::Auto,
         })
+    }
+
+    /// Set the daemon mode for this test.
+    pub fn with_mode(mut self, mode: crate::daemon_harness::DaemonMode) -> Self {
+        self.daemon_mode = mode;
+        self
     }
 
     /// Set up the test environment by creating branches.
@@ -411,6 +421,19 @@ impl BranchIsolationTest {
                 let operations =
                     self.generate_operations(self.config.ops_per_branch, worker_id, branch_idx);
 
+                // Construct resolved branch path for FUSE mode
+                let resolved_branch_path = match self.daemon_mode {
+                    crate::daemon_harness::DaemonMode::Fuse => {
+                        // FUSE mode: use /mount/branches/<id>
+                        Some(self.working_directory.join("branches").join(&branch_id))
+                    }
+                    crate::daemon_harness::DaemonMode::Interpose
+                    | crate::daemon_harness::DaemonMode::Auto => {
+                        // Interpose mode: no special path needed
+                        None
+                    }
+                };
+
                 // Create worker config
                 let mut worker_config = WorkerConfig::new(
                     worker_id,
@@ -418,7 +441,8 @@ impl BranchIsolationTest {
                     operations,
                     self.working_directory.clone(),
                     self.socket_path.clone(),
-                );
+                )
+                .with_mode(self.daemon_mode, resolved_branch_path);
 
                 if let Some(delay) = self.config.op_delay {
                     worker_config = worker_config.with_op_delay(delay);

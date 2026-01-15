@@ -62,6 +62,28 @@ pub struct DaemonSetupResult {
 
     /// Working directory for tests
     pub working_dir: PathBuf,
+
+    /// Resolved daemon mode (Auto is resolved to Interpose or Fuse)
+    pub mode: DaemonMode,
+}
+
+impl DaemonSetupResult {
+    /// Get the branch path for a given branch ID.
+    ///
+    /// For FUSE mode: Returns /mount/branches/<id> where branch_id is the raw string ID
+    /// For Interpose mode: Returns the working_dir (path-based branching not used)
+    pub fn get_branch_path(&self, branch_id: &str) -> PathBuf {
+        match self.mode {
+            DaemonMode::Fuse => {
+                // FUSE mode: construct path as /mount/branches/<id>
+                self.working_dir.join("branches").join(branch_id)
+            }
+            DaemonMode::Interpose | DaemonMode::Auto => {
+                // Interpose mode: return working directory (branch_bind handles routing)
+                self.working_dir.clone()
+            }
+        }
+    }
 }
 
 /// Manages the lifecycle of an AgentFS daemon or FUSE host for testing.
@@ -207,9 +229,12 @@ impl DaemonHarness {
                     dir = %dir.display(),
                     "Found existing daemon via environment"
                 );
+                // For existing daemon, use the configured mode
+                let resolved_mode = Self::resolve_mode(&config.mode)?;
                 Ok(Some(DaemonSetupResult {
                     socket_path: socket,
                     working_dir: dir,
+                    mode: resolved_mode,
                 }))
             }
             _ => Ok(None),
@@ -290,6 +315,7 @@ impl DaemonHarness {
         let setup = DaemonSetupResult {
             socket_path,
             working_dir,
+            mode: DaemonMode::Interpose,
         };
 
         inner.setup = Some(setup.clone());
@@ -358,6 +384,7 @@ impl DaemonHarness {
         let setup = DaemonSetupResult {
             socket_path,
             working_dir: mount_point,
+            mode: DaemonMode::Fuse,
         };
 
         inner.setup = Some(setup.clone());
