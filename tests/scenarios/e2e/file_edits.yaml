@@ -1,0 +1,51 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: File Edit Tool E2E
+description: E2E test with file edit tool call - proxy returns tool_calls for Edit operations, agent modifies existing files
+tags: [e2e, live, tool_call, file_edit, m23]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Update the greeting in hello.py to say "Hello, Agent!" instead of "Hello, World!"'
+        expectedResponse:
+          sessionId: 'e2e-tool-edit'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-tool-edit'
+  # Agent first reads the file to understand the current content
+  - agentFileReads:
+      files:
+        - path: 'hello.py'
+          expectedContent: 'print("Hello, World!")'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-hello-1
+      args:
+        file_path: 'hello.py'
+      result: 'print("Hello, World!")'
+      status: ok
+  # Agent uses Edit tool to replace the string
+  - agentToolUse:
+      toolName: Edit
+      toolCallId: edit-hello-1
+      args:
+        file_path: 'hello.py'
+        old_string: 'Hello, World!'
+        new_string: 'Hello, Agent!'
+      result: 'File edited successfully'
+      status: ok
+  # Track the file modification with agentEdits event
+  - agentEdits:
+      path: 'hello.py'
+      linesAdded: 0
+      linesRemoved: 0
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: 'I have updated hello.py to say "Hello, Agent!" instead of "Hello, World!"'
+expect:
+  stopReason: end_turn
