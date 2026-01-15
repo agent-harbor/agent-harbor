@@ -253,6 +253,9 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -322,6 +325,9 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -868,6 +874,9 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1061,6 +1070,9 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1912,6 +1924,9 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2288,6 +2303,9 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -3442,6 +3460,9 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {

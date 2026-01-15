@@ -157,6 +157,13 @@ pub struct TaskExecution {
     pub timestamp: String,
     pub activity: Vec<String>,                // For active tasks
     pub delivery_status: Vec<DeliveryStatus>, // For completed/merged tasks
+    /// Workspace isolation metadata (available when workspace is prepared)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_provider: Option<String>,
 }
 
 /// Delivery status for completed tasks

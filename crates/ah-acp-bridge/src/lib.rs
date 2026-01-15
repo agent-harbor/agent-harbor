@@ -266,6 +266,24 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        TaskEvent::WorkspaceInfo {
+            workspace_path,
+            working_copy_mode,
+            fs_snapshot_provider,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[workspace] {} ({}:{})",
+                workspace_path, fs_snapshot_provider, working_copy_mode
+            )),
+            json!({
+                "type": "workspace_info",
+                "workspacePath": workspace_path,
+                "workingCopyMode": working_copy_mode,
+                "fsSnapshotProvider": fs_snapshot_provider,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {

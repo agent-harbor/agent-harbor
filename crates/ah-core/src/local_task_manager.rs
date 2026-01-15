@@ -443,6 +443,7 @@ where
         );
 
         // Prepare isolated workspace if not in-place mode
+        let mut workspace_info: Option<WorkspacePrepareOutput> = None;
         let working_dir = if *params.working_copy_mode() != crate::WorkingCopyMode::InPlace {
             tracing::info!("Preparing isolated workspace using ah workspace prepare command");
 
@@ -531,7 +532,9 @@ where
                 workspace_output.working_copy,
                 workspace_output.provider
             );
-            workspace_output.exec_path
+            let exec_path = workspace_output.exec_path.clone();
+            workspace_info = Some(workspace_output);
+            exec_path
         } else {
             tracing::info!("Using in-place mode, no workspace isolation");
             starting_dir.clone()
@@ -671,6 +674,29 @@ where
                     Ok(_layout_handle) => {
                         // Task layout created successfully in multiplexer
                         tracing::info!("Task launched successfully with ID: {}", session_id);
+
+                        // Emit WorkspaceInfo event if workspace was prepared
+                        if let Some(ref ws_info) = workspace_info {
+                            if params.record() {
+                                if let Some(sender) =
+                                    self.event_senders.lock().unwrap().get(&session_id)
+                                {
+                                    let workspace_event =
+                                        crate::task_manager::TaskEvent::WorkspaceInfo {
+                                            workspace_path: ws_info.exec_path.display().to_string(),
+                                            working_copy_mode: ws_info.working_copy.clone(),
+                                            fs_snapshot_provider: ws_info.provider.clone(),
+                                            ts: chrono::Utc::now(),
+                                        };
+                                    let _ = sender.send(workspace_event);
+                                    tracing::debug!(
+                                        "Sent WorkspaceInfo event for session: {}",
+                                        session_id
+                                    );
+                                }
+                            }
+                        }
+
                         launched_task_ids.push(session_id);
                     }
                     Err(e) => {

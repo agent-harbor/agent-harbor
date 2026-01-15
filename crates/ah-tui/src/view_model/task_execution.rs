@@ -147,6 +147,28 @@ impl TaskExecutionViewModel {
             self.id, event
         );
 
+        // Handle workspace info updates
+        if let TaskEvent::WorkspaceInfo {
+            workspace_path,
+            working_copy_mode,
+            fs_snapshot_provider,
+            ..
+        } = &event
+        {
+            // Update the task's workspace metadata
+            self.task.workspace_path = Some(workspace_path.clone());
+            self.task.working_copy_mode = Some(working_copy_mode.clone());
+            self.task.fs_snapshot_provider = Some(fs_snapshot_provider.clone());
+
+            // Mark that we need a redraw to show the workspace info
+            self.needs_redraw = true;
+
+            debug!(
+                "Updated workspace info for task {}: path={}, mode={}, provider={}",
+                self.id, workspace_path, working_copy_mode, fs_snapshot_provider
+            );
+        }
+
         // Handle status changes that affect the entire task
         if let TaskEvent::Status { status, .. } = &event {
             // Update the task's state based on the status
@@ -466,6 +488,10 @@ pub fn process_activity_event(
         TaskEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are infrastructure events not displayed in the activity log
             // They are used for passthrough in access point mode
+        }
+        TaskEvent::WorkspaceInfo { .. } => {
+            // Workspace info is a metadata event not displayed in the activity log
+            // It updates the task's workspace fields directly in process_task_event
         }
     };
 

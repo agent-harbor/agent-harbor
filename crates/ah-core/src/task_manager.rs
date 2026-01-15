@@ -930,6 +930,19 @@ pub enum TaskEvent {
         session_id: Option<String>,
         ts: DateTime<Utc>,
     },
+    /// Workspace isolation information event
+    ///
+    /// Emitted after workspace preparation completes, providing details about
+    /// the isolated execution environment for the task.
+    WorkspaceInfo {
+        /// Path to the prepared workspace where the agent executes
+        workspace_path: String,
+        /// Working copy mode used (e.g., "worktree", "cow-overlay", "in-place")
+        working_copy_mode: String,
+        /// Snapshot provider used (e.g., "git", "zfs", "agentfs", "none")
+        fs_snapshot_provider: String,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Abstract trait for task launching functionality

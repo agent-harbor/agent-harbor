@@ -1590,6 +1590,9 @@ impl ViewModel {
                         timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                         activity: vec![],
                         delivery_status: vec![],
+                        workspace_path: None,
+                        working_copy_mode: None,
+                        fs_snapshot_provider: None,
                     };
 
                     // Create and add a task card for this agent instance

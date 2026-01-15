@@ -512,6 +512,18 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
             level: "debug".into(),
             message: format!("[raw_acp] {}", method.as_deref().unwrap_or("unknown")),
         }],
+        TaskEvent::WorkspaceInfo {
+            workspace_path,
+            working_copy_mode,
+            fs_snapshot_provider,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[workspace] {} ({}:{})",
+                workspace_path, fs_snapshot_provider, working_copy_mode
+            ),
+        }],
     }
 }
 

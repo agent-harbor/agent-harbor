@@ -360,6 +360,15 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
             // Skip in basic-text mode
             None
         }
+        TaskEvent::WorkspaceInfo {
+            workspace_path,
+            working_copy_mode,
+            fs_snapshot_provider,
+            ..
+        } => Some(format!(
+            "[workspace] {} ({}:{})",
+            workspace_path, fs_snapshot_provider, working_copy_mode
+        )),
     }
 }
 
@@ -1509,6 +1518,21 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             ts.timestamp_millis() as u64,
         )),
         TaskEvent::RawAcpMessage { .. } => None,
+        TaskEvent::WorkspaceInfo {
+            workspace_path,
+            working_copy_mode,
+            fs_snapshot_provider,
+            ts,
+            ..
+        } => Some(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!(
+                "[workspace] {} ({}:{})",
+                workspace_path, fs_snapshot_provider, working_copy_mode
+            ),
+            None,
+            ts.timestamp_millis() as u64,
+        )),
     }
 }
 

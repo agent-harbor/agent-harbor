@@ -140,6 +140,9 @@ impl MockRestClient {
             timestamp: task_info.created_at,
             activity: vec![],        // Would be populated from events
             delivery_status: vec![], // Would be populated based on status
+            workspace_path: None,
+            working_copy_mode: None,
+            fs_snapshot_provider: None,
         }
     }
 
@@ -270,6 +273,9 @@ impl TaskManager for MockRestClient {
                     "Examining codebase structure".to_string(),
                 ],
                 delivery_status: vec![],
+                workspace_path: None,
+                working_copy_mode: None,
+                fs_snapshot_provider: None,
             });
 
             tasks.push(TaskExecution {
@@ -284,6 +290,9 @@ impl TaskManager for MockRestClient {
                     .to_rfc3339(),
                 activity: vec!["Reviewing current database schema".to_string()],
                 delivery_status: vec![],
+                workspace_path: None,
+                working_copy_mode: None,
+                fs_snapshot_provider: None,
             });
 
             // Add 1 completed task
@@ -310,6 +319,9 @@ impl TaskManager for MockRestClient {
                         title: "Add error handling to API endpoints".to_string(),
                     },
                 ],
+                workspace_path: None,
+                working_copy_mode: None,
+                fs_snapshot_provider: None,
             });
 
             // Add 1 merged task
@@ -338,6 +350,9 @@ impl TaskManager for MockRestClient {
                     },
                     DeliveryStatus::PullRequestMerged { pr_number: 456 },
                 ],
+                workspace_path: None,
+                working_copy_mode: None,
+                fs_snapshot_provider: None,
             });
         }
 
@@ -479,6 +494,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             ts.timestamp() as u64
                         }
                         ah_core::TaskEvent::RawAcpMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::TaskEvent::WorkspaceInfo { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -676,6 +692,26 @@ impl ah_core::RestApiClient for MockRestClient {
                                     )
                                     .into_bytes(),
                                     level: ah_rest_api_contract::SessionLogLevel::Debug,
+                                    tool_execution_id: None,
+                                    timestamp,
+                                },
+                            )
+                        }
+                        ah_core::TaskEvent::WorkspaceInfo {
+                            workspace_path,
+                            working_copy_mode,
+                            fs_snapshot_provider,
+                            ..
+                        } => {
+                            // Convert WorkspaceInfo to a log event
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: format!(
+                                        "[workspace] path={}, mode={}, provider={}",
+                                        workspace_path, working_copy_mode, fs_snapshot_provider
+                                    )
+                                    .into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Info,
                                     tool_execution_id: None,
                                     timestamp,
                                 },
