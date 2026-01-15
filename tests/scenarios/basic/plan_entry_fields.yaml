@@ -1,0 +1,31 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: plan_entry_fields
+tags: [acp, basic, plan, m7]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a detailed plan with different priorities and statuses'
+        expectedResponse:
+          sessionId: 'plan-fields'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'plan-fields'
+  - agentPlan:
+      entries:
+        - content: 'Critical task requiring immediate attention'
+          priority: high
+          status: in_progress
+        - content: 'Important task to complete next'
+          priority: medium
+          status: pending
+        - content: 'Nice-to-have improvement'
+          priority: low
+          status: pending
+        - content: 'Already completed prerequisite task'
+          priority: high
+          status: completed

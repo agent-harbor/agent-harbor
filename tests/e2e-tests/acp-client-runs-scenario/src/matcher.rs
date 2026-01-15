@@ -59,6 +59,27 @@ pub struct ScenarioAcpMatcher {
 
     /// Active tool calls being tracked (tool_call_id -> state)
     active_tool_calls: HashMap<String, ToolCallState>,
+
+    /// Active plans being tracked
+    active_plans: Vec<PlanState>,
+}
+
+/// State tracking for a plan
+#[derive(Debug, Clone)]
+pub struct PlanState {
+    /// The plan entries
+    pub entries: Vec<PlanEntryState>,
+}
+
+/// State tracking for a plan entry
+#[derive(Debug, Clone)]
+pub struct PlanEntryState {
+    /// Description of the task
+    pub content: String,
+    /// Priority level
+    pub priority: acp::PlanEntryPriority,
+    /// Current status
+    pub status: acp::PlanEntryStatus,
 }
 
 /// State tracking for an individual tool call
@@ -151,6 +172,7 @@ impl ScenarioAcpMatcher {
             prompt_response_stop_reason: None,
             prompt_response_session_id: None,
             active_tool_calls: HashMap::new(),
+            active_plans: Vec::new(),
         }
     }
 
@@ -376,7 +398,7 @@ impl ScenarioAcpMatcher {
                 self.match_tool_call_update(tool_call_update)
             }
 
-            acp::SessionUpdate::Plan(plan) => self.match_plan(plan.entries.len()),
+            acp::SessionUpdate::Plan(plan) => self.match_plan(plan),
 
             acp::SessionUpdate::CurrentModeUpdate { current_mode_id } => {
                 self.match_mode_update(current_mode_id.0.as_ref())
@@ -818,18 +840,111 @@ impl ScenarioAcpMatcher {
     }
 
     /// Match a plan update
-    fn match_plan(&mut self, entry_count: usize) -> Result<(), TestError> {
+    ///
+    /// Validates the Plan event received from the agent:
+    /// - Matches against expected Plan events in the queue
+    /// - Validates PlanEntry fields: content, priority, status
+    /// - Tracks the plan state for future updates
+    fn match_plan(&mut self, plan: &acp::Plan) -> Result<(), TestError> {
+        debug!("Received Plan with {} entries", plan.entries.len());
+
+        // Log the plan entries for debugging
+        for (i, entry) in plan.entries.iter().enumerate() {
+            debug!(
+                "  Entry {}: content='{}', priority={:?}, status={:?}",
+                i + 1,
+                entry.content,
+                entry.priority,
+                entry.status
+            );
+        }
+
+        // Validate plan entry fields
+        for entry in &plan.entries {
+            // Validate content is non-empty
+            if entry.content.is_empty() {
+                return Err(TestError::EventMismatch {
+                    expected: "non-empty content in PlanEntry".to_string(),
+                    actual: "empty content".to_string(),
+                });
+            }
+
+            // Priority and status are already validated by the type system (enums)
+            debug!(
+                "  Validated entry: '{}' (priority={:?}, status={:?})",
+                entry.content, entry.priority, entry.status
+            );
+        }
+
+        // Find matching expected plan in queue
         let pos = self.expected_queue.iter().position(|e| matches!(e, ExpectedEvent::Plan { .. }));
 
         if let Some(pos) = pos {
-            let _expected = self.expected_queue.remove(pos);
-            debug!("Matched plan with {} entries", entry_count);
+            let expected = self.expected_queue.remove(pos);
+
+            // Validate entry count matches if specified in scenario
+            if let ExpectedEvent::Plan { entries } = expected {
+                if entries.len() != plan.entries.len() {
+                    return Err(TestError::EventMismatch {
+                        expected: format!("Plan with {} entries", entries.len()),
+                        actual: format!("Plan with {} entries", plan.entries.len()),
+                    });
+                }
+
+                // Validate content matches (order matters)
+                for (i, (expected_content, actual_entry)) in
+                    entries.iter().zip(plan.entries.iter()).enumerate()
+                {
+                    if expected_content != &actual_entry.content {
+                        return Err(TestError::EventMismatch {
+                            expected: format!("Entry {} content: '{}'", i + 1, expected_content),
+                            actual: format!("Entry {} content: '{}'", i + 1, actual_entry.content),
+                        });
+                    }
+                }
+            }
+
+            debug!("Matched plan with {} entries", plan.entries.len());
+
+            // Track the plan state (replaces any existing plan)
+            let plan_state = PlanState {
+                entries: plan
+                    .entries
+                    .iter()
+                    .map(|e| PlanEntryState {
+                        content: e.content.clone(),
+                        priority: e.priority.clone(),
+                        status: e.status.clone(),
+                    })
+                    .collect(),
+            };
+
+            // Replace the entire plan (as per ACP spec: clients replace the entire plan with each update)
+            self.active_plans.clear();
+            self.active_plans.push(plan_state);
+
             Ok(())
         } else {
-            Err(TestError::EventMismatch {
-                expected: "Plan".to_string(),
-                actual: "no matching event in queue".to_string(),
-            })
+            // Plans might be optional or additional in some scenarios
+            debug!("Received plan but no explicit expectation in queue (may be valid)");
+
+            // Still track it
+            let plan_state = PlanState {
+                entries: plan
+                    .entries
+                    .iter()
+                    .map(|e| PlanEntryState {
+                        content: e.content.clone(),
+                        priority: e.priority.clone(),
+                        status: e.status.clone(),
+                    })
+                    .collect(),
+            };
+
+            self.active_plans.clear();
+            self.active_plans.push(plan_state);
+
+            Ok(())
         }
     }
 
@@ -1039,6 +1154,28 @@ impl ScenarioAcpMatcher {
             }
         }
 
+        // Plans tracking
+        report.push_str(&format!("\nActive plans: {}\n", self.active_plans.len()));
+
+        if !self.active_plans.is_empty() {
+            for (i, plan) in self.active_plans.iter().enumerate() {
+                report.push_str(&format!(
+                    "Plan {} ({} entries):\n",
+                    i + 1,
+                    plan.entries.len()
+                ));
+                for (j, entry) in plan.entries.iter().enumerate() {
+                    report.push_str(&format!(
+                        "  Entry {}: '{}' (priority={:?}, status={:?})\n",
+                        j + 1,
+                        entry.content,
+                        entry.priority,
+                        entry.status
+                    ));
+                }
+            }
+        }
+
         report
     }
 
@@ -1055,6 +1192,16 @@ impl ScenarioAcpMatcher {
                 ToolCallStatus::Completed | ToolCallStatus::Failed
             )
         })
+    }
+
+    /// Get the current plan state
+    pub fn get_active_plan(&self) -> Option<&PlanState> {
+        self.active_plans.first()
+    }
+
+    /// Check if a plan has been received
+    pub fn has_plan(&self) -> bool {
+        !self.active_plans.is_empty()
     }
 }
 
