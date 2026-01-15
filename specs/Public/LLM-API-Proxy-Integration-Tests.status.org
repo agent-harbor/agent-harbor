@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Future enhancements: performance benchmarking, additional agent support, advanced error scenarios
+  :next_steps: M27 (Multi-Agent Support), M28 (Cross-Style Translation), M29 (Agent Quirks), M30 (Performance), M31 (Error Handling)
   :last_updated: 2026-01-15
-  :current_milestone: M26
+  :current_milestone: M27
   :END:
 
 * Introduction
@@ -1937,3 +1937,382 @@
     - tests/scenarios/e2e/mode_change.yaml - Mode change scenario
     - tests/scenarios/e2e/plans.yaml - Plan updates scenario
     - tests/scenarios/e2e/thinking.yaml - Thinking blocks scenario
+
+** M27: Multi-Agent Support (codex-acp, claude-code-acp, goose)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M26
+   :END:
+
+   Extend the test infrastructure to support multiple ACP-capable agents beyond OpenCode.
+   This enables verifying the LLM API Proxy works correctly with different agent implementations.
+
+*** Available ACP Agents
+    The following agents support ACP and are available in the nix dev shell:
+
+    | Agent         | Binary            | Launch Command          | API Preference | Source               |
+    |---------------|-------------------|-------------------------|----------------|----------------------|
+    | OpenCode      | opencode-local    | opencode-local acp      | OpenAI         | vendor/opencode      |
+    | Codex         | codex-acp         | codex-acp               | OpenAI         | nix-ai-tools         |
+    | Claude Code   | claude-code-acp   | claude-code-acp         | Anthropic      | nix-ai-tools         |
+    | Goose         | goose             | goose acp               | OpenAI         | nix-ai-tools         |
+
+    Existing agent types from =ah-domain-types= (=crates/ah-domain-types/src/agent_software.rs=):
+    - =AgentSoftware= enum: Codex, Claude, Copilot, Gemini, Opencode, Qwen, CursorCli, Goose, Acp
+    - =AcpLaunchCommand= struct in =crates/ah-core/src/agent_catalog.rs=
+
+*** Deliverables
+    - [ ] Create =AgentType= enum integrating with =ah-domain-types::AgentSoftware=
+    - [ ] Implement =AgentBehavior= trait with agent-specific quirks
+    - [ ] Create =AgentLauncher= that spawns agents based on =AgentType=
+    - [ ] Implement codex-acp configuration generation
+    - [ ] Implement claude-code-acp configuration generation
+    - [ ] Implement goose acp configuration generation
+    - [ ] Create agent detection to verify which agents are available
+    - [ ] Add =just test-llm-proxy-agent-{name}= targets per agent
+
+*** Agent Configuration Requirements
+
+    *Codex (codex-acp)*:
+    - Binary: =codex-acp= (from nix-ai-tools)
+    - Configuration: Via environment variables
+      - =OPENAI_API_KEY= or =ANTHROPIC_API_KEY=
+      - =OPENAI_BASE_URL= for custom endpoint
+    - API Style: Prefers OpenAI-compatible
+
+    *Claude Code (claude-code-acp)*:
+    - Binary: =claude-code-acp= (from nix-ai-tools)
+    - Configuration: Via environment variables
+      - =ANTHROPIC_API_KEY=
+      - =ANTHROPIC_BASE_URL= for custom endpoint
+    - API Style: Prefers Anthropic native
+
+    *Goose (goose acp)*:
+    - Binary: =goose= with =acp= subcommand
+    - Configuration: Via config file or environment
+    - API Style: Prefers OpenAI-compatible
+
+*** Verification
+    - test_name: e2e_codex_simple_text
+      description: Codex agent responds to simple prompt via proxy
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs
+
+    - test_name: e2e_codex_tool_call
+      description: Codex agent executes tool calls via proxy
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs
+
+    - test_name: e2e_claude_code_simple_text
+      description: Claude Code agent responds via proxy (Anthropic style)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs
+
+    - test_name: e2e_claude_code_thinking_blocks
+      description: Claude Code extended thinking works correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs
+
+    - test_name: e2e_goose_simple_text
+      description: Goose agent responds to simple prompt via proxy
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs
+
+    - test_name: e2e_agent_availability_detection
+      description: Test harness detects which agents are installed
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_detection.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentType enum and behavior
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs - Agent spawning (new)
+    - crates/ah-domain-types/src/agent_software.rs - AgentSoftware enum
+    - crates/ah-core/src/agent_catalog.rs - AcpLaunchCommand, default_catalog()
+    - flake.nix - nix-ai-tools packages (lines 124-125)
+
+** M28: Cross-Style API Translation Testing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M27
+   :END:
+
+   Test the proxy's API translation capabilities by running agents with one API style
+   against backends expecting another style. This verifies the proxy correctly translates
+   between OpenAI and Anthropic formats in both directions.
+
+*** Translation Paths to Test
+
+    *Path A: Agent (OpenAI) → Proxy → Backend (Anthropic)*
+    - Agent uses OpenAI-compatible API (e.g., Codex, OpenCode with OpenAI config)
+    - Proxy receives OpenAI format requests
+    - Proxy translates to Anthropic format for backend
+    - Proxy translates Anthropic responses back to OpenAI format
+    - Agent receives OpenAI-compatible responses
+
+    *Path B: Agent (Anthropic) → Proxy → Backend (OpenAI)*
+    - Agent uses Anthropic API (e.g., Claude Code)
+    - Proxy receives Anthropic format requests
+    - Proxy translates to OpenAI format for backend
+    - Proxy translates OpenAI responses back to Anthropic format
+    - Agent receives Anthropic-compatible responses
+
+*** Test Matrix
+    | Agent        | Agent API Style | Backend Mock Style | Path    |
+    |--------------|-----------------|-------------------|---------|
+    | OpenCode     | OpenAI          | Anthropic         | A       |
+    | OpenCode     | Anthropic       | OpenAI            | B       |
+    | Codex        | OpenAI          | Anthropic         | A       |
+    | Claude Code  | Anthropic       | OpenAI            | B       |
+    | Goose        | OpenAI          | Anthropic         | A       |
+
+*** Translation Verification Points
+
+    *Request Translation (Agent → Proxy → Backend)*:
+    - System message placement (role vs system parameter)
+    - Tool definitions (functions vs tools array)
+    - Message format (content array vs string)
+    - Model name mapping (if configured)
+
+    *Response Translation (Backend → Proxy → Agent)*:
+    - Tool calls (tool_calls array vs tool_use blocks)
+    - Streaming chunks (delta vs content_block_delta)
+    - Stop reasons (stop vs end_turn)
+    - Token usage format (prompt_tokens vs input_tokens)
+    - Thinking blocks (Anthropic-specific)
+
+*** Deliverables
+    - [ ] Implement =--backend-style= flag for test-server mode
+    - [ ] Create cross-style scenarios that verify translation
+    - [ ] Test OpenAI agent → Anthropic backend path
+    - [ ] Test Anthropic agent → OpenAI backend path
+    - [ ] Verify tool calls translate correctly both directions
+    - [ ] Verify streaming events translate with content fidelity
+    - [ ] Verify thinking blocks work in cross-style scenario
+    - [ ] Document any translation edge cases or limitations
+
+*** Verification
+    - test_name: e2e_translation_openai_to_anthropic_simple
+      description: OpenAI-style agent gets response from Anthropic-style backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+    - test_name: e2e_translation_anthropic_to_openai_simple
+      description: Anthropic-style agent gets response from OpenAI-style backend
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+    - test_name: e2e_translation_openai_to_anthropic_tools
+      description: Tool calls translate correctly OpenAI→Anthropic→OpenAI
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+    - test_name: e2e_translation_anthropic_to_openai_tools
+      description: Tool calls translate correctly Anthropic→OpenAI→Anthropic
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+    - test_name: e2e_translation_thinking_cross_style
+      description: Thinking blocks work when agent and backend use different styles
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+    - test_name: e2e_translation_streaming_fidelity
+      description: Streaming content preserved through cross-style translation
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_translation.rs - Cross-style tests (new)
+    - tests/scenarios/e2e/translation_openai_to_anthropic.yaml - OpenAI→Anthropic scenario
+    - tests/scenarios/e2e/translation_anthropic_to_openai.yaml - Anthropic→OpenAI scenario
+    - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - Request translation
+    - crates/llm-api-proxy/src/converters/anthropic_to_openai.rs - Response translation
+    - crates/llm-api-proxy/src/test_server.rs - Backend style configuration
+
+** M29: Agent-Specific Behavior Verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M27
+   :END:
+
+   Verify and document agent-specific behaviors, quirks, and ACP compliance differences.
+   This ensures the test infrastructure handles each agent's unique characteristics.
+
+*** Known Agent Quirks
+
+    *OpenCode*:
+    - Returns =end_turn= instead of =cancelled= when session cancelled
+    - Does not emit =CurrentModeUpdate= after =set_session_mode=
+    - Does not emit proactive permission requests (event-driven model)
+    - Uses =@ai-sdk/openai-compatible= or =@ai-sdk/anthropic= npm packages
+
+    *Codex*:
+    - TBD: Document quirks discovered during testing
+    - May have different tool call format expectations
+    - May have specific environment variable requirements
+
+    *Claude Code*:
+    - Native Anthropic API style (no translation needed for Anthropic backend)
+    - May emit extended thinking blocks differently
+    - May have specific handling for =tool_result= messages
+
+    *Goose*:
+    - TBD: Document quirks discovered during testing
+    - Configuration via config file vs environment variables
+    - May have specific session management behavior
+
+*** Deliverables
+    - [ ] Document OpenCode quirks comprehensively
+    - [ ] Test and document Codex quirks
+    - [ ] Test and document Claude Code quirks
+    - [ ] Test and document Goose quirks
+    - [ ] Implement =AgentBehavior= trait methods for each agent
+    - [ ] Create agent-specific test scenarios where needed
+    - [ ] Add quirk mitigation strategies to test infrastructure
+
+*** AgentBehavior Trait Methods
+    #+BEGIN_SRC rust
+    pub trait AgentBehavior: Send + Sync {
+        /// Expected stop reason when session is cancelled
+        fn expected_cancellation_stop_reason(&self) -> StopReason;
+
+        /// Whether agent emits CurrentModeUpdate after set_session_mode
+        fn emits_mode_updates(&self) -> bool;
+
+        /// Whether agent emits proactive permission requests
+        fn emits_permission_requests_proactively(&self) -> bool;
+
+        /// List of known quirks for this agent
+        fn known_quirks(&self) -> Vec<AgentQuirk>;
+
+        /// Preferred API style for this agent
+        fn preferred_api_style(&self) -> ApiStyle;
+
+        /// Whether agent supports extended thinking
+        fn supports_extended_thinking(&self) -> bool;
+    }
+    #+END_SRC
+
+*** Verification
+    - test_name: e2e_opencode_quirks_documented
+      description: OpenCode quirks are tested and handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
+
+    - test_name: e2e_codex_quirks_documented
+      description: Codex quirks are tested and handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
+
+    - test_name: e2e_claude_code_quirks_documented
+      description: Claude Code quirks are tested and handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
+
+    - test_name: e2e_goose_quirks_documented
+      description: Goose quirks are tested and handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
+
+    - test_name: e2e_agent_behavior_trait_coverage
+      description: AgentBehavior trait implemented for all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentBehavior trait
+    - tests/e2e-tests/acp-client-runs-scenario/tests/agent_quirks.rs - Quirk tests (new)
+    - specs/Public/3rd-Party-Agents/OpenCode.md - OpenCode documentation
+    - specs/Public/3rd-Party-Agents/Codex.md - Codex documentation (new)
+    - specs/Public/3rd-Party-Agents/Claude-Code.md - Claude Code documentation (new)
+    - specs/Public/3rd-Party-Agents/Goose.md - Goose documentation (new)
+
+** M30: Performance and Stress Testing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M28
+   :END:
+
+   Verify the LLM API Proxy performs well under various load conditions and
+   with large responses/tool calls.
+
+*** Deliverables
+    - [ ] Test large response streaming (100KB+ responses)
+    - [ ] Test many sequential tool calls (20+ in single conversation)
+    - [ ] Test concurrent sessions (multiple agents simultaneously)
+    - [ ] Test long-running sessions (1000+ turns)
+    - [ ] Measure and document latency overhead from proxy
+    - [ ] Test memory usage under sustained load
+    - [ ] Create performance benchmarks with baseline metrics
+
+*** Verification
+    - test_name: perf_large_response_streaming
+      description: Large responses stream without timeout or truncation
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/performance.rs
+
+    - test_name: perf_many_tool_calls
+      description: Many sequential tool calls execute without degradation
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/performance.rs
+
+    - test_name: perf_concurrent_sessions
+      description: Multiple concurrent sessions handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/performance.rs
+
+    - test_name: perf_latency_overhead
+      description: Proxy adds acceptable latency overhead (<50ms p99)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/performance.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/performance.rs - Performance tests (new)
+    - tests/scenarios/perf/large_response.yaml - Large response scenario
+    - tests/scenarios/perf/many_tool_calls.yaml - Many tools scenario
+    - tests/scenarios/perf/concurrent_sessions.yaml - Concurrent sessions scenario
+
+** M31: Error Handling and Edge Cases
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M29
+   :END:
+
+   Verify the proxy and test infrastructure handle error conditions gracefully.
+
+*** Deliverables
+    - [ ] Test proxy restart recovery
+    - [ ] Test agent crash recovery
+    - [ ] Test malformed response handling
+    - [ ] Test timeout handling at various points
+    - [ ] Test rate limit simulation
+    - [ ] Test authentication failures
+    - [ ] Test invalid tool call handling
+    - [ ] Document error recovery strategies
+
+*** Verification
+    - test_name: error_proxy_restart
+      description: Session recovers after proxy restart
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/error_handling.rs
+
+    - test_name: error_agent_crash
+      description: Test harness handles agent crash gracefully
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/error_handling.rs
+
+    - test_name: error_malformed_response
+      description: Malformed LLM responses handled without crash
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/error_handling.rs
+
+    - test_name: error_timeout_handling
+      description: Timeouts at various stages handled correctly
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/error_handling.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/error_handling.rs - Error tests (new)
+    - tests/scenarios/errors/proxy_restart.yaml - Proxy restart scenario
+    - tests/scenarios/errors/malformed_response.yaml - Malformed response scenario
+    - tests/scenarios/errors/timeout.yaml - Timeout scenario
