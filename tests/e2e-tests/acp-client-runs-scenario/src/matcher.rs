@@ -65,6 +65,10 @@ pub struct ScenarioAcpMatcher {
 
     /// Current session mode
     current_mode: Option<String>,
+
+    /// Cancellation tracking
+    cancellation_requested: bool,
+    cancelled_session_id: Option<String>,
 }
 
 /// State tracking for a plan
@@ -177,6 +181,8 @@ impl ScenarioAcpMatcher {
             active_tool_calls: HashMap::new(),
             active_plans: Vec::new(),
             current_mode: None,
+            cancellation_requested: false,
+            cancelled_session_id: None,
         }
     }
 
@@ -366,8 +372,15 @@ impl ScenarioAcpMatcher {
             }
 
             // User events are client-initiated, not matched from agent
-            TimelineEvent::UserInputs { .. } | TimelineEvent::UserCancelSession { .. } => {
-                debug!("Skipping user event (client-initiated)");
+            TimelineEvent::UserInputs { .. } => {
+                debug!("Skipping UserInputs (client-initiated)");
+            }
+
+            TimelineEvent::UserCancelSession { .. } => {
+                debug!("Expecting session cancellation");
+                // The cancellation itself is a client-initiated notification,
+                // but we expect the PromptResponse to have StopReason::Cancelled
+                // This is tracked via self.cancellation_requested
             }
 
             // Agent edits are handled separately
@@ -1096,6 +1109,19 @@ impl ScenarioAcpMatcher {
                             }
                         }
 
+                        // If cancellation was requested, verify StopReason is Cancelled
+                        if self.cancellation_requested {
+                            if !matches!(response.stop_reason, acp::StopReason::Cancelled) {
+                                return Err(TestError::EventMismatch {
+                                    expected:
+                                        "stop_reason: Cancelled (due to session cancellation)"
+                                            .to_string(),
+                                    actual: format!("stop_reason: {:?}", response.stop_reason),
+                                });
+                            }
+                            debug!("Verified StopReason::Cancelled after cancellation request");
+                        }
+
                         debug!("PromptResponse validation passed");
                         return Ok(());
                     }
@@ -1215,6 +1241,15 @@ impl ScenarioAcpMatcher {
             self.current_mode.as_deref().unwrap_or("<none>")
         ));
 
+        // Cancellation tracking
+        report.push_str(&format!(
+            "\nCancellation requested: {}\n",
+            self.cancellation_requested
+        ));
+        if let Some(session_id) = &self.cancelled_session_id {
+            report.push_str(&format!("Cancelled session ID: {}\n", session_id));
+        }
+
         report
     }
 
@@ -1251,6 +1286,38 @@ impl ScenarioAcpMatcher {
     /// Check if the session has a mode set
     pub fn has_mode(&self) -> bool {
         self.current_mode.is_some()
+    }
+
+    /// Mark that a cancellation was requested for a session
+    pub fn mark_cancellation_requested(&mut self, session_id: impl Into<String>) {
+        let session_id_string = session_id.into();
+        debug!("Marking session as cancelled: {}", session_id_string);
+        self.cancellation_requested = true;
+        self.cancelled_session_id = Some(session_id_string);
+    }
+
+    /// Check if cancellation was requested
+    pub fn is_cancellation_requested(&self) -> bool {
+        self.cancellation_requested
+    }
+
+    /// Get the cancelled session ID if any
+    pub fn cancelled_session_id(&self) -> Option<&str> {
+        self.cancelled_session_id.as_deref()
+    }
+
+    /// Check if a UserCancelSession event exists in the scenario for the given session
+    pub fn has_cancel_event_for_session(&self, _session_id: &str) -> bool {
+        self.scenario.timeline.iter().any(|event| {
+            if let TimelineEvent::UserCancelSession { .. } = event {
+                // For now, we match any cancel event
+                // In a more sophisticated implementation, we'd match by session_id
+                // but the current schema doesn't include session_id in UserCancelSession
+                true
+            } else {
+                false
+            }
+        })
     }
 }
 

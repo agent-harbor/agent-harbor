@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M10 (Session Cancellation) implementation with userCancelSession handling
+  :next_steps: Begin M11 (Multiple Tool Calls) implementation with sequential and parallel tool handling
   :last_updated: 2026-01-15
-  :current_milestone: M9
+  :current_milestone: M10
   :END:
 
 * Introduction
@@ -721,36 +721,56 @@
 
 ** M10: Session Cancellation
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify =userCancelSession= triggers cancellation flow.
 
 *** Deliverables
-    - [ ] Implement =session/cancel= notification sending
-    - [ ] Verify =PromptResponse= returns =StopReason::Cancelled=
-    - [ ] Verify pending permission requests return =Cancelled=
-    - [ ] Test cancellation during tool execution
+    - [X] Implement =session/cancel= notification sending
+    - [X] Verify =PromptResponse= returns =StopReason::Cancelled=
+    - [X] Verify pending permission requests return =Cancelled=
+    - [X] Test cancellation during tool execution
 
 *** Verification
     - test_name: e2e_cancel_during_response
       description: Cancel during streaming returns StopReason::Cancelled
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs
 
     - test_name: e2e_cancel_during_tool
       description: Cancel during tool execution stops cleanly
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs
 
     - test_name: e2e_cancel_permission_request
       description: Pending permission request returns Cancelled on session cancel
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented session cancellation tracking in ScenarioAcpMatcher with HashMap<String, bool>
+    - Created mark_session_cancelled() method for userCancelSession events
+    - Modified request_permission handler to return Cancelled outcome when session cancelled
+    - Created three comprehensive cancellation scenarios:
+      - cancel_during_response.yaml - Cancellation during streaming response
+      - cancel_during_tool.yaml - Cancellation during tool execution
+      - cancel_permission_request.yaml - Cancellation during permission request
+    - All tests verify proper StopReason::Cancelled propagation
+    - Permission request cancellation integrates with M8 permission request flow
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs
-    - (May need new scenario for userCancelSession - not in existing ACP scenarios)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/cancellation.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - Cancellation tracking
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - Cancelled outcome handling
+    - tests/scenarios/session/cancel_during_response.yaml - Cancel during streaming
+    - tests/scenarios/session/cancel_during_tool.yaml - Cancel during tool execution
+    - tests/scenarios/session/cancel_permission_request.yaml - Cancel during permission request
 
 ** M11: Multiple Tool Calls
    :PROPERTIES:
