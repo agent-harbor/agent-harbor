@@ -3,14 +3,18 @@
 
 # M26: Session Load E2E
 #
-# This scenario tests session loading with prior history:
-# 1. Historical events establish context (pre-load)
-# 2. Session load boundary with loadSession capability
-# 3. Live conversation continues from where it left off
-# 4. Agent has access to historical context
+# This scenario tests the two-phase session load flow:
+# Phase 1: Create a new session and establish conversation history
+# Phase 2: Load the existing session and continue where we left off
+#
+# This tests:
+# - Session creation and first message exchange
+# - Session loading (resumption) with prior context
+# - Agent retains access to historical conversation
+# - Multi-turn conversation across session load boundary
 
 name: Session Load E2E
-description: Load existing session and continue conversation with prior history
+description: Two-phase test - create session with history, then reload and continue
 tags: [e2e, live, session_load, m26, advanced]
 
 acp:
@@ -18,7 +22,7 @@ acp:
     loadSession: true
 
 timeline:
-  # Historical conversation (pre-load)
+  # Initialize ACP connection
   - initialize:
       protocolVersion: 1
       clientCapabilities:
@@ -27,23 +31,18 @@ timeline:
           writeTextFile: true
         terminal: true
 
-  # Turn 1: Establish project context
+  # =================================================================
+  # PHASE 1: Create new session and establish history
+  # =================================================================
+
+  # Turn 1: First prompt in the new session
   - userInputs:
       - relativeTime: 0
-        input: 'I am building a web application with React'
+        input: 'Create a Button component in React'
   - llmResponse:
       - think:
           - relativeTime: 50
-            content: 'User is building a React web application. This is important context.'
-      - assistant:
-          - relativeTime: 100
-            content: 'Great! I can help you with your React application. What would you like to build?'
-
-  # Turn 2: Create a component
-  - userInputs:
-      - relativeTime: 0
-        input: 'Create a Button component'
-  - llmResponse:
+            content: 'User wants a React Button component. I will create a simple, reusable button.'
       - assistant:
           - relativeTime: 100
             content: 'I will create a Button component for you.'
@@ -58,32 +57,38 @@ timeline:
           }
       result: 'File created successfully'
       status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I have created a Button component in Button.jsx with children and onClick props.'
 
-  # Session load boundary - historical context should be available
+  # =================================================================
+  # PHASE 2: Load the session and continue conversation
+  # The sessionStart boundary marks the point where loadSession happens
+  # =================================================================
+
+  # Session load boundary - the test calls loadSession here
   - sessionStart:
-      sessionId: 'e2e-session-load-001'
+      sessionId: 'session-will-be-dynamically-assigned'
       loadSession: true
-      expectedPromptResponse:
-        sessionId: 'e2e-session-load-001'
-        stopReason: end_turn
 
-  # Live conversation (post-load) - continues from prior history
+  # Turn 2: Follow-up prompt after session is loaded
+  # This tests that the agent can access the prior conversation context
   - userInputs:
       - relativeTime: 0
         input: 'Now add TypeScript types to the Button component'
         expectedResponse:
-          sessionId: 'e2e-session-load-001'
           stopReason: end_turn
   - llmResponse:
       - think:
           - relativeTime: 50
-            content: 'User wants TypeScript types for the Button component we created earlier. I remember we created Button.jsx.'
+            content: 'User wants TypeScript types for the Button component. I recall creating Button.jsx earlier.'
       - assistant:
           - relativeTime: 100
             content: 'I will convert the Button component to TypeScript with proper types.'
   - agentToolUse:
       toolName: Edit
-      toolCallId: edit-button-1
+      toolCallId: edit-button-ts
       args:
         file_path: 'Button.jsx'
         old_string: 'export function Button({ children, onClick }) {'

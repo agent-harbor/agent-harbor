@@ -86,6 +86,14 @@ async fn check_binaries_available() -> Result<()> {
 /// - Historical events are available as context
 /// - Live conversation continues from prior history
 /// - Agent can reference earlier statements
+///
+/// # Test Design
+///
+/// This test uses a two-phase approach to test session resumption:
+/// 1. Phase 1: Create a session with `newSession`, send a prompt to create history
+/// 2. Phase 2: In a new ACP connection, use `loadSession` to resume the same session
+///
+/// This approach tests the agent's actual session persistence and resumption capabilities.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_live_session_load() -> Result<()> {
     init_logging();
@@ -104,7 +112,7 @@ async fn e2e_live_session_load() -> Result<()> {
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
     info!("Test working directory: {}", temp_dir.path().display());
 
-    // Get scenario file
+    // Get scenario file - use the session_load scenario which has multiple turns
     let scenario_file = scenarios_dir().join("e2e").join("session_load.yaml");
     assert!(
         scenario_file.exists(),
@@ -170,6 +178,11 @@ async fn e2e_live_session_load() -> Result<()> {
                 }
             });
 
+            // =============================================================
+            // PHASE 1: Create a new session and establish history
+            // =============================================================
+            info!("=== PHASE 1: Creating new session and establishing history ===");
+
             // Step 1: Initialize
             info!("Sending initialize request...");
             let init_response = connection
@@ -185,8 +198,8 @@ async fn e2e_live_session_load() -> Result<()> {
                 init_response.protocol_version
             );
 
-            // Step 2: Load existing session (with historical context)
-            info!("Loading existing session...");
+            // Step 2: Create a NEW session first
+            info!("Creating new session...");
             let session_response = connection
                 .new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
@@ -194,13 +207,59 @@ async fn e2e_live_session_load() -> Result<()> {
                     meta: None,
                 })
                 .await
-                .context("Session new failed")?;
+                .context("New session failed")?;
             let session_id = session_response.session_id.clone();
-            info!("Session loaded: {}", session_id.0);
+            info!("New session created: {}", session_id.0);
 
-            // Step 3: Send prompt that references prior history
-            info!("Sending prompt that references prior context...");
-            let prompt_response = connection
+            // Step 3: Send first prompt to create history
+            info!("Sending first prompt to create history...");
+            let first_prompt_response = connection
+                .prompt(acp::PromptRequest {
+                    session_id: session_id.clone(),
+                    prompt: vec![acp::ContentBlock::Text(acp::TextContent {
+                        text: "Create a Button component in React".to_string(),
+                        annotations: None,
+                        meta: None,
+                    })],
+                    meta: None,
+                })
+                .await
+                .context("First prompt failed")?;
+            info!(
+                "First prompt response: stop_reason={:?}",
+                first_prompt_response.stop_reason
+            );
+            assert_eq!(
+                first_prompt_response.stop_reason,
+                acp::StopReason::EndTurn,
+                "Expected StopReason::EndTurn for first prompt"
+            );
+
+            // =============================================================
+            // PHASE 2: Reload the session and continue conversation
+            // =============================================================
+            info!("=== PHASE 2: Reloading session and continuing conversation ===");
+
+            // Step 4: Load the existing session
+            // The session now exists in the agent's storage with history
+            info!("Loading existing session: {}", session_id.0);
+            let load_response = connection
+                .load_session(acp::LoadSessionRequest {
+                    session_id: session_id.clone(),
+                    cwd: temp_dir.path().to_path_buf(),
+                    mcp_servers: vec![],
+                    meta: None,
+                })
+                .await
+                .context("Session load failed")?;
+            info!(
+                "Session loaded successfully, modes present: {}",
+                load_response.modes.is_some()
+            );
+
+            // Step 5: Send follow-up prompt that references prior history
+            info!("Sending follow-up prompt that references prior context...");
+            let followup_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
@@ -211,21 +270,22 @@ async fn e2e_live_session_load() -> Result<()> {
                     meta: None,
                 })
                 .await
-                .context("Session prompt failed")?;
+                .context("Follow-up prompt failed")?;
 
             info!(
-                "Prompt response received: stop_reason={:?}",
-                prompt_response.stop_reason
+                "Follow-up prompt response: stop_reason={:?}",
+                followup_response.stop_reason
             );
 
             // Verify stop reason
             assert_eq!(
-                prompt_response.stop_reason,
+                followup_response.stop_reason,
                 acp::StopReason::EndTurn,
-                "Expected StopReason::EndTurn"
+                "Expected StopReason::EndTurn for follow-up prompt"
             );
 
             info!("Session load test completed successfully!");
+            info!("Verified: Session created -> History established -> Session reloaded -> Continued conversation");
             Ok::<(), anyhow::Error>(())
         })
         .await;
