@@ -722,6 +722,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Everything Ruby-related is soon to be deleted"]
     async fn test_ruby_workflow_command() {
         let temp_dir = TempDir::new().unwrap();
         let repo_dir = temp_dir.path().join("repo");

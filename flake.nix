@@ -14,8 +14,13 @@
 
   inputs = {
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
+    # nixos-modules.url = "git+path:///home/reo101/Projects/Metacraft/nixos-modules";
 
-    nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
+    nixpkgs.follows = "nixos-modules/nixpkgs";
+
+    nix-appimage.follows = "nixos-modules/nix-appimage";
+    nix2container.follows = "nixos-modules/nix2container";
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -125,52 +130,6 @@
                   inherit system;
                   overlays = [ rust-overlay.overlays.default ];
                   config.allowUnfree = true; # Allow unfree packages like claude-code
-                };
-                legacyAgentTask = pkgs.stdenv.mkDerivation {
-                  pname = "agent-task-scripts";
-                  version = "0.1.0";
-                  src = null;
-                  dontUnpack = true;
-                  installPhase = ''
-                    runHook preInstall
-
-                    mkdir -p "$out/bin"
-                    cp -r ${./bin}/. "$out/bin/"
-                    chmod -R +x "$out/bin"
-
-                    mkdir -p "$out/legacy"
-                    cp -r ${./legacy}/. "$out/legacy/"
-
-                    runHook postInstall
-                  '';
-                  meta = with pkgs.lib; {
-                    description = "Legacy Ruby agent-task scripts bundled with their relative library files";
-                    license = licenses.mit;
-                  };
-                };
-                ah-script = pkgs.writeShellScriptBin "ah" ''
-                  PATH=${
-                    pkgs.lib.makeBinPath (
-                      (aiCodingAgentsForSystem system)
-                      ++ [
-                        pkgs.asciinema
-                      ]
-                    )
-                  }:$PATH
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/agent-task "$@"
-                '';
-                get-task = pkgs.writeShellScriptBin "get-task" ''
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/get-task "$@"
-                '';
-                start-work = pkgs.writeShellScriptBin "start-work" ''
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/start-work "$@"
-                '';
-                legacy-cloud-agent-utils = pkgs.symlinkJoin {
-                  name = "agent-utils";
-                  paths = [
-                    get-task
-                    start-work
-                  ];
                 };
                 fs = lib.fileset;
                 rustWorkspaceFiles = fs.unions [
@@ -312,18 +271,69 @@
                     platforms = platforms.all;
                   };
                 };
+
+                allBundlers =
+                  let
+                    compose = lib.flip lib.pipe;
+
+                    runtimeDeps = [
+                      pkgs.tmux
+                      pkgs.screen
+                      pkgs.zellij
+                    ];
+
+                    mkContainer =
+                      deps: ah:
+                      inputs.nix2container.packages.${system}.nix2container.buildImage {
+                        name = "agent-harbor";
+                        tag = "latest";
+                        copyToRoot = [
+                          (pkgs.buildEnv {
+                            name = "root";
+                            paths = [
+                              ah
+                              pkgs.bashInteractive
+                              pkgs.coreutils
+                              pkgs.gitMinimal
+                            ]
+                            ++ deps;
+                            pathsToLink = [ "/bin" ];
+                          })
+                        ];
+                        config = {
+                          entrypoint = [
+                            "${lib.getExe pkgs.bashInteractive}"
+                          ];
+                        };
+                      };
+                  in
+                  {
+                    # TODO: Uncomment when #360 is merged in `nixos-modules`
+                    # deb = inputs.nix-modules.bundlers.${system}.toDeb;
+                    # rpm = inputs.nix-modules.bundlers.${system}.toRpm;
+                    # appimage = inputs.nix-modules.bundlers.${system}.toAppimage;
+                    deb = inputs.nix-bundlers.bundlers.${system}.toDeb;
+                    rpm = inputs.nix-bundlers.bundlers.${system}.toRpm;
+                    appimage = inputs.nix-appimage.bundlers.${system}.default;
+                    container = mkContainer runtimeDeps;
+                    container-minimal = mkContainer [ ];
+                  };
+
+                ah-bundles = lib.mapAttrs' (
+                  type: bundler: lib.nameValuePair "ah-${type}" (bundler config.flake.packages.${system}.ah)
+                ) allBundlers;
               in
               {
                 ah = ah-binary;
                 ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
                 agent-harbor = agent-harbor;
                 sandbox-tools = sandbox-tools;
-                legacy-cloud-agent-utils = legacy-cloud-agent-utils;
                 pjdfstest = pjdfstest;
                 sosumi-docs-downloader = sosumi-docs-downloader.packages.${system}.sosumi-docs-downloader;
                 codetracer-python-recorder = codetracerPythonRecorderForSystem system;
                 default = ah-binary;
               }
+              // ah-bundles
             );
 
             devShells = forAllSystems (
@@ -351,7 +361,6 @@
                 commonPackages = (aiCodingAgentsForSystem system) ++ [
                   config.allSystems.${system}.legacyPackages.rustToolchain
                   pkgs.just
-                  pkgs.ruby
                   (pkgs.python3.withPackages (ps: [
                     ps.pyyaml
                     ps.pexpect
@@ -360,9 +369,6 @@
                     ps.pyzmq
                     codetracerPythonRecorder
                   ]))
-                  pkgs.ruby
-                  pkgs.bundler
-                  pkgs.rubocop
                   pkgs.git
                   pkgs.lazygit
                   pkgs.fossil
