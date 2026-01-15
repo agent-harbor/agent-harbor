@@ -162,24 +162,28 @@ async fn e2e_live_tool_call_read() -> Result<()> {
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
 
-    // Create ACP connection using ClientSideConnection from the SDK
-    info!("Establishing ACP connection...");
-    let (connection, io_task) =
-        acp::ClientSideConnection::new(test_client, stdin.compat_write(), stdout.compat(), |fut| {
-            tokio::task::spawn_local(fut);
-        });
-
-    // Spawn IO task in LocalSet for optimal performance
+    // Create LocalSet first, then create connection inside it
     let local = tokio::task::LocalSet::new();
-    let io_handle = local.spawn_local(async move {
-        if let Err(e) = io_task.await {
-            tracing::error!("ACP IO task failed: {}", e);
-        }
-    });
-
-    // Run the test in the LocalSet
     let test_result = local
         .run_until(async {
+            // Create ACP connection INSIDE the LocalSet
+            info!("Establishing ACP connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task in LocalSet for optimal performance
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
             // Step 1: Initialize
             info!("Sending initialize request...");
             let init_response = connection
@@ -242,7 +246,6 @@ async fn e2e_live_tool_call_read() -> Result<()> {
 
     // Cleanup
     info!("Cleaning up...");
-    drop(io_handle);
     orchestrator.cleanup().await.context("Cleanup failed")?;
 
     test_result?;
@@ -318,24 +321,28 @@ async fn e2e_live_tool_call_write() -> Result<()> {
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
 
-    // Create ACP connection
-    info!("Establishing ACP connection...");
-    let (connection, io_task) =
-        acp::ClientSideConnection::new(test_client, stdin.compat_write(), stdout.compat(), |fut| {
-            tokio::task::spawn_local(fut);
-        });
-
-    // Spawn IO task in LocalSet
+    // Create LocalSet first, then create connection inside it
     let local = tokio::task::LocalSet::new();
-    let io_handle = local.spawn_local(async move {
-        if let Err(e) = io_task.await {
-            tracing::error!("ACP IO task failed: {}", e);
-        }
-    });
-
-    // Run the test in the LocalSet
     let test_result = local
         .run_until(async {
+            // Create ACP connection INSIDE the LocalSet
+            info!("Establishing ACP connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task in LocalSet
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
             // Initialize and create session
             let init_response = connection
                 .initialize(acp::InitializeRequest {
@@ -404,7 +411,6 @@ async fn e2e_live_tool_call_write() -> Result<()> {
 
     // Cleanup
     info!("Cleaning up...");
-    drop(io_handle);
     orchestrator.cleanup().await.context("Cleanup failed")?;
 
     test_result?;
@@ -480,24 +486,28 @@ async fn e2e_live_tool_call_terminal() -> Result<()> {
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
 
-    // Create ACP connection
-    info!("Establishing ACP connection...");
-    let (connection, io_task) =
-        acp::ClientSideConnection::new(test_client, stdin.compat_write(), stdout.compat(), |fut| {
-            tokio::task::spawn_local(fut);
-        });
-
-    // Spawn IO task in LocalSet
+    // Create LocalSet first, then create connection inside it
     let local = tokio::task::LocalSet::new();
-    let io_handle = local.spawn_local(async move {
-        if let Err(e) = io_task.await {
-            tracing::error!("ACP IO task failed: {}", e);
-        }
-    });
-
-    // Run the test in the LocalSet
     let test_result = local
         .run_until(async {
+            // Create ACP connection INSIDE the LocalSet
+            info!("Establishing ACP connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task in LocalSet
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
             // Initialize and create session
             let init_response = connection
                 .initialize(acp::InitializeRequest {
@@ -554,7 +564,6 @@ async fn e2e_live_tool_call_terminal() -> Result<()> {
 
     // Cleanup
     info!("Cleaning up...");
-    drop(io_handle);
     orchestrator.cleanup().await.context("Cleanup failed")?;
 
     test_result?;
@@ -630,24 +639,28 @@ async fn e2e_live_tool_call_failure() -> Result<()> {
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
 
-    // Create ACP connection
-    info!("Establishing ACP connection...");
-    let (connection, io_task) =
-        acp::ClientSideConnection::new(test_client, stdin.compat_write(), stdout.compat(), |fut| {
-            tokio::task::spawn_local(fut);
-        });
-
-    // Spawn IO task in LocalSet
+    // Create LocalSet first, then create connection inside it
     let local = tokio::task::LocalSet::new();
-    let io_handle = local.spawn_local(async move {
-        if let Err(e) = io_task.await {
-            tracing::error!("ACP IO task failed: {}", e);
-        }
-    });
-
-    // Run the test in the LocalSet
     let test_result = local
         .run_until(async {
+            // Create ACP connection INSIDE the LocalSet
+            info!("Establishing ACP connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task in LocalSet
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
             // Initialize and create session
             let init_response = connection
                 .initialize(acp::InitializeRequest {
@@ -704,7 +717,6 @@ async fn e2e_live_tool_call_failure() -> Result<()> {
 
     // Cleanup
     info!("Cleaning up...");
-    drop(io_handle);
     orchestrator.cleanup().await.context("Cleanup failed")?;
 
     test_result?;
