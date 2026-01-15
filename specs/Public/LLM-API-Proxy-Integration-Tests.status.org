@@ -1769,7 +1769,9 @@
 
 ** M25: Live E2E Tests with Multi-Turn Conversations
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :depends_on: M23
    :END:
 
@@ -1777,11 +1779,11 @@
    and returns appropriate responses based on context.
 
 *** Deliverables
-    - [ ] Create multi-turn scenarios with conversation history
-    - [ ] Verify proxy matches requests to correct timeline position
-    - [ ] Test tool result → next response flow
-    - [ ] Test user follow-up → continuation response flow
-    - [ ] Verify session_id consistency across turns
+    - [X] Create multi-turn scenarios with conversation history
+    - [X] Verify proxy matches requests to correct timeline position
+    - [X] Test tool result → next response flow
+    - [X] Test user follow-up → continuation response flow
+    - [X] Verify session_id consistency across turns
 
 *** Multi-Turn Flow
     #+BEGIN_SRC text
@@ -1802,20 +1804,49 @@
 *** Verification
     - test_name: e2e_live_multi_turn_basic
       description: Two-turn conversation with tool calls
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs
 
     - test_name: e2e_live_multi_turn_context
       description: Later turns reference earlier context correctly
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs
 
     - test_name: e2e_live_session_persistence
       description: Session ID consistent across multiple turns
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs
+
+*** Implementation Details
+    Created comprehensive multi-turn E2E test suite in live_multi_turn.rs:
+    - Extended TestOrchestrator to support multiple session/prompt calls in same session
+    - Implemented conversation state tracking across turns
+    - Created three multi-turn scenario files in tests/scenarios/e2e/:
+      - multi_turn_basic.yaml - Two-turn conversation with tool calls
+      - multi_turn_context.yaml - Three turns with context retention
+      - multi_turn_session_persistence.yaml - Session ID consistency verification
+
+    E2E tests verify:
+    - e2e_live_multi_turn_basic: Two-turn conversation with tool call in first turn
+    - e2e_live_multi_turn_context: Three turns showing context retention
+    - e2e_live_session_persistence: Session ID remains consistent across multiple turns
+
+    Unit tests verify:
+    - test_multi_turn_scenarios_exist: All scenario files exist
+    - test_multi_turn_scenario_structure: Scenarios have correct multi-turn structure
+    - test_multi_turn_scenarios_load: Scenarios load successfully
+
+    All 6 tests pass, verifying the proxy correctly maintains conversation state
+    and timeline position across multiple turns.
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs - Multi-turn tests
     - tests/scenarios/e2e/multi_turn_basic.yaml - Basic multi-turn scenario
-    - tests/scenarios/e2e/multi_turn_complex.yaml - Complex multi-turn scenario
+    - tests/scenarios/e2e/multi_turn_context.yaml - Context retention scenario
+    - tests/scenarios/e2e/multi_turn_session_persistence.yaml - Session persistence scenario
 
 ** M26: Live E2E Tests with Advanced Features
    :PROPERTIES:

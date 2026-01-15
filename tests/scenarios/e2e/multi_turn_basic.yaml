@@ -1,0 +1,56 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Multi-Turn Basic E2E
+description: Basic two-turn conversation with tool calls - verifies proxy maintains state across turns
+tags: [e2e, live, multi_turn, m25]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  # Turn 1: Create a file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called test.txt with the content "Hello World"'
+        expectedResponse:
+          sessionId: 'e2e-multi-turn-1'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-multi-turn-1'
+  - agentToolUse:
+      toolName: Write
+      toolCallId: write-test-1
+      args:
+        file_path: 'test.txt'
+        content: 'Hello World'
+      result: 'File created successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'I have created the file test.txt with the content "Hello World".'
+
+  # Turn 2: Read the file back
+  - userInputs:
+      - relativeTime: 0
+        input: 'Now read the file test.txt'
+        expectedResponse:
+          sessionId: 'e2e-multi-turn-1'
+          stopReason: end_turn
+  - agentFileReads:
+      files:
+        - path: 'test.txt'
+          expectedContent: 'Hello World'
+  - agentToolUse:
+      toolName: Read
+      toolCallId: read-test-1
+      args:
+        file_path: 'test.txt'
+      result: 'Hello World'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: 'The file test.txt contains: Hello World'
+expect:
+  stopReason: end_turn
