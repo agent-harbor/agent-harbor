@@ -5,9 +5,9 @@
 
 # Disallow certain methods
 disallowed-methods = [
-  # Prevent use of println!/eprintln! in production code - use tracing::info!/tracing::error! instead
-  "std::io::_print",
-  "std::io::_eprint",
+  # Prevent use of println!/eprintln! in production code
+  { path = "std::io::_print", reason = "see specs/Public/Logging-Guidelines.md" },
+  { path = "std::io::_eprint", reason = "see specs/Public/Logging-Guidelines.md" },
 ]
 
 # Allow expect in tests (commonly needed)
