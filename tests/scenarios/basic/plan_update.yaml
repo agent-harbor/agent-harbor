@@ -1,0 +1,41 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: plan_update
+tags: [acp, basic, plan, m7]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create and update a plan as you work'
+        expectedResponse:
+          sessionId: 'plan-update'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'plan-update'
+  # Initial plan
+  - agentPlan:
+      entries:
+        - content: 'First task to complete'
+          priority: high
+          status: in_progress
+        - content: 'Second task to do next'
+          priority: medium
+          status: pending
+        - content: 'Third task for later'
+          priority: low
+          status: pending
+  # Updated plan (first task completed, working on second)
+  - agentPlan:
+      entries:
+        - content: 'First task to complete'
+          priority: high
+          status: completed
+        - content: 'Second task to do next'
+          priority: high
+          status: in_progress
+        - content: 'Third task for later'
+          priority: low
+          status: pending

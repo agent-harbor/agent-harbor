@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: plan_creation
+tags: [acp, basic, plan, m7]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Analyze the project and create a plan'
+        expectedResponse:
+          sessionId: 'plan-create'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'plan-create'
+  - agentPlan:
+      entries:
+        - content: 'Analyze project structure and dependencies'
+          priority: high
+          status: in_progress
+        - content: 'Review code quality and test coverage'
+          priority: medium
+          status: pending
+        - content: 'Document findings and recommendations'
+          priority: low
+          status: pending

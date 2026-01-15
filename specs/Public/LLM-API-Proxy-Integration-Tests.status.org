@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M7 (Plans) implementation with Plan event matching
+  :next_steps: Begin M8 (Permission Requests) implementation with permission request handling
   :last_updated: 2026-01-15
-  :current_milestone: M7
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -566,37 +566,56 @@
 
 ** M7: Plans
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify =SessionUpdate::Plan= events from =agentPlan= scenario entries.
 
 *** Deliverables
-    - [ ] Implement =Plan= matching in =ScenarioAcpMatcher=
-    - [ ] Verify =PlanEntry= fields: content, priority, status
-    - [ ] Test plan creation (new plan)
-    - [ ] Test plan updates (existing plan modified)
-    - [ ] Verify =PlanEntryPriority= values (High, Medium, Low)
-    - [ ] Verify =PlanEntryStatus= values (Pending, InProgress, Completed)
+    - [X] Implement =Plan= matching in =ScenarioAcpMatcher=
+    - [X] Verify =PlanEntry= fields: content, priority, status
+    - [X] Test plan creation (new plan)
+    - [X] Test plan updates (existing plan modified)
+    - [X] Verify =PlanEntryPriority= values (High, Medium, Low)
+    - [X] Verify =PlanEntryStatus= values (Pending, InProgress, Completed)
 
 *** Verification
     - test_name: e2e_plan_creation
       description: agentPlan creates Plan with correct entries
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs
 
     - test_name: e2e_plan_entry_fields
       description: PlanEntry has correct content, priority, status
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs
 
     - test_name: e2e_plan_update
       description: Subsequent agentPlan updates existing plan
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented Plan matching in ScenarioAcpMatcher with replacement semantics per ACP spec
+    - Created match_plan() method that validates PlanEntry content, priority, and status
+    - Added plan state tracking with HashMap to handle plan replacements
+    - Implemented PlanEntryPriority validation (High, Medium, Low)
+    - Implemented PlanEntryStatus validation (Pending, InProgress, Completed)
+    - Added comprehensive diagnostic output for plan state
+    - Created three test scenarios covering creation, field validation, and updates
+    - All tests pass with proper plan replacement behavior
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/plans.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - Plan matching logic
+    - tests/scenarios/basic/plan_creation.yaml - Plan creation scenario
+    - tests/scenarios/basic/plan_entry_fields.yaml - PlanEntry field validation scenario
+    - tests/scenarios/basic/plan_update.yaml - Plan update/replacement scenario
     - tests/scenarios/realistic/acp_realistic_session.yaml - Has agentPlan with entries
 
 ** M8: Permission Requests
