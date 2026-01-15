@@ -61,6 +61,8 @@
     - [x] New ~TaskEvent~ variants: ~SandboxCommandStarted~, ~SandboxCommandCompleted~, ~RawAcpMessage~
     - [x] ~AgentActivitySource~ and ~AgentActivitySink~ traits in ~ah-domain-types~
 
+*** Verification
+
 ** M0.5: Typed ACP Parsing Layer
    :PROPERTIES:
    :status: completed
@@ -76,9 +78,11 @@
     - [x] ~extract_session_id()~ for session routing
     - [x] ~is_terminal_create()~ for terminal interception detection
 
+*** Verification
+
 ** M1: ACP Message Translation (Utility Created)
    :PROPERTIES:
-   :status: partial
+   :status: in_progress
    :commit: 62eb55bd
    :END:
 
@@ -93,9 +97,11 @@
     - [ ] *NOT INTEGRATED*: ~acp_session.rs~ still uses inline JSON parsing (lines 785-802)
     - [ ] *NOT INTEGRATED*: ~access_point.rs~ forwards raw JSON without translation
 
+*** Verification
+
 ** M1.5: Terminal Interception Consolidation (Utility Created)
    :PROPERTIES:
-   :status: partial
+   :status: in_progress
    :commit: 62eb55bd
    :END:
 
@@ -107,6 +113,8 @@
     - [x] ~TerminalInterceptResult~ and ~TerminalInterceptError~ types
     - [ ] *NOT INTEGRATED*: ~acp_session.rs~ lines 651-757 (~107 LOC) still has inline duplication
     - [ ] *NOT INTEGRATED*: ~access_point.rs~ lines 451-547 (~97 LOC) still has inline duplication
+
+*** Verification
 
 ** M2: Exit Code Propagation
    :PROPERTIES:
@@ -124,6 +132,7 @@
 
 *** Verification
     - test_name: test_terminal_executor_exit_code_capture
+      description: Verifies that exit codes are properly captured from PassthroughRecorder and propagated through TerminalCommandExecutor to AcpAgentSession
       file: crates/ah-agents/src/terminal_executor.rs
       status: passing
 
@@ -140,6 +149,8 @@
     - [x] ~access_point.rs~ uses ~extract_session_id()~ from ~ah-acp-bridge~
     - [x] ~access_point.rs~ uses ~is_terminal_create()~ from ~ah-acp-bridge~
 
+*** Verification
+
 ** M5: TUI Client Architecture Documentation
    :PROPERTIES:
    :status: completed
@@ -149,6 +160,10 @@
    Documented the SDK hybrid approach decision. Full migration to ~AcpAgentSession~ deferred
    due to SDK's ~#[async_trait(?Send)]~ requirement.
 
+*** Deliverables
+
+*** Verification
+
 ** M6: REST Server SSE Integration
    :PROPERTIES:
    :status: completed
@@ -157,12 +172,16 @@
 
    Added unit tests for ~SandboxCommandStarted~ and ~SandboxCommandCompleted~ SSE serialization.
 
+*** Deliverables
+
 *** Verification
     - test_name: test_sandbox_command_started_to_sse
+      description: Verifies that SandboxCommandStarted events are properly translated to ACP notifications
       file: crates/ah-acp-bridge/tests/translation_tests.rs
       status: passing
 
     - test_name: test_sandbox_command_completed_to_sse
+      description: Verifies that SandboxCommandCompleted events are properly translated to ACP notifications
       file: crates/ah-acp-bridge/tests/translation_tests.rs
       status: passing
 
@@ -248,6 +267,8 @@
     - Maintains full backward compatibility
     - Best-effort translation (failures don't break storage)
 
+*** Verification
+
 ** M4: AcpAgentPool Process Sharing
    :PROPERTIES:
    :status: completed
@@ -275,6 +296,8 @@
     Full activation deferred to avoid breaking ~AcpAgentSession~.
     Requires session refactoring to accept shared process handles.
 
+*** Verification
+
 ** M11: Unified Terminal Interception Layer
    :PROPERTIES:
    :status: completed
@@ -297,6 +320,8 @@
     - Easy extensibility for new clients (just implement the trait)
     - Each handler can be tested in isolation
     - Removed ~70 lines of duplication from access_point.rs
+
+*** Verification
 
 ** M12: Pending Request Tracker Consolidation
    :PROPERTIES:
@@ -322,6 +347,8 @@
     - Eliminates ~110 lines of duplicated logic
     - Easier to maintain and extend request tracking behavior
 
+*** Verification
+
 ** M13: AcpAgentSession Broadcast Support
    :PROPERTIES:
    :status: completed
@@ -339,6 +366,8 @@
     - [x] Add ~enable_broadcast_mode()~ for dynamic configuration
     - [x] Broadcast mode opt-in via config (backlog_size, event_cache_size)
 
+*** Verification
+
 ** M14: SharedAgentProcess Extraction
    :PROPERTIES:
    :status: completed
@@ -353,6 +382,8 @@
     - [x] Implement process lifecycle methods (add_session, remove_session, session_count)
     - [x] Implement activity tracking for idle timeout support
     - [x] Delegate to ~PendingRequestTracker~ for request routing
+
+*** Verification
 
 ** M15: AcpAgentSession Shared Process Support
    :PROPERTIES:
@@ -371,6 +402,8 @@
     - [x] Modify ~start()~ to handle both standalone and shared modes
     - [x] Modify ~stop()~ to properly unregister from shared process
 
+*** Verification
+
 ** M16: AcpAgentPool Message Routing
    :PROPERTIES:
    :status: completed
@@ -386,6 +419,8 @@
     - [x] Activate ~create_session()~ to use ~get_or_spawn_process()~
     - [x] Fix stdout handling bug (pass stdout_reader directly after initialize response)
     - [x] Add ~create_test_config()~ helper using mock-agent for testing
+
+*** Verification
 
 ** M17: Pending Request Reverse Lookup
    :PROPERTIES:
@@ -407,6 +442,8 @@
     needs (agent descriptor, model prefixing, workspace management) that differ from
     ~AcpAgentSession~'s use case. The infrastructure built in M13-M16 enables future
     migration if needed.
+
+*** Verification
 
 * Code Duplication Summary
 
