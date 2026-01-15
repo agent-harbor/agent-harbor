@@ -31,6 +31,7 @@
 //! 5. Send prompts and validate responses match scenario expectations
 //! 6. Clean up agent process and temporary files
 
+pub mod assertions;
 pub mod client;
 pub mod filesystem;
 pub mod matcher;

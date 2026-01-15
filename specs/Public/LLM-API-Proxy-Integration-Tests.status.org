@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M15-M20 implementations (API styles, assertions, agents)
+  :next_steps: Complete M15-M17, M19-M20 (require agent integration infrastructure)
   :last_updated: 2026-01-15
   :current_milestone: M15
   :END:
@@ -1106,44 +1106,55 @@
 
 ** M18: Scenario Assertions
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify scenario assertion constructs (=assert.fs=, =assert.git=, =assert.acp=).
 
 *** Deliverables
-    - [ ] Implement =FilesystemAssertions= checking (exists, not_exists)
-    - [ ] Implement =TextAssertions= checking (contains)
-    - [ ] Implement =JsonAssertions= checking (JSON pointer equality)
-    - [ ] Implement =GitAssertions= checking (commit message)
-    - [ ] Implement =AcpAssertions= checking (stop_reason, usage)
+    - [X] Implement =FilesystemAssertions= checking (exists, not_exists)
+    - [X] Implement =TextAssertions= checking (contains)
+    - [X] Implement =JsonAssertions= checking (JSON pointer equality)
+    - [X] Implement =GitAssertions= checking (commit message)
+    - [X] Implement =AcpAssertions= checking (stop_reason, usage)
 
 *** Verification
     - test_name: e2e_assert_fs_exists
       description: assert.fs.exists verifies file creation
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+      status: passing
 
     - test_name: e2e_assert_fs_not_exists
       description: assert.fs.not_exists verifies file absence
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+      status: passing
 
     - test_name: e2e_assert_json_pointer
       description: assert.json.file with JSON pointer checks specific field
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+      status: passing
 
     - test_name: e2e_assert_git_commit
       description: assert.git.commit verifies commit message content
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+      status: passing
 
     - test_name: e2e_assert_acp_stop_reason
       description: assert.acp.session verifies stop_reason
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+      status: passing
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Created AssertionRunner for executing assertions
+    - Supports filesystem (exists/not_exists), text (contains), JSON (pointer)
+    - Git assertions for commit message validation
+    - ACP assertions for stop_reason and token usage
+    - 12 tests covering all assertion types
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/src/assertions.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/assertions.rs
+    - tests/scenarios/assertions/*.yaml
     - crates/ah-scenario-format/src/model.rs (AssertionData types)
 
 ** M19: End-to-End Side-Effect Verification

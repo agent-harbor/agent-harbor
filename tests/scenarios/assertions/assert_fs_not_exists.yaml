@@ -1,0 +1,57 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Filesystem assertion - file not exists
+# This scenario demonstrates checking that a file was not created
+
+name: Assert Filesystem - File Not Exists
+tags:
+  - assertions
+  - filesystem
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks a simple question
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2 + 2?'
+
+  # Agent responds without creating any files
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: '2 + 2 equals 4.'
+
+  # Assertion: check that no temp file was created
+  - assert:
+      fs:
+        notExists:
+          - temp_file.txt
+          - unnecessary_file.log

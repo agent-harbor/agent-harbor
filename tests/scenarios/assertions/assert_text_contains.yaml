@@ -1,0 +1,58 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Text assertion - contains
+# This scenario demonstrates checking that response contains specific text
+
+name: Assert Text - Contains
+tags:
+  - assertions
+  - text
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks for a greeting
+  - userInputs:
+      - relativeTime: 0
+        input: 'Please greet me warmly'
+
+  # Agent responds with a greeting
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! Welcome to our application. How can I assist you today?'
+
+  # Assertion: check that response contains specific phrases
+  - assert:
+      text:
+        contains:
+          - 'Hello'
+          - 'Welcome'
+          - 'assist'

@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Filesystem assertion - file exists
+# This scenario demonstrates checking that a file was created
+
+name: Assert Filesystem - File Exists
+tags:
+  - assertions
+  - filesystem
+
+acp:
+  capabilities:
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+
+timeline:
+  # Initialize the ACP connection
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+      expectedResponse:
+        protocolVersion: 1
+        agentCapabilities:
+          promptCapabilities:
+            image: false
+            audio: false
+            embeddedContext: false
+
+  # Start a new session
+  - sessionStart:
+      expectedPromptResponse:
+        stopReason: end_turn
+
+  # User asks agent to create a file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called created_file.txt with some content'
+
+  # Agent creates the file (simulated)
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create the file for you."
+
+  # Assertion: check that the file exists
+  - assert:
+      fs:
+        exists:
+          - created_file.txt
