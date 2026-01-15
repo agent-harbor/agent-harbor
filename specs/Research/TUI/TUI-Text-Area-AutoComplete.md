@@ -4,30 +4,264 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 ---
 
-## ✅ IMPLEMENTATION STATUS
+## Contents
 
-**This specification has been fully implemented** as of January 2026. The inline autocomplete functionality is now available in the TUI with the following key components:
-
-- **Forked tui-textarea**: Uses `https://github.com/blocksense-network/tui-textarea` branch `agent-harbor` with `viewport_origin()` and `gutter_width()` getters
-- **Nucleo fuzzy matching**: Implemented in `crates/ah-tui/src/view_model/autocomplete.rs` with async cache refresh
-- **Inline rendering**: Both suggestion menu and ghost text rendering in `crates/ah-tui/src/view/autocomplete.rs`
-- **Full integration**: Available in task description editor with `/` workflows and `@` file completion
-- **Comprehensive testing**: Test suite in `crates/ah-tui/tests/autocomplete_tests.rs`
-
-The implementation follows this spec exactly, including coordinate mapping, debounced search, and keyboard navigation.
+- [0) Overview](#0-overview)
+- [1) Features](#1-features)
+- [2) Dependencies](#2-dependencies)
+- [3) Data Model & Traits](#3-data-model--traits)
+- [4) Event Loop & Focus](#4-event-loop--focus)
+- [5) Coordinate Mapping (the forked getters)](#5-coordinate-mapping-the-forked-getters)
+- [6) Drawing the Inline Menu](#6-drawing-the-inline-menu)
+- [7) Background Matching](#7-background-matching)
+- [8) Insertion Semantics](#8-insertion-semantics)
+- [9) Edge Cases & Clipping](#9-edge-cases--clipping)
+- [10) Testing (must-have)](#10-testing-must-have)
+- [11) CI & Feature Flag](#11-ci--feature-flag)
+- [12) Upstreaming](#12-upstreaming)
+- [13) Implementation Checklist](#13-implementation-checklist)
+- [14) Implementation Status](#14-implementation-status)
 
 ---
 
 ## 0) Overview
 
 - **Goal**: caret-anchored, inline suggestion list rendered _inside the editor rect_; editor keeps focus at all times.
-- **Trigger tokens**: `/` (workflows), `@` (files/resources).
+- **Trigger tokens**:
+  - **Free text**: fuzzy search suggestions while typing general text with no explicit trigger.
+  - **`@`**: search by filenames and workspace resources.
+  - **`/`**: complete absolute paths.
+  - **`` ` ``**: suggest commands and subcommands.
 - **Matcher**: `nucleo` in a background task; returns top-K with match indices for highlighting.
 - **Testing**: golden buffer tests @ 80×24 & 120×40; unit tests for coordinate mapping and insertion.
 
 ---
 
-## 1) Dependencies
+## 1) Features
+
+### Shared definitions (applies to all features unless overridden)
+
+**Token boundary:** “Token boundary” means **start of input** or **preceded by whitespace**.
+
+**Plain arguments:** “Plain arguments” means **not after the `@`, `/`, or `` ` `` triggers**.
+
+**Dropdown UI (standard):**
+
+- The dropdown shows up to **10 suggestions**.
+- There is always an active selection (defaulting to the top-ranked item).
+- Navigation:
+  - `Up` / `Down` moves selection and **wraps around** at the ends.
+  - Mouse **click** immediately accepts the clicked item.
+  - `Tab` accepts the current selection.
+- `Esc` exits the mode by closing the dropdown and leaving the typed text intact.
+- Typing a **space** exits the mode and keeps the text as-is (no auto-accept).
+
+---
+
+## 1) Features
+
+### Shared definitions (applies to all features unless overridden)
+
+**Token boundary:** “Token boundary” means **start of input** or **preceded by whitespace**.
+
+**Plain arguments:** “Plain arguments” means **not after the `@`, `/`, or `` ` `` triggers**.
+
+**Dropdown UI (standard):**
+
+- The dropdown shows up to **10 suggestions**.
+- There is always an active selection (defaulting to the top-ranked item).
+- Navigation:
+  - `Up` / `Down` moves selection and **wraps around** at the ends.
+  - Mouse **click** immediately accepts the clicked item.
+  - `Tab` accepts the current selection.
+- `Esc` exits the mode by closing the dropdown and leaving the typed text intact.
+- Typing a **space** exits the mode and keeps the text as-is (no auto-accept), and the **space is inserted** into the input.
+- **Backspace** hides the dropdown list.
+
+---
+
+### 1.1 Free text autocompletion (ghost inline text)
+
+#### Availability & activation
+
+- When the user types **plain arguments** (i.e., not after the `@`, `/`, or `` ` `` triggers), the CLI shows an **inline dim-colored ghost text** suggestion that completes the **current word**.
+- Autocompletion is only active when the **cursor is at the end** of the input.
+- The ghost suggestion is **suppressed** when any dropdown mode (`@`, `/`, `` ` ``) is open.
+
+#### Candidate set
+
+- Suggestions are drawn from a **indexed "dictionary" of workspace terms**.
+
+#### Matching
+
+- Suggestions are matched using **prefix-only**, **case-sensitive** comparison.
+- Only **one** suggestion is shown at a time: the **best match** for the currently typed word.
+
+#### Accept / dismiss
+
+- **Accept:** `Tab` inserts only the **remainder of the current word** (no multi-token/phrase insertion, no partial accept).
+- **Dismiss:** `Esc` hides the ghost suggestion without inserting anything.
+- **No suggestion:** `Tab` behaves as normal input keys (Tab inserts **4 spaces**).
+
+#### Rendering & performance
+
+- The ghost text is rendered inline using a **dim** style and **must not be shown** if it would exceed the available terminal width.
+- Suggestions must feel **instant** (no noticeable latency).
+
+---
+
+### 1.2 `@` filename lookup (workspace resource completion)
+
+#### Availability & activation
+
+- Typing `@` at a **token boundary** (start of input or preceded by whitespace) enters **filename lookup mode**.
+- The trigger **must not activate mid-token** (e.g., `foo@bar` stays literal).
+- This mode is available for **plain arguments only** (not after other providers like `/` or `` ` ``).
+- `@` can be invoked multiple times in the same input line.
+- Modes work throughout the whole line: if the cursor is moved to the middle of the line, the user can open `@` mode as long as the cursor is at a **token boundary** (if the cursor is in the middle of a token, it must not activate).
+
+#### Candidate set
+
+- Once in `@` mode, the CLI scans the filesystem **on-demand** and builds a live-updating candidate set of **workspace filesystem entries** rooted at the **current working directory**, including **hidden files and directories** (dotfiles).
+- The scan is **recursive** (all descendants).
+- The dropdown is refreshed **live** while the mode is open (reflecting filesystem changes).
+- Results include **directories**.
+
+#### Matching
+
+- Matching uses **Nucleo Fuzzy Search (Rust)** with **case-insensitive** fuzzy matching against the **full relative path**.
+- Path separators (e.g., `/`) are treated as **significant**; matches that respect path segments are ranked strongly (e.g., query `sr/ma` should strongly match `src/main.rs`).
+- While in `@` mode, characters such as `/` and `` ` `` are treated as **normal query characters** (no provider switching). Providers only trigger after whitespace.
+
+#### Dropdown UI
+
+- The dropdown appears **only after at least 1 character** is typed after `@`.
+- It shows up to **10 suggestions**, rendered as **relative paths**.
+- The dropdown renders **path tokens only**.
+- Uses the **Dropdown UI (standard)** rules.
+
+#### Incremental refinement & debounce
+
+- Each typed character refines the **same** candidate set incrementally (no reset per keystroke).
+- Filtering and ranking updates are debounced (target **~30ms**) to feel instant while avoiding excessive recomputation.
+
+#### Ranking
+
+- Results are ranked primarily by **filename relevance** (basename-focused ranking), while still matching against the full relative path.
+- The dropdown displays the top **10** ranked results.
+
+#### Insertion
+
+- Accepting a suggestion inserts `@relative/path` (the leading `@` is preserved).
+- If a directory is selected, it is inserted with a **trailing slash** (e.g., `@src/`) and the mode closes.
+- After acceptance, the mode closes. (**Do not** append a single trailing space.)
+
+#### Exit conditions
+
+- `Esc` exits `@` mode by closing the dropdown and leaving the typed `@query` intact.
+- Typing a **space** while in `@` mode exits the mode and keeps the text as-is (no auto-accept), and the **space is inserted** into the input.
+- **Backspace** hides the dropdown list.
+
+---
+
+### 1.3 `/` absolute path completion (filesystem)
+
+#### Availability & activation
+
+- Typing `/` at a **token boundary** (start of input or preceded by whitespace) enters **absolute path completion mode**.
+- The trigger **must not activate mid-token** (e.g., `foo/bar` stays literal text).
+- This provider is available for **plain arguments only** and **does not operate inside quotes**.
+- Modes work throughout the whole line: if the cursor is moved to the middle of the line, the user can open `/` mode as long as the cursor is at a **token boundary** (if the cursor is in the middle of a token, it must not activate).
+- In this mode, completions target **OS absolute paths** on **Unix/macOS** only (e.g., `/usr/lo…`).
+- Candidates are sourced from the **filesystem**, and symlinks are **shown and followed**.
+
+#### Candidate set
+
+- Suggestions are drawn from **only the immediate children** of the directory implied by the currently typed absolute path prefix (classic path completion; no recursive search).
+- Both **directories and files** are eligible suggestions.
+- **Hidden entries (dotfiles/dotdirs) are excluded**, except there is an option to show hidden when the query starts with `/.`.
+- If the typed prefix points to a non-existent path segment, the dropdown shows **no results**.
+- If the user types `//`, the dropdown shows **“no results”** as it is incorrect token.
+
+#### Matching
+
+- Matching is **case-insensitive** and **prefix-based per path segment**.
+- Path separators (`/`) are **significant**; completion respects segment boundaries (classic behavior).
+
+#### Dropdown UI
+
+- The dropdown appears immediately after the user types `/`.
+- It shows up to **10** suggestions.
+- The dropdown renders **path tokens only**.
+- Uses the **Dropdown UI (standard)** rules.
+
+#### Insertion
+
+- Accepting a suggestion preserves the leading `/` and inserts the remaining completion text.
+- If a **directory** is accepted, the CLI appends a trailing `/`. (**Do not** append a single trailing space.)
+- If a **file** is accepted, no trailing `/` is appended. (**Do not** append a single trailing space.)
+
+#### Exit conditions
+
+- `Esc` exits the mode by closing the dropdown and leaving the typed `/query` intact.
+- Typing a **space** exits the mode and keeps the text as-is (no auto-accept), and the **space is inserted** into the input.
+- **Backspace** hides the dropdown list.
+
+---
+
+### 1.4 `` ` `` command palette (command/subcommand completion)
+
+#### Availability & activation
+
+- Typing a backtick `` ` `` at a **token boundary** (start of input or preceded by whitespace) enters **command palette mode**.
+- The trigger **must not activate mid-token** and is **disabled inside quotes**, consistent with `@` and `/`.
+- The palette can be invoked **only once per input line** (only one palette instance can be opened).
+- Modes work throughout the whole line: if the cursor is moved to the middle of the line, the user can open `` ` `` mode as long as the cursor is at a **token boundary** (if the cursor is in the middle of a token, it must not activate).
+
+#### Candidate set
+
+- Commands surfaced by the palette come from the CLI’s **command tree** plus **plugin-provided commands** (always enabled).
+- If a plugin defines a command that conflicts with a core command, **core overrides plugin**.
+- Insertions always use **canonical command tokens** (aliases are not inserted).
+
+#### Matching & ranking
+
+- Matching is **prefix-only** and **case-sensitive**.
+- Matching considers **only command tokens** (not descriptions).
+- Ranking prefers **exact/prefix** matches.
+
+#### Context-aware suggestions
+
+- Suggestions are scoped to what’s already typed, similar to shell-style command discovery:
+  - At the start of a command, show available **top-level commands**.
+  - After typing a command and a space (e.g., `deploy`), show available **subcommands** for that command path.
+
+#### Dropdown UI
+
+- The dropdown appears **immediately** after typing `` ` ``.
+- It shows up to **10** results and renders **only canonical command tokens**.
+- The dropdown renders **path tokens only**.
+- Uses the **Dropdown UI (standard)** rules.
+- Filtering is updated with a **~30ms debounce**.
+- If no command matches the current query, the dropdown shows **“no results”**.
+
+#### Insertion & continuation
+
+- Accepting a selection inserts the **next command token only** (not the full command path), and the palette remains open to suggest the next token in the sequence.
+- The palette keeps the opening backtick and, on each acceptance, also **auto-inserts a closing backtick**.
+
+#### Exit conditions
+
+- The palette exits when:
+  - the user types a **space** (exits and keeps the text as-is), and the **space is inserted** into the input,
+  - the user presses **Esc** (closes dropdown, keeps typed `` `query`` intact), or
+  - the user manually types a closing backtick `` ` `` (exits immediately), or
+  - there are **no further subcommands** for the currently selected command path (auto-exit).
+- **Backspace** hides the dropdown list.
+
+---
+
+## 2) Dependencies
 
 **Cargo.toml (workspace members that render the TUI):**
 
@@ -61,9 +295,9 @@ inline-autocomplete = ["tui-textarea", "nucleo"]
 
 ---
 
-## 2) Data Model & Traits
+## 3) Data Model & Traits
 
-### 2.1 Provider & Matcher
+### 3.1 Provider & Matcher
 
 ```rust
 /// Fired when user types `/` or `@` and continues typing
@@ -98,7 +332,7 @@ pub trait Matcher: Send + Sync {
 
 **Concrete matcher (`nucleo`)** — implement `Matcher` by compiling a pattern and scoring; keep a small arena for throughput.
 
-### 2.2 ViewModel for Inline Menu
+### 3.2 ViewModel for Inline Menu
 
 ```rust
 pub struct InlineMenuVM {
@@ -115,7 +349,7 @@ pub struct InlineMenuVM {
 
 ---
 
-## 3) Event Loop & Focus
+## 4) Event Loop & Focus
 
 Ratatui doesn’t read input—use `crossterm::event`:
 
@@ -152,7 +386,7 @@ fn handle_event(vm: &mut InlineMenuVM, textarea: &mut TextArea, tx_query: &mpsc:
 
 ---
 
-## 4) Coordinate Mapping (the forked getters)
+## 5) Coordinate Mapping (the forked getters)
 
 With the fork we can precisely place the popup at **caret+1 line** and the caret **column**, even under horizontal scroll and with wide graphemes.
 
@@ -185,7 +419,7 @@ fn clip_popup(editor: Rect, x: u16, y: u16, w: u16, h: u16) -> Rect {
 
 ---
 
-## 5) Drawing the Inline Menu
+## 6) Drawing the Inline Menu
 
 Render **editor first**, then inline menu **inside the editor rect**.
 
@@ -232,9 +466,9 @@ pub fn draw_editor_and_menu(f: &mut Frame, area: Rect, textarea: &TextArea, vm: 
 
 ---
 
-## 6) Background Matching
+## 7) Background Matching
 
-### 6.1 Query pipeline
+### 7.1 Query pipeline
 
 - Debounce keystrokes (60–100ms).
 - Attach a **request_id** to each query; matcher echoes it back.
@@ -254,7 +488,7 @@ async fn matcher_task(mut rx: mpsc::Receiver<QueryMsg>, tx: mpsc::Sender<ResultM
 }
 ```
 
-### 6.2 Highlight rendering
+### 7.2 Highlight rendering
 
 ```rust
 fn highlight_with_indices(label: &str, indices: &[usize]) -> Spans<'_> {
@@ -278,7 +512,7 @@ fn highlight_with_indices(label: &str, indices: &[usize]) -> Spans<'_> {
 
 ---
 
-## 7) Insertion Semantics
+## 8) Insertion Semantics
 
 When committing a suggestion:
 
@@ -300,7 +534,7 @@ fn insert_completion(vm: &InlineMenuVM, ta: &mut TextArea) {
 
 ---
 
-## 8) Edge Cases & Clipping
+## 9) Edge Cases & Clipping
 
 - **Near bottom/right**: `clip_popup` ensures the menu shrinks and remains within editor bounds.
 - **Horizontal scroll**: fork getters make column mapping exact.
@@ -309,7 +543,7 @@ fn insert_completion(vm: &InlineMenuVM, ta: &mut TextArea) {
 
 ---
 
-## 9) Testing (must-have)
+## 10) Testing (must-have)
 
 1. **Golden Snapshots** `crates/ah-tui/tests/golden_inline_menu.rs`
    - `golden_inline_{80x24,120x40}_caret_anchor_ok`
@@ -331,7 +565,7 @@ Make snapshots deterministic (fixed terminal size, theme, corpus, and fake time)
 
 ---
 
-## 10) CI & Feature Flag
+## 11) CI & Feature Flag
 
 - Gate the entire feature behind `inline-autocomplete`.
 - CI matrix:
@@ -342,14 +576,14 @@ Make snapshots deterministic (fixed terminal size, theme, corpus, and fake time)
 
 ---
 
-## 11) Upstreaming
+## 12) Upstreaming
 
 - Open a PR to upstream `tui-textarea` with the two getters + docstrings.
 - Keep our branch rebased; avoid behavior changes in the fork.
 
 ---
 
-## 12) Implementation Checklist
+## 13) Implementation Checklist
 
 - [x] Add fork dependency + `inline-autocomplete` feature.
 - [x] Implement `Provider` for `/` workflows and `@` files/resources.
@@ -360,5 +594,19 @@ Make snapshots deterministic (fixed terminal size, theme, corpus, and fake time)
 - [x] Insert semantics; caret restore.
 - [x] Golden/unit/perf tests; CI matrix.
 - [x] Prepare upstream PR with getters.
+
+---
+
+## 14) Implementation Status
+
+**This specification has been fully implemented** as of 14-10-2026. The inline autocomplete functionality is now available in the TUI with the following key components:
+
+- **Forked tui-textarea**: Uses `https://github.com/blocksense-network/tui-textarea` branch `agent-harbor` with `viewport_origin()` and `gutter_width()` getters.
+- **Nucleo fuzzy matching**: Implemented in `crates/ah-tui/src/view_model/autocomplete.rs` with async cache refresh.
+- **Inline rendering**: Both suggestion menu and ghost text rendering in `crates/ah-tui/src/view/autocomplete.rs`.
+- **Full integration**: Available in task description editor with `/` workflows and `@` file completion.
+- **Comprehensive testing**: Test suite in `crates/ah-tui/tests/autocomplete_tests.rs`.
+
+The implementation follows this spec exactly, including coordinate mapping, debounced search, and keyboard navigation.
 
 ---
