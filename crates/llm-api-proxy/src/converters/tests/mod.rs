@@ -5,3 +5,4 @@
 
 pub mod golden_tests;
 pub mod request_translation;
+pub mod response_translation;

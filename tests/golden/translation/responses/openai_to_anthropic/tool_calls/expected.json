@@ -1,0 +1,26 @@
+{
+  "id": "chatcmpl-tool123",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3.5-sonnet-20241022",
+  "content": [
+    {
+      "type": "text",
+      "text": "I'll check the weather for you."
+    },
+    {
+      "type": "tool_use",
+      "id": "call_weather_abc",
+      "name": "get_weather",
+      "input": {
+        "location": "San Francisco, CA",
+        "units": "fahrenheit"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "usage": {
+    "input_tokens": 45,
+    "output_tokens": 25
+  }
+}

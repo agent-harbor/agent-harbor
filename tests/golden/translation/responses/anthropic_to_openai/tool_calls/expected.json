@@ -1,0 +1,31 @@
+{
+  "id": "chatcmpl-msg_tool_xyz789",
+  "object": "chat.completion",
+  "created": 1234567890,
+  "model": "gpt-4o",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I'll get the current weather for you.",
+        "tool_calls": [
+          {
+            "id": "toolu_weather_123",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"location\":\"Boston, MA\",\"units\":\"celsius\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 35,
+    "completion_tokens": 28,
+    "total_tokens": 63
+  }
+}
