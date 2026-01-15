@@ -4,13 +4,14 @@
 
 # Rebase commits, GPG sign them, and remove AI agent attribution markers
 #
-# Usage: ./scripts/resign-commits.sh [-n|--dry-run] [base-branch]
-#        Default base-branch: origin/<current-branch>
+# Usage: ./scripts/resign-commits.sh [-n|--dry-run] [base-ref]
+#        Default base-ref: merge-base of HEAD and main (where branch diverged)
 #        -n, --dry-run: List commits that would be affected without rebasing
 
 set -euo pipefail
 
 DRY_RUN=false
+BASE_REF=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -19,25 +20,93 @@ while [[ $# -gt 0 ]]; do
     shift
     ;;
   *)
-    BASE_BRANCH="$1"
+    BASE_REF="$1"
     shift
     ;;
   esac
 done
 
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-BASE_BRANCH="${BASE_BRANCH:-origin/$CURRENT_BRANCH}"
 
-COMMIT_COUNT=$(git rev-list --count "$BASE_BRANCH"..HEAD)
+# Fetch the remote to ensure we have the latest view of origin/main.
+# This is safe (doesn't modify working tree) and ensures accurate comparison.
+if git remote | grep -q '^origin$'; then
+  git fetch origin --quiet 2>/dev/null || true
+fi
+
+# Determine the base reference for the rebase.
+# Strategy:
+#   1. Explicit argument provided by user takes precedence
+#   2. Otherwise, find the most up-to-date main branch reference by comparing:
+#      - origin/main vs local main (use whichever has more commits)
+#      - origin/master vs local master (fallback)
+#   3. Use merge-base to find where current branch diverged
+#   4. Last resort: origin/<current-branch> if it exists
+if [[ -z "$BASE_REF" ]]; then
+  # Helper function: given two refs, return the one that is ahead (has more commits).
+  # If one doesn't exist, return the other. If neither exists, return empty.
+  pick_most_recent() {
+    local ref1="$1"
+    local ref2="$2"
+
+    local ref1_exists=false
+    local ref2_exists=false
+
+    git rev-parse --verify "$ref1" >/dev/null 2>&1 && ref1_exists=true
+    git rev-parse --verify "$ref2" >/dev/null 2>&1 && ref2_exists=true
+
+    if [[ "$ref1_exists" == true && "$ref2_exists" == true ]]; then
+      # Both exist - check if one is ancestor of the other
+      if git merge-base --is-ancestor "$ref1" "$ref2" 2>/dev/null; then
+        # ref1 is ancestor of ref2, so ref2 is ahead
+        echo "$ref2"
+      elif git merge-base --is-ancestor "$ref2" "$ref1" 2>/dev/null; then
+        # ref2 is ancestor of ref1, so ref1 is ahead
+        echo "$ref1"
+      else
+        # They have diverged - prefer origin (more canonical)
+        echo "$ref1"
+      fi
+    elif [[ "$ref1_exists" == true ]]; then
+      echo "$ref1"
+    elif [[ "$ref2_exists" == true ]]; then
+      echo "$ref2"
+    fi
+  }
+
+  # Try main branches first (origin/main vs main, then origin/master vs master)
+  MAIN_REF=$(pick_most_recent "origin/main" "main")
+  if [[ -z "$MAIN_REF" ]]; then
+    MAIN_REF=$(pick_most_recent "origin/master" "master")
+  fi
+
+  if [[ -n "$MAIN_REF" ]]; then
+    # Find where current branch diverged from main using merge-base.
+    BASE_REF=$(git merge-base "$MAIN_REF" HEAD)
+  elif git rev-parse --verify "origin/$CURRENT_BRANCH" >/dev/null 2>&1; then
+    # Fallback: use origin/<current-branch> if it exists
+    BASE_REF="origin/$CURRENT_BRANCH"
+  else
+    echo "Error: Cannot determine base reference."
+    echo "  - No 'origin/main', 'origin/master', 'main', or 'master' branch found"
+    echo "  - No 'origin/$CURRENT_BRANCH' remote tracking branch"
+    echo ""
+    echo "Please specify a base reference explicitly:"
+    echo "  $0 <base-commit-or-branch>"
+    exit 1
+  fi
+fi
+
+COMMIT_COUNT=$(git rev-list --count "$BASE_REF"..HEAD)
 
 if [[ "$DRY_RUN" == true ]]; then
-  echo "Dry run: $COMMIT_COUNT commits would be affected ($BASE_BRANCH..HEAD):"
+  echo "Dry run: $COMMIT_COUNT commits would be affected ($BASE_REF..HEAD):"
   echo ""
-  git log --oneline "$BASE_BRANCH"..HEAD
+  git log --oneline "$BASE_REF"..HEAD
   exit 0
 fi
 
-echo "Rebasing $COMMIT_COUNT commits from $BASE_BRANCH, GPG signing and removing AI markers..."
+echo "Rebasing $COMMIT_COUNT commits from $BASE_REF, GPG signing and removing AI markers..."
 
 # Patterns to remove (case-insensitive where appropriate):
 # - Co-Authored-By / Co-authored-by: Claude, Copilot, GPT, AI models
@@ -61,6 +130,6 @@ SED_SCRIPT='
 '
 export SED_SCRIPT
 
-git rebase "$BASE_BRANCH" --exec 'git commit --amend -S --no-edit --no-verify -m "$(git log -1 --format=%B | sed "$SED_SCRIPT" | cat -s | sed -e :a -e "/^\n*$/{$d;N;ba" -e "}")"'
+git rebase "$BASE_REF" --exec 'git commit --amend -S --no-edit --no-verify -m "$(git log -1 --format=%B | sed "$SED_SCRIPT" | cat -s | sed -e :a -e "/^\n*$/{$d;N;ba" -e "}")"'
 
 echo "Done. All commits have been GPG signed and AI attribution markers removed."
