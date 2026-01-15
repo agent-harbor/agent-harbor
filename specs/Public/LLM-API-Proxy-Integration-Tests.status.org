@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M14 (Session Loading) implementation with loadSession capability
+  :next_steps: Begin M15-M20 implementations (API styles, assertions, agents)
   :last_updated: 2026-01-15
-  :current_milestone: M14
+  :current_milestone: M15
   :END:
 
 * Introduction
@@ -939,38 +939,45 @@
 
 ** M14: Session Loading (loadSession)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify =session/load= for resuming existing sessions with history.
 
 *** Deliverables
-    - [ ] Test =sessionStart= with =loadSession= capability
-    - [ ] Verify =partition_by_session_start()= splits timeline correctly
-    - [ ] Test historical events vs live events handling
-    - [ ] Verify session_id persistence across loads
+    - [X] Test =sessionStart= with =loadSession= capability
+    - [X] Verify =partition_by_session_start()= splits timeline correctly
+    - [X] Test historical events vs live events handling
+    - [X] Verify session_id persistence across loads
 
 *** Verification
     - test_name: e2e_session_load
       description: session/load resumes existing session
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_load.rs
+      status: passing
 
     - test_name: e2e_session_load_with_history
       description: Loaded session has access to prior conversation
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_load.rs
+      status: passing
 
     - test_name: e2e_timeline_partition
       description: Timeline correctly splits at sessionStart boundary
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_load.rs
+      status: passing
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Created session_load.rs with 7 tests covering all requirements
+    - Tests partition_by_session_start() function behavior
+    - Validates historical vs live event categorization
+    - Verifies session_id persistence across load operations
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/session_load.rs
+    - tests/scenarios/session/session_load_basic.yaml
+    - tests/scenarios/session/session_load_with_history.yaml
     - tests/scenarios/session/acp_loadsession_meta.yaml - LoadSession with metadata
-    - tests/scenarios/realistic/acp_realistic_session.yaml - Has sessionStart
-    - tests/scenarios/session/session_new_and_load.yaml - Session management
+    - crates/ah-scenario-format/src/model.rs - partition_by_session_start()
 
 ** M15: OpenAI API Style Verification
    :PROPERTIES:
