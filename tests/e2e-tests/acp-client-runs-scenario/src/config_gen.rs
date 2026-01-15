@@ -107,6 +107,18 @@ pub fn generate_opencode_config(
     Ok(config_path)
 }
 
+/// API style for OpenCode provider configuration
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiStyle {
+    /// OpenAI-compatible API style (default)
+    /// Uses @ai-sdk/openai-compatible with baseURL including /v1
+    #[default]
+    OpenAi,
+    /// Anthropic API style
+    /// Uses @ai-sdk/anthropic with baseURL without /v1
+    Anthropic,
+}
+
 /// Configuration options for OpenCode config generation
 #[derive(Debug, Clone)]
 pub struct ConfigOptions {
@@ -127,6 +139,9 @@ pub struct ConfigOptions {
 
     /// Output token limit (default: 4096)
     pub output_limit: u32,
+
+    /// API style to use (default: OpenAI)
+    pub api_style: ApiStyle,
 }
 
 impl Default for ConfigOptions {
@@ -138,6 +153,7 @@ impl Default for ConfigOptions {
             tool_call: true,
             context_limit: 128000,
             output_limit: 4096,
+            api_style: ApiStyle::default(),
         }
     }
 }
@@ -183,6 +199,12 @@ impl ConfigOptions {
         self.output_limit = limit;
         self
     }
+
+    /// Set the API style (OpenAI or Anthropic)
+    pub fn with_api_style(mut self, api_style: ApiStyle) -> Self {
+        self.api_style = api_style;
+        self
+    }
 }
 
 /// Generate an OpenCode configuration file with custom options
@@ -223,15 +245,28 @@ pub fn generate_opencode_config_with_options(
     let config_filename = format!("opencode-{}.jsonc", options.session_id);
     let config_path = working_dir.join(config_filename);
 
+    // Determine npm package and baseURL based on API style
+    // See specs/Public/3rd-Party-Agents/OpenCode.md § API Style Configuration
+    let (npm_package, base_url) = match options.api_style {
+        ApiStyle::OpenAi => (
+            "@ai-sdk/openai-compatible",
+            format!("http://localhost:{}/v1", options.proxy_port),
+        ),
+        ApiStyle::Anthropic => (
+            "@ai-sdk/anthropic",
+            format!("http://localhost:{}", options.proxy_port), // No /v1 for Anthropic
+        ),
+    };
+
     // Build the configuration with custom options
     let config = json!({
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             "test-proxy": {
                 "name": "Test LLM Proxy",
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": npm_package,
                 "options": {
-                    "baseURL": format!("http://localhost:{}/v1", options.proxy_port),
+                    "baseURL": base_url,
                     "apiKey": format!("test-session-{}", options.session_id)
                 },
                 "models": {
@@ -367,5 +402,61 @@ mod tests {
         assert!(options.tool_call);
         assert_eq!(options.context_limit, 128000);
         assert_eq!(options.output_limit, 4096);
+        assert_eq!(options.api_style, ApiStyle::OpenAi); // Default
+    }
+
+    #[test]
+    fn test_api_style_openai() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let options = ConfigOptions::new()
+            .with_proxy_port(18081)
+            .with_session_id("openai-test")
+            .with_api_style(ApiStyle::OpenAi);
+
+        let config_path = generate_opencode_config_with_options(temp_dir.path(), &options)?;
+
+        // Verify file was created
+        assert!(config_path.exists());
+
+        // Verify OpenAI-style configuration
+        let content = fs::read_to_string(&config_path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&content)?;
+
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["npm"],
+            "@ai-sdk/openai-compatible"
+        );
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["options"]["baseURL"],
+            "http://localhost:18081/v1" // OpenAI includes /v1
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_api_style_anthropic() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let options = ConfigOptions::new()
+            .with_proxy_port(18081)
+            .with_session_id("anthropic-test")
+            .with_api_style(ApiStyle::Anthropic);
+
+        let config_path = generate_opencode_config_with_options(temp_dir.path(), &options)?;
+
+        // Verify file was created
+        assert!(config_path.exists());
+
+        // Verify Anthropic-style configuration
+        let content = fs::read_to_string(&config_path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&content)?;
+
+        assert_eq!(parsed["provider"]["test-proxy"]["npm"], "@ai-sdk/anthropic");
+        assert_eq!(
+            parsed["provider"]["test-proxy"]["options"]["baseURL"],
+            "http://localhost:18081" // Anthropic does NOT include /v1
+        );
+
+        Ok(())
     }
 }

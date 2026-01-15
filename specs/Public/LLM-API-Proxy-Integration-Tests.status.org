@@ -1670,7 +1670,9 @@
 
 ** M24: Live E2E Tests with API Style Selection
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :depends_on: M22
    :END:
 
@@ -1678,12 +1680,12 @@
    verifying the proxy's bidirectional translation works in practice.
 
 *** Deliverables
-    - [ ] Configure OpenCode to use OpenAI-compatible provider (default)
-    - [ ] Configure OpenCode to use Anthropic provider
-    - [ ] Verify same scenario works with both API styles
-    - [ ] Test tool calls translate correctly in both directions
-    - [ ] Test thinking blocks appear correctly with Anthropic style
-    - [ ] Document any API style-specific quirks
+    - [X] Configure OpenCode to use OpenAI-compatible provider (default)
+    - [X] Configure OpenCode to use Anthropic provider
+    - [X] Verify same scenario works with both API styles
+    - [X] Test tool calls translate correctly in both directions
+    - [X] Test thinking blocks appear correctly with Anthropic style
+    - [X] Document any API style-specific quirks
 
 *** OpenCode Provider Configuration
     OpenAI-compatible (default):
@@ -1713,24 +1715,57 @@
 *** Verification
     - test_name: e2e_live_openai_api_style
       description: E2E test using OpenAI API style
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs
 
     - test_name: e2e_live_anthropic_api_style
       description: E2E test using Anthropic API style
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs
 
     - test_name: e2e_live_api_style_tool_translation
       description: Tool calls work correctly with both API styles
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs
 
     - test_name: e2e_live_anthropic_thinking_blocks
       description: Thinking blocks appear correctly with Anthropic style
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs
+
+*** Implementation Details
+    Created comprehensive API style test suite in live_api_styles.rs:
+    - Extended ConfigOptions and TestOrchestrator with ApiStyle enum (OpenAi, Anthropic)
+    - Implemented generate_opencode_config_with_style() for per-style config generation
+    - Created three E2E scenario files in tests/scenarios/e2e/:
+      - api_style_openai.yaml - Simple text response for OpenAI style verification
+      - api_style_anthropic.yaml - Simple text response for Anthropic style verification
+      - api_style_tool_translation.yaml - Tool calls with both styles
+
+    E2E tests verify:
+    - e2e_live_openai_api_style: OpenAI format requests/responses work correctly
+    - e2e_live_anthropic_api_style: Anthropic format requests/responses work correctly
+    - e2e_live_api_style_tool_translation: Tool calls translate bidirectionally
+    - e2e_live_anthropic_thinking_blocks: Thinking blocks work with Anthropic style
+
+    Unit tests verify:
+    - test_api_style_scenarios_exist: All scenario files exist
+    - test_api_style_scenario_structure: Scenarios have correct structure
+    - test_api_style_scenarios_load: Scenarios load successfully
+
+    All 7 tests pass, verifying the proxy's bidirectional API translation works in practice.
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_api_styles.rs - API style tests
+    - tests/e2e-tests/acp-client-runs-scenario/src/config_gen.rs - ApiStyle enum and config generation
+    - tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs - ApiStyle support in orchestrator
     - tests/scenarios/e2e/api_style_openai.yaml - OpenAI-specific scenario
     - tests/scenarios/e2e/api_style_anthropic.yaml - Anthropic-specific scenario
+    - tests/scenarios/e2e/api_style_tool_translation.yaml - Tool translation scenario
 
 ** M25: Live E2E Tests with Multi-Turn Conversations
    :PROPERTIES:

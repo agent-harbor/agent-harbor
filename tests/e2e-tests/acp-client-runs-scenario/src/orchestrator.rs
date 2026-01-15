@@ -190,20 +190,54 @@ impl TestOrchestrator {
     /// # }
     /// ```
     pub async fn spawn_agent(&mut self, proxy_port: u16) -> Result<AgentHandle> {
-        info!("Spawning OpenCode agent");
+        // Use default API style (OpenAI)
+        self.spawn_agent_with_api_style(proxy_port, config_gen::ApiStyle::OpenAi).await
+    }
+
+    /// Spawn OpenCode agent with specific API style
+    ///
+    /// This method allows specifying whether to use OpenAI or Anthropic API style
+    /// for the OpenCode configuration.
+    ///
+    /// # Arguments
+    /// * `proxy_port` - Port where the LLM API Proxy is listening
+    /// * `api_style` - API style to use (OpenAI or Anthropic)
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use acp_client_runs_scenario::config_gen::ApiStyle;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// let agent = orchestrator.spawn_agent_with_api_style(18081, ApiStyle::Anthropic).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_agent_with_api_style(
+        &mut self,
+        proxy_port: u16,
+        api_style: config_gen::ApiStyle,
+    ) -> Result<AgentHandle> {
+        info!("Spawning OpenCode agent with {:?} API style", api_style);
 
         // Generate session ID for this agent
         let session_id = uuid::Uuid::new_v4();
 
-        // Generate opencode.jsonc configuration pointing to the proxy
-        let config_path = config_gen::generate_opencode_config(
-            &self.working_dir,
-            proxy_port,
-            &session_id.to_string(),
-        )
-        .context("Failed to generate OpenCode config")?;
+        // Generate opencode.jsonc configuration pointing to the proxy with specified API style
+        let config_options = config_gen::ConfigOptions::new()
+            .with_proxy_port(proxy_port)
+            .with_session_id(session_id.to_string())
+            .with_api_style(api_style);
 
-        debug!("Generated OpenCode config at: {}", config_path.display());
+        let config_path =
+            config_gen::generate_opencode_config_with_options(&self.working_dir, &config_options)
+                .context("Failed to generate OpenCode config")?;
+
+        debug!(
+            "Generated OpenCode config at: {} (API style: {:?})",
+            config_path.display(),
+            api_style
+        );
 
         // Build the command
         let mut cmd = Command::new("opencode-local");

@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Anthropic API Style E2E
+description: E2E test using Anthropic API style with thinking blocks - verifies proxy translation
+tags: [e2e, live, api_style, anthropic, thinking, m24]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Think through solving 2+2 step by step'
+        expectedResponse:
+          sessionId: 'e2e-api-anthropic'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-api-anthropic'
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: 'Let me carefully consider this arithmetic problem. I need to add 2 and 2 together.'
+      - think:
+          - relativeTime: 150
+            content: 'Starting with 2, if I add another 2, I get 4. This is a basic addition operation.'
+      - assistant:
+          - relativeTime: 250
+            content: 'I thought through the problem step by step. 2 + 2 = 4. This is a fundamental arithmetic fact.'
+expect:
+  stopReason: end_turn
