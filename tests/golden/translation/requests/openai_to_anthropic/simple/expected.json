@@ -1,0 +1,16 @@
+{
+  "model": "claude-3.5-sonnet-20241022",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Hello, how are you?"
+        }
+      ]
+    }
+  ],
+  "max_tokens": 1024,
+  "temperature": 1.0
+}
