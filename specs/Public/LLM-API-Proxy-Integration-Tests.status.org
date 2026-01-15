@@ -1405,12 +1405,47 @@
     ├── spawn_agent(config_dir, proxy_port) → AgentHandle
     │   └── opencode-local acp (with opencode.jsonc pointing to proxy)
     ├── connect_acp(agent_handle) → AcpConnection
-    │   └── JSON-RPC 2.0 over stdin/stdout
+    │   └── JSON-RPC 2.0 over stdin/stdout using ClientSideConnection
     └── cleanup()
         └── Kill proxy and agent processes
     #+END_SRC
 
-*** OpenCode Configuration Template
+*** Existing ACP Client Code to Reuse
+
+    The codebase already has ACP client implementations that should be reused:
+
+    1. *TUI ACP Client* (=crates/ah-tui/src/acp_client.rs=):
+       - Full =ClientSideConnection= implementation over stdin/stdout
+       - Handles =SessionUpdate= notifications (AgentMessageChunk, ToolCall, etc.)
+       - Terminal creation/output/wait_for_exit handlers
+       - Permission request handling
+       - Uses =tokio::task::LocalSet= pattern for optimal performance
+
+    2. *Test Harness Client* (=tests/e2e-tests/acp-client-runs-scenario/src/client.rs=):
+       - =TestAcpClient= implementing =agent_client_protocol::Client= trait
+       - =TerminalManager= (=src/terminal.rs=) for terminal operations
+       - =FilesystemManager= (=src/filesystem.rs=) for file operations
+       - Scenario-driven permission decisions
+
+    3. *Mock ACP Client* (=crates/ah-acp-mock-client/src/lib.rs=):
+       - =ScenarioExecutor= for scenario-driven testing
+       - Placeholder for full ACP SDK integration
+
+    The live E2E tests should combine:
+    - =TestOrchestrator= (new) for process lifecycle management
+    - =ClientSideConnection= from ACP SDK for protocol handling
+    - =TestAcpClient= for handling agent requests (terminal, filesystem, permissions)
+    - =ScenarioAcpMatcher= for validating received events against scenario
+
+*** OpenCode Configuration
+
+    See [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md § ACP Mode for Integration Testing]] for detailed
+    configuration documentation including:
+    - ACP mode launch commands
+    - Provider configuration for LLM API Proxy
+    - OpenAI vs Anthropic API style configuration
+    - Configuration precedence rules
+
     Generated =opencode.jsonc= pointing to test proxy:
 
     #+BEGIN_SRC jsonc
@@ -1456,12 +1491,15 @@
       status: pending
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs - TestOrchestrator
-    - tests/e2e-tests/acp-client-runs-scenario/src/proxy_handle.rs - Proxy process management
-    - tests/e2e-tests/acp-client-runs-scenario/src/agent_handle.rs - Agent process management
-    - tests/e2e-tests/acp-client-runs-scenario/src/config_gen.rs - Config generation
+    - tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs - TestOrchestrator (new)
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - TestAcpClient (existing)
+    - tests/e2e-tests/acp-client-runs-scenario/src/terminal.rs - TerminalManager (existing)
+    - tests/e2e-tests/acp-client-runs-scenario/src/filesystem.rs - FilesystemManager (existing)
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - ScenarioAcpMatcher (existing)
+    - crates/ah-tui/src/acp_client.rs - Reference ACP client implementation
     - crates/llm-api-proxy/src/main.rs - test-server subcommand (lines 69-114)
-    - vendor/opencode/ - OpenCode source for reference
+    - specs/Public/3rd-Party-Agents/OpenCode.md - OpenCode ACP configuration guide
+    - vendor/opencode/packages/opencode/src/acp/agent.ts - OpenCode ACP implementation
 
 ** M22: First Live E2E Test - Simple Text Response
    :PROPERTIES:
