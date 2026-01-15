@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: thinking_multiple_steps
+tags: [acp, basic, thinking, m2]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Design a caching strategy for this API.'
+        expectedResponse:
+          sessionId: 'thinking-multiple'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'thinking-multiple'
+  - llmResponse:
+      - think:
+          - relativeTime: 400
+            content: 'Need to evaluate request patterns first.'
+          - relativeTime: 900
+            content: 'Most requests are read-heavy with infrequent writes.'
+          - relativeTime: 1400
+            content: 'A write-through cache with TTL would work well here.'
+      - assistant:
+          - relativeTime: 1800
+            content: 'I suggest implementing a write-through cache with a 5-minute TTL. This will handle your read-heavy workload efficiently.'

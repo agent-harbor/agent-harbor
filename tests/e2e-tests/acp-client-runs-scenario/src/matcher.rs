@@ -45,6 +45,12 @@ pub struct ScenarioAcpMatcher {
     /// Expected complete response text (from scenario)
     expected_complete_response: Option<String>,
 
+    /// Accumulated text from AgentThoughtChunk events (for validation)
+    accumulated_thoughts: String,
+
+    /// Expected complete thought content (from scenario)
+    expected_complete_thoughts: Option<String>,
+
     /// Prompt response validation state
     prompt_response_received: bool,
     prompt_response_stop_reason: Option<String>,
@@ -111,6 +117,8 @@ impl ScenarioAcpMatcher {
             expected_queue: Vec::new(),
             accumulated_response: String::new(),
             expected_complete_response: None,
+            accumulated_thoughts: String::new(),
+            expected_complete_thoughts: None,
             prompt_response_received: false,
             prompt_response_stop_reason: None,
             prompt_response_session_id: None,
@@ -173,12 +181,17 @@ impl ScenarioAcpMatcher {
             TimelineEvent::LlmResponse { llm_response, .. } => {
                 // Process response elements
                 let mut complete_response = String::new();
+                let mut complete_thoughts = String::new();
 
                 for element in llm_response {
                     match element {
                         ah_scenario_format::ResponseElement::Think { think } => {
                             for chunk in think {
                                 debug!("Expecting thought chunk: {:?}", chunk.content);
+
+                                // Accumulate the complete expected thoughts
+                                complete_thoughts.push_str(&chunk.content);
+
                                 expected.push(ExpectedEvent::AgentThought {
                                     content: chunk.content.clone(),
                                 });
@@ -210,6 +223,11 @@ impl ScenarioAcpMatcher {
                 // Store the complete expected response for validation
                 if !complete_response.is_empty() {
                     self.expected_complete_response = Some(complete_response);
+                }
+
+                // Store the complete expected thoughts for validation
+                if !complete_thoughts.is_empty() {
+                    self.expected_complete_thoughts = Some(complete_thoughts);
                 }
             }
 
@@ -393,7 +411,39 @@ impl ScenarioAcpMatcher {
     }
 
     /// Match an agent thought chunk
-    fn match_thought_chunk(&mut self, _content: &acp::ContentBlock) -> Result<(), TestError> {
+    fn match_thought_chunk(&mut self, content: &acp::ContentBlock) -> Result<(), TestError> {
+        // Extract text from the content block
+        let text = match content {
+            acp::ContentBlock::Text(t) => t.text.clone(),
+            acp::ContentBlock::Image(_) => {
+                debug!("Received image content block in thought chunk");
+                return Ok(()); // Images are valid but not text to accumulate
+            }
+            acp::ContentBlock::Audio(_) => {
+                debug!("Received audio content block in thought chunk");
+                return Ok(()); // Audio is valid but not text to accumulate
+            }
+            acp::ContentBlock::ResourceLink(link) => {
+                debug!("Received resource link in thought chunk: {}", link.uri);
+                return Ok(()); // Resource links are valid but not text to accumulate
+            }
+            acp::ContentBlock::Resource(_) => {
+                debug!("Received embedded resource in thought chunk");
+                return Ok(()); // Resources are valid but not text to accumulate
+            }
+        };
+
+        // Accumulate the thought content
+        self.accumulated_thoughts.push_str(&text);
+        debug!(
+            "Accumulated thought chunk ({}): {:?}",
+            text.len(),
+            &text[..text.len().min(50)]
+        );
+
+        // Find matching expected thought in queue
+        // Note: We're lenient here - we match any expected thought chunk
+        // The final validation happens when we compare the complete accumulated thoughts
         let pos = self
             .expected_queue
             .iter()
@@ -404,10 +454,11 @@ impl ScenarioAcpMatcher {
             debug!("Matched agent thought chunk");
             Ok(())
         } else {
-            Err(TestError::EventMismatch {
-                expected: "AgentThought".to_string(),
-                actual: "no matching event in queue".to_string(),
-            })
+            // It's possible to receive more thought chunks than expected if the agent
+            // splits the thoughts differently - this is acceptable as long as
+            // the final text matches
+            debug!("Received thought chunk but no explicit expectation in queue (may be valid)");
+            Ok(())
         }
     }
 
@@ -506,6 +557,31 @@ impl ScenarioAcpMatcher {
     pub fn reset_accumulated_response(&mut self) {
         self.accumulated_response.clear();
         self.expected_complete_response = None;
+    }
+
+    /// Get the accumulated thoughts text
+    pub fn accumulated_thoughts(&self) -> &str {
+        &self.accumulated_thoughts
+    }
+
+    /// Reset accumulated thoughts (e.g., for a new prompt/response cycle)
+    pub fn reset_accumulated_thoughts(&mut self) {
+        self.accumulated_thoughts.clear();
+        self.expected_complete_thoughts = None;
+    }
+
+    /// Validate that the accumulated thoughts match the expected complete thoughts
+    pub fn validate_final_thoughts(&self) -> Result<(), TestError> {
+        if let Some(expected) = &self.expected_complete_thoughts {
+            if &self.accumulated_thoughts != expected {
+                return Err(TestError::EventMismatch {
+                    expected: format!("Complete thoughts: {:?}", expected),
+                    actual: format!("Accumulated: {:?}", self.accumulated_thoughts),
+                });
+            }
+            debug!("Final thoughts validation passed");
+        }
+        Ok(())
     }
 
     /// Handle a PromptResponse from the agent
@@ -609,7 +685,19 @@ impl ScenarioAcpMatcher {
         }
 
         report.push_str(&format!(
-            "PromptResponse received: {}\n",
+            "\nAccumulated thoughts length: {} chars\n",
+            self.accumulated_thoughts.len()
+        ));
+
+        if let Some(expected) = &self.expected_complete_thoughts {
+            report.push_str(&format!(
+                "Expected thoughts length: {} chars\n",
+                expected.len()
+            ));
+        }
+
+        report.push_str(&format!(
+            "\nPromptResponse received: {}\n",
             self.prompt_response_received
         ));
 

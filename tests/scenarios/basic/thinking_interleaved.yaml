@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: thinking_interleaved
+tags: [acp, basic, thinking, m2, interleaved]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Solve this step by step.'
+        expectedResponse:
+          sessionId: 'thinking-interleaved'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'thinking-interleaved'
+  - llmResponse:
+      - think:
+          - relativeTime: 300
+            content: 'First, I need to understand the requirements.'
+      - assistant:
+          - relativeTime: 500
+            content: 'Let me break this down:'
+      - think:
+          - relativeTime: 800
+            content: 'The key constraint is performance.'
+      - assistant:
+          - relativeTime: 1000
+            content: 'We should optimize for throughput.'

@@ -1,0 +1,26 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: thinking_then_response
+tags: [acp, basic, thinking, m2]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What should I do to fix this bug?'
+        expectedResponse:
+          sessionId: 'thinking-response'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'thinking-response'
+  - llmResponse:
+      - think:
+          - relativeTime: 600
+            content: 'First, I should analyze the error message.'
+          - relativeTime: 1200
+            content: 'The issue seems to be in the validation logic.'
+      - assistant:
+          - relativeTime: 1500
+            content: 'I recommend checking the input validation. The error suggests a null reference exception.'

@@ -1,0 +1,21 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: thinking_simple
+tags: [acp, basic, thinking, m2]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Analyze the best approach for this problem.'
+        expectedResponse:
+          sessionId: 'thinking-simple'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'thinking-simple'
+  - llmResponse:
+      - think:
+          - relativeTime: 500
+            content: 'Need to consider multiple factors here.'
