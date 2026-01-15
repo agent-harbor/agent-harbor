@@ -41,6 +41,7 @@
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::colors::brighten_color;
 use crate::view::draft_card;
+use crate::view::text_utils::sanitize_single_line;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
 use crate::view_model::{DashboardFocusState, TaskCardType};
@@ -906,13 +907,53 @@ fn render_active_task_card(
     {
         // Convert the activity entries to display lines (may be multiple lines per entry)
         let mut all_lines = Vec::new();
+
+        // Debug: log the number of activity entries
+        if !activity_entries.is_empty() {
+            tracing::debug!(
+                "Processing {} activity entries for task card",
+                activity_entries.len()
+            );
+        }
+
         for entry in activity_entries.iter().rev().take(3).rev() {
             match entry {
                 AgentActivityRow::AgentThought { thought } => {
+                    // Debug: log raw thought before sanitization
+                    // Use Unicode-aware character truncation to avoid panics on multi-byte chars
+                    let thought_preview: String = thought.chars().take(100).collect();
+                    tracing::debug!(
+                        "AgentThought before sanitization (len={}): {:?}",
+                        thought.len(),
+                        thought_preview
+                    );
+
+                    // Sanitize thought text to remove escape sequences and control characters
+                    // Use higher limit and only sanitize, don't truncate unless really long
+                    let sanitized_thought = sanitize_single_line(thought, Some(500));
+
+                    // Debug: log after sanitization
+                    // Use Unicode-aware character truncation to avoid panics on multi-byte chars
+                    let sanitized_preview: String = sanitized_thought.chars().take(100).collect();
+                    tracing::debug!(
+                        "AgentThought after sanitization (len={}): {:?}",
+                        sanitized_thought.len(),
+                        sanitized_preview
+                    );
+
+                    // Skip if sanitization resulted in empty/whitespace-only content
+                    if sanitized_thought.trim().is_empty() {
+                        tracing::warn!(
+                            "Skipping AgentThought after sanitization resulted in empty content. Original length: {}",
+                            thought.len()
+                        );
+                        continue;
+                    }
+
                     all_lines.push(Line::from(vec![
                         Span::styled("💭", Style::default().fg(theme.muted)),
                         Span::raw(" "),
-                        Span::styled(thought.clone(), Style::default().fg(theme.text)),
+                        Span::styled(sanitized_thought, Style::default().fg(theme.text)),
                     ]));
                 }
                 AgentActivityRow::AgentEdit {
@@ -922,11 +963,15 @@ fn render_active_task_card(
                     description,
                 } => {
                     let desc = if let Some(desc) = description.as_ref() {
-                        desc.clone()
+                        // Sanitize description that may contain escape sequences
+                        // Keep full description, only truncate if extremely long
+                        sanitize_single_line(desc, Some(300))
                     } else {
+                        // Sanitize file path that may contain special characters
+                        let clean_path = sanitize_single_line(file_path, Some(150));
                         format!(
                             "Modified {} (+{}, -{})",
-                            file_path, lines_added, lines_removed
+                            clean_path, lines_added, lines_removed
                         )
                     };
                     all_lines.push(Line::from(vec![
@@ -950,10 +995,13 @@ fn render_active_task_card(
                             ToolStatus::Started => "⚠", // Shouldn't happen for completed tools
                         };
                         let result_text = if let Some(line) = last_line.as_ref() {
-                            line.clone()
+                            // Sanitize tool output that may contain escape sequences
+                            sanitize_single_line(line, Some(150))
                         } else {
                             "Completed".to_string()
                         };
+                        // Sanitize tool name as well
+                        let clean_tool_name = sanitize_single_line(tool_name, Some(50));
                         all_lines.push(Line::from(vec![
                             Span::styled(
                                 status_icon,
@@ -965,41 +1013,50 @@ fn render_active_task_card(
                             ),
                             Span::raw(" "),
                             Span::styled(
-                                format!("{}: {}", tool_name, result_text),
+                                format!("{}: {}", clean_tool_name, result_text),
                                 Style::default().fg(theme.text),
                             ),
                         ]));
                     } else if let Some(line) = last_line {
                         // Tool with output: show tool name + indented output (two lines)
+                        let clean_tool_name = sanitize_single_line(tool_name, Some(50));
                         all_lines.push(Line::from(vec![
                             Span::styled("🔧", Style::default().fg(theme.primary)),
                             Span::raw(" "),
                             Span::styled(
-                                format!("Tool usage: {}", tool_name),
+                                format!("Tool usage: {}", clean_tool_name),
                                 Style::default().fg(theme.text),
                             ),
                         ]));
+                        // Sanitize tool output
+                        let clean_output = sanitize_single_line(line, Some(150));
                         all_lines.push(Line::from(vec![
                             Span::raw("  "),
-                            Span::styled(line.clone(), Style::default().fg(theme.text)),
+                            Span::styled(clean_output, Style::default().fg(theme.text)),
                         ]));
                     } else {
                         // Tool just started: show tool name only
+                        let clean_tool_name = sanitize_single_line(tool_name, Some(50));
                         all_lines.push(Line::from(vec![
                             Span::styled("🔧", Style::default().fg(theme.primary)),
                             Span::raw(" "),
                             Span::styled(
-                                format!("Tool usage: {}", tool_name),
+                                format!("Tool usage: {}", clean_tool_name),
                                 Style::default().fg(theme.text),
                             ),
                         ]));
                     }
                 }
                 AgentActivityRow::AgentRead { file_path, range } => {
+                    // Sanitize file path and range
+                    let clean_path = sanitize_single_line(file_path, Some(80));
                     let desc = range
                         .as_ref()
-                        .map(|r| format!("Read {} ({})", file_path, r))
-                        .unwrap_or_else(|| format!("Read {}", file_path));
+                        .map(|r| {
+                            let clean_range = sanitize_single_line(r, Some(30));
+                            format!("Read {} ({})", clean_path, clean_range)
+                        })
+                        .unwrap_or_else(|| format!("Read {}", clean_path));
                     all_lines.push(Line::from(vec![
                         Span::styled("📖", Style::default().fg(theme.accent)),
                         Span::raw(" "),
@@ -1010,7 +1067,9 @@ fn render_active_task_card(
                     file_path,
                     lines_removed,
                 } => {
-                    let desc = format!("Deleted {} (-{})", file_path, lines_removed);
+                    // Sanitize file path
+                    let clean_path = sanitize_single_line(file_path, Some(80));
+                    let desc = format!("Deleted {} (-{})", clean_path, lines_removed);
                     all_lines.push(Line::from(vec![
                         Span::styled("🗑", Style::default().fg(theme.error)),
                         Span::raw(" "),
@@ -1020,11 +1079,14 @@ fn render_active_task_card(
                 AgentActivityRow::UserInput {
                     author, content, ..
                 } => {
+                    // Sanitize author and content
+                    let clean_author = sanitize_single_line(author, Some(30));
+                    let clean_content = sanitize_single_line(content, Some(120));
                     all_lines.push(Line::from(vec![
                         Span::styled("👤", Style::default().fg(theme.primary)),
                         Span::raw(" "),
                         Span::styled(
-                            format!("{}: {}", author, content),
+                            format!("{}: {}", clean_author, clean_content),
                             Style::default().fg(theme.text),
                         ),
                     ]));

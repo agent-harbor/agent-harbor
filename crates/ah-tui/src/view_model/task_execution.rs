@@ -238,11 +238,31 @@ pub fn process_activity_event(
 
     match event {
         TaskEvent::Thought { thought, .. } => {
+            // Skip empty thoughts as they provide no value in the UI
+            if thought.trim().is_empty() {
+                tracing::debug!("Skipping empty Thought event");
+                return modified;
+            }
+
+            // Debug: log when we receive a thought event
+            tracing::debug!(
+                "Received Thought event (len={}): {:?}",
+                thought.len(),
+                &thought[..thought.len().min(100)]
+            );
+
             // Add new thought entry
             let activity_entry = AgentActivityRow::AgentThought {
                 thought: thought.clone(),
             };
             activity_entries.push(activity_entry);
+
+            // Debug: log activity_entries count after adding
+            tracing::debug!(
+                "Activity entries count after adding thought: {}",
+                activity_entries.len()
+            );
+
             modified = true;
         }
         TaskEvent::FileEdit {
