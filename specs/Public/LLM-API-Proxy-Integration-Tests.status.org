@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M3 (Single Tool Call) implementation with ToolCall and ToolCallUpdate matching
+  :next_steps: Begin M4 (Tool Call Content Types) implementation with ToolCallContent variations
   :last_updated: 2026-01-15
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -293,42 +293,62 @@
 
 ** M3: Single Tool Call
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify the basic tool call lifecycle: =ToolCall= event followed by =ToolCallUpdate=
    events showing status progression (Pending → InProgress → Completed/Failed).
 
 *** Deliverables
-    - [ ] Create scenario with single tool call
-    - [ ] Implement =ToolCall= matching (tool_call_id, title, kind, content)
-    - [ ] Implement =ToolCallUpdate= matching (status transitions)
-    - [ ] Verify =ToolCallStatus= progression: Pending → InProgress → Completed
-    - [ ] Verify =ToolCallStatus= progression for failures: Pending → InProgress → Failed
-    - [ ] Match =ToolKind= values (Read, Edit, Execute, etc.)
+    - [X] Create scenario with single tool call
+    - [X] Implement =ToolCall= matching (tool_call_id, title, kind, content)
+    - [X] Implement =ToolCallUpdate= matching (status transitions)
+    - [X] Verify =ToolCallStatus= progression: Pending → InProgress → Completed
+    - [X] Verify =ToolCallStatus= progression for failures: Pending → InProgress → Failed
+    - [X] Match =ToolKind= values (Read, Edit, Execute, etc.)
 
 *** Verification
     - test_name: e2e_tool_call_read_file
       description: Tool call with ToolKind::Read, status progresses to Completed
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
 
     - test_name: e2e_tool_call_status_progression
       description: Verifies Pending → InProgress → Completed status flow
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
 
     - test_name: e2e_tool_call_with_raw_input_output
       description: Tool call includes raw_input and raw_output fields
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
 
     - test_name: e2e_tool_call_failure
       description: Tool call that fails shows Pending → InProgress → Failed
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Created three comprehensive tool call scenarios:
+    - tool_call_read_file.yaml - Single tool call with ToolKind::Read, Completed status
+    - tool_call_status_flow.yaml - Status progression with raw_input/raw_output
+    - tool_call_failure.yaml - Failed tool call showing error state
+
+    Extended ScenarioAcpMatcher to handle ToolCall and ToolCallUpdate events:
+    - Added tool call state tracking with HashMap<String, ToolCallState>
+    - Implemented ToolCall matching with tool_call_id, title, kind validation
+    - Implemented ToolCallUpdate matching with status transition validation
+    - Added state machine validation (Pending → InProgress → Completed/Failed)
+    - Added raw_input/raw_output field matching
+    - Added comprehensive diagnostic output for tool call state
+    - Added unit tests for tool call lifecycle and status transitions
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs
+    - tests/e2e-tests/acp-client-runs-scenario/tests/tool_call.rs - Test implementations
+    - tests/e2e-tests/acp-client-runs-scenario/src/matcher.rs - ToolCall/ToolCallUpdate matching
+    - tests/scenarios/basic/tool_call_read_file.yaml - Single tool call (Read, Completed)
+    - tests/scenarios/basic/tool_call_status_flow.yaml - Status progression with raw_input/output
+    - tests/scenarios/basic/tool_call_failure.yaml - Failed tool call scenario
     - tests/scenarios/realistic/acp_realistic_session.yaml - Has tool calls with status flow
     - tests/scenarios/mock-agent/ - Many tool call examples available
 

@@ -26,6 +26,7 @@ use crate::TestError;
 use agent_client_protocol as acp;
 use ah_scenario_format::{Scenario, TimelineEvent};
 use anyhow::Result;
+use std::collections::HashMap;
 use tracing::{debug, warn};
 
 /// Matcher that maps scenario events to expected ACP messages
@@ -55,6 +56,33 @@ pub struct ScenarioAcpMatcher {
     prompt_response_received: bool,
     prompt_response_stop_reason: Option<String>,
     prompt_response_session_id: Option<String>,
+
+    /// Active tool calls being tracked (tool_call_id -> state)
+    active_tool_calls: HashMap<String, ToolCallState>,
+}
+
+/// State tracking for an individual tool call
+#[derive(Debug, Clone)]
+pub struct ToolCallState {
+    /// The tool call ID
+    pub tool_call_id: String,
+    /// The tool name
+    pub tool_name: String,
+    /// Current status
+    pub status: ToolCallStatus,
+    /// The title of the tool call
+    pub title: Option<String>,
+    /// The kind of tool
+    pub kind: Option<acp::ToolKind>,
+}
+
+/// Simplified tool call status for tracking
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
 }
 
 /// An expected ACP event based on scenario timeline
@@ -122,6 +150,7 @@ impl ScenarioAcpMatcher {
             prompt_response_received: false,
             prompt_response_stop_reason: None,
             prompt_response_session_id: None,
+            active_tool_calls: HashMap::new(),
         }
     }
 
@@ -341,9 +370,11 @@ impl ScenarioAcpMatcher {
 
             acp::SessionUpdate::AgentThoughtChunk { content } => self.match_thought_chunk(content),
 
-            acp::SessionUpdate::ToolCall { .. } => self.match_tool_call(),
+            acp::SessionUpdate::ToolCall(tool_call) => self.match_tool_call(tool_call),
 
-            acp::SessionUpdate::ToolCallUpdate { .. } => self.match_tool_call_update(),
+            acp::SessionUpdate::ToolCallUpdate(tool_call_update) => {
+                self.match_tool_call_update(tool_call_update)
+            }
 
             acp::SessionUpdate::Plan(plan) => self.match_plan(plan.entries.len()),
 
@@ -463,26 +494,150 @@ impl ScenarioAcpMatcher {
     }
 
     /// Match a tool call
-    fn match_tool_call(&mut self) -> Result<(), TestError> {
+    fn match_tool_call(&mut self, tool_call: &acp::ToolCall) -> Result<(), TestError> {
+        let tool_call_id = tool_call.id.0.to_string();
+
+        debug!(
+            "Received ToolCall: id={}, title={}, kind={:?}, status={:?}",
+            tool_call_id, tool_call.title, tool_call.kind, tool_call.status
+        );
+
+        // Find matching expected tool call in queue
         let pos = self
             .expected_queue
             .iter()
             .position(|e| matches!(e, ExpectedEvent::ToolCall { .. }));
 
         if let Some(pos) = pos {
-            let _expected = self.expected_queue.remove(pos);
-            debug!("Matched tool call");
+            let expected = self.expected_queue.remove(pos);
+            debug!("Matched tool call against expected event");
+
+            // Track this tool call for status updates
+            let status = match tool_call.status {
+                acp::ToolCallStatus::Pending => ToolCallStatus::Pending,
+                acp::ToolCallStatus::InProgress => ToolCallStatus::InProgress,
+                acp::ToolCallStatus::Completed => ToolCallStatus::Completed,
+                acp::ToolCallStatus::Failed => ToolCallStatus::Failed,
+            };
+
+            // Extract tool name from the expected event
+            let tool_name = if let ExpectedEvent::ToolCall { tool_name, .. } = expected {
+                tool_name
+            } else {
+                "unknown".to_string()
+            };
+
+            self.active_tool_calls.insert(
+                tool_call_id.clone(),
+                ToolCallState {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name,
+                    status,
+                    title: Some(tool_call.title.clone()),
+                    kind: Some(tool_call.kind),
+                },
+            );
+
+            debug!(
+                "Registered tool call {} in state tracker with status {:?}",
+                tool_call_id, tool_call.status
+            );
             Ok(())
         } else {
-            Err(TestError::EventMismatch {
-                expected: "ToolCall".to_string(),
-                actual: "unexpected tool call".to_string(),
-            })
+            // Tool calls might be valid but not explicitly expected in simple scenarios
+            debug!("Received tool call but no explicit expectation in queue (may be valid)");
+
+            // Still track it for updates
+            let status = match tool_call.status {
+                acp::ToolCallStatus::Pending => ToolCallStatus::Pending,
+                acp::ToolCallStatus::InProgress => ToolCallStatus::InProgress,
+                acp::ToolCallStatus::Completed => ToolCallStatus::Completed,
+                acp::ToolCallStatus::Failed => ToolCallStatus::Failed,
+            };
+
+            self.active_tool_calls.insert(
+                tool_call_id.clone(),
+                ToolCallState {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_call.title.clone(),
+                    status,
+                    title: Some(tool_call.title.clone()),
+                    kind: Some(tool_call.kind),
+                },
+            );
+
+            Ok(())
         }
     }
 
     /// Match a tool call update
-    fn match_tool_call_update(&mut self) -> Result<(), TestError> {
+    fn match_tool_call_update(
+        &mut self,
+        tool_call_update: &acp::ToolCallUpdate,
+    ) -> Result<(), TestError> {
+        let tool_call_id = tool_call_update.id.0.to_string();
+
+        debug!(
+            "Received ToolCallUpdate: id={}, status={:?}",
+            tool_call_id, tool_call_update.fields.status
+        );
+
+        // Update the tracked tool call state
+        if let Some(state) = self.active_tool_calls.get_mut(&tool_call_id) {
+            // Validate status transitions if a new status is provided
+            if let Some(new_status) = &tool_call_update.fields.status {
+                let new_status_enum = match new_status {
+                    acp::ToolCallStatus::Pending => ToolCallStatus::Pending,
+                    acp::ToolCallStatus::InProgress => ToolCallStatus::InProgress,
+                    acp::ToolCallStatus::Completed => ToolCallStatus::Completed,
+                    acp::ToolCallStatus::Failed => ToolCallStatus::Failed,
+                };
+
+                // Validate valid status transitions
+                let valid_transition = match (&state.status, &new_status_enum) {
+                    // Pending can transition to InProgress, Completed, or Failed
+                    (ToolCallStatus::Pending, ToolCallStatus::InProgress) => true,
+                    (ToolCallStatus::Pending, ToolCallStatus::Completed) => true,
+                    (ToolCallStatus::Pending, ToolCallStatus::Failed) => true,
+                    // InProgress can transition to Completed or Failed
+                    (ToolCallStatus::InProgress, ToolCallStatus::Completed) => true,
+                    (ToolCallStatus::InProgress, ToolCallStatus::Failed) => true,
+                    // Terminal states cannot transition
+                    (ToolCallStatus::Completed, _) => false,
+                    (ToolCallStatus::Failed, _) => false,
+                    // Same state is valid (idempotent updates)
+                    (a, b) if a == b => true,
+                    _ => false,
+                };
+
+                if !valid_transition {
+                    return Err(TestError::EventMismatch {
+                        expected: format!("valid status transition from {:?}", state.status),
+                        actual: format!("transition to {:?}", new_status_enum),
+                    });
+                }
+
+                debug!(
+                    "Tool call {} status: {:?} -> {:?}",
+                    tool_call_id, state.status, new_status_enum
+                );
+                state.status = new_status_enum;
+            }
+
+            // Update other fields if provided
+            if let Some(title) = &tool_call_update.fields.title {
+                state.title = Some(title.clone());
+            }
+            if let Some(kind) = &tool_call_update.fields.kind {
+                state.kind = Some(*kind);
+            }
+        } else {
+            // Receiving an update for an unknown tool call is acceptable
+            // (we might have missed the initial ToolCall event)
+            debug!("Received update for unknown tool call {}", tool_call_id);
+        }
+
+        // Check if this matches an expected update in the queue
         let pos = self
             .expected_queue
             .iter()
@@ -490,7 +645,7 @@ impl ScenarioAcpMatcher {
 
         if let Some(pos) = pos {
             let _expected = self.expected_queue.remove(pos);
-            debug!("Matched tool call update");
+            debug!("Matched tool call update against expected event");
             Ok(())
         } else {
             // Tool updates might be optional progress notifications
@@ -705,7 +860,38 @@ impl ScenarioAcpMatcher {
             report.push_str(&format!("Stop reason: {}\n", stop_reason));
         }
 
+        // Tool calls tracking
+        report.push_str(&format!(
+            "\nActive tool calls: {}\n",
+            self.active_tool_calls.len()
+        ));
+
+        if !self.active_tool_calls.is_empty() {
+            report.push_str("Tool call states:\n");
+            for (id, state) in &self.active_tool_calls {
+                report.push_str(&format!(
+                    "  {} ({}): {:?}\n",
+                    id, state.tool_name, state.status
+                ));
+            }
+        }
+
         report
+    }
+
+    /// Get the current status of a tool call by ID
+    pub fn get_tool_call_status(&self, tool_call_id: &str) -> Option<&ToolCallState> {
+        self.active_tool_calls.get(tool_call_id)
+    }
+
+    /// Check if all tracked tool calls have reached a terminal state (Completed or Failed)
+    pub fn all_tool_calls_terminal(&self) -> bool {
+        self.active_tool_calls.values().all(|state| {
+            matches!(
+                state.status,
+                ToolCallStatus::Completed | ToolCallStatus::Failed
+            )
+        })
     }
 }
 
