@@ -1,0 +1,17 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: fs_read_basic
+tags: [acp, filesystem, m6]
+timeline:
+  - agentFileReads:
+      files:
+        - path: '/tmp/test.txt'
+          expectedContent: 'Hello, World!'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the test file'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'File content retrieved successfully'

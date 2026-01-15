@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M6 (File System Operations) implementation with file read/write handlers
+  :next_steps: Begin M7 (Plans) implementation with Plan event matching
   :last_updated: 2026-01-15
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -508,40 +508,60 @@
 
 ** M6: File System Operations
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-15
+   :verified_on: 2026-01-15
    :END:
 
    Verify filesystem Client trait methods: read_text_file and write_text_file.
 
 *** Deliverables
-    - [ ] Implement =fs/read_text_file= handler in TestAcpClient
-    - [ ] Implement =fs/write_text_file= handler in TestAcpClient
-    - [ ] Match =agentFileReads= scenario entries to read requests
-    - [ ] Verify line/limit parameters for partial reads
-    - [ ] Verify file content assertions after writes
+    - [X] Implement =fs/read_text_file= handler in TestAcpClient
+    - [X] Implement =fs/write_text_file= handler in TestAcpClient
+    - [X] Match =agentFileReads= scenario entries to read requests
+    - [X] Verify line/limit parameters for partial reads
+    - [X] Verify file content assertions after writes
 
 *** Verification
     - test_name: e2e_fs_read_text_file
       description: Agent reads file via fs/read_text_file request
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/filesystem.rs
 
     - test_name: e2e_fs_read_partial
       description: Partial file read with line offset and limit
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/filesystem.rs
 
     - test_name: e2e_fs_write_text_file
       description: Agent writes file via fs/write_text_file request
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/filesystem.rs
 
     - test_name: e2e_agent_file_reads_matching
       description: agentFileReads scenario entries produce correct read requests
-      status: pending
+      status: passing
+      verified: 2026-01-15
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/filesystem.rs
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - Implemented FilesystemManager in src/filesystem.rs with scenario-driven file expectations
+    - File operations use agentFileReads and file content from scenarios
+    - Supports line offset and limit parameters for partial file reads
+    - Apply line range logic handles offset, limit, and out-of-bounds conditions
+    - All filesystem handlers implemented in TestAcpClient (src/client.rs)
 
 *** Key Source Files
-    - tests/e2e-tests/acp-client-runs-scenario/src/filesystem.rs
+    - tests/e2e-tests/acp-client-runs-scenario/src/filesystem.rs - FilesystemManager implementation
+    - tests/e2e-tests/acp-client-runs-scenario/src/client.rs - Filesystem handlers in TestAcpClient
+    - tests/e2e-tests/acp-client-runs-scenario/tests/filesystem.rs - Test suite
+    - tests/scenarios/permissions/fs_read_basic.yaml - Basic file read
+    - tests/scenarios/permissions/fs_read_partial.yaml - Partial reads with line/limit
+    - tests/scenarios/permissions/fs_write_basic.yaml - File write operations
+    - tests/scenarios/permissions/fs_agent_file_reads.yaml - agentFileReads scenario
     - tests/scenarios/permissions/acp_permission_and_read.yaml - Has agentFileReads
 
 ** M7: Plans

@@ -1,0 +1,17 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: fs_write_basic
+tags: [acp, filesystem, m6]
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write a message to output.txt'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Writing to file...'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'File written successfully'

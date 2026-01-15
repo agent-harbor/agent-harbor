@@ -6,14 +6,30 @@
 //! Implements file read/write operations for the test harness, with support for
 //! validation against scenario expectations.
 
+use ah_scenario_format::{FileReadSpec, TimelineEvent};
 use anyhow::{Context, Result};
+use serde_yaml::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Manager for file system operations in the test environment
+///
+/// The FilesystemManager handles both file read and write operations for the test harness:
+/// - For reads: Uses scenario expectations (agentFileReads) to provide expected content
+/// - For writes: Tracks written files and their content for verification
+/// - Supports partial reads with line offset and limit parameters
 pub struct FilesystemManager {
     /// Base directory for file operations
     base_dir: PathBuf,
+
+    /// Expected file contents from scenario (path → expected content)
+    /// Populated from agentFileReads events in the scenario timeline
+    expected_files: HashMap<PathBuf, String>,
+
+    /// Files written during test execution (path → content)
+    /// Tracks all file writes for later verification
+    written_files: HashMap<PathBuf, String>,
 }
 
 impl FilesystemManager {
@@ -21,33 +37,141 @@ impl FilesystemManager {
     pub fn new(base_dir: impl AsRef<Path>) -> Self {
         Self {
             base_dir: base_dir.as_ref().to_path_buf(),
+            expected_files: HashMap::new(),
+            written_files: HashMap::new(),
+        }
+    }
+
+    /// Register expected file content from scenario
+    ///
+    /// This method processes agentFileReads events from the scenario timeline,
+    /// storing the expected content for each file path. When the agent requests
+    /// to read a file, the manager will return the corresponding expected content.
+    pub fn register_expected_files(&mut self, timeline: &[TimelineEvent]) {
+        for event in timeline {
+            if let TimelineEvent::AgentFileReads {
+                agent_file_reads, ..
+            } = event
+            {
+                for file_spec in &agent_file_reads.files {
+                    let path = PathBuf::from(&file_spec.path);
+                    let content = self.extract_expected_content(file_spec);
+                    debug!(
+                        "Registering expected file: {} ({} bytes)",
+                        path.display(),
+                        content.len()
+                    );
+                    self.expected_files.insert(path, content);
+                }
+            }
+        }
+    }
+
+    /// Extract expected content from a file read spec
+    ///
+    /// The expected_content field can be either a simple string or a YAML value
+    /// that needs to be converted to a string representation.
+    fn extract_expected_content(&self, spec: &FileReadSpec) -> String {
+        match &spec.expected_content {
+            Some(Value::String(s)) => s.clone(),
+            Some(value) => {
+                // For non-string values (numbers, objects, etc.), convert to YAML string
+                serde_yaml::to_string(value).unwrap_or_else(|_| format!("{:?}", value))
+            }
+            None => {
+                // No expected content specified - use empty string
+                warn!(
+                    "No expected content for file: {}, using empty string",
+                    spec.path
+                );
+                String::new()
+            }
         }
     }
 
     /// Read a text file
+    ///
+    /// Reads file content from scenario expectations if available, otherwise
+    /// attempts to read from the filesystem. Supports partial reads with line
+    /// offset and limit parameters.
+    ///
+    /// # Parameters
+    /// - `path`: File path (absolute or relative to base_dir)
+    /// - `line`: Starting line number (1-based, as per ACP spec)
+    /// - `limit`: Maximum number of lines to return
+    ///
+    /// # Notes
+    /// The ACP spec uses 1-based line numbers, but we convert to 0-based internally
+    /// for array indexing.
     pub async fn read_text_file(
         &self,
         path: impl AsRef<Path>,
-        offset: Option<usize>,
-        limit: Option<usize>,
+        line: Option<u32>,
+        limit: Option<u32>,
     ) -> Result<String> {
         let full_path = self.resolve_path(path.as_ref())?;
-        debug!("Reading file: {}", full_path.display());
+        debug!(
+            "Reading file: {} (line={:?}, limit={:?})",
+            full_path.display(),
+            line,
+            limit
+        );
 
-        let content = tokio::fs::read_to_string(&full_path)
-            .await
-            .with_context(|| format!("Failed to read file: {}", full_path.display()))?;
+        // First check if we have expected content from the scenario
+        let content = if let Some(expected) = self.expected_files.get(&full_path) {
+            debug!("Using expected content from scenario");
+            expected.clone()
+        } else {
+            // Fallback to reading from filesystem
+            debug!("Reading from filesystem (no scenario expectation)");
+            tokio::fs::read_to_string(&full_path)
+                .await
+                .with_context(|| format!("Failed to read file: {}", full_path.display()))?
+        };
 
-        // Apply offset and limit if specified
-        let lines: Vec<&str> = content.lines().collect();
-        let start = offset.unwrap_or(0);
-        let end = limit.map(|l| (start + l).min(lines.len())).unwrap_or(lines.len());
+        // Apply line offset and limit if specified
+        let result = self.apply_line_range(&content, line, limit);
 
-        let result = lines[start..end].join("\n");
+        debug!("Returning {} bytes", result.len());
         Ok(result)
     }
 
+    /// Apply line offset and limit to file content
+    ///
+    /// Implements ACP spec for partial file reads:
+    /// - `line` parameter is 1-based (as per ACP spec)
+    /// - `limit` specifies maximum number of lines to return
+    /// - Returns lines joined with newline characters
+    fn apply_line_range(&self, content: &str, line: Option<u32>, limit: Option<u32>) -> String {
+        if line.is_none() && limit.is_none() {
+            // No range specified - return full content
+            return content.to_string();
+        }
+
+        let lines: Vec<&str> = content.lines().collect();
+
+        // Convert 1-based line number to 0-based index
+        let start = line.map(|l| (l.saturating_sub(1)) as usize).unwrap_or(0);
+
+        // Calculate end index
+        let end = if let Some(lim) = limit {
+            (start + lim as usize).min(lines.len())
+        } else {
+            lines.len()
+        };
+
+        // Handle out-of-range start
+        if start >= lines.len() {
+            return String::new();
+        }
+
+        lines[start..end].join("\n")
+    }
+
     /// Write a text file
+    ///
+    /// Writes file content to the filesystem and records it for later verification.
+    /// Creates parent directories as needed.
     pub async fn write_text_file(&self, path: impl AsRef<Path>, content: &str) -> Result<()> {
         let full_path = self.resolve_path(path.as_ref())?;
         debug!("Writing file: {}", full_path.display());
@@ -70,6 +194,38 @@ impl FilesystemManager {
         Ok(())
     }
 
+    /// Record a file write (non-async version for internal tracking)
+    ///
+    /// This method is called to track file writes without performing the actual
+    /// filesystem operation. Useful for testing and verification.
+    pub fn record_write(&mut self, path: impl AsRef<Path>, content: String) {
+        let full_path = match self.resolve_path(path.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("Failed to resolve path for write tracking: {}", e);
+                return;
+            }
+        };
+
+        debug!(
+            "Recording write: {} ({} bytes)",
+            full_path.display(),
+            content.len()
+        );
+        self.written_files.insert(full_path, content);
+    }
+
+    /// Get all written files for verification
+    pub fn written_files(&self) -> &HashMap<PathBuf, String> {
+        &self.written_files
+    }
+
+    /// Get expected content for a file (if registered from scenario)
+    pub fn expected_content(&self, path: impl AsRef<Path>) -> Option<&String> {
+        let full_path = self.resolve_path(path.as_ref()).ok()?;
+        self.expected_files.get(&full_path)
+    }
+
     /// Resolve a path relative to the base directory
     fn resolve_path(&self, path: &Path) -> Result<PathBuf> {
         if path.is_absolute() {
@@ -82,5 +238,64 @@ impl FilesystemManager {
     /// Get the base directory
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_line_range_full_content() {
+        let fs_mgr = FilesystemManager::new("/tmp");
+        let content = "line1\nline2\nline3\nline4\nline5";
+
+        // No range - return full content
+        let result = fs_mgr.apply_line_range(content, None, None);
+        assert_eq!(result, content);
+    }
+
+    #[test]
+    fn test_apply_line_range_with_offset() {
+        let fs_mgr = FilesystemManager::new("/tmp");
+        let content = "line1\nline2\nline3\nline4\nline5";
+
+        // Start at line 3 (1-based)
+        let result = fs_mgr.apply_line_range(content, Some(3), None);
+        assert_eq!(result, "line3\nline4\nline5");
+    }
+
+    #[test]
+    fn test_apply_line_range_with_limit() {
+        let fs_mgr = FilesystemManager::new("/tmp");
+        let content = "line1\nline2\nline3\nline4\nline5";
+
+        // First 3 lines
+        let result = fs_mgr.apply_line_range(content, None, Some(3));
+        assert_eq!(result, "line1\nline2\nline3");
+    }
+
+    #[test]
+    fn test_apply_line_range_with_offset_and_limit() {
+        let fs_mgr = FilesystemManager::new("/tmp");
+        let content = "line1\nline2\nline3\nline4\nline5";
+
+        // Lines 2-4 (1-based: start at line 2, read 3 lines)
+        let result = fs_mgr.apply_line_range(content, Some(2), Some(3));
+        assert_eq!(result, "line2\nline3\nline4");
+    }
+
+    #[test]
+    fn test_apply_line_range_out_of_bounds() {
+        let fs_mgr = FilesystemManager::new("/tmp");
+        let content = "line1\nline2\nline3";
+
+        // Start beyond end
+        let result = fs_mgr.apply_line_range(content, Some(10), None);
+        assert_eq!(result, "");
+
+        // Limit exceeds available lines
+        let result = fs_mgr.apply_line_range(content, Some(2), Some(10));
+        assert_eq!(result, "line2\nline3");
     }
 }

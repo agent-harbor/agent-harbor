@@ -1,0 +1,23 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: fs_agent_file_reads
+tags: [acp, filesystem, m6]
+timeline:
+  - agentFileReads:
+      files:
+        - path: '/tmp/config.json'
+          expectedContent: '{"key": "value"}'
+        - path: '/tmp/data.txt'
+          expectedContent: 'Sample data content'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read configuration and data files'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Reading files...'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'All files read successfully'
