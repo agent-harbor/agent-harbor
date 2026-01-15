@@ -9,8 +9,12 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "ah-scenario-format",
+ "anthropic-ai-sdk",
  "anyhow",
+ "async-openai",
  "async-trait",
+ "chrono",
+ "llm-api-proxy",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -20,6 +24,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
