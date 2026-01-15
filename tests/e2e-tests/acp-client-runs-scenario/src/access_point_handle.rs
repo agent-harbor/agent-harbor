@@ -315,6 +315,13 @@ impl AccessPointHandle {
         Ok(())
     }
 
+    /// Check if the access-point process has exited
+    ///
+    /// Returns the exit status if the process has exited, or None if still running.
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait().context("failed to check access-point status")
+    }
+
     /// Wait for the access-point process to exit
     ///
     /// Returns the exit status.
