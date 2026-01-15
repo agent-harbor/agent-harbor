@@ -46,12 +46,100 @@ impl acp::Client for TestAcpClient {
         &self,
         args: acp::RequestPermissionRequest,
     ) -> Result<acp::RequestPermissionResponse, acp::Error> {
-        debug!("Permission requested for tool: {:?}", args.tool_call);
-        // Stub: approve all permissions for now
-        Ok(acp::RequestPermissionResponse {
-            outcome: acp::RequestPermissionOutcome::Selected {
+        debug!(
+            "Permission requested: session_id={}, tool_call={}, options={}",
+            args.session_id,
+            args.tool_call.id.0,
+            args.options.len()
+        );
+
+        // Log the permission options
+        for option in &args.options {
+            debug!(
+                "  Option: {} ({}) - kind={:?}",
+                option.id.0, option.name, option.kind
+            );
+        }
+
+        let ctx = self.context.lock().await;
+
+        // Look through the scenario timeline for matching agentPermissionRequest
+        let mut found_decision: Option<ah_scenario_format::UserDecision> = None;
+
+        for event in &ctx.scenario.timeline {
+            if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
+                agent_permission_request,
+                ..
+            } = event
+            {
+                // Check if this permission request matches (by session_id if specified)
+                let session_matches =
+                    if let Some(scenario_session_id) = &agent_permission_request.session_id {
+                        scenario_session_id == args.session_id.0.as_ref()
+                    } else {
+                        true // No session_id specified, matches any
+                    };
+
+                if session_matches {
+                    debug!("Found matching agentPermissionRequest in scenario");
+
+                    // Get the effective decision (resolves shorthand 'granted' field)
+                    match agent_permission_request.effective_decision() {
+                        Ok(decision) => {
+                            found_decision = Some(decision);
+                            break;
+                        }
+                        Err(e) => {
+                            debug!("Error resolving permission decision: {}", e);
+                            // Fall through to default behavior
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build the response based on the decision
+        let outcome = if let Some(decision) = found_decision {
+            match decision.outcome.as_str() {
+                "selected" => {
+                    if let Some(option_id) = decision.option_id {
+                        debug!("Returning Selected outcome with option_id: {}", option_id);
+                        acp::RequestPermissionOutcome::Selected {
+                            option_id: acp::PermissionOptionId(option_id.into()),
+                        }
+                    } else {
+                        debug!("Selected outcome but no option_id, defaulting to first option");
+                        acp::RequestPermissionOutcome::Selected {
+                            option_id: args.options[0].id.clone(),
+                        }
+                    }
+                }
+                "cancelled" => {
+                    debug!("Returning Cancelled outcome");
+                    acp::RequestPermissionOutcome::Cancelled
+                }
+                unknown => {
+                    debug!("Unknown outcome: {}, defaulting to allow", unknown);
+                    acp::RequestPermissionOutcome::Selected {
+                        option_id: args.options[0].id.clone(),
+                    }
+                }
+            }
+        } else {
+            // No matching permission request in scenario, default to allowing the first option
+            debug!("No matching permission request found, defaulting to allow");
+            if args.options.is_empty() {
+                return Err(acp::Error::internal_error());
+            }
+            acp::RequestPermissionOutcome::Selected {
                 option_id: args.options[0].id.clone(),
-            },
+            }
+        };
+
+        debug!("Permission decision: {:?}", outcome);
+
+        Ok(acp::RequestPermissionResponse {
+            outcome,
             meta: None,
         })
     }

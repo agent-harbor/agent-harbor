@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: permission_cancelled
+tags: [acp, permissions, M8]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Request permission and cancel session'
+  - agentPermissionRequest:
+      sessionId: 'cancel-session'
+      options:
+        - id: allow_once
+          label: Allow once
+          kind: allow_once
+        - id: reject_once
+          label: Reject once
+          kind: reject_once
+      decision:
+        outcome: cancelled
+  - sessionStart:
+      sessionId: 'cancel-session'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Session cancelled'
