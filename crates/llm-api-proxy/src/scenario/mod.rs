@@ -242,13 +242,27 @@ impl ScenarioPlayer {
         // Determine agent type from request
         let agent_type = self.determine_agent_type(request);
 
+        // Get backend style from config for cross-style translation testing
+        let backend_style =
+            {
+                let config = self.config.read().await;
+                config.scenario.backend_style.as_ref().and_then(|s| {
+                    match s.to_lowercase().as_str() {
+                        "openai" => Some(crate::converters::ApiFormat::OpenAI),
+                        "anthropic" => Some(crate::converters::ApiFormat::Anthropic),
+                        _ => None,
+                    }
+                })
+            };
+
         // Find matching scenario first (before borrowing sessions mutably)
         let scenario = self.find_scenario_for_request(request).await?;
         let scenario = scenario.clone();
 
         // Get or create session for this API key
+        let tool_profiles = self.tool_profiles.clone();
         let session = self.active_sessions.entry(session_id.clone()).or_insert_with(|| {
-            ScenarioSession::new(session_id.clone(), self.tool_profiles.clone(), agent_type)
+            ScenarioSession::new(session_id.clone(), tool_profiles, agent_type, backend_style)
         });
 
         // Process the request using the full algorithm
@@ -803,6 +817,9 @@ pub struct ScenarioSession {
     /// Track if this session was loaded (vs newly created)
     /// When true, skip historical events before sessionStart boundary
     pub session_loaded: bool,
+    /// Backend API style for cross-style translation testing
+    /// When specified, the mock will respond in this format instead of client_format
+    pub backend_style: Option<crate::converters::ApiFormat>,
 }
 
 impl ScenarioSession {
@@ -811,6 +828,7 @@ impl ScenarioSession {
         session_id: String,
         tool_profiles: Arc<tool_profiles::ToolProfiles>,
         agent_type: tool_profiles::AgentType,
+        backend_style: Option<crate::converters::ApiFormat>,
     ) -> Self {
         Self {
             session_id,
@@ -820,7 +838,18 @@ impl ScenarioSession {
             agent_type,
             scenario_started: false,
             session_loaded: false,
+            backend_style,
         }
+    }
+
+    /// Get the effective response format for mock responses
+    /// For cross-style translation testing, use backend_style if specified,
+    /// otherwise use client_format (no translation needed)
+    fn get_response_format(
+        &self,
+        client_format: crate::converters::ApiFormat,
+    ) -> crate::converters::ApiFormat {
+        self.backend_style.unwrap_or(client_format)
     }
 
     /// Process a request using the scenario timeline (equivalent to Python server.py algorithm)
@@ -843,10 +872,12 @@ impl ScenarioSession {
                 self.scenario_started = true;
                 self.session_loaded = true;
                 // Return a successful session load response
-                return self.generate_session_load_response(request.client_format);
+                let response_format = self.get_response_format(request.client_format);
+                return self.generate_session_load_response(response_format);
             } else if !self.is_meaningful_request(request) {
                 // Non-session-load scenario: return minimal response for non-meaningful requests
-                return self.generate_minimal_response(request.client_format);
+                let response_format = self.get_response_format(request.client_format);
+                return self.generate_minimal_response(response_format);
             } else {
                 // This is the first meaningful request - start scenario playback
                 self.scenario_started = true;
@@ -856,12 +887,15 @@ impl ScenarioSession {
         // Analyze what the agent is currently expecting based on conversation history
         let expectation = self.analyze_agent_expectation(request)?;
 
+        // Get response format (use backend_style if set for cross-style translation)
+        let response_format = self.get_response_format(request.client_format);
+
         // Find the next appropriate scenario event based on agent expectation
         self.find_next_scenario_event(
             scenario,
             expectation,
             request,
-            request.client_format,
+            response_format,
             request.streaming,
         )
     }

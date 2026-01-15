@@ -88,6 +88,12 @@ enum Commands {
         #[arg(long)]
         strict_tools_validation: bool,
 
+        /// Backend API style for cross-style translation testing
+        /// Valid values: "openai", "anthropic"
+        /// If specified, the mock backend will respond in this format
+        #[arg(long)]
+        backend_style: Option<String>,
+
         /// Path to log request details
         #[arg(long)]
         request_log: Option<PathBuf>,
@@ -147,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_type,
             agent_version,
             strict_tools_validation,
+            backend_style,
             request_log,
             log_headers,
             log_body,
@@ -160,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_type,
                 agent_version,
                 strict_tools_validation,
+                backend_style,
                 request_log,
                 log_headers,
                 log_body,
@@ -314,6 +322,7 @@ async fn run_test_server(
     agent_type: String,
     agent_version: String,
     strict_tools_validation: bool,
+    backend_style: Option<String>,
     request_log_path: Option<PathBuf>,
     log_headers: bool,
     log_body: bool,
@@ -327,6 +336,7 @@ async fn run_test_server(
     tracing::info!("Agent type: {}", agent_type);
     tracing::info!("Agent version: {}", agent_version);
     tracing::info!("Strict tools validation: {}", strict_tools_validation);
+    tracing::info!("Backend style: {:?}", backend_style);
     tracing::info!("Request log path: {:?}", request_log_path);
     tracing::info!("Log headers: {}", log_headers);
     tracing::info!("Log body: {}", log_body);
@@ -361,6 +371,7 @@ async fn run_test_server(
     config.scenario.agent_version = Some(agent_version.to_string());
     config.scenario.strict_tools_validation = strict_tools_validation;
     config.scenario.minimize_logs = minimize_logs;
+    config.scenario.backend_style = backend_style;
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines);
     }

@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Cross-Style Translation - OpenAI to Anthropic
+description: |
+  Test cross-style API translation where the agent uses OpenAI format
+  and the backend mock responds in Anthropic format. The proxy must
+  translate requests from OpenAI to Anthropic and responses back from
+  Anthropic to OpenAI format.
+tags: [e2e, live, translation, openai, anthropic, m28, cross-style]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Say hello and introduce yourself'
+        expectedResponse:
+          sessionId: 'e2e-translation-openai-anthropic'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'e2e-translation-openai-anthropic'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! I am an AI assistant here to help you with various tasks. How can I assist you today?'
+expect:
+  stopReason: end_turn
