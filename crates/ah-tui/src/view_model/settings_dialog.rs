@@ -266,8 +266,8 @@ impl Default for AgentSettingsTabState {
             selected_field: 0,
             field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
-            working_copy_mode: "auto".to_string(),
-            fs_snapshots_provider: "auto".to_string(),
+            working_copy_mode: "in-place".to_string(),
+            fs_snapshots_provider: "disable".to_string(),
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),
             agent_ui_style: DEFAULT_AGENT_UI_STYLE_STR.to_string(),
@@ -288,8 +288,8 @@ impl AgentSettingsTabState {
             selected_field: 0,
             field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, mcp_config_path, strict_output
             sandbox_profile: "local".to_string(),
-            working_copy_mode: "auto".to_string(),
-            fs_snapshots_provider: "auto".to_string(),
+            working_copy_mode: "in-place".to_string(),
+            fs_snapshots_provider: "disable".to_string(),
             output_format: settings.output_format(),
             agent_ui_style: settings.agent_ui_style(),
             allow_network: settings.allow_network(),
