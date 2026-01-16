@@ -1349,17 +1349,27 @@ impl SettingsDialogState {
     fn handle_keyboard_tab_key(&mut self, key: &KeyEvent, _settings: &Settings) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
+        let max_operations = self.keyboard.operation_count;
+        if max_operations == 0 {
+            return false;
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 if self.keyboard.selected_operation > 0 {
                     self.keyboard.selected_operation -= 1;
+                } else {
+                    // Wrap to last operation when moving up from the first.
+                    self.keyboard.selected_operation = max_operations - 1;
                 }
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                let max_operations = self.keyboard.operation_count;
-                if max_operations > 0 && self.keyboard.selected_operation + 1 < max_operations {
+                if self.keyboard.selected_operation + 1 < max_operations {
                     self.keyboard.selected_operation += 1;
+                } else {
+                    // Wrap to first operation when moving down from the last.
+                    self.keyboard.selected_operation = 0;
                 }
                 true
             }
@@ -1500,17 +1510,28 @@ impl SettingsDialogState {
     fn handle_active_agents_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
 
+        let row_count = self.active_agents.row_count();
+        if row_count == 0 {
+            // Nothing to navigate
+            return false;
+        }
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 if self.active_agents.selected_agent > 0 {
                     self.active_agents.selected_agent -= 1;
+                } else {
+                    // Wrap to last row when moving up from the first
+                    self.active_agents.selected_agent = row_count - 1;
                 }
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                let row_count = self.active_agents.row_count();
-                if row_count > 0 && self.active_agents.selected_agent + 1 < row_count {
+                if self.active_agents.selected_agent + 1 < row_count {
                     self.active_agents.selected_agent += 1;
+                } else {
+                    // Wrap to first row when moving down from the last
+                    self.active_agents.selected_agent = 0;
                 }
                 true
             }

@@ -405,6 +405,10 @@ fn render_keyboard_shortcuts_tab(
         ("Create New Draft Task", "Ctrl+N"),
     ];
 
+    // Remember how many lines are used before we start listing operations so we
+    // can compute a scroll offset that keeps the selected operation visible.
+    let header_lines = lines.len();
+
     for (i, (operation, bindings)) in sample_operations.iter().enumerate() {
         let is_selected = i == settings_state.keyboard.selected_operation;
 
@@ -423,7 +427,23 @@ fn render_keyboard_shortcuts_tab(
         ]));
     }
 
-    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Scroll vertically to keep the selected operation within the visible
+    // viewport. Each operation contributes exactly one additional Line, so we
+    // can map the selected index directly to a line index after header_lines.
+    let selected_row = settings_state
+        .keyboard
+        .selected_operation
+        .min(sample_operations.len().saturating_sub(1));
+    let selected_line = header_lines.saturating_add(selected_row);
+    let viewport_height = area.height as usize;
+
+    let mut scroll_top: u16 = 0;
+    if viewport_height > 0 && selected_line >= viewport_height {
+        let offset = selected_line + 1 - viewport_height;
+        scroll_top = offset as u16;
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll_top, 0));
     frame.render_widget(content, area);
 }
 
@@ -726,8 +746,30 @@ fn render_active_agents_tab(
         "  Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model",
         Style::default().fg(theme.muted).italic(),
     )]));
+    // Scroll the content so that the selected row stays visible within the
+    // viewport. The list content starts after the initial header + help
+    // lines; each logical row corresponds to exactly one Line in the
+    // `rows` vector above, so we can map the selected index directly to a
+    // line index.
 
-    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let header_lines = 4usize; // title, blank, description, blank
+    let selected_row = settings_state.active_agents.selected_agent;
+
+    // Compute the line index of the selected row, accounting for the
+    // fixed header lines. When there are no available agents we keep the
+    // default scroll position.
+    let mut scroll_top: u16 = 0;
+    if !available_agents.is_empty() {
+        let selected_line = header_lines.saturating_add(selected_row);
+        let viewport_height = area.height as usize;
+
+        if viewport_height > 0 && selected_line >= viewport_height {
+            let offset = selected_line + 1 - viewport_height;
+            scroll_top = offset as u16;
+        }
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll_top, 0));
     frame.render_widget(content, area);
 }
 
