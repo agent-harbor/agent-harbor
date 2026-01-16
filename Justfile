@@ -768,6 +768,12 @@ xvfb-run-record *args:
 xvfb-run-stream *args:
     ./scripts/xvfb-run-test.sh --stream {{args}}
 
+# Run kitty comprehensive test inside Xvfb (M1: Kitty in Xvfb)
+# Tests all kitty multiplexer operations in headless X11 environment
+# Force X11 backend (not Wayland) and software GL rendering for compatibility
+test-mux-kitty:
+    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 KITTY_DISABLE_WAYLAND=1 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_kitty_comprehensive -- --nocapture
+
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
     just build-cgroup-tests

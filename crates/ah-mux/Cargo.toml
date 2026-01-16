@@ -25,6 +25,7 @@ default = [
   "tilix",
   "windows-terminal",
 ]
+# Multiplexer backend features
 tmux = []
 kitty = []
 wezterm = []
@@ -37,6 +38,9 @@ windows-terminal = []
 vim = []
 neovim = []
 emacs = []
+# Testing feature: relaxes configuration checks for multiplexers
+# This allows tests to run with minimal configuration by starting temporary sessions
+testing = []
 
 [dependencies]
 ah-mux-core = { workspace = true }

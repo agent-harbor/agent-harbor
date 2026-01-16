@@ -320,12 +320,21 @@ pub fn available_multiplexers() -> Vec<(String, Box<dyn Multiplexer + Send + Syn
     }
 
     #[cfg(feature = "kitty")]
-    if let Ok(kitty) = kitty::KittyMultiplexer::new() {
-        if kitty.is_available() {
-            multiplexers.push((
-                "kitty".to_string(),
-                Box::new(kitty) as Box<dyn Multiplexer + Send + Sync>,
-            ));
+    {
+        // In test mode, use new_for_testing() which doesn't require user configuration
+        // The test framework starts its own kitty instance with temporary config
+        #[cfg(feature = "testing")]
+        let kitty_result = kitty::KittyMultiplexer::new_for_testing();
+        #[cfg(not(feature = "testing"))]
+        let kitty_result = kitty::KittyMultiplexer::new();
+
+        if let Ok(kitty) = kitty_result {
+            if kitty.is_available() {
+                multiplexers.push((
+                    "kitty".to_string(),
+                    Box::new(kitty) as Box<dyn Multiplexer + Send + Sync>,
+                ));
+            }
         }
     }
 

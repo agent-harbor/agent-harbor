@@ -16,6 +16,15 @@
   This initiative addresses the problem of GUI tests creating windows that pop up and steal
   focus from the developer's active session on Linux.
 
+  *Important Design Constraint:*
+  Tests MUST work in BOTH environments:
+  1. Inside a headless server (Xvfb/Weston) - for CI and non-disruptive local testing
+  2. Outside a headless server (real X11/Wayland) - for debugging and development
+
+  The Justfile targets provide convenient wrappers for headless execution, but the underlying
+  tests should not require headless mode. Developers should be able to run tests directly
+  when they want to observe the GUI behavior.
+
   *Multiplexer Categories:*
 
   | Category | Multiplexers | Display Needed? |
