@@ -10,7 +10,10 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+# Enable FUSE support by default on Linux and macOS.
+# This ensures that cargo nextest run --workspace builds the FUSE-enabled binary.
+# To build without FUSE, use --no-default-features.
+default = ["fuse"]
 # Enable FUSE support (Linux libfuse or macOS macFUSE)
 fuse = ["dep:fuser"]
 
