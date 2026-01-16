@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create tests/matrix_multi_turn.rs with multi-turn conversation matrix tests
+  :next_steps: Create tests/matrix_thinking.rs for Anthropic thinking block tests
   :last_updated: 2026-01-16
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -205,7 +205,8 @@
 
 ** M3: Multi-Turn and Advanced Matrix Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M2
    :END:
 
