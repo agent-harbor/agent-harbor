@@ -51,10 +51,10 @@ export default function MultiOSValidation() {
 
   useEffect(() => {
     const sequence = async () => {
-      // Show Linux task immediately
-      setVisibleTaskIds(['2']);
+      // Show MacOS task immediately
+      setVisibleTaskIds(['1']);
 
-      // Show MacOS task after 1 second
+      // Show Linux task after 1 second
       await new Promise(resolve => setTimeout(resolve, 1000));
       setVisibleTaskIds(['2', '1']);
 
@@ -152,17 +152,24 @@ function Badge({
 }
 
 function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTaskIds: string[] }) {
+  // Sort tasks: visible ones first (in visibleTaskIds order), then invisible ones
+  const sortedTasks = [
+    ...visibleTaskIds.map(id => allTasks.find(t => t.id === id)!).filter(Boolean),
+    ...allTasks.filter(t => !visibleTaskIds.includes(t.id)),
+  ];
+
   return (
     <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-      {allTasks.map((task, index) => {
+      {sortedTasks.map(task => {
         const isVisible = visibleTaskIds.includes(task.id);
+        const visibleIndex = visibleTaskIds.indexOf(task.id);
         return (
           <motion.div
             key={task.id}
             animate={{ opacity: isVisible ? 1 : 0 }}
             transition={{
               duration: 0.3,
-              delay: isVisible ? index * 0.1 : 0,
+              delay: isVisible ? visibleIndex * 0.1 : 0,
             }}
           >
             <TaskCard task={task} />
@@ -176,9 +183,7 @@ function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTas
 function TaskCard({ task }: { task: Task }) {
   return (
     <motion.div
-      className={`relative border border-gray-800 rounded-lg p-4 bg-[#0d1117] ${
-        task.status === 'inactive' ? 'opacity-60' : ''
-      }`}
+      className="relative border border-gray-800 rounded-lg p-4 bg-[#0d1117]"
       whileHover={{ borderColor: '#374151' }}
       transition={{ duration: 0.2 }}
     >
