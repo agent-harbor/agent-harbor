@@ -1,0 +1,27 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Agent File Reads Event
+tags: [event-types, file-reads, m6]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read a file'
+        expectedResponse:
+          sessionId: 'file-read-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'file-read-test'
+  - agentFileReads:
+      files:
+        - path: '/tmp/test.txt'
+          expectedContent: 'Test content'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I read the file successfully.'
+expect:
+  stopReason: end_turn
