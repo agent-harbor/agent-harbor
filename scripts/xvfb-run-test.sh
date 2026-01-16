@@ -219,11 +219,12 @@ elif [[ "$RECORD" == "1" ]]; then
   # Recording only
   mkdir -p "$RECORDING_DIR"
   VIDEO_FILE="$RECORDING_DIR/test-$(date +%Y%m%d-%H%M%S).mp4"
+  FFMPEG_LOG="$RECORDING_DIR/ffmpeg-$(date +%Y%m%d-%H%M%S).log"
   echo "Recording to $VIDEO_FILE..."
 
   ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
     -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
-    "$VIDEO_FILE" 2>/dev/null &
+    "$VIDEO_FILE" 2>"$FFMPEG_LOG" &
   FFMPEG_PID=$!
 
 elif [[ "$STREAM" == "1" ]]; then
@@ -237,9 +238,19 @@ elif [[ "$STREAM" == "1" ]]; then
   STREAM_PID=$!
 fi
 
-# Give video capture a moment to start
+# Give video capture a moment to start and verify it's running
 if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
   sleep 0.5
+  # Check if ffmpeg is still running (it may have failed to start)
+  if [[ -n "${FFMPEG_PID:-}" ]] && ! kill -0 "$FFMPEG_PID" 2>/dev/null; then
+    echo "ERROR: ffmpeg failed to start. Check log: ${FFMPEG_LOG:-'(no log)'}" >&2
+    if [[ -n "${FFMPEG_LOG:-}" ]] && [[ -f "$FFMPEG_LOG" ]]; then
+      echo "--- ffmpeg log ---" >&2
+      cat "$FFMPEG_LOG" >&2
+      echo "--- end ffmpeg log ---" >&2
+    fi
+    exit 1
+  fi
 fi
 
 # Run the command
