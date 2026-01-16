@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Deprecate live_codex.rs after verifying matrix test coverage
+  :next_steps: Refactoring complete - all legacy tests removed, matrix tests provide full coverage
   :last_updated: 2026-01-16
-  :current_milestone: M5
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -288,7 +288,8 @@
 
 ** M5: Deprecate live_codex.rs (Phased - Step 1 of 3)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M4
    :END:
 
@@ -321,7 +322,8 @@
 
 ** M6: Deprecate live_claude_code.rs (Phased - Step 2 of 3)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M5
    :END:
 
@@ -351,7 +353,8 @@
 
 ** M7: Deprecate live_goose.rs (Phased - Step 3 of 3)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M6
    :END:
 
