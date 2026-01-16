@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Implementation Agent Session Management with status file parsing
+  :next_steps: Implement M2: Coordinator Review Agent
   :last_updated: 2026-01-16
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -425,7 +425,7 @@
 
 ** M2: Coordinator Review Agent
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables

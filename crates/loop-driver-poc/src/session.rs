@@ -99,7 +99,6 @@ impl SessionRunner {
     }
 
     /// Get mutable reference to the evidence collector.
-    #[allow(dead_code)]
     pub fn evidence_mut(&mut self) -> &mut EvidenceCollector {
         &mut self.evidence
     }
