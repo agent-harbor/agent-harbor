@@ -1017,11 +1017,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1768433684,
-        "narHash": "sha256-WhuVU2CJeSR++163RfaAGIHmEd7lFknc+smHhFiedJs=",
-        "ref": "refs/heads/dev",
-        "rev": "c8d83de79515090c52db9dcf1a4b08944f199b28",
-        "revCount": 7241,
+        "lastModified": 1768520070,
+        "narHash": "sha256-WADYwTKfmFmF+RhLo9yK18yET2LPCauTiHvtr4EvVo8=",
+        "rev": "6ddced4c35f2692055eab051f1b2f9b9dfb78d2e",
+        "revCount": 7339,
         "type": "git",
         "url": "file:./vendor/opencode"
       },
