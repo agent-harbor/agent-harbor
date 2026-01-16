@@ -74,6 +74,7 @@ pub mod orchestrator;
 pub mod port_allocator;
 pub mod proxy_handle;
 pub mod terminal;
+pub mod test_harness;
 pub mod test_template;
 
 use std::path::{Path, PathBuf};
