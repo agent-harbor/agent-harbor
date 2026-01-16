@@ -2253,9 +2253,9 @@ impl fuser::Filesystem for AgentFsFuse {
                 reply.entry(&self.entry_ttl, &attr, 0);
                 return;
             }
-            // Unknown entry in root
-            reply.error(ENOENT);
-            return;
+            // Not a virtual directory - fall through to check the core filesystem
+            // for actual files that may have been created at the root level
+            // (e.g., overlay mode with workspace_roots=["/"])
         }
 
         // /.agentfs directory lookups: "control"
@@ -2356,8 +2356,25 @@ impl fuser::Filesystem for AgentFsFuse {
                 // Lookup for branch root was already handled above
                 reply.error(ENOENT);
             }
+            ResolvedPath::NotFound | ResolvedPath::Root => {
+                // Path is not in branch structure - check the core filesystem directly.
+                // This handles files created at the root level in overlay mode
+                // (e.g., when workspace_roots=["/"] is configured).
+                match self.core.getattr(&client_pid, path) {
+                    Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+                        Ok(ino) => {
+                            let fuse_attr = self.attr_to_fuse(&attr, ino);
+                            reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                            self.bump_lookup(ino, 1);
+                        }
+                        Err(err) => reply.error(errno_from_fs_error(&err)),
+                    },
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
+                }
+            }
             _ => {
-                // Unknown or invalid path
+                // Other special paths (control dir, branches container)
                 reply.error(ENOENT);
             }
         }
@@ -2491,8 +2508,20 @@ impl fuser::Filesystem for AgentFsFuse {
                 let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
                 reply.attr(&self.attr_ttl, &attr);
             }
+            ResolvedPath::NotFound | ResolvedPath::Root => {
+                // Path is not in branch structure - check the core filesystem directly.
+                // This handles files created at the root level in overlay mode.
+                match self.core.getattr(&client_pid, path) {
+                    Ok(attr) => {
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        reply.attr(&self.attr_ttl, &fuse_attr);
+                    }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(_) => reply.error(EIO),
+                }
+            }
             _ => {
-                // Fallback for unknown paths
+                // Other special paths (control dir, branches container)
                 reply.error(ENOENT);
             }
         }
@@ -3355,24 +3384,6 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let options = self.fuse_flags_to_options(flags);
         let client_pid = self.get_client_pid(req);
-
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/fuse-debug.log")
-            {
-                let _ = writeln!(
-                    f,
-                    "[FUSE create] parent={} name={:?} (bytes: {:?}) full_path={:?}",
-                    parent,
-                    name,
-                    name.as_bytes(),
-                    String::from_utf8_lossy(&full_path)
-                );
-            }
-        }
 
         if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
             reply.error(match err {
@@ -4668,15 +4679,31 @@ mod tests {
         assert_eq!(fuse.negative_ttl, Duration::from_millis(3500));
     }
 
+    /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
+    fn frame_request(ssz_bytes: Vec<u8>) -> Vec<u8> {
+        let mut framed = Vec::with_capacity(ssz_bytes.len() + 4);
+        framed.extend_from_slice(&(ssz_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&ssz_bytes);
+        framed
+    }
+
+    /// Helper to extract SSZ payload from framed response (skip 4-byte length prefix).
+    fn unframe_response(framed: &[u8]) -> &[u8] {
+        assert!(framed.len() >= 4, "framed response too short");
+        let len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        assert!(framed.len() >= 4 + len, "framed response truncated");
+        &framed[4..4 + len]
+    }
+
     #[test]
     fn control_ioctl_snapshot_roundtrip() {
         let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
 
         let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()));
-        let create_resp = fuse
-            .handle_control_ioctl(&create_req.as_ssz_bytes())
-            .expect("snapshot create resp");
-        match ControlResponse::from_ssz_bytes(&create_resp).expect("decode response") {
+        let framed_req = frame_request(create_req.as_ssz_bytes());
+        let framed_resp = fuse.handle_control_ioctl(&framed_req).expect("snapshot create resp");
+        let create_resp = unframe_response(&framed_resp);
+        match ControlResponse::from_ssz_bytes(create_resp).expect("decode response") {
             ControlResponse::SnapshotCreate(info) => {
                 assert!(info.snapshot.name.is_some());
             }
@@ -4684,9 +4711,11 @@ mod tests {
         }
 
         let list_req = ControlRequest::snapshot_list();
-        let list_resp =
-            fuse.handle_control_ioctl(&list_req.as_ssz_bytes()).expect("snapshot list resp");
-        match ControlResponse::from_ssz_bytes(&list_resp).expect("decode list") {
+        let framed_list_req = frame_request(list_req.as_ssz_bytes());
+        let framed_list_resp =
+            fuse.handle_control_ioctl(&framed_list_req).expect("snapshot list resp");
+        let list_resp = unframe_response(&framed_list_resp);
+        match ControlResponse::from_ssz_bytes(list_resp).expect("decode list") {
             ControlResponse::SnapshotList(entries) => {
                 assert_eq!(entries.snapshots.len(), 1);
             }
