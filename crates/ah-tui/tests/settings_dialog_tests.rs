@@ -545,6 +545,164 @@ fn test_space_toggles_active_agent_but_enter_does_not() {
 }
 
 #[test]
+fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("keyboard_shortcuts_wrap_navigation");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Ensure keyboard tab has operations initialized.
+    assert!(
+        state.keyboard.operation_count > 1,
+        "Keyboard Shortcuts tab should have multiple operations for wrap-around test (log: {log_hint})",
+    );
+
+    state.active_tab = SettingsTab::KeyboardShortcuts;
+
+    let max_ops = state.keyboard.operation_count;
+    state.keyboard.selected_operation = max_ops - 1;
+
+    // Down from the last operation should wrap to the first.
+    let down_event = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    let handled_down = state.handle_key_event(&down_event, &settings);
+
+    writeln!(
+        log,
+        "After Down from last: handled={}, selected_operation={}",
+        handled_down, state.keyboard.selected_operation
+    )
+    .expect("write log");
+
+    assert!(
+        handled_down,
+        "Down key should be handled in Keyboard Shortcuts tab (log: {log_hint})",
+    );
+    assert_eq!(
+        state.keyboard.selected_operation, 0,
+        "Down from last operation should wrap to first (log: {log_hint})",
+    );
+
+    // Up from the first operation should wrap back to the last.
+    let up_event = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+    let handled_up = state.handle_key_event(&up_event, &settings);
+
+    writeln!(
+        log,
+        "After Up from first: handled={}, selected_operation={}",
+        handled_up, state.keyboard.selected_operation
+    )
+    .expect("write log");
+
+    assert!(
+        handled_up,
+        "Up key should be handled in Keyboard Shortcuts tab (log: {log_hint})",
+    );
+    assert_eq!(
+        state.keyboard.selected_operation,
+        max_ops - 1,
+        "Up from first operation should wrap to last (log: {log_hint})",
+    );
+}
+
+#[test]
+fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("active_agents_wrap_navigation");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Provide multiple available agents so the Active Agents tab has several rows
+    // (global toggle, group header, and per-model rows).
+    let agent_choice_1 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let agent_choice_2 = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "haiku".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Haiku".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    state.active_tab = SettingsTab::ActiveAgents;
+    state.active_agents.available_agents = vec![agent_choice_1, agent_choice_2];
+
+    let row_count = state.active_agents.row_count();
+    writeln!(
+        log,
+        "Active Agents row_count={}, initial_selected={}",
+        row_count, state.active_agents.selected_agent
+    )
+    .expect("write log");
+
+    assert!(
+        row_count > 1,
+        "Active Agents tab should have multiple rows for wrap-around test (log: {log_hint})"
+    );
+
+    // Start at the last row and press Down to wrap to the first row.
+    state.active_agents.selected_agent = row_count - 1;
+    let down_event = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    let handled_down = state.handle_key_event(&down_event, &settings);
+
+    writeln!(
+        log,
+        "After Down from last: handled={}, selected_agent={}",
+        handled_down, state.active_agents.selected_agent
+    )
+    .expect("write log");
+
+    assert!(
+        handled_down,
+        "Down key should be handled in Active Agents tab (log: {log_hint})"
+    );
+    assert_eq!(
+        state.active_agents.selected_agent, 0,
+        "Down from last row should wrap to first row (log: {log_hint})"
+    );
+
+    // From the first row, press Up to wrap back to the last row.
+    let up_event = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+    let handled_up = state.handle_key_event(&up_event, &settings);
+
+    writeln!(
+        log,
+        "After Up from first: handled={}, selected_agent={}",
+        handled_up, state.active_agents.selected_agent
+    )
+    .expect("write log");
+
+    assert!(
+        handled_up,
+        "Up key should be handled in Active Agents tab (log: {log_hint})"
+    );
+    assert_eq!(
+        state.active_agents.selected_agent,
+        row_count - 1,
+        "Up from first row should wrap to last row (log: {log_hint})"
+    );
+}
+
+#[test]
 fn test_apply_changes_updates_keymap_for_modified_shortcuts() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
