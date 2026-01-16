@@ -15,6 +15,7 @@ use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -238,7 +239,11 @@ async fn monitor_coordinator_session(
 
         // Poll all available events
         while let Some(event) = session.poll_event() {
-            process_coordinator_event(&event, evidence);
+            if process_coordinator_event(&event, evidence) {
+                // Completion detected via stopReason in ACP message
+                debug!("Coordinator session completion detected via stopReason");
+                return Ok(());
+            }
         }
 
         // Check if session is in a terminal state
@@ -259,17 +264,28 @@ async fn monitor_coordinator_session(
 }
 
 /// Process a coordinator event and record it in evidence.
-fn process_coordinator_event(event: &TaskEvent, evidence: &mut EvidenceCollector) {
+/// Returns true if session completion was detected (stopReason in ACP message).
+fn process_coordinator_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
     match event {
         TaskEvent::RawAcpMessage { raw_json, .. } => {
             // Record ACP messages in coordinator transcript
             evidence.record_coordinator_acp_message(raw_json);
+            // Check for completion response (stopReason: "end_turn")
+            if let Ok(json) = serde_json::from_str::<Value>(raw_json) {
+                if let Some(stop_reason) = json.get("result").and_then(|r| r.get("stopReason")) {
+                    info!(stop_reason = %stop_reason, "Detected coordinator session completion via stopReason");
+                    return true;
+                }
+            }
+            false
         }
         TaskEvent::Log { message, .. } => {
             evidence.record_coordinator_acp_message(&format!("LOG: {}", message));
+            false
         }
         _ => {
             // Ignore other event types
+            false
         }
     }
 }

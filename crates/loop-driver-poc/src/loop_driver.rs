@@ -205,6 +205,11 @@ impl LoopDriver {
             // Reclaim evidence from session runner
             evidence = session_runner.evidence_mut().clone();
 
+            // Flush implementation evidence to disk so coordinator can read it
+            evidence
+                .flush_implementation_evidence()
+                .context("Failed to flush implementation evidence")?;
+
             // STEP 2: Run coordinator agent
             info!("STEP 2: Launching coordinator agent");
 
