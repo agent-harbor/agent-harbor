@@ -129,8 +129,10 @@ if [ "$AUTOMOUNT" = "1" ]; then
       exit 1
     fi
 
+    # Only chown the mount point itself, not contents.
+    # FUSE virtual directories (branches, .agentfs) don't support chown.
     echo "Ensuring $MOUNT_POINT is owned by $USER for test runs..."
-    sudo chown -R "$USER":"$(id -gn)" "$MOUNT_POINT" || true
+    sudo chown "$USER":"$(id -gn)" "$MOUNT_POINT" 2>/dev/null || true
   else
     echo "Requesting AgentFS interpose mount via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTFS_REPO_ROOT:-$REPO_ROOT}")
