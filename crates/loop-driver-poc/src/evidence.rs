@@ -41,6 +41,9 @@ pub struct EvidenceCollector {
 
     /// Coordinator ACP transcript buffer
     coordinator_transcript: Vec<String>,
+
+    /// Supervisor ACP transcript buffer
+    supervisor_transcript: Vec<String>,
 }
 
 /// Exit status information
@@ -123,6 +126,7 @@ impl EvidenceCollector {
             stdout_buffer: Vec::new(),
             stderr_buffer: Vec::new(),
             coordinator_transcript: Vec::new(),
+            supervisor_transcript: Vec::new(),
         })
     }
 
@@ -316,6 +320,62 @@ impl EvidenceCollector {
         Ok(())
     }
 
+    /// Write the supervisor prompt.
+    ///
+    /// Creates `18_supervisor_prompt.txt` with the full prompt sent to the supervisor.
+    pub fn write_supervisor_prompt(&self, prompt: &str) -> Result<()> {
+        let path = self.output_dir.join("18_supervisor_prompt.txt");
+        fs::write(&path, prompt).context("Failed to write supervisor prompt")?;
+        tracing::debug!("Wrote supervisor prompt to {}", path.display());
+        Ok(())
+    }
+
+    /// Write the supervisor test results.
+    ///
+    /// Creates `19_supervisor_test_results.txt` with the test suite output.
+    pub fn write_supervisor_test_results(
+        &self,
+        test_results: &crate::supervisor::TestResults,
+    ) -> Result<()> {
+        let path = self.output_dir.join("19_supervisor_test_results.txt");
+        let content = format!(
+            "Tests Passed: {}\n\nFailed Tests:\n{}\n\nFull Output:\n{}\n",
+            test_results.passed,
+            test_results
+                .failed_tests
+                .iter()
+                .map(|t| format!("- {}", t))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            test_results.output
+        );
+        fs::write(&path, content).context("Failed to write supervisor test results")?;
+        tracing::debug!("Wrote supervisor test results to {}", path.display());
+        Ok(())
+    }
+
+    /// Record a supervisor ACP message in the transcript.
+    ///
+    /// Messages are buffered and written to `20_supervisor_transcript.jsonl` on finalize.
+    pub fn record_supervisor_acp_message(&mut self, message: &str) {
+        self.supervisor_transcript.push(message.to_string());
+    }
+
+    /// Write the supervisor output JSON.
+    ///
+    /// Creates `21_supervisor_output.json` with the supervisor's decision.
+    pub fn write_supervisor_output(
+        &self,
+        output: &crate::supervisor::SupervisorOutput,
+    ) -> Result<()> {
+        let path = self.output_dir.join("21_supervisor_output.json");
+        let json = serde_json::to_string_pretty(output)
+            .context("Failed to serialize supervisor output")?;
+        fs::write(&path, json).context("Failed to write supervisor output")?;
+        tracing::debug!("Wrote supervisor output to {}", path.display());
+        Ok(())
+    }
+
     /// Finalize evidence collection and write all artifacts.
     ///
     /// This writes:
@@ -366,6 +426,14 @@ impl EvidenceCollector {
             let transcript_content = self.coordinator_transcript.join("\n");
             fs::write(&coordinator_transcript_path, transcript_content)
                 .context("Failed to write coordinator transcript")?;
+        }
+
+        // Write supervisor transcript if present
+        if !self.supervisor_transcript.is_empty() {
+            let supervisor_transcript_path = self.output_dir.join("20_supervisor_transcript.jsonl");
+            let transcript_content = self.supervisor_transcript.join("\n");
+            fs::write(&supervisor_transcript_path, transcript_content)
+                .context("Failed to write supervisor transcript")?;
         }
 
         // Write exit status
@@ -540,6 +608,20 @@ impl EvidenceCollector {
                 ));
             }
             reviewer_index += 1;
+        }
+
+        // Supervisor artifacts (numbered 18-21)
+        if self.output_dir.join("18_supervisor_prompt.txt").exists() {
+            summary.push_str("- `18_supervisor_prompt.txt` - Supervisor agent prompt\n");
+        }
+        if self.output_dir.join("19_supervisor_test_results.txt").exists() {
+            summary.push_str("- `19_supervisor_test_results.txt` - Test suite output\n");
+        }
+        if self.output_dir.join("20_supervisor_transcript.jsonl").exists() {
+            summary.push_str("- `20_supervisor_transcript.jsonl` - Supervisor ACP messages\n");
+        }
+        if self.output_dir.join("21_supervisor_output.json").exists() {
+            summary.push_str("- `21_supervisor_output.json` - Supervisor decision\n");
         }
 
         summary.push_str("\n## Review Checklist\n\n");

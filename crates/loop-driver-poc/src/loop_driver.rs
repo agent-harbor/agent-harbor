@@ -13,7 +13,7 @@
 
 use crate::coordinator::{self, CoordinatorConfig, CoordinatorOutput};
 use crate::evidence::EvidenceCollector;
-use crate::review_runner::{self, ReviewConfig, ReviewResults};
+use crate::review_runner::{self, ReviewConfig};
 use crate::session::{SessionConfig, SessionResult, SessionRunner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -57,12 +57,28 @@ impl Default for LoopConfig {
 
 /// Result of running the full loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Complete and Error variants reserved for future milestones
+#[allow(dead_code)] // Some variants reserved for future implementation
 pub enum LoopResult {
-    /// Reviews completed - ready for supervisor (M3)
-    ReviewsComplete {
-        /// Results from all reviewers
-        review_results: ReviewResults,
+    /// Milestone completed successfully (M4)
+    Complete {
+        /// Final supervisor output
+        supervisor_output: crate::supervisor::SupervisorOutput,
+    },
+
+    /// Need another implementation iteration (M4)
+    ContinueImplementation {
+        /// Feedback for the implementation agent
+        feedback: String,
+        /// Iteration count
+        iteration: usize,
+    },
+
+    /// Need another review round (M4)
+    ContinueReviews {
+        /// Reviewers to invoke
+        reviewers: Vec<String>,
+        /// Iteration count
+        iteration: usize,
     },
 
     /// Coordinator detected abandonment - needs human intervention
@@ -74,8 +90,13 @@ pub enum LoopResult {
         feedback: String,
     },
 
-    /// Implementation completed without needing review (shouldn't happen in normal flow)
-    Complete,
+    /// Supervisor flagged for human intervention (M4)
+    FlaggedForHuman {
+        /// Reason why human is needed
+        reason: String,
+        /// Iteration count when flagged
+        iteration: usize,
+    },
 
     /// Error occurred during loop execution
     Error(String),
@@ -85,6 +106,9 @@ pub enum LoopResult {
 pub struct LoopDriver {
     /// Loop configuration
     config: LoopConfig,
+
+    /// Current iteration count
+    iteration: usize,
 }
 
 impl LoopDriver {
@@ -98,18 +122,20 @@ impl LoopDriver {
     ///
     /// A new loop driver instance.
     pub fn new(config: LoopConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            iteration: 0,
+        }
     }
 
-    /// Run the full loop: Implementation → Coordinator → Reviews
+    /// Run the full loop: Implementation → Coordinator → Reviews → Supervisor
     ///
-    /// For M3, this implements steps 1-3 of the long-horizon loop:
+    /// For M4, this implements the complete long-horizon loop:
     /// 1. Launch implementation agent
     /// 2. Launch coordinator agent to detect abandonment or select reviewers
-    /// 3. Launch review agents sequentially (NEW in M3)
-    ///
-    /// Future milestones will add:
-    /// 4. Launch supervisor agent
+    /// 3. Launch review agents sequentially
+    /// 4. Launch supervisor agent to make decision (NEW in M4)
+    /// 5. Execute decision: loop back, complete, or flag for human
     ///
     /// # Arguments
     ///
@@ -117,12 +143,12 @@ impl LoopDriver {
     ///
     /// # Returns
     ///
-    /// The loop result indicating the next action to take.
+    /// The loop result indicating the final outcome.
     pub async fn run(&mut self, status_file_path: &Path) -> Result<LoopResult> {
         info!(
             status_file = %status_file_path.display(),
             workspace = %self.config.workspace_dir.display(),
-            "Starting long-horizon loop (M3: Implementation + Coordinator + Reviews)"
+            "Starting long-horizon loop (M4: Full loop with supervisor)"
         );
 
         // Parse status file to get task description for evidence directory
@@ -147,116 +173,201 @@ impl LoopDriver {
             "Evidence collection initialized for loop run"
         );
 
-        // STEP 1: Run implementation agent
-        info!("STEP 1: Launching implementation agent");
+        // Main decision loop
+        loop {
+            self.iteration += 1;
 
-        let session_config = SessionConfig {
-            workspace_dir: self.config.workspace_dir.clone(),
-            agent_command: self.config.implementation_agent_command.clone(),
-            timeout_secs: self.config.implementation_timeout_secs,
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
-        };
+            info!(iteration = self.iteration, "Starting iteration");
 
-        let mut session_runner = SessionRunner::new(session_config, evidence);
+            // STEP 1: Run implementation agent
+            info!("STEP 1: Launching implementation agent");
 
-        let session_result = session_runner
-            .run_from_status_file(status_file_path)
-            .await
-            .context("Implementation agent session failed")?;
+            let session_config = SessionConfig {
+                workspace_dir: self.config.workspace_dir.clone(),
+                agent_command: self.config.implementation_agent_command.clone(),
+                timeout_secs: self.config.implementation_timeout_secs,
+                session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            };
 
-        info!(
-            exit_code = ?session_result.exit_status.exit_code,
-            "Implementation agent completed"
-        );
+            let mut session_runner = SessionRunner::new(session_config, evidence.clone());
 
-        // Reclaim evidence from session runner
-        evidence = session_runner.evidence_mut().clone();
-
-        // STEP 2: Run coordinator agent
-        info!("STEP 2: Launching coordinator agent");
-
-        let coordinator_result = self
-            .run_coordinator_step(&session_result, &mut evidence)
-            .await
-            .context("Coordinator agent failed")?;
-
-        // STEP 3: Run review agents (M3)
-        let final_result = match coordinator_result {
-            CoordinatorOutput::RequestReviews {
-                reviewers,
-                reasoning,
-            } => {
-                info!(
-                    reviewers = ?reviewers,
-                    reasoning = %reasoning,
-                    "STEP 3: Launching review agents sequentially"
-                );
-
-                // Get diff summary for reviewers
-                let diff_summary_path = evidence.output_dir().join("05_workspace_diff.patch");
-                let diff_summary =
-                    std::fs::read_to_string(&diff_summary_path).with_context(|| {
-                        format!(
-                            "Failed to read diff summary: {}",
-                            diff_summary_path.display()
-                        )
-                    })?;
-
-                // Create review configuration
-                let review_config = ReviewConfig {
-                    agent_command: self.config.coordinator_agent_command.clone(),
-                    timeout: std::time::Duration::from_secs(self.config.coordinator_timeout_secs),
-                };
-
-                // Get available reviewers
-                let available_reviewers = coordinator::get_default_reviewers();
-
-                // Run reviews sequentially
-                let review_results = review_runner::run_reviews_sequential(
-                    &self.config.workspace_dir,
-                    &reviewers,
-                    &available_reviewers,
-                    &diff_summary,
-                    &review_config,
-                    &mut evidence,
-                )
+            let session_result = session_runner
+                .run_from_status_file(status_file_path)
                 .await
-                .context("Review execution failed")?;
+                .context("Implementation agent session failed")?;
 
-                info!(
-                    all_passed = review_results.all_passed,
-                    reviewer_count = review_results.reviewer_outputs.len(),
-                    "Review agents completed"
-                );
+            info!(
+                exit_code = ?session_result.exit_status.exit_code,
+                "Implementation agent completed"
+            );
 
-                LoopResult::ReviewsComplete { review_results }
-            }
-            CoordinatorOutput::DeliverExpertHelp {
-                branch_point_id,
-                expert_feedback,
-            } => {
-                info!(
-                    branch_point = %branch_point_id,
-                    "Coordinator detected abandonment - needs expert help"
-                );
-                LoopResult::NeedsExpertHelp {
-                    branch_point: branch_point_id,
-                    feedback: expert_feedback,
+            // Reclaim evidence from session runner
+            evidence = session_runner.evidence_mut().clone();
+
+            // STEP 2: Run coordinator agent
+            info!("STEP 2: Launching coordinator agent");
+
+            let coordinator_result = self
+                .run_coordinator_step(&session_result, &mut evidence)
+                .await
+                .context("Coordinator agent failed")?;
+
+            // Check coordinator decision
+            match coordinator_result {
+                CoordinatorOutput::DeliverExpertHelp {
+                    branch_point_id,
+                    expert_feedback,
+                } => {
+                    info!(
+                        branch_point = %branch_point_id,
+                        "Coordinator detected abandonment - needs expert help"
+                    );
+
+                    // Finalize evidence before returning
+                    session_runner
+                        .finalize(&session_result)
+                        .context("Failed to finalize evidence")?;
+
+                    return Ok(LoopResult::NeedsExpertHelp {
+                        branch_point: branch_point_id,
+                        feedback: expert_feedback,
+                    });
+                }
+                CoordinatorOutput::RequestReviews {
+                    reviewers,
+                    reasoning,
+                } => {
+                    info!(
+                        reviewers = ?reviewers,
+                        reasoning = %reasoning,
+                        "STEP 3: Launching review agents sequentially"
+                    );
+
+                    // Get diff summary for reviewers
+                    let diff_summary_path = evidence.output_dir().join("05_workspace_diff.patch");
+                    let diff_summary =
+                        std::fs::read_to_string(&diff_summary_path).with_context(|| {
+                            format!(
+                                "Failed to read diff summary: {}",
+                                diff_summary_path.display()
+                            )
+                        })?;
+
+                    // Create review configuration
+                    let review_config = ReviewConfig {
+                        agent_command: self.config.coordinator_agent_command.clone(),
+                        timeout: std::time::Duration::from_secs(
+                            self.config.coordinator_timeout_secs,
+                        ),
+                    };
+
+                    // Get available reviewers
+                    let available_reviewers = coordinator::get_default_reviewers();
+
+                    // Run reviews sequentially
+                    let review_results = review_runner::run_reviews_sequential(
+                        &self.config.workspace_dir,
+                        &reviewers,
+                        &available_reviewers,
+                        &diff_summary,
+                        &review_config,
+                        &mut evidence,
+                    )
+                    .await
+                    .context("Review execution failed")?;
+
+                    info!(
+                        all_passed = review_results.all_passed,
+                        reviewer_count = review_results.reviewer_outputs.len(),
+                        "Review agents completed"
+                    );
+
+                    // STEP 4: Run supervisor agent (M4)
+                    info!("STEP 4: Launching supervisor agent");
+
+                    let supervisor_config = crate::supervisor::SupervisorConfig {
+                        agent_command: self.config.coordinator_agent_command.clone(),
+                        timeout: std::time::Duration::from_secs(
+                            self.config.coordinator_timeout_secs,
+                        ),
+                    };
+
+                    let supervisor_output = crate::supervisor::run_supervisor(
+                        &self.config.workspace_dir,
+                        status_file_path,
+                        &review_results,
+                        &supervisor_config,
+                        &mut evidence,
+                        self.iteration,
+                    )
+                    .await
+                    .context("Supervisor agent failed")?;
+
+                    info!(
+                        decision = ?supervisor_output.decision,
+                        reasoning = %supervisor_output.reasoning,
+                        "Supervisor decision received"
+                    );
+
+                    // STEP 5: Execute supervisor decision
+                    match supervisor_output.decision {
+                        crate::supervisor::SupervisorDecision::Complete => {
+                            info!("Supervisor decided milestone is COMPLETE");
+
+                            // Finalize evidence before returning
+                            session_runner
+                                .finalize(&session_result)
+                                .context("Failed to finalize evidence")?;
+
+                            return Ok(LoopResult::Complete { supervisor_output });
+                        }
+                        crate::supervisor::SupervisorDecision::Continue { feedback } => {
+                            info!(
+                                feedback = %feedback,
+                                "Supervisor decided to CONTINUE - looping back to implementation"
+                            );
+
+                            // Loop back to Step 1 (implementation agent)
+                            // The loop will continue with the next iteration
+                        }
+                        crate::supervisor::SupervisorDecision::NewReviewRound { reviewers } => {
+                            info!(
+                                reviewers = ?reviewers,
+                                "Supervisor decided NEW_REVIEW_ROUND - looping back to reviews"
+                            );
+
+                            // For now, we'll return this as a result
+                            // In a more sophisticated implementation, we could loop back to Step 3
+                            // Finalize evidence before returning
+                            session_runner
+                                .finalize(&session_result)
+                                .context("Failed to finalize evidence")?;
+
+                            return Ok(LoopResult::ContinueReviews {
+                                reviewers,
+                                iteration: self.iteration,
+                            });
+                        }
+                        crate::supervisor::SupervisorDecision::FlagHuman { reason } => {
+                            info!(
+                                reason = %reason,
+                                "Supervisor flagged for human intervention"
+                            );
+
+                            // Finalize evidence before returning
+                            session_runner
+                                .finalize(&session_result)
+                                .context("Failed to finalize evidence")?;
+
+                            return Ok(LoopResult::FlaggedForHuman {
+                                reason,
+                                iteration: self.iteration,
+                            });
+                        }
+                    }
                 }
             }
-        };
-
-        // Finalize evidence
-        session_runner
-            .finalize(&session_result)
-            .context("Failed to finalize evidence")?;
-
-        info!(
-            evidence_dir = %session_runner.evidence().output_dir().display(),
-            "Loop execution complete - review evidence"
-        );
-
-        Ok(final_result)
+        }
     }
 
     /// Run the coordinator step.
