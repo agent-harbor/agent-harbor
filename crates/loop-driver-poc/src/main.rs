@@ -384,10 +384,16 @@ async fn run_agent_session(
         .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))?;
 
     // Create session configuration
+    // Canonicalize workspace path to avoid relative path issues with agent
+    let canonical_workspace = args
+        .workspace
+        .canonicalize()
+        .context("Failed to canonicalize workspace path - ensure it exists")?;
+
     let session_id = format!("loop-driver-{}", uuid::Uuid::new_v4());
     let config = AcpSessionConfig {
         agent_command,
-        workspace_dir: Some(args.workspace.clone()),
+        workspace_dir: Some(canonical_workspace),
         initial_prompt: args.task.clone(),
         session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
         protocol_version: 1,
