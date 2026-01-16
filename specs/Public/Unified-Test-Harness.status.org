@@ -603,6 +603,123 @@
     - crates/ah-agents/src/session_entry.rs (potential fixes)
     - crates/mock-agent/src/executor.rs (reference for ACP output)
 
+** M2a: Refactor Task Manager Socket Configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   After M2 confirms the direct ACP event path works, refactor the configuration
+   mechanism to follow proper CLI architecture patterns.
+
+   *Problem*: Currently, the task manager socket path is configured via the
+   `AH_TASK_MANAGER_SOCKET` environment variable, and the ACP code checks for
+   this env var directly:
+   #+begin_src rust
+   // Current approach in ah-tui/src/acp_client.rs
+   let socket_forwarder = if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+       spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+   } else {
+       None
+   };
+   #+end_src
+
+   *Goal*: The ACP code should NOT check for environment variables. Instead:
+   1. Configuration should flow through Rust code at instantiation time
+   2. `--task-manager-socket <path>` should be a CLI parameter on every command that needs it
+   3. Environment variables like `AH_TASK_MANAGER_SOCKET` should be handled by clap
+      (or similar) as an alternative way to specify the CLI parameter
+
+   *Refactoring Steps*:
+
+   1. *Add CLI parameter* to relevant commands:
+      #+begin_src rust
+      // Example: ah agent start --agent acp --task-manager-socket /path/to/socket
+      #[derive(Parser)]
+      struct AgentStartArgs {
+          #[arg(long, env = "AH_TASK_MANAGER_SOCKET")]
+          task_manager_socket: Option<PathBuf>,
+          // ...
+      }
+      #+end_src
+
+   2. *Update AcpSessionConfig* to accept socket path:
+      #+begin_src rust
+      pub struct AcpSessionConfig {
+          // ...existing fields...
+          /// Optional path to task manager socket for direct event forwarding
+          pub task_manager_socket: Option<PathBuf>,
+      }
+      #+end_src
+
+   3. *Pass configuration through Rust code*:
+      #+begin_src rust
+      // Instead of env var check, pass config at construction
+      let config = AcpSessionConfig::builder()
+          .agent_command(command)
+          .task_manager_socket(Some(socket_path))  // Explicit configuration
+          .build();
+      let session = AcpAgentSession::new(session_id, config)?;
+      #+end_src
+
+   4. *Remove env var checks from ACP code*:
+      #+begin_src rust
+      // After refactoring in ah-tui/src/acp_client.rs or equivalent
+      let socket_forwarder = if let Some(socket_path) = config.task_manager_socket {
+          spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+      } else {
+          None
+      };
+      #+end_src
+
+   *Benefits*:
+   - Configuration flows through type-safe Rust APIs, not implicit env vars
+   - Commands are self-documenting (`--help` shows available options)
+   - Easier to test (no global env state to manage)
+   - Library code is decoupled from CLI/env concerns
+   - Clap handles env var fallback automatically
+
+*** Deliverables
+    - name: CLI parameter --task-manager-socket on ah agent start
+      description: Add --task-manager-socket parameter with env fallback via clap
+      status: pending
+      file: crates/ah-cli/src/agent/start.rs
+
+    - name: AcpSessionConfig.task_manager_socket field
+      description: Add optional socket path field to AcpSessionConfig
+      status: pending
+      file: crates/ah-agents/src/acp_session.rs
+
+    - name: Remove env var checks from ACP library code
+      description: Use config field instead of std::env::var() in library code
+      status: pending
+      file: crates/ah-tui/src/acp_client.rs
+
+    - name: Pass socket path through agent executor
+      description: Thread socket path from CLI through to ACP session
+      status: pending
+      file: crates/ah-core/src/agent_executor.rs
+
+*** Verification
+    - name: Existing tests still pass
+      description: M2 tests pass without changes (env var still works via clap)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/
+
+    - name: No env var checks in library code
+      description: grep confirms no std::env::var("AH_TASK_MANAGER_SOCKET") in crates/ah-agents
+      status: pending
+
+    - name: CLI --help shows option
+      description: ah agent start --help shows --task-manager-socket option
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs (add --task-manager-socket parameter)
+    - crates/ah-agents/src/acp_session.rs (AcpSessionConfig field)
+    - crates/ah-tui/src/acp_client.rs (use config instead of env var)
+    - crates/ah-core/src/agent_executor.rs (pass socket path through)
+
 ** M3: RestTaskManager Harness Implementation
    :PROPERTIES:
    :status: planned
