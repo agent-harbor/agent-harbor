@@ -1156,7 +1156,6 @@ mod tests {
     #[test]
     #[cfg(feature = "zellij")]
     #[serial_test::file_serial]
-    #[ignore = "TODO: Fix infrastructure issues with zellij"]
     fn test_zellij_comprehensive() {
         let log_file =
             init_tracing_with_file("zellij_comprehensive").expect("Failed to initialize tracing");

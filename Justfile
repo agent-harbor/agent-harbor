@@ -798,6 +798,12 @@ test-mux-tmux:
 test-mux-screen:
     env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_screen_comprehensive -- --nocapture
 
+# Run Zellij comprehensive test WITHOUT X11/Xvfb (M5: Terminal multiplexers - Zellij)
+# zellij is a PTY-based terminal multiplexer that does NOT need any display server
+# Explicitly unset DISPLAY to prove it works without X11
+test-mux-zellij:
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_zellij_comprehensive -- --nocapture
+
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
     just build-cgroup-tests
