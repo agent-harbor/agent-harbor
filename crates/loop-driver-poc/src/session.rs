@@ -14,6 +14,7 @@ use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
 use chrono::Utc;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -289,7 +290,11 @@ impl SessionRunner {
 
             // Poll all available events
             while let Some(event) = session.poll_event() {
-                self.process_event(&event);
+                if self.process_event(&event) {
+                    // Completion detected via stopReason in ACP message
+                    debug!("Session completion detected via stopReason");
+                    return Ok(CompletionReason::Normal);
+                }
             }
 
             // Check if session is in a terminal state
@@ -310,15 +315,26 @@ impl SessionRunner {
     }
 
     /// Process a single event and record it in evidence.
-    fn process_event(&mut self, event: &TaskEvent) {
+    /// Returns true if session completion was detected (stopReason in ACP message).
+    fn process_event(&mut self, event: &TaskEvent) -> bool {
         match event {
             TaskEvent::RawAcpMessage { raw_json, .. } => {
                 // Record all ACP messages
                 self.evidence.record_acp_message(raw_json);
+                // Check for completion response (stopReason: "end_turn")
+                if let Ok(json) = serde_json::from_str::<Value>(raw_json) {
+                    if let Some(stop_reason) = json.get("result").and_then(|r| r.get("stopReason"))
+                    {
+                        info!(stop_reason = %stop_reason, "Detected session completion via stopReason");
+                        return true;
+                    }
+                }
+                false
             }
             TaskEvent::Log { message, .. } => {
                 // Record as stdout
                 self.evidence.record_stdout(message);
+                false
             }
             TaskEvent::SandboxCommandStarted {
                 execution_id,
@@ -327,6 +343,7 @@ impl SessionRunner {
             } => {
                 debug!(execution_id = %execution_id, command = %command, "Command started");
                 self.evidence.record_stdout(&format!(">>> Command started: {}\n", command));
+                false
             }
             TaskEvent::SandboxCommandCompleted {
                 execution_id,
@@ -338,12 +355,15 @@ impl SessionRunner {
                     ">>> Command completed: {} (exit code: {:?})\n",
                     execution_id, exit_code
                 ));
+                false
             }
             TaskEvent::Status { status, .. } => {
                 debug!(status = ?status, "Status update");
+                false
             }
             _ => {
                 // Ignore other event types for now
+                false
             }
         }
     }
