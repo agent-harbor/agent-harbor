@@ -279,11 +279,19 @@ impl AgentExecutor {
     ) -> Result<Vec<String>, String> {
         // Use the specific model passed as parameter instead of hardcoded first model
         let acp_stdio_command = model.acp_stdio_launch_command.as_ref();
-        let agent_cli_arg = if acp_stdio_command.is_some() {
+        let output_config = params.output_config();
+
+        // Only use ACP mode when we have an ACP command AND we're in Ah UI style
+        let agent_cli_arg = if acp_stdio_command.is_some()
+            && output_config.agent_ui_style == ah_domain_types::AgentUiStyle::Ah
+        {
+            // Use ACP mode for Agent Harbor unified TUI
             ah_domain_types::AgentSoftware::Acp.cli_arg()
         } else {
+            // Use the model's native agent software (claude, codex, etc.)
             model.agent.software.cli_arg()
         };
+
         let mut agent_args = self.get_agent_command(
             session_id,
             agent_cli_arg,
