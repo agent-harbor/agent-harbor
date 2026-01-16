@@ -73,7 +73,7 @@ export default function TaskManager() {
 
       // Wait then show first task
       await new Promise(resolve => setTimeout(resolve, 50));
-      setVisibleTaskIds(['2']);
+      setVisibleTaskIds(['1']);
 
       // Clear input (simulate backspace or clear)
       await new Promise(resolve => setTimeout(resolve, 400));
@@ -88,7 +88,7 @@ export default function TaskManager() {
 
       // Wait then show second task (above the first)
       await new Promise(resolve => setTimeout(resolve, 50));
-      setVisibleTaskIds(['1', '2']);
+      setVisibleTaskIds(['2', '1']);
 
       // Loop back after a delay
       await new Promise(resolve => setTimeout(resolve, 3000));
@@ -223,6 +223,12 @@ function Badge({
 }
 
 function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTaskIds: string[] }) {
+  // Sort tasks: visible ones first (in visibleTaskIds order), then invisible ones
+  const sortedTasks = [
+    ...visibleTaskIds.map(id => allTasks.find(t => t.id === id)!).filter(Boolean),
+    ...allTasks.filter(t => !visibleTaskIds.includes(t.id)),
+  ];
+
   return (
     <>
       <div className="flex gap-4 text-gray-600 mb-3 text-[10px] items-center border-b border-gray-800/50 pb-2">
@@ -233,15 +239,16 @@ function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTas
       </div>
 
       <div className="space-y-3 flex-1 overflow-hidden relative pt-2">
-        {allTasks.map((task, index) => {
+        {sortedTasks.map(task => {
           const isVisible = visibleTaskIds.includes(task.id);
+          const visibleIndex = visibleTaskIds.indexOf(task.id);
           return (
             <motion.div
               key={task.id}
               animate={{ opacity: isVisible ? 1 : 0 }}
               transition={{
                 duration: 0.3,
-                delay: isVisible ? index * 0.1 : 0,
+                delay: isVisible ? visibleIndex * 0.1 : 0,
               }}
             >
               <TaskCard task={task} />
@@ -256,9 +263,7 @@ function TaskList({ tasks: _tasks, visibleTaskIds }: { tasks: Task[]; visibleTas
 function TaskCard({ task }: { task: Task }) {
   return (
     <motion.div
-      className={`relative border border-gray-800 rounded-lg p-4 bg-[#0d1117] ${
-        task.status === 'inactive' ? 'opacity-60' : ''
-      }`}
+      className="relative border border-gray-800 rounded-lg p-4 bg-[#0d1117]"
       whileHover={{ borderColor: '#374151' }}
       transition={{ duration: 0.2 }}
     >
