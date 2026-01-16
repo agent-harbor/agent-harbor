@@ -170,6 +170,7 @@ mod fuse_impl {
         config: &ModeConfig,
     ) -> Result<(StandaloneState, PathBuf), AgentFsError> {
         let fuse_host_path = find_fuse_host_path()?;
+        debug!("Found fuse_host_path: {}", fuse_host_path.display());
 
         // Create temp directory for mount point
         let temp_dir = tempfile::Builder::new()
@@ -178,6 +179,7 @@ mod fuse_impl {
             .map_err(AgentFsError::Io)?;
 
         let mount_point = create_unique_mount_point(temp_dir.path())?;
+        debug!("Created mount_point: {}", mount_point.display());
 
         info!(
             "Starting agentfs-fuse-host in standalone mode: mount_point={}",
@@ -255,12 +257,38 @@ mod fuse_impl {
 
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             AgentFsError::DaemonError(format!("Failed to spawn agentfs-fuse-host: {}", e))
         })?;
 
         // Wait for control file to be accessible
-        wait_for_control_file(&mount_point, config.timeout).await?;
+        let wait_result = wait_for_control_file(&mount_point, config.timeout).await;
+
+        // If wait failed, check if child is still running and capture its output
+        if wait_result.is_err() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Child exited - capture stderr
+                    let mut stderr = String::new();
+                    if let Some(mut err_stream) = child.stderr.take() {
+                        use tokio::io::AsyncReadExt;
+                        let _ = err_stream.read_to_string(&mut stderr).await;
+                    }
+                    return Err(AgentFsError::DaemonError(format!(
+                        "agentfs-fuse-host exited with status {:?} before mount ready. stderr: {}",
+                        status, stderr
+                    )));
+                }
+                Ok(None) => {
+                    debug!("Child process still running but mount not ready");
+                }
+                Err(e) => {
+                    warn!("Error checking child status: {}", e);
+                }
+            }
+        }
+
+        wait_result?;
 
         Ok((
             StandaloneState {

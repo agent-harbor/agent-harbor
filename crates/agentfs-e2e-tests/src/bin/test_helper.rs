@@ -1,17 +1,130 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(target_os = "macos")]
-#[path = "../mac/test_helper_macos.rs"]
-mod test_helper_macos;
+// Test binaries use eprintln! for user-facing messages
+#![allow(clippy::disallowed_methods)]
+
+//! Cross-platform test helper binary for AgentFS e2e tests.
+//!
+//! On macOS: Supports both platform-agnostic and macOS-specific tests.
+//! On Linux: Supports platform-agnostic tests only (used for FUSE testing).
 
 #[cfg(target_os = "macos")]
+use agentfs_e2e_tests::macos;
+
+// Use filesystem-agnostic test commands from agentfs-test-helper
+use agentfs_test_helper::{attr_ops, dir_ops, file_ops, special};
+
 fn main() {
-    test_helper_macos::main();
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.len() < 2 {
+        print_usage(&args[0]);
+        std::process::exit(1);
+    }
+
+    let command = &args[1];
+    let test_args = &args[2..].to_vec();
+
+    match command.as_str() {
+        // Filesystem-agnostic tests from agentfs-test-helper (all platforms)
+        "basic-open" => file_ops::test_basic_open(test_args),
+        "large-file" => file_ops::test_large_file(test_args),
+        "multiple-files" => file_ops::test_multiple_files(test_args),
+        "inode64-test" => file_ops::test_inode64(test_args),
+        "fopen-test" => file_ops::test_fopen(test_args),
+        "directory-ops" => dir_ops::test_directory_operations(test_args),
+        "readlink-test" => attr_ops::test_readlink(test_args),
+        "metadata-ops" => attr_ops::test_metadata_operations(test_args),
+        "namespace-ops" => special::test_namespace_operations(test_args),
+        "dummy" => {
+            // Do nothing, just exit successfully
+            println!("Dummy command executed");
+        }
+        // macOS-specific commands handled via cfg
+        _ => {
+            #[cfg(target_os = "macos")]
+            {
+                if handle_macos_command(command, test_args) {
+                    return;
+                }
+            }
+            eprintln!("Unknown command: {}", command);
+            print_usage(&args[0]);
+            std::process::exit(1);
+        }
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    tracing::warn!("agentfs-e2e-test-helper is only available on macOS");
-    std::process::exit(1);
+fn print_usage(program: &str) {
+    eprintln!("Usage: {} <command> [args...]", program);
+    eprintln!("\nAvailable commands (platform-agnostic):");
+    eprintln!("  basic-open      - Test basic file open/read/write");
+    eprintln!("  large-file      - Test large file operations");
+    eprintln!("  multiple-files  - Test multiple file handling");
+    eprintln!("  inode64-test    - Test 64-bit inode handling");
+    eprintln!("  fopen-test      - Test fopen/fclose operations");
+    eprintln!("  directory-ops   - Test directory operations");
+    eprintln!("  readlink-test   - Test symlink reading");
+    eprintln!("  metadata-ops    - Test file metadata operations");
+    eprintln!("  namespace-ops   - Test namespace operations (link, rename, etc.)");
+    #[cfg(target_os = "macos")]
+    {
+        eprintln!("\nmacOS-specific commands:");
+        eprintln!("  --test-t25-*           - Dirfd resolution tests");
+        eprintln!("  test-xattr-roundtrip   - Extended attributes test");
+        eprintln!("  test-acl-operations    - ACL operations test");
+        eprintln!("  test-file-flags        - File flags test");
+        eprintln!("  test-copyfile-clonefile - copyfile/clonefile test");
+        eprintln!("  test-getattrlist       - getattrlist operations test");
+        eprintln!("  kqueue-doorbell-test   - kqueue doorbell test");
+        eprintln!("  collision-hygiene-test - Collision hygiene test");
+        eprintln!("  kevent-test            - kevent hook test");
+        eprintln!("  fsevents-test          - FSEvents interposition test");
+        eprintln!("  unicode-test           - Unicode CFString extraction test");
+        eprintln!("  lifecycle-*-test       - Lifecycle tests");
+    }
+}
+
+/// Handle macOS-specific commands. Returns true if command was handled.
+#[cfg(target_os = "macos")]
+fn handle_macos_command(command: &str, test_args: &[String]) -> bool {
+    match command {
+        // Dirfd resolution tests (macOS-specific)
+        "--test-t25-1" => macos::tests::test_t25_1_basic_dirfd_mapping(test_args),
+        "--test-t25-2" => macos::tests::test_t25_2_at_fdcwd_special_case(test_args),
+        "--test-t25-3" => macos::tests::test_t25_3_file_descriptor_duplication(test_args),
+        "--test-t25-4" => macos::tests::test_t25_4_path_resolution_edge_cases(test_args),
+        "--test-t25-5" => macos::tests::test_t25_5_directory_operations_with_dirfd(test_args),
+        "--test-t25-6" => macos::tests::test_t25_6_rename_operations_with_dirfd(test_args),
+        "--test-t25-7" => macos::tests::test_t25_7_link_operations_with_dirfd(test_args),
+        "--test-t25-8" => macos::tests::test_t25_8_concurrent_access_thread_safety(test_args),
+        "--test-t25-9" => macos::tests::test_t25_9_invalid_dirfd_handling(test_args),
+        "--test-t25-10" => macos::tests::test_t25_10_performance_regression_tests(test_args),
+        "--test-t25-11" => macos::tests::test_t25_11_overlay_filesystem_semantics(test_args),
+        "--test-t25-12" => macos::tests::test_t25_12_process_isolation(test_args),
+        "--test-t25-13" => macos::tests::test_t25_13_cross_process_fd_sharing(test_args),
+        "--test-t25-14" => macos::tests::test_t25_14_memory_leak_prevention(test_args),
+        "--test-t25-15" => macos::tests::test_t25_15_error_code_consistency(test_args),
+        // M24.g - Extended attributes, ACLs, and flags tests
+        "test-xattr-roundtrip" => macos::tests::test_xattr_roundtrip(test_args),
+        "test-acl-operations" => macos::tests::test_acl_operations(test_args),
+        "test-file-flags" => macos::tests::test_file_flags(test_args),
+        "test-copyfile-clonefile" => macos::tests::test_copyfile_clonefile(test_args),
+        "test-getattrlist" => macos::tests::test_getattrlist_operations(test_args),
+        // macOS-specific tests
+        "kqueue-doorbell-test" => macos::tests::test_kqueue_doorbell(test_args),
+        "collision-hygiene-test" => macos::tests::test_collision_hygiene(test_args),
+        "kevent-test" => macos::tests::test_kevent_hook_injectable_queue(test_args),
+        "fsevents-test" => macos::tests::test_fsevents_interposition(test_args),
+        "unicode-test" => {
+            macos::tests::test_unicode_cfstring_extraction();
+            println!("SUCCESS_MESSAGE");
+        }
+        "lifecycle-fd-close-test" => macos::tests::test_lifecycle_fd_close(test_args),
+        "lifecycle-process-exit-test" => macos::tests::test_lifecycle_process_exit(test_args),
+        "lifecycle-daemon-restart-test" => macos::tests::test_lifecycle_daemon_restart(test_args),
+        _ => return false,
+    }
+    true
 }
