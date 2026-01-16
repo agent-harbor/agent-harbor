@@ -477,21 +477,18 @@ impl ViewModel {
                             return true;
                         }
                     }
-                    Some(FilteredOption::Separator { label }) => {
+                    Some(FilteredOption::Separator { label: Some(label) }) => {
                         // Toggle expand/collapse for this group when using increment/decrement
-                        if let Some(label) = label {
-                            // Strip tree arrow prefix (e.g. "▾ " or "▸ ") to get the group key
-                            let group_key =
-                                label.trim_start_matches('▾').trim_start_matches('▸').trim();
-                            if !group_key.is_empty() {
-                                let entry =
-                                    group_states.entry(group_key.to_string()).or_insert(true);
-                                // Right/increment → expand, Left/decrement → collapse
-                                *entry = increment;
-                                Self::update_model_selection_filtered_options(modal);
-                                self.needs_redraw = true;
-                                return true;
-                            }
+                        // Strip tree arrow prefix (e.g. "▾ " or "▸ ") to get the group key
+                        let group_key =
+                            label.trim_start_matches('▾').trim_start_matches('▸').trim();
+                        if !group_key.is_empty() {
+                            let entry = group_states.entry(group_key.to_string()).or_insert(true);
+                            // Right/increment  expand, Left/decrement  collapse
+                            *entry = increment;
+                            Self::update_model_selection_filtered_options(modal);
+                            self.needs_redraw = true;
+                            return true;
                         }
                     }
                     _ => {}
@@ -6298,23 +6295,21 @@ impl ViewModel {
             MouseAction::ToggleAgentGroup(index) => {
                 if let Some(modal) = &mut self.active_modal {
                     if let ModalType::AgentSelection { group_states, .. } = &mut modal.modal_type {
-                        if let Some(FilteredOption::Separator { label }) =
+                        if let Some(FilteredOption::Separator { label: Some(label) }) =
                             modal.filtered_options.get(index)
                         {
-                            if let Some(label) = label {
-                                let group_key =
-                                    label.trim_start_matches('▾').trim_start_matches('▸').trim();
-                                if !group_key.is_empty() {
-                                    let entry =
-                                        group_states.entry(group_key.to_string()).or_insert(true);
-                                    *entry = !*entry;
-                                    // Keep the selection on this header row
-                                    modal.selected_index =
-                                        index.min(modal.filtered_options.len().saturating_sub(1));
-                                    Self::update_model_selection_filtered_options(modal);
-                                    self.needs_redraw = true;
-                                    return;
-                                }
+                            let group_key =
+                                label.trim_start_matches('▾').trim_start_matches('▸').trim();
+                            if !group_key.is_empty() {
+                                let entry =
+                                    group_states.entry(group_key.to_string()).or_insert(true);
+                                *entry = !*entry;
+                                // Keep the selection on this header row
+                                modal.selected_index =
+                                    index.min(modal.filtered_options.len().saturating_sub(1));
+                                Self::update_model_selection_filtered_options(modal);
+                                self.needs_redraw = true;
+                                return;
                             }
                         }
                     }
