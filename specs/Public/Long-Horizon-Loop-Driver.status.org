@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M5: ACP Extension Methods
+  :next_steps: Implement M6: Parallel Review Execution
   :last_updated: 2026-01-16
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -527,7 +527,7 @@
 
 ** M5: ACP Extension Methods
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables

@@ -624,6 +624,20 @@ impl EvidenceCollector {
             summary.push_str("- `21_supervisor_output.json` - Supervisor decision\n");
         }
 
+        // Parallel review artifacts (M6, numbered 22-25)
+        if self.output_dir.join("22_parallel_snapshot.json").exists() {
+            summary.push_str("- `22_parallel_snapshot.json` - Base snapshot metadata\n");
+        }
+        if self.output_dir.join("23_parallel_branches.json").exists() {
+            summary.push_str("- `23_parallel_branches.json` - Branch creation details\n");
+        }
+        if self.output_dir.join("24_parallel_timeline.json").exists() {
+            summary.push_str("- `24_parallel_timeline.json` - Execution timeline\n");
+        }
+        if self.output_dir.join("25_merge_result.json").exists() {
+            summary.push_str("- `25_merge_result.json` - Merge outcome\n");
+        }
+
         summary.push_str("\n## Review Checklist\n\n");
 
         if let Some(results) = verification_results {
