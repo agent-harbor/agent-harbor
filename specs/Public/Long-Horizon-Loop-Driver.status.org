@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: Coordinator Review Agent
+  :next_steps: Implement M4: Supervisor Agent & Decision Loop
   :last_updated: 2026-01-16
-  :current_milestone: M2
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -458,7 +458,7 @@
 
 ** M3: Sequential Review Execution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
