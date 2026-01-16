@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# xvfb-run-test.sh - Run commands in a virtual X11 display (Xvfb)
+#
+# This script starts an Xvfb (X Virtual Framebuffer) server, sets DISPLAY to point
+# to it, and runs the provided command. The Xvfb server is automatically cleaned up
+# when the command finishes.
+#
+# Usage:
+#   ./scripts/xvfb-run-test.sh <command> [args...]
+#   ./scripts/xvfb-run-test.sh --record <command> [args...]
+#   ./scripts/xvfb-run-test.sh --stream <command> [args...]
+#   ./scripts/xvfb-run-test.sh --record --stream <command> [args...]
+#
+# Options:
+#   --record    Record the X11 display to a video file (MP4)
+#   --stream    Stream the X11 display to a video player (mpv)
+#
+# Environment variables:
+#   HEADLESS_GUI_RECORD=1          Enable video recording (same as --record)
+#   HEADLESS_GUI_STREAM=1          Enable video streaming (same as --stream)
+#   HEADLESS_GUI_RECORDING_DIR     Directory for recordings (default: target/test-recordings)
+#   HEADLESS_GUI_PLAYER            Video player for streaming (default: mpv)
+#   HEADLESS_GUI_RESOLUTION        Display resolution (default: 1920x1080)
+#   HEADLESS_GUI_DEPTH             Color depth (default: 24)
+#   HEADLESS_GUI_FRAMERATE         Video framerate (default: 30)
+#
+# Examples:
+#   # Run xdpyinfo to verify Xvfb works
+#   ./scripts/xvfb-run-test.sh xdpyinfo
+#
+#   # Run cargo test with Xvfb
+#   ./scripts/xvfb-run-test.sh cargo test --package ah-mux test_kitty
+#
+#   # Run with video recording
+#   ./scripts/xvfb-run-test.sh --record cargo test --package ah-mux test_kitty
+#
+#   # Run with video streaming (live view)
+#   HEADLESS_GUI_STREAM=1 ./scripts/xvfb-run-test.sh cargo test --package ah-mux test_kitty
+
+set -euo pipefail
+
+# Configuration with defaults
+RESOLUTION="${HEADLESS_GUI_RESOLUTION:-1920x1080}"
+DEPTH="${HEADLESS_GUI_DEPTH:-24}"
+FRAMERATE="${HEADLESS_GUI_FRAMERATE:-30}"
+RECORDING_DIR="${HEADLESS_GUI_RECORDING_DIR:-target/test-recordings}"
+PLAYER="${HEADLESS_GUI_PLAYER:-mpv}"
+
+# Parse options
+RECORD="${HEADLESS_GUI_RECORD:-0}"
+STREAM="${HEADLESS_GUI_STREAM:-0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --record)
+    RECORD=1
+    shift
+    ;;
+  --stream)
+    STREAM=1
+    shift
+    ;;
+  --)
+    shift
+    break
+    ;;
+  -*)
+    echo "Unknown option: $1" >&2
+    echo "Usage: $0 [--record] [--stream] [--] <command> [args...]" >&2
+    exit 1
+    ;;
+  *)
+    break
+    ;;
+  esac
+done
+
+if [[ $# -eq 0 ]]; then
+  echo "Usage: $0 [--record] [--stream] [--] <command> [args...]" >&2
+  exit 1
+fi
+
+# Verify required tools are available
+for tool in Xvfb; do
+  if ! command -v "$tool" &>/dev/null; then
+    echo "Error: $tool not found. Ensure xorg.xorgserver is in your nix dev shell." >&2
+    exit 1
+  fi
+done
+
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  if ! command -v ffmpeg &>/dev/null; then
+    echo "Error: ffmpeg not found. Required for video recording/streaming." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$STREAM" == "1" ]]; then
+  if ! command -v "$PLAYER" &>/dev/null; then
+    echo "Warning: $PLAYER not found. Streaming may not work." >&2
+  fi
+fi
+
+# Find a free display number starting from :99
+DISPLAY_NUM=99
+while [ -e "/tmp/.X${DISPLAY_NUM}-lock" ]; do
+  DISPLAY_NUM=$((DISPLAY_NUM + 1))
+  if [[ $DISPLAY_NUM -gt 200 ]]; then
+    echo "Error: Could not find a free display number (tried :99-:200)" >&2
+    exit 1
+  fi
+done
+
+echo "Starting Xvfb on display :$DISPLAY_NUM with resolution ${RESOLUTION}x${DEPTH}..."
+
+# Start Xvfb
+Xvfb ":$DISPLAY_NUM" -screen 0 "${RESOLUTION}x${DEPTH}" &
+XVFB_PID=$!
+
+# Set the display for child processes
+export DISPLAY=":$DISPLAY_NUM"
+
+# Cleanup function
+cleanup() {
+  local exit_code=$?
+
+  # Stop ffmpeg if running
+  if [[ -n "${FFMPEG_PID:-}" ]]; then
+    echo "Stopping video capture..."
+    kill -INT "$FFMPEG_PID" 2>/dev/null || true
+    wait "$FFMPEG_PID" 2>/dev/null || true
+  fi
+
+  # Stop streaming player if running
+  if [[ -n "${STREAM_PID:-}" ]]; then
+    kill "$STREAM_PID" 2>/dev/null || true
+    wait "$STREAM_PID" 2>/dev/null || true
+  fi
+
+  # Stop Xvfb
+  if [[ -n "${XVFB_PID:-}" ]]; then
+    echo "Stopping Xvfb (PID $XVFB_PID)..."
+    kill "$XVFB_PID" 2>/dev/null || true
+    wait "$XVFB_PID" 2>/dev/null || true
+  fi
+
+  # Report recording location
+  if [[ -n "${VIDEO_FILE:-}" ]] && [[ -f "$VIDEO_FILE" ]]; then
+    echo "Recording saved: $VIDEO_FILE"
+    if command -v ffprobe &>/dev/null; then
+      DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$VIDEO_FILE" 2>/dev/null || echo "unknown")
+      SIZE=$(du -h "$VIDEO_FILE" | cut -f1)
+      echo "  Duration: ${DURATION}s, Size: $SIZE"
+    fi
+  fi
+
+  exit $exit_code
+}
+
+trap cleanup EXIT
+
+# Wait for Xvfb to be ready
+echo "Waiting for Xvfb to be ready..."
+for i in {1..50}; do
+  if xdpyinfo &>/dev/null 2>&1; then
+    echo "Xvfb is ready on display :$DISPLAY_NUM"
+    break
+  fi
+  if [[ $i -eq 50 ]]; then
+    echo "Error: Xvfb failed to start within 5 seconds" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+
+# Start video capture if requested
+if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
+  # Both recording and streaming
+  mkdir -p "$RECORDING_DIR"
+  VIDEO_FILE="$RECORDING_DIR/test-$(date +%Y%m%d-%H%M%S).mp4"
+  echo "Recording to $VIDEO_FILE and streaming to $PLAYER..."
+
+  # Use tee muxer to output to both file and pipe
+  ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
+    -c:v libx264 -preset ultrafast -tune zerolatency \
+    -f tee "[f=mp4]$VIDEO_FILE|[f=mpegts]pipe:1" 2>/dev/null |
+    "$PLAYER" --no-terminal - &
+  FFMPEG_PID=$!
+  STREAM_PID=$FFMPEG_PID
+
+elif [[ "$RECORD" == "1" ]]; then
+  # Recording only
+  mkdir -p "$RECORDING_DIR"
+  VIDEO_FILE="$RECORDING_DIR/test-$(date +%Y%m%d-%H%M%S).mp4"
+  echo "Recording to $VIDEO_FILE..."
+
+  ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+    "$VIDEO_FILE" 2>/dev/null &
+  FFMPEG_PID=$!
+
+elif [[ "$STREAM" == "1" ]]; then
+  # Streaming only
+  echo "Streaming to $PLAYER..."
+
+  ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
+    -c:v libx264 -preset ultrafast -tune zerolatency \
+    -f mpegts pipe:1 2>/dev/null |
+    "$PLAYER" --no-terminal - &
+  STREAM_PID=$!
+fi
+
+# Give video capture a moment to start
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  sleep 0.5
+fi
+
+# Run the command
+echo "Running: $*"
+echo "---"
+"$@"

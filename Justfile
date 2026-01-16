@@ -744,6 +744,30 @@ test-pjdfstest-suite mountpoint="/tmp/agentfs":
 # Build all TUI test binaries needed for TUI testing
 build-tui-tests: build-tui-test-binaries
 
+# ==========================================
+# Headless GUI Testing (Xvfb/Wayland)
+# ==========================================
+
+# Test that Xvfb infrastructure works correctly
+# Verifies: Xvfb starts, DISPLAY is set, xdpyinfo can query the display
+test-xvfb-infrastructure:
+    output="$(./scripts/xvfb-run-test.sh xdpyinfo 2>/dev/null)" && echo "$output" | grep -q "dimensions:" && echo "✅ Xvfb infrastructure test passed"
+
+# Run a command in Xvfb virtual display
+# Usage: just xvfb-run <command> [args...]
+xvfb-run *args:
+    ./scripts/xvfb-run-test.sh {{args}}
+
+# Run a command in Xvfb with video recording
+# Usage: just xvfb-run-record <command> [args...]
+xvfb-run-record *args:
+    ./scripts/xvfb-run-test.sh --record {{args}}
+
+# Run a command in Xvfb with video streaming to player
+# Usage: just xvfb-run-stream <command> [args...]
+xvfb-run-stream *args:
+    ./scripts/xvfb-run-test.sh --stream {{args}}
+
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
     just build-cgroup-tests
