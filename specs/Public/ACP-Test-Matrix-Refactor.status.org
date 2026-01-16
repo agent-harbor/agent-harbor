@@ -1,0 +1,255 @@
+#+TITLE: ACP Test Matrix Refactor Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement matrix_runner.rs with run_matrix_test() function; add AgentCapabilities to agent_types.rs
+  :last_updated: 2026-01-16
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Refactor ACP client tests into a matrix-based structure to eliminate code duplication and ensure comprehensive cross-agent coverage
+  :related_specs: [[file:LLM-API-Proxy-Integration-Tests.status.org][LLM-API-Proxy-Integration-Tests.status.org]]
+  :END:
+
+  The ACP client test suite currently has significant code duplication across agent-specific
+  test files (live_codex.rs, live_claude_code.rs, live_goose.rs). Each file contains nearly
+  identical test logic with only the agent type varying, resulting in ~1,700 lines of
+  duplicated code (95% duplication).
+
+  This refactoring will introduce a matrix-based test structure that:
+  - Runs the same scenarios across all compatible agents automatically
+  - Reduces code by 83% (~1,400 lines saved)
+  - Increases test coverage 26x (from 6 to 160 test combinations)
+  - Makes adding new agents trivial (~20 lines vs ~400 lines)
+  - Makes adding new scenarios automatic (just add YAML file)
+
+  The existing infrastructure (AgentType enum, AgentBehavior trait, AgentLauncher,
+  TestOrchestrator) provides excellent foundations - this refactoring adds a thin
+  matrix runner layer on top.
+
+* Milestones
+
+** M0: Matrix Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create the core infrastructure for matrix-based testing: a generic test runner,
+   reusable test template, behavior-aware assertions, and agent capability declarations.
+
+*** Deliverables
+    - [ ] Add AgentCapabilities struct to agent_types.rs
+    - [ ] Create matrix_runner.rs with run_matrix_test() function
+    - [ ] Create test_template.rs with run_agent_scenario_test() function
+    - [ ] Create assertions_matrix.rs with behavior-aware assertion helpers
+    - [ ] Update mod.rs to export new modules
+
+*** Verification
+    - test_name: test_agent_capabilities_codex
+      description: Verifies AgentCapabilities correctly reports Codex capabilities
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
+
+    - test_name: test_matrix_runner_skip_unavailable
+      description: Verifies matrix runner skips unavailable agents gracefully
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs
+
+    - test_name: test_scenario_compatibility_check
+      description: Verifies scenario compatibility filtering by agent capabilities
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentCapabilities addition
+    - tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs - Generic test runner (new)
+    - tests/e2e-tests/acp-client-runs-scenario/src/test_template.rs - Reusable template (new)
+    - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs - Behavior-aware assertions (new)
+
+*** Implementation References
+    Existing infrastructure to leverage:
+    - AgentType enum: src/agent_types.rs:46-79
+    - AgentBehavior trait: src/agent_types.rs (expected_cancellation_stop_reason, etc.)
+    - AgentLauncher: src/agent_launcher.rs (spawn_agent, detect_available_agents)
+    - TestOrchestrator: src/orchestrator.rs (spawn_proxy_for_agent, spawn_agent_by_type)
+
+** M1: First Matrix Test File
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Create the first matrix test file as proof of concept, converting the simple_text
+   tests from per-agent files to a single matrix test.
+
+*** Deliverables
+    - [ ] Create tests/matrix_simple.rs with matrix_simple_text test
+    - [ ] Verify test runs against all 4 agents (OpenCode, Codex, ClaudeCode, Goose)
+    - [ ] Verify graceful skip when agent binary not available
+    - [ ] Compare results with existing per-agent tests
+    - [ ] Document any behavioral differences discovered
+
+*** Verification
+    - test_name: matrix_simple_text
+      description: Simple text scenario runs across all available agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+
+    - test_name: matrix_simple_text_long
+      description: Long text streaming scenario runs across all available agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs - First matrix test file (new)
+
+** M2: Tool Call Matrix Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Expand matrix coverage to tool call scenarios, which are more complex and
+   exercise the full ACP tool call workflow.
+
+*** Deliverables
+    - [ ] Create tests/matrix_tools.rs with tool call matrix tests
+    - [ ] Test tool_read_file scenario across all agents
+    - [ ] Test tool_write_file scenario across all agents
+    - [ ] Test tool_terminal scenario across all agents
+    - [ ] Test multi_tool scenarios across all agents
+
+*** Verification
+    - test_name: matrix_tool_read_file
+      description: File read tool scenario runs across all available agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+
+    - test_name: matrix_tool_write_file
+      description: File write tool scenario runs across all available agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+
+    - test_name: matrix_tool_terminal
+      description: Terminal tool scenario runs across all available agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+
+    - test_name: matrix_multi_tool_sequential
+      description: Sequential multi-tool scenario runs across all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs - Tool call matrix tests (new)
+
+** M3: Multi-Turn and Advanced Matrix Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+   Add matrix tests for multi-turn conversations and other advanced scenarios.
+
+*** Deliverables
+    - [ ] Create tests/matrix_multi_turn.rs with conversation matrix tests
+    - [ ] Create tests/matrix_advanced.rs for complex scenarios
+    - [ ] Test multi_turn_basic across all agents
+    - [ ] Test multi_turn_context across all agents
+    - [ ] Test file_edits scenarios across all agents
+    - [ ] Test permissions scenarios across all agents
+
+*** Verification
+    - test_name: matrix_multi_turn_basic
+      description: Basic multi-turn conversation across all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs
+
+    - test_name: matrix_multi_turn_context
+      description: Context preservation in multi-turn across all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs
+
+    - test_name: matrix_file_edits
+      description: File edit scenarios across all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+    - test_name: matrix_permissions
+      description: Permission request scenarios across all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs - Multi-turn matrix tests (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs - Advanced matrix tests (new)
+
+** M4: Agent-Specific Matrix Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Add matrix tests for agent-specific features like Anthropic thinking blocks,
+   using capability-based filtering to run only on compatible agents.
+
+*** Deliverables
+    - [ ] Create tests/matrix_thinking.rs for thinking block tests
+    - [ ] Test thinking scenarios on ClaudeCode (and future Anthropic-compatible agents)
+    - [ ] Verify automatic skip for non-Anthropic agents
+    - [ ] Test API style scenarios with appropriate agent filtering
+
+*** Verification
+    - test_name: matrix_thinking_simple
+      description: Simple thinking block scenario on Anthropic-compatible agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs
+
+    - test_name: matrix_thinking_interleaved
+      description: Interleaved thinking scenario on Anthropic-compatible agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs - Thinking block matrix tests (new)
+
+** M5: Deprecate Legacy Per-Agent Tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   Mark the old per-agent test files as deprecated and eventually remove them
+   once matrix coverage is complete and verified.
+
+*** Deliverables
+    - [ ] Add deprecation warnings to live_codex.rs
+    - [ ] Add deprecation warnings to live_claude_code.rs
+    - [ ] Add deprecation warnings to live_goose.rs
+    - [ ] Update documentation to reference matrix tests
+    - [ ] Verify no functionality loss from deprecation
+    - [ ] Remove deprecated files after validation period
+
+*** Verification
+    - test_name: verify_matrix_coverage_complete
+      description: Verify matrix tests cover all scenarios from deprecated files
+      status: pending
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs - To be deprecated
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs - To be deprecated
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs - To be deprecated
+
+*** Outstanding Tasks
+    - [ ] Create migration guide for contributors
+    - [ ] Update CI/CD configuration if needed
+
+* References
+
+  - [[https://docs.rs/test-case/latest/test_case/][test-case crate]] - Parameterized tests in Rust
+  - [[https://nexte.st/book/test-groups.html][nextest test groups]] - Parallel test execution configuration
+  - AgentType enum: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
+  - AgentBehavior trait: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
+  - Scenario format: crates/ah-scenario-format/src/lib.rs
