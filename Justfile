@@ -866,6 +866,12 @@ test-mux-screen:
 test-mux-zellij:
     env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_zellij_comprehensive -- --nocapture
 
+# Run WezTerm comprehensive test inside headless Wayland (M9: WezTerm in Wayland)
+# Tests all WezTerm multiplexer operations in headless Wayland environment
+# The wrapper script handles Wayland environment setup automatically
+test-mux-wezterm-wayland:
+    ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --nocapture
+
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
     just build-cgroup-tests
