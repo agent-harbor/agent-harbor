@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0: Test opencode/grok-code agent for simple tasks in test filesystem
+  :next_steps: Implement M1: Implementation Agent Session Management with status file parsing
   :last_updated: 2026-01-16
-  :current_milestone: M0
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -393,7 +393,7 @@
 
 ** M1: Implementation Agent Session Management
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables

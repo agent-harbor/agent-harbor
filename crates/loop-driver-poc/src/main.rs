@@ -20,7 +20,10 @@
 //! is in an allowed test filesystem location (e.g., /AH_test_zfs/, /tmp/, test-runs/).
 
 mod evidence;
+mod prompt;
 mod safety;
+mod session;
+mod status_file;
 mod verification;
 
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
@@ -44,9 +47,13 @@ struct Args {
     #[arg(short, long)]
     workspace: PathBuf,
 
-    /// Task prompt to send to the agent
-    #[arg(short, long)]
-    task: String,
+    /// Task prompt to send to the agent (required if --status-file not provided)
+    #[arg(short, long, required_unless_present = "status_file")]
+    task: Option<String>,
+
+    /// Status file to execute (M1 mode)
+    #[arg(short, long, conflicts_with = "task")]
+    status_file: Option<PathBuf>,
 
     /// Timeout in seconds (default: 600)
     #[arg(long, default_value = "600")]
@@ -94,8 +101,23 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(&args.workspace).context("Failed to create workspace directory")?;
     }
 
+    // Determine mode and run appropriate workflow
+    if let Some(status_file_path) = &args.status_file {
+        // M1 mode: Run from status file
+        run_from_status_file(&args, status_file_path).await
+    } else if let Some(task) = &args.task {
+        // M0 mode: Run with task prompt
+        run_from_task_prompt(&args, task).await
+    } else {
+        // This shouldn't happen due to clap validation
+        anyhow::bail!("Either --task or --status-file must be provided");
+    }
+}
+
+/// Run in M0 mode: execute a single task with a prompt.
+async fn run_from_task_prompt(args: &Args, task: &str) -> Result<()> {
     // Create evidence collector
-    let mut evidence = EvidenceCollector::new(&args.workspace, &args.task)
+    let mut evidence = EvidenceCollector::new(&args.workspace, task)
         .context("Failed to create evidence collector")?;
 
     info!(
@@ -104,10 +126,10 @@ async fn main() -> Result<()> {
     );
 
     // Write task prompt
-    evidence.write_task_prompt(&args.task).context("Failed to write task prompt")?;
+    evidence.write_task_prompt(task).context("Failed to write task prompt")?;
 
     // Run the agent session
-    let (exit_status, verification_results) = run_agent_session(&args, &mut evidence).await?;
+    let (exit_status, verification_results) = run_agent_session(args, &mut evidence).await?;
 
     // Finalize evidence collection
     evidence
@@ -120,12 +142,93 @@ async fn main() -> Result<()> {
     );
 
     // Print summary
-    print_summary(&exit_status, &verification_results);
+    print_summary(&exit_status, &verification_results, false, false);
 
     // Exit with appropriate code
     let exit_code = match exit_status.completion_reason {
         CompletionReason::Normal
             if verification_results.as_ref().map(|r| r.tests_passed).unwrap_or(true) =>
+        {
+            0
+        }
+        _ => 1,
+    };
+
+    std::process::exit(exit_code);
+}
+
+/// Run in M1 mode: execute from a status file.
+async fn run_from_status_file(args: &Args, status_file_path: &Path) -> Result<()> {
+    info!(
+        status_file = %status_file_path.display(),
+        "Running in M1 mode - executing from status file"
+    );
+
+    // Validate status file exists
+    if !status_file_path.exists() {
+        anyhow::bail!("Status file not found: {}", status_file_path.display());
+    }
+
+    // Parse status file to get task description for evidence directory naming
+    let status_file =
+        status_file::StatusFile::parse(status_file_path).context("Failed to parse status file")?;
+
+    let task_description = format!(
+        "{} - {}",
+        status_file.current_milestone,
+        status_file
+            .get_current_milestone()
+            .map(|m| m.title.as_str())
+            .unwrap_or("Unknown")
+    );
+
+    // Create evidence collector
+    let evidence = EvidenceCollector::new(&args.workspace, &task_description)
+        .context("Failed to create evidence collector")?;
+
+    info!(
+        evidence_dir = %evidence.output_dir().display(),
+        "Evidence collection initialized"
+    );
+
+    // Create session configuration
+    let session_config = session::SessionConfig {
+        workspace_dir: args.workspace.clone(),
+        agent_command: args.agent.clone(),
+        timeout_secs: args.timeout,
+        session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+    };
+
+    // Create session runner
+    let mut runner = session::SessionRunner::new(session_config, evidence);
+
+    // Run session from status file
+    let result = runner
+        .run_from_status_file(status_file_path)
+        .await
+        .context("Failed to run session from status file")?;
+
+    // Finalize evidence
+    runner.finalize(&result).context("Failed to finalize evidence")?;
+
+    info!(
+        evidence_dir = %runner.evidence().output_dir().display(),
+        "Evidence collection complete - review REVIEW_THIS.md"
+    );
+
+    // Print summary
+    print_summary(
+        &result.exit_status,
+        &result.verification,
+        result.status_file_updated,
+        result.milestone_completed,
+    );
+
+    // Exit with appropriate code
+    let exit_code = match result.exit_status.completion_reason {
+        CompletionReason::Normal
+            if result.verification.as_ref().map(|r| r.tests_passed).unwrap_or(true)
+                && result.status_file_updated =>
         {
             0
         }
@@ -149,7 +252,7 @@ async fn run_agent_session(
     let config = AcpSessionConfig {
         agent_command,
         workspace_dir: Some(args.workspace.clone()),
-        initial_prompt: Some(args.task.clone()),
+        initial_prompt: args.task.clone(),
         session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
         protocol_version: 1,
         pty_cols: 120,
@@ -316,6 +419,8 @@ fn run_verification(workspace: &Path) -> Result<verification::VerificationResult
 fn print_summary(
     exit_status: &ExitStatus,
     verification_results: &Option<verification::VerificationResults>,
+    status_file_updated: bool,
+    milestone_completed: bool,
 ) {
     println!("\n========================================");
     println!("LOOP DRIVER SESSION SUMMARY");
@@ -328,6 +433,13 @@ fn print_summary(
         exit_status.ended_at.format("%Y-%m-%d %H:%M:%S UTC")
     );
     println!();
+
+    if status_file_updated || milestone_completed {
+        println!("STATUS FILE CHANGES:");
+        println!("  File updated: {}", status_file_updated);
+        println!("  Milestone completed: {}", milestone_completed);
+        println!();
+    }
 
     if let Some(results) = verification_results {
         println!("VERIFICATION RESULTS:");
