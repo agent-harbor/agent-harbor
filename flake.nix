@@ -479,6 +479,9 @@
                 # GUI testing tools for headless environments
                 gui-test-tools = [
                   pkgs.xorg.xorgserver # Xvfb for virtual display
+                  pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+                  pkgs.ffmpeg # Video recording/streaming from X11
+                  pkgs.mpv # Video player for live streaming
                 ];
 
                 # Linux-specific packages
