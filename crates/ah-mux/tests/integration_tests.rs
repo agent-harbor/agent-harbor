@@ -1142,7 +1142,6 @@ mod tests {
     #[test]
     #[cfg(feature = "wezterm")]
     #[serial_test::file_serial]
-    #[ignore = "TODO: Fix infrastructure issues with wezterm"]
     fn test_wezterm_comprehensive() {
         let log_file =
             init_tracing_with_file("wezterm_comprehensive").expect("Failed to initialize tracing");
