@@ -59,6 +59,7 @@
 
 pub mod access_point_handle;
 pub mod acp_client_handle;
+pub mod acp_harness;
 pub mod agent_handle;
 pub mod agent_launcher;
 pub mod agent_types;

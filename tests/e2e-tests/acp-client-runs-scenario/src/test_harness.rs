@@ -91,7 +91,13 @@ use std::time::Duration;
 /// All events generated during the harness lifetime are collected and returned as
 /// `TestEvent` instances. Events are timestamped and ordered for comparison across
 /// different harness implementations.
-#[async_trait]
+///
+/// # Thread Safety
+///
+/// The TestHarness trait uses `?Send` to accommodate implementations that require
+/// single-threaded execution (like ACP clients that use LocalSet). Harness implementations
+/// should document their thread-safety guarantees.
+#[async_trait(?Send)]
 pub trait TestHarness: Send + Sync {
     /// Send a prompt to the agent and collect all resulting events.
     ///
