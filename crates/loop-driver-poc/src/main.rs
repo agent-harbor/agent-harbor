@@ -23,6 +23,7 @@ mod acp_extensions;
 mod coordinator;
 mod evidence;
 mod loop_driver;
+mod parallel_reviews;
 mod prompt;
 mod review_runner;
 mod safety;

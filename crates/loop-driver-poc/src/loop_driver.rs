@@ -14,7 +14,7 @@
 use crate::acp_extensions::{AcpExtensionClient, HarborCapabilities};
 use crate::coordinator::{self, CoordinatorConfig, CoordinatorOutput};
 use crate::evidence::EvidenceCollector;
-use crate::review_runner::{self, ReviewConfig};
+use crate::review_runner;
 use crate::session::{SessionConfig, SessionResult, SessionRunner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -241,7 +241,7 @@ impl LoopDriver {
                     info!(
                         reviewers = ?reviewers,
                         reasoning = %reasoning,
-                        "STEP 3: Launching review agents sequentially"
+                        "STEP 3: Launching review agents"
                     );
 
                     // Get diff summary for reviewers
@@ -254,28 +254,57 @@ impl LoopDriver {
                             )
                         })?;
 
-                    // Create review configuration
-                    let review_config = ReviewConfig {
+                    // Get available reviewers
+                    let available_reviewers = coordinator::get_default_reviewers();
+
+                    // Attempt to create extension client for parallel execution
+                    // For M6, we don't have a way to get the extension client from the session yet
+                    // so we'll default to sequential execution
+                    // In a full implementation, we would:
+                    // 1. Create AcpExtensionClient from session
+                    // 2. Detect capabilities during session initialization
+                    // 3. Pass to parallel runner
+                    // For now, extension_client is None, which means parallel_reviews will
+                    // automatically fall back to sequential execution
+                    let extension_client: Option<&crate::acp_extensions::AcpExtensionClient> = None;
+
+                    // Create parallel review configuration
+                    // The parallel runner will check if extension_client supports parallel
+                    // and fall back to sequential if not
+                    let parallel_config = crate::parallel_reviews::ParallelReviewConfig {
+                        workspace_dir: self.config.workspace_dir.clone(),
                         agent_command: self.config.coordinator_agent_command.clone(),
                         timeout: std::time::Duration::from_secs(
                             self.config.coordinator_timeout_secs,
                         ),
+                        max_parallel: 4,
                     };
 
-                    // Get available reviewers
-                    let available_reviewers = coordinator::get_default_reviewers();
-
-                    // Run reviews sequentially
-                    let review_results = review_runner::run_reviews_sequential(
-                        &self.config.workspace_dir,
+                    // Run reviews (parallel if extension_client available, sequential otherwise)
+                    let parallel_results = crate::parallel_reviews::run_reviews_parallel(
                         &reviewers,
                         &available_reviewers,
+                        &self.config.workspace_dir,
                         &diff_summary,
-                        &review_config,
+                        &parallel_config,
                         &mut evidence,
+                        extension_client,
                     )
                     .await
                     .context("Review execution failed")?;
+
+                    // Convert to standard review results format for supervisor
+                    let review_results = review_runner::ReviewResults {
+                        reviewer_outputs: parallel_results
+                            .reviewer_outputs
+                            .iter()
+                            .map(|ro| ro.output.clone())
+                            .collect(),
+                        all_passed: parallel_results
+                            .reviewer_outputs
+                            .iter()
+                            .all(|ro| ro.output.verdict == review_runner::ReviewVerdict::Pass),
+                    };
 
                     info!(
                         all_passed = review_results.all_passed,
