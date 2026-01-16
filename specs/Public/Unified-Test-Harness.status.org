@@ -347,6 +347,59 @@
     - Skip mode update assertions for agents that don't emit them
     - Handle permission request timing differences
 
+** Existing Infrastructure to Refactor
+
+   *IMPORTANT*: This initiative is about REFACTORING existing test code, NOT creating
+   parallel implementations. The new =TestHarness= abstraction should wrap and reuse
+   the existing infrastructure in =tests/e2e-tests/acp-client-runs-scenario/=.
+
+*** Existing Source Files (src/)
+
+    | File | Purpose | Refactoring Plan |
+    |------+---------|------------------|
+    | =src/test_template.rs= | Core test orchestration: spawns proxy, agent, ACP client; runs scenario | M1: Wrap in =AcpClientHarness= implementing =TestHarness= trait |
+    | =src/matrix_runner.rs= | Runs tests across multiple agent types with skip/pass/fail aggregation | M4: Extend to support multiple =TestHarness= implementations |
+    | =src/agent_types.rs= | =AgentType= enum, =AgentBehavior= trait, agent capabilities | Reuse as-is; =TestHarness= implementations use this |
+    | =src/assertions_matrix.rs= | Behavior-aware assertions (=assert_stop_reason_for_agent=) | Reuse as-is; =TestHarness= tests use these |
+    | =src/agent_handle.rs= | Manages agent process lifecycle (spawn, kill, env setup) | Reuse in =AcpClientHarness= |
+    | =src/proxy_handle.rs= | Manages LLM API proxy process (spawn, health check) | Reuse in =AcpClientHarness= |
+    | =src/client.rs= | ACP client wrapper (=ClientSideConnection= usage) | Reuse in =AcpClientHarness= |
+    | =src/orchestrator.rs= | Full-stack test orchestrator for live tests | Reference for =RestTaskHarness= |
+    | =src/lib.rs= | Module exports | Update to export new harness types |
+
+*** Existing Test Files (tests/)
+
+    | File | Purpose | Refactoring Plan |
+    |------+---------|------------------|
+    | =tests/matrix_simple.rs= | Matrix test for simple_text scenario across agents | M4: Refactor to use =TestHarness= trait |
+    | =tests/matrix_tools.rs= | Matrix test for tool_call scenarios | M4: Refactor to use =TestHarness= trait |
+    | =tests/matrix_advanced.rs= | Advanced matrix scenarios | M4a: Convert to matrix runner with =AgentBehavior= |
+    | =tests/live_advanced.rs= | Advanced tests (cancellation, modes, permissions) | M4a: Refactor to use matrix runner |
+    | =tests/live_simple.rs= | Live E2E tests with real LLM | Keep separate (real LLM, not mock) |
+
+*** Key Refactoring Principle
+
+    #+begin_src
+    BEFORE (direct usage):
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ tests/matrix_simple.rs                                          │
+    │   └─▶ matrix_runner::run_matrix_test()                          │
+    │         └─▶ test_template::run_agent_scenario_test()            │
+    │               └─▶ agent_handle, proxy_handle, client (direct)   │
+    └─────────────────────────────────────────────────────────────────┘
+
+    AFTER (via TestHarness abstraction):
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ tests/matrix_simple.rs                                          │
+    │   └─▶ matrix_runner::run_matrix_test_with_harness<H: TestHarness>() │
+    │         └─▶ H::new(config) (AcpClientHarness, LocalTaskHarness, etc.) │
+    │               └─▶ Internally wraps: test_template, agent_handle, etc. │
+    └─────────────────────────────────────────────────────────────────┘
+    #+end_src
+
+    The =TestHarness= trait provides a unified interface, but the implementations
+    REUSE the existing infrastructure code. This is NOT a rewrite.
+
 * Milestones
 
 ** M0: TestHarness Trait Definition
