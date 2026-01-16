@@ -1,0 +1,23 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: User Inputs Event
+tags: [event-types, user-inputs, m5]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Hello from user'
+        expectedResponse:
+          sessionId: 'user-input-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'user-input-test'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! I received your input.'
+expect:
+  stopReason: end_turn

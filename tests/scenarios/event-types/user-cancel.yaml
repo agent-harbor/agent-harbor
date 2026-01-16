@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# M5: User Cancel Session Event
+#
+# This scenario demonstrates the userCancelSession timeline event which represents
+# a user-initiated cancellation request. The scenario verifies that:
+# 1. User can send input to start a task
+# 2. Agent begins responding
+# 3. User cancellation is requested via userCancelSession
+#
+# Note: Full cancellation flow with Status(Cancelled) events will be tested in M10
+# when comprehensive cancellation testing is implemented. For M5, this scenario
+# focuses on the presence and structure of user action events (userInputs, userCancelSession).
+
+name: User Cancel Session Event
+tags: [event-types, cancel, m5, user-actions]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Start a long task'
+        expectedResponse:
+          sessionId: 'cancel-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'cancel-test'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Starting the task...'
+  - userCancelSession: true
+expect:
+  stopReason: end_turn
