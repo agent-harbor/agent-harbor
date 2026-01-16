@@ -480,7 +480,7 @@
                 gui-test-tools = [
                   pkgs.xorg.xorgserver # Xvfb for virtual display
                   pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
-                  pkgs.ffmpeg # Video recording/streaming from X11
+                  pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
                   pkgs.mpv # Video player for live streaming
                   pkgs.weston # Wayland compositor for headless testing
                   pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
