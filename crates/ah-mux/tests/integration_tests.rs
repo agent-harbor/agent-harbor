@@ -645,12 +645,14 @@ fn test_multiplexer_comprehensive_workflow(
 
     let mut pane_id_opt = None;
     if config.test_split_pane {
+        // Use a long-running command (bash) so the pane stays alive for further testing
+        // Using echo would cause the pane to close immediately after the command completes
         let pane_result = helper_split_pane(
             &**mux,
             &window_id,
             SplitDirection::Vertical,
             Some(50),
-            Some("echo 'vertical pane'"),
+            Some("bash"),
             &cmd_opts,
         );
 
@@ -696,12 +698,13 @@ fn test_multiplexer_comprehensive_workflow(
 
         // Test 9: Split horizontally (if supported)
         if config.test_split_pane {
+            // Use bash so the pane stays alive
             let pane_h_result = helper_split_pane(
                 &**mux,
                 &window_id,
                 SplitDirection::Horizontal,
                 None,
-                Some("echo 'horizontal pane'"),
+                Some("bash"),
                 &cmd_opts,
             );
 
@@ -1117,7 +1120,6 @@ mod tests {
     #[test]
     #[cfg(feature = "tmux")]
     #[serial_test::file_serial]
-    #[ignore = "TODO: Fix infrastructure issues with tmux"]
     fn test_tmux_comprehensive() {
         let log_file =
             init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
@@ -1167,7 +1169,6 @@ mod tests {
     #[test]
     #[cfg(feature = "screen")]
     #[serial_test::file_serial]
-    #[ignore = "TODO: Fix infrastructure issues with screen"]
     fn test_screen_comprehensive() {
         let log_file =
             init_tracing_with_file("screen_comprehensive").expect("Failed to initialize tracing");
