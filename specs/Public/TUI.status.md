@@ -4,9 +4,9 @@ This document tracks the implementation status of the [TUI-PRD.md](TUI-PRD.md) f
 
 Goal: deliver a production-ready terminal-based dashboard for creating, monitoring, and managing agent coding sessions with seamless multiplexer integration, keyboard-driven workflows, and REST service connectivity.
 
-**Current Status**: Settings Dialog implementation ~85% complete. Navigation/rendering are complete, and the core persistence path now applies dialog changes into `Settings` and writes `[general]` and `[agent]` options to scoped config files when saving from the Settings modal. MCP Tools config path has been integrated and wired through the entire stack. Remaining gaps include wiring additional PRD fields through `apply_changes()` and implementing the keyboard shortcut editing UX.
-**Test Results**: All existing TUI tests are passing, including new unit and integration tests that cover Settings→dialog hydration, `apply_changes()` for general and agent options, and `save_to_scope()` TOML generation for the `[general]` and `[agent]` sections; persistence is now verified for MCP config path and core agent settings in addition to general settings.
-**Last Updated**: January 14, 2026
+**Current Status**: Settings Dialog implementation ~85% complete. Navigation/rendering are complete, and the core persistence path now applies dialog changes into `Settings` and writes `[general]` and `[agent]` options to scoped config files when saving from the Settings modal. MCP Tools config path has been integrated and wired through the entire stack. The agent selection modal now exposes a grouped, collapsible tree view with keyboard and mouse support, and the Active Agents tab supports collapsing/expanding per-agent groups while preserving enable/disable semantics.
+**Test Results**: All existing TUI tests are passing, including new unit and integration tests that cover Settings→dialog hydration, `apply_changes()` for general and agent options, and `save_to_scope()` TOML generation for the `[general]` and `[agent]` sections; persistence is now verified for MCP config path and core agent settings in addition to general settings. Additional tests exercise the agent selector tree navigation and Active Agents group toggling behavior.
+**Last Updated**: January 16, 2026
 
 Total estimated timeline: 12-16 weeks (broken into major phases with parallel development tracks)
 
@@ -435,6 +435,7 @@ The TUI implementation provides these core capabilities:
       - Global "All agents and models" row that toggles every available agent/model on or off
       - Per-agent group headers that toggle all models for a given agent software + version
       - Individual model rows that toggle a single agent/model combination
+    - Left/Right (and h/l) key handling to collapse/expand per-agent groups while keeping enable/disable behavior unchanged
   - **Persistence Layer** (IMPLEMENTED and PARTIALLY INTEGRATED):
     - save_to_scope(): Atomic writes, backups (.toml.backup), directory creation, error handling; now invoked from the dashboard ViewModel on Enter in the Settings modal
     - build_toml_content(): Generates `[general]`, `[agent]`, `[default-agents]`, `[keyboard]` sections; tests currently assert the `[general]` block contents
@@ -444,11 +445,11 @@ The TUI implementation provides these core capabilities:
     - start_shortcut_capture(): Placeholder operation with no real key capture or conflict detection; keyboard shortcut editing remains future work
 
 - **Key Source Files**:
-  - `crates/ah-tui/src/view_model/settings_dialog.rs` - Core state machine and business logic with MCP config path editing
-  - `crates/ah-tui/src/view/dialogs.rs` - Settings dialog rendering with MCP Tools section
+  - `crates/ah-tui/src/view_model/settings_dialog.rs` - Core state machine and business logic with MCP config path editing and Active Agents group collapsing
+  - `crates/ah-tui/src/view/dialogs.rs` - Settings dialog rendering with MCP Tools section and Active Agents group rendering
   - `crates/ah-tui/src/view/dashboard_view.rs` - Header integration
   - `crates/ah-tui/src/view_model/dashboard_model.rs` - Modal lifecycle
-  - `crates/ah-tui/src/view_model/agents_selector_model.rs` - TaskManager MCP config path integration
+  - `crates/ah-tui/src/view_model/agents_selector_model.rs` - Agent selection modal logic including grouped, collapsible tree view and TaskManager MCP config path integration
   - `crates/ah-tui/src/settings.rs` - Settings struct with mcp_config_path field
   - `crates/ah-core/src/task_manager.rs` - TaskManager trait with set_mcp_config_path() method
   - `crates/ah-core/src/agent_executor.rs` - AgentExecutor with MCP config path support
