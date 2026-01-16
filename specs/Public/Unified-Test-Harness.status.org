@@ -617,6 +617,62 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs (new)
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs (new)
 
+** M4a: Advanced Scenario Matrix Coverage
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Convert the advanced tests (cancellation, mode updates, permissions) from hardcoded
+   OpenCode-only to run through the matrix runner across all agents. This ensures the
+   =AgentBehavior= adapter is exercised for all agents on all scenario types.
+
+   Currently, =live_advanced.rs= uses:
+   #+begin_src rust
+   let agent_type = AgentType::default(); // Hardcoded to OpenCode
+   #+end_src
+
+   After this milestone, all advanced scenarios will run through the matrix, either:
+   - Confirming spec-compliant behavior for Codex/ClaudeCode
+   - Revealing quirks that need documenting in =AgentBehavior=
+
+*** Deliverables
+    - [ ] Create tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs:
+          - Matrix test for cancellation scenario across all agents
+          - Matrix test for mode_change scenario across all agents
+          - Matrix test for permission_request scenario across all agents
+    - [ ] Refactor live_advanced.rs tests to be parametrized by AgentType:
+          - Extract test logic into reusable functions
+          - Use run_matrix_test() for agent iteration
+          - Apply assert_stop_reason_for_agent() for cancellation assertions
+    - [ ] Update AgentBehavior implementations if tests reveal new quirks:
+          - Document any Codex quirks discovered
+          - Document any ClaudeCode quirks discovered
+    - [ ] Update the Quirk Status table in this file with findings
+    - [ ] Ensure all agents pass all advanced scenarios with adapter-adjusted expectations
+
+*** Verification
+    - test_name: matrix_advanced_cancellation
+      description: Cancellation scenario passes for all agents with behavior-adjusted expectations
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+    - test_name: matrix_advanced_mode_change
+      description: Mode change scenario passes for all agents (or skips non-emitting agents)
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+    - test_name: matrix_advanced_permission_request
+      description: Permission request scenario passes for all agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs (new)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/live_advanced.rs (refactor)
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs (potential quirk updates)
+    - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs (reference)
+
 ** M5: Vendor Goose and Build Integration
    :PROPERTIES:
    :status: planned
