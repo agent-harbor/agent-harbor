@@ -161,7 +161,7 @@ async fn test_modal_refresh_on_agent_loading() {
     // At this point, the modal may have empty options because agents haven't loaded yet
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ah_tui::view_model::ModalType::AgentSelection { options } => {
+            ah_tui::view_model::ModalType::AgentSelection { options, .. } => {
                 // Modal should be empty initially
                 assert_eq!(
                     options.len(),
@@ -200,7 +200,7 @@ async fn test_modal_refresh_on_agent_loading() {
     // NOW: Verify that the modal has been refreshed with the loaded agents
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ah_tui::view_model::ModalType::AgentSelection { options } => {
+            ah_tui::view_model::ModalType::AgentSelection { options, .. } => {
                 // The modal should now have the loaded agents (2 test agents)
                 assert_eq!(
                     options.len(),
@@ -240,7 +240,7 @@ async fn test_modal_refresh_on_agent_loading() {
     // Verify agents are still there
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ah_tui::view_model::ModalType::AgentSelection { options } => {
+            ah_tui::view_model::ModalType::AgentSelection { options, .. } => {
                 assert_eq!(
                     options.len(),
                     2,
@@ -313,7 +313,7 @@ fn test_agent_selection_uses_original_index() {
     // Get the modal and verify original_index is set
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ModalType::AgentSelection { options } => {
+            ModalType::AgentSelection { options, .. } => {
                 assert_eq!(options.len(), 2);
 
                 // Verify original_index matches position in available_models
@@ -341,6 +341,7 @@ fn test_agent_selection_uses_original_index() {
                 vm.apply_modal_selection(
                     ModalType::AgentSelection {
                         options: modified_options,
+                        group_states: std::collections::HashMap::new(),
                     },
                     first_agent_name,
                 );
@@ -442,7 +443,7 @@ fn test_agent_selection_respects_default_agents() {
     // Verify that only the default/active agent is presented
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ModalType::AgentSelection { options } => {
+            ModalType::AgentSelection { options, .. } => {
                 assert_eq!(options.len(), 1, "Modal should only show the default agent");
 
                 let opt = &options[0];
@@ -526,7 +527,7 @@ fn test_multiple_agents_all_launched() {
 
     if let Some(modal) = &vm.active_modal {
         match &modal.modal_type {
-            ModalType::AgentSelection { options } => {
+            ModalType::AgentSelection { options, .. } => {
                 assert_eq!(options.len(), 2, "Should have 2 available agents");
 
                 // Create modified options with counts for BOTH agents
@@ -538,6 +539,7 @@ fn test_multiple_agents_all_launched() {
                 vm.apply_modal_selection(
                     ModalType::AgentSelection {
                         options: modified_options,
+                        group_states: std::collections::HashMap::new(),
                     },
                     String::new(), // Empty string since we're using multi-select
                 );

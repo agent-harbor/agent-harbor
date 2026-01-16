@@ -47,7 +47,8 @@ pub fn render_modals(
         ModalState::ModelSearch => {
             // Use the actual modal data from view_model
             if let Some(modal) = &view_model.active_modal {
-                if let crate::view_model::ModalType::AgentSelection { options } = &modal.modal_type
+                if let crate::view_model::ModalType::AgentSelection { options, .. } =
+                    &modal.modal_type
                 {
                     // For AgentSelection, render with +/- controls and register hit regions
                     render_model_selection_modal_with_hit_regions(

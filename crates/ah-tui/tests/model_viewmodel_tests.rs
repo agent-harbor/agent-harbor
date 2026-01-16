@@ -1094,7 +1094,7 @@ mod viewmodel_tests {
         assert!(vm.active_modal.is_some());
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     // Should have all available agents from the catalog.
                     // Note: Claude and Codex are single entries (not separate ACP variants).
                     // The count depends on the default catalog which includes:

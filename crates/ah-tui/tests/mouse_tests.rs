@@ -130,7 +130,8 @@ mod tests {
 
         // Check initial count
         let initial_count = if let Some(modal) = &vm.active_modal {
-            if let ah_tui::view_model::ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
+            {
                 options[0].count
             } else {
                 0
@@ -142,7 +143,8 @@ mod tests {
         // Test increment
         vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ah_tui::view_model::ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
+            {
                 assert_eq!(options[0].count, initial_count + 1);
             }
         }
@@ -150,7 +152,8 @@ mod tests {
         // Test decrement
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ah_tui::view_model::ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
+            {
                 assert_eq!(options[0].count, initial_count);
             }
         }
@@ -159,7 +162,8 @@ mod tests {
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ah_tui::view_model::ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
+            {
                 assert_eq!(options[0].count, 0); // Should not go below 0
             }
         }
