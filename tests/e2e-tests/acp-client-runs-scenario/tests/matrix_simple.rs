@@ -137,17 +137,35 @@ async fn matrix_simple_text() -> Result<()> {
     // Define agent matrix - test across supported agent types
     // The matrix runner will automatically skip agents that aren't available
     //
-    // NOTE: Goose is excluded because the mock LLM proxy integration hangs.
-    // The Goose agent connects and initializes successfully, but the prompt
-    // response never arrives. This is a known integration issue between Goose's
-    // OpenAI-style API expectations and the mock proxy response format.
-    // Re-add Goose when the proxy integration is fixed.
-    let agents = vec![
+    // Includes both production agents (OpenCode, Codex, ClaudeCode, Goose) and
+    // MockAgent (spec-compliant reference implementation for testing the harness).
+    //
+    // Note: MockAgent doesn't need the proxy - it replays scenarios directly.
+    // The test template handles this automatically via agent_type.requires_proxy().
+    let all_agents = vec![
         AgentType::OpenCode,
         AgentType::Codex,
         AgentType::ClaudeCode,
-        // AgentType::Goose - excluded due to mock proxy integration issue
+        AgentType::Goose,
+        AgentType::MockAgent,
     ];
+
+    // Filter to only testable agents
+    let agents: Vec<AgentType> = all_agents
+        .into_iter()
+        .filter(|agent| {
+            if agent.is_testable() {
+                true
+            } else {
+                info!(
+                    "Skipping agent {:?}: {}",
+                    agent,
+                    agent.untestable_reason().unwrap_or("unknown reason")
+                );
+                false
+            }
+        })
+        .collect();
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -274,25 +292,37 @@ mod tests {
 
     #[test]
     fn test_agent_matrix_complete() {
-        // Document the agent matrix - currently includes 3 types
-        // Goose is excluded due to mock proxy integration issues
-        let agents = [
+        // Document the agent matrix - includes all 4 production agent types + MockAgent
+        let all_agents = [
             AgentType::OpenCode,
             AgentType::Codex,
             AgentType::ClaudeCode,
-            // Goose excluded - see matrix_simple_text() for details
+            AgentType::Goose,
+            AgentType::MockAgent,
         ];
 
-        // Verify we're testing the working agent types
-        // (MockAgent is excluded as it's for infrastructure testing only)
-        // (Goose is excluded due to mock proxy integration issue)
-        assert!(agents.contains(&AgentType::OpenCode));
-        assert!(agents.contains(&AgentType::Codex));
-        assert!(agents.contains(&AgentType::ClaudeCode));
-        assert_eq!(
-            agents.len(),
-            3,
-            "Should test 3 agent types (Goose excluded)"
+        // Verify all agent types are defined
+        assert!(all_agents.contains(&AgentType::OpenCode));
+        assert!(all_agents.contains(&AgentType::Codex));
+        assert!(all_agents.contains(&AgentType::ClaudeCode));
+        assert!(all_agents.contains(&AgentType::Goose));
+        assert!(all_agents.contains(&AgentType::MockAgent));
+        assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
+
+        // All 5 agents should be testable
+        let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
+        assert_eq!(testable_agents.len(), 5, "All 5 agents should be testable");
+
+        // Verify Goose is testable (uses goose-local wrapper with vendor v1.19.0)
+        assert!(
+            AgentType::Goose.is_testable(),
+            "Goose should be testable (using goose-local wrapper with vendor v1.19.0)"
+        );
+
+        // Verify MockAgent doesn't require proxy (it IS the mock)
+        assert!(
+            !AgentType::MockAgent.requires_proxy(),
+            "MockAgent should not require proxy"
         );
     }
 
@@ -306,19 +336,21 @@ mod tests {
                 "e2e_claude_code_simple_text",
                 "matrix_simple_text[ClaudeCode]",
             ),
-            // ("e2e_goose_simple_text", "matrix_simple_text[Goose]"),
-            // Goose excluded due to mock proxy integration issue - hangs on prompt
+            ("e2e_goose_simple_text", "matrix_simple_text[Goose]"),
+            (
+                "e2e_mock_agent_simple_text",
+                "matrix_simple_text[MockAgent]",
+            ),
         ];
 
         // Verify we documented all the old tests this replaces
-        // Note: Goose is excluded so we only replace 2 tests directly
-        assert_eq!(
-            coverage_map.len(),
-            2,
-            "Should replace 2 individual tests (Goose excluded)"
-        );
+        assert_eq!(coverage_map.len(), 4, "Should replace 4 individual tests");
 
         // Note: OpenCode doesn't have an equivalent old test because it was
         // the reference implementation, but the matrix test includes it for completeness
+        //
+        // MockAgent is the spec-compliant reference implementation used to test
+        // the test harness itself. It replays scenarios directly without needing
+        // the LLM API Proxy.
     }
 }

@@ -154,8 +154,8 @@ where
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
-        // For simplicity, accept connections sequentially (not concurrently)
-        // This can be optimized later if concurrent connection handling becomes necessary
+        // Accept connections and spawn handlers concurrently to support multiple
+        // simultaneous connections (e.g., one for recording, one for control)
 
         while *accept_loop_running.lock().unwrap() {
             // Clone the listener Arc so we can use it without holding the lock
@@ -178,8 +178,12 @@ where
                     let event_senders = Arc::clone(&event_senders);
                     let recorder_senders = Arc::clone(&recorder_senders);
 
-                    // Handle this connection (sequentially for now)
-                    Self::handle_recorder_connection(stream, event_senders, recorder_senders).await;
+                    // Handle this connection concurrently by spawning a new task
+                    tokio::spawn(Self::handle_recorder_connection(
+                        stream,
+                        event_senders,
+                        recorder_senders,
+                    ));
                 }
                 Some(Err(e)) => {
                     tracing::warn!("Failed to accept connection: {}", e);
@@ -248,7 +252,12 @@ where
         let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
         {
             let mut senders = recorder_senders.lock().unwrap();
-            senders.insert(session_id.clone(), tx);
+            if let Some(_old) = senders.insert(session_id.clone(), tx) {
+                tracing::debug!(
+                    "Replacing existing recorder sender for session {} (multiple connections)",
+                    session_id
+                );
+            }
         }
 
         // Writer task

@@ -215,12 +215,34 @@ async fn matrix_thinking() -> Result<()> {
 
     // Define agent matrix - test across all supported agent types
     // The capability filter will automatically skip agents that don't support thinking
-    let agents = vec![
+    // Also filter out agents with known critical bugs using is_testable()
+    //
+    // MockAgent supports thinking and is included to verify the harness handles
+    // thinking blocks correctly from a spec-compliant agent.
+    let all_agents = vec![
         AgentType::OpenCode,
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Goose,
+        AgentType::MockAgent,
     ];
+
+    // Filter to only testable agents
+    let agents: Vec<AgentType> = all_agents
+        .into_iter()
+        .filter(|agent| {
+            if agent.is_testable() {
+                true
+            } else {
+                info!(
+                    "Skipping agent {:?}: {}",
+                    agent,
+                    agent.untestable_reason().unwrap_or("unknown reason")
+                );
+                false
+            }
+        })
+        .collect();
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -423,57 +445,84 @@ mod tests {
     fn test_agent_matrix_complete() {
         // Document that our agent matrix includes all supported types
         // (even though most will be skipped due to lack of thinking support)
-        let agents = [
+        let all_agents = [
             AgentType::OpenCode,
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::MockAgent,
         ];
 
-        // Verify we're testing all the main agent types
-        // The capability filter will skip those without thinking support
-        assert!(agents.contains(&AgentType::OpenCode));
-        assert!(agents.contains(&AgentType::Codex));
-        assert!(agents.contains(&AgentType::ClaudeCode));
-        assert!(agents.contains(&AgentType::Goose));
-        assert_eq!(agents.len(), 4, "Should consider 4 agent types");
+        // Verify all agent types are defined
+        assert!(all_agents.contains(&AgentType::OpenCode));
+        assert!(all_agents.contains(&AgentType::Codex));
+        assert!(all_agents.contains(&AgentType::ClaudeCode));
+        assert!(all_agents.contains(&AgentType::Goose));
+        assert!(all_agents.contains(&AgentType::MockAgent));
+        assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
+
+        // All agents are now testable
+        let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
+        assert_eq!(testable_agents.len(), 5, "All 5 agents are testable");
+
+        // Verify MockAgent supports thinking
+        assert!(
+            AgentType::MockAgent.capabilities().supports_thinking,
+            "MockAgent should support thinking (spec-compliant reference)"
+        );
     }
 
     #[test]
     fn test_capability_filtering_counts() {
-        // Verify that we expect exactly 1 agent to support thinking (ClaudeCode)
-        let agents = [
+        // Verify that we expect exactly 2 agents to support thinking (ClaudeCode, MockAgent)
+        let all_agents = [
             AgentType::OpenCode,
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::MockAgent,
         ];
 
         let thinking_capable_count =
-            agents.iter().filter(|agent| agent.capabilities().supports_thinking).count();
+            all_agents.iter().filter(|agent| agent.capabilities().supports_thinking).count();
 
         assert_eq!(
-            thinking_capable_count, 1,
-            "Should have exactly 1 thinking-capable agent (ClaudeCode)"
+            thinking_capable_count, 2,
+            "Should have exactly 2 thinking-capable agents (ClaudeCode, MockAgent)"
+        );
+
+        // ClaudeCode and MockAgent support thinking and are testable
+        let testable_and_thinking: Vec<_> = all_agents
+            .iter()
+            .filter(|a| a.is_testable() && a.capabilities().supports_thinking)
+            .collect();
+        assert_eq!(
+            testable_and_thinking.len(),
+            2,
+            "Exactly 2 agents are both testable and thinking-capable"
         );
     }
 
     #[test]
     fn test_matrix_coverage_documented() {
         // This test documents the coverage mapping:
-        // Which agents run vs which are skipped
+        // Which agents run vs which are skipped for thinking tests
         let coverage_map = [
             ("ClaudeCode", "Runs (supports thinking)"),
+            ("MockAgent", "Runs (supports thinking)"),
             ("OpenCode", "Skipped (no thinking support)"),
             ("Codex", "Skipped (no thinking support)"),
             ("Goose", "Skipped (no thinking support)"),
         ];
 
-        assert_eq!(coverage_map.len(), 4, "Should document all 4 agent types");
+        assert_eq!(coverage_map.len(), 5, "Should document all 5 agent types");
 
-        // Verify exactly one agent runs
+        // Verify exactly two agents run (ClaudeCode and MockAgent)
         let running_count =
             coverage_map.iter().filter(|(_, status)| status.contains("Runs")).count();
-        assert_eq!(running_count, 1, "Exactly one agent should run");
+        assert_eq!(
+            running_count, 2,
+            "Exactly two agents should run (ClaudeCode, MockAgent)"
+        );
     }
 }

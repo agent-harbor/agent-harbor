@@ -126,6 +126,8 @@ pub struct TaskLaunchParams {
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
     mcp_servers: Option<Vec<McpServerConfig>>,
+    /// Run in headless mode (no TTY required, useful for tests)
+    headless: bool,
 }
 
 /// Builder for TaskLaunchParams
@@ -165,6 +167,8 @@ pub struct TaskLaunchParamsBuilder {
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
     mcp_servers: Option<Vec<McpServerConfig>>,
+    /// Run in headless mode (no TTY required, useful for tests)
+    headless: Option<bool>,
 }
 
 impl TaskLaunchParams {
@@ -323,6 +327,11 @@ impl TaskLaunchParams {
         self.mcp_servers.as_ref()
     }
 
+    /// Get headless setting (useful for tests without TTY)
+    pub fn headless(&self) -> bool {
+        self.headless
+    }
+
     /// Create TaskLaunchParams from a DraftRecord
     ///
     /// This is useful for resuming draft tasks.
@@ -386,6 +395,7 @@ impl TaskLaunchParamsBuilder {
             labels: None,
             fleet: None,
             mcp_servers: None,
+            headless: None,
         }
     }
 
@@ -608,6 +618,16 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set headless mode (no TTY required, useful for tests)
+    ///
+    /// When headless is true, the `ah agent record` command will be passed `--headless`
+    /// which disables terminal setup. This is useful for running agents in test
+    /// environments where no TTY is available.
+    pub fn headless(mut self, headless: bool) -> Self {
+        self.headless = Some(headless);
+        self
+    }
+
     /// Build the TaskLaunchParams with validation
     ///
     /// # Errors
@@ -740,6 +760,7 @@ impl TaskLaunchParamsBuilder {
             labels: self.labels,
             fleet: self.fleet,
             mcp_servers: self.mcp_servers,
+            headless: self.headless.unwrap_or(false),
         })
     }
 }

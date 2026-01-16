@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Agent launcher that handles agent detection and spawning
 pub struct AgentLauncher {
@@ -61,6 +61,7 @@ impl AgentLauncher {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::MockAgent,
         ] {
             if self.is_agent_available(agent_type) {
                 debug!("Detected available agent: {:?}", agent_type);
@@ -117,9 +118,58 @@ impl AgentLauncher {
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
             AgentType::MockAgent => {
-                anyhow::bail!("MockAgent is not a real agent and cannot be spawned")
+                anyhow::bail!(
+                    "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
+                )
             }
         }
+    }
+
+    /// Spawn a mock agent with a scenario file
+    ///
+    /// Unlike production agents, MockAgent doesn't need the LLM API Proxy
+    /// because it replays scenarios directly from the scenario file.
+    ///
+    /// # Arguments
+    /// * `scenario_path` - Path to the scenario file or directory
+    /// * `session_id` - Unique session ID for this test run (for logging)
+    ///
+    /// # Returns
+    /// An `AgentHandle` for the spawned mock agent process
+    pub async fn spawn_mock_agent(
+        &self,
+        scenario_path: &Path,
+        session_id: &str,
+    ) -> Result<AgentHandle> {
+        // Check if mock-agent is available
+        if !self.is_agent_available(AgentType::MockAgent) {
+            anyhow::bail!(
+                "Mock agent binary not available: {} (type: {:?})",
+                AgentType::MockAgent.binary_name(),
+                AgentType::MockAgent
+            );
+        }
+
+        info!(
+            "Spawning mock agent with scenario: {}",
+            scenario_path.display()
+        );
+
+        // Build command with scenario path
+        let mut cmd = Command::new(AgentType::MockAgent.binary_name());
+        cmd.arg("--scenario").arg(scenario_path);
+
+        // Set working directory
+        cmd.current_dir(&self.working_dir);
+
+        // Set stdio for ACP communication
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        // Create a placeholder config path (for logging reference)
+        let config_path = self.working_dir.join(format!("mock-agent-{}.log", session_id));
+
+        // Spawn the agent
+        AgentHandle::spawn(cmd, config_path).await
     }
 
     /// Spawn OpenCode agent with custom configuration
@@ -243,19 +293,23 @@ impl AgentLauncher {
 
     /// Spawn Goose agent with configuration
     ///
-    /// Goose may use environment variables or a configuration file.
-    /// For now, we'll use environment variables similar to Codex.
-    /// TODO: Investigate if Goose requires a specific config file format
+    /// Goose uses specific environment variables for OpenAI provider configuration:
+    /// - OPENAI_HOST: The base URL for the API (e.g., "http://localhost:12345")
+    /// - OPENAI_API_KEY: The API key for authentication
+    ///
+    /// Note: Goose uses OPENAI_HOST (not OPENAI_BASE_URL) for the host URL.
+    /// The path defaults to "v1/chat/completions" via OPENAI_BASE_PATH.
+    /// See: vendor/goose/crates/goose/src/providers/openai.rs lines 72-77
     async fn spawn_goose_agent(&self, proxy_port: u16, session_id: &str) -> Result<AgentHandle> {
-        let base_url = format!("http://localhost:{}/v1", proxy_port);
+        // Goose uses OPENAI_HOST for the host URL (without /v1 suffix)
+        // The path is set via OPENAI_BASE_PATH which defaults to "v1/chat/completions"
+        let host = format!("http://localhost:{}", proxy_port);
         let api_key = format!("test-session-{}", session_id);
 
         debug!(
-            "Spawning Goose with OPENAI_BASE_URL={}, OPENAI_API_KEY={}",
-            base_url, api_key
+            "Spawning Goose with GOOSE_PROVIDER=openai, GOOSE_MODEL=gpt-4o, OPENAI_HOST={}, OPENAI_API_KEY={}",
+            host, api_key
         );
-
-        warn!("Goose configuration method may need adjustment based on actual requirements");
 
         // Build command
         let mut cmd = Command::new(AgentType::Goose.binary_name());
@@ -265,8 +319,16 @@ impl AgentLauncher {
             cmd.arg(arg);
         }
 
-        // Set environment variables (assuming OpenAI-compatible API)
-        cmd.env("OPENAI_BASE_URL", &base_url).env("OPENAI_API_KEY", &api_key);
+        // Set environment variables for Goose's OpenAI provider
+        // GOOSE_PROVIDER: Provider selection (required by goose-acp)
+        // GOOSE_MODEL: Model selection (required by goose-acp)
+        // OPENAI_HOST: Base URL for the API (Goose-specific, not OPENAI_BASE_URL)
+        // OPENAI_API_KEY: API key for authentication
+        // See: vendor/goose/crates/goose/src/providers/openai.rs for config keys
+        cmd.env("GOOSE_PROVIDER", "openai")
+            .env("GOOSE_MODEL", "gpt-4o")
+            .env("OPENAI_HOST", &host)
+            .env("OPENAI_API_KEY", &api_key);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -41,13 +41,51 @@ pub struct AgentExecutor {
     config: std::sync::Mutex<AgentExecutionConfig>,
 }
 
+/// Get the full path to the `ah` CLI binary.
+///
+/// # Resolution Order
+///
+/// 1. If the current executable is named `ah`, use it
+/// 2. Look for `ah` in PATH using `which`
+/// 3. Fall back to current executable (legacy behavior)
+///
+/// This allows tests to run correctly since test binaries are not named `ah`
+/// and cannot handle the `agent` subcommand. By looking up `ah` in PATH,
+/// we can use the actual Agent Harbor CLI for spawning agents.
 pub fn ah_full_path() -> Result<String, String> {
-    Ok(std::env::current_exe()
+    // First, get the current executable path
+    let current_exe = std::env::current_exe()
         .map_err(|e| format!("Failed to get current executable path: {}", e))?
         .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize executable path: {}", e))?
-        .to_string_lossy()
-        .to_string())
+        .map_err(|e| format!("Failed to canonicalize executable path: {}", e))?;
+
+    // Check if the current executable is named 'ah'
+    let exe_name = current_exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+    if exe_name == "ah" {
+        // Current exe is the ah binary, use it directly
+        return Ok(current_exe.to_string_lossy().to_string());
+    }
+
+    // Current exe is not 'ah' (e.g., we're running in a test), look in PATH
+    if let Ok(ah_path) = which::which("ah") {
+        let canonical = ah_path
+            .canonicalize()
+            .map_err(|e| format!("Failed to canonicalize ah path: {}", e))?;
+        tracing::debug!(
+            "Using 'ah' from PATH: {} (current_exe was: {})",
+            canonical.display(),
+            current_exe.display()
+        );
+        return Ok(canonical.to_string_lossy().to_string());
+    }
+
+    // Fallback to current exe (legacy behavior)
+    tracing::warn!(
+        "Could not find 'ah' in PATH, falling back to current executable: {}",
+        current_exe.display()
+    );
+    Ok(current_exe.to_string_lossy().to_string())
 }
 
 impl AgentExecutor {
@@ -95,6 +133,7 @@ impl AgentExecutor {
     ///   for capturing output and providing session viewer UI
     /// - `persist_recording`: Whether to save the recording to a file on disk
     ///   (only effective when `with_recording` is true)
+    /// - `headless`: Whether to run in headless mode (no TTY required, useful for tests)
     #[allow(clippy::too_many_arguments)]
     pub fn get_agent_command(
         &self,
@@ -109,6 +148,7 @@ impl AgentExecutor {
         persist_recording: bool,
         task_manager_socket_path: Option<&str>,
         session_socket_path: Option<&Path>,
+        headless: bool,
     ) -> Result<Vec<String>, String> {
         let exe_path = ah_full_path()?;
 
@@ -173,6 +213,16 @@ impl AgentExecutor {
             agent_args.push(cwd.to_string_lossy().to_string());
         }
 
+        // Add task manager socket path if available (needed for ACP event forwarding)
+        if let Some(socket_path) = task_manager_socket_path {
+            agent_args.push("--task-manager-socket".to_string());
+            agent_args.push(socket_path.to_string());
+
+            // Pass session ID to ah agent start for socket forwarding
+            agent_args.push("--session-id".to_string());
+            agent_args.push(session_id.to_string());
+        }
+
         if with_recording {
             // Get the full path to the current executable
             // Construct the full command: <exe_path> agent record --session-id <id> --task-manager-socket <path> --out-file <path> -- <agent_args...>
@@ -186,6 +236,11 @@ impl AgentExecutor {
 
             if session_socket_path.is_some() {
                 cmd_parts.push("--passthrough".to_string());
+            }
+
+            // Add headless flag for test environments without TTY
+            if headless {
+                cmd_parts.push("--headless".to_string());
             }
 
             if let Some(socket_name) = task_manager_socket_path {
@@ -256,6 +311,7 @@ impl AgentExecutor {
             persist_recording,
             task_manager_socket_path,
             session_socket_path,
+            false, // headless: default false for backwards compatibility
         )?;
 
         Ok(cmd_args
@@ -304,6 +360,7 @@ impl AgentExecutor {
             params.record() && params.record_output().unwrap_or(false),
             task_manager_socket_path,
             session_socket_path,
+            params.headless(),
         )?;
 
         if let Some(acp_cmd) = acp_stdio_command {
@@ -502,6 +559,7 @@ impl AgentExecutor {
                         .map(|p| p.to_string_lossy().to_string())
                         .as_deref(),
                     session_socket_path.as_deref(),
+                    false, // spawn_agent_process: headless default false for backwards compatibility
                 ) {
                     Ok(args) => args,
                     Err(e) => {
