@@ -1,0 +1,345 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Loop Driver Proof-of-Concept (M0)
+//!
+//! A standalone Rust binary that launches an AI coding agent via ACP and monitors
+//! for completion. This is the first milestone (M0) of the Long-Horizon Loop Driver.
+//!
+//! # What This PoC Does
+//!
+//! 1. Launches `opencode-local acp` (or other ACP agent) via `AcpAgentSession`
+//! 2. Sends a simple coding task prompt
+//! 3. Monitors for completion (session end or idle timeout)
+//! 4. Runs automatic verification (tests, file checks)
+//! 5. Captures all evidence to timestamped output directory
+//!
+//! # Safety
+//!
+//! This tool includes safety guards that refuse to run unless the workspace
+//! is in an allowed test filesystem location (e.g., /AH_test_zfs/, /tmp/, test-runs/).
+
+mod evidence;
+mod safety;
+mod verification;
+
+use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
+use ah_core::task_manager::TaskEvent;
+use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::Parser;
+use evidence::{CompletionReason, EvidenceCollector, ExitStatus};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::time::timeout;
+use tracing::{debug, error, info, warn};
+use verification::Verifier;
+
+/// Loop Driver PoC - Launch and monitor ACP agents
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    /// Workspace directory for the agent
+    #[arg(short, long)]
+    workspace: PathBuf,
+
+    /// Task prompt to send to the agent
+    #[arg(short, long)]
+    task: String,
+
+    /// Timeout in seconds (default: 600)
+    #[arg(long, default_value = "600")]
+    timeout: u64,
+
+    /// Agent command (default: "opencode-local acp")
+    #[arg(short, long, default_value = "opencode-local acp")]
+    agent: String,
+
+    /// Skip safety validation (DANGEROUS - only for testing)
+    #[arg(long)]
+    skip_safety: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Initialize tracing
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive(tracing::Level::INFO.into()),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    info!("Loop Driver PoC starting");
+    info!(
+        workspace = %args.workspace.display(),
+        agent = %args.agent,
+        timeout = args.timeout,
+        "Configuration"
+    );
+
+    // Safety validation
+    if !args.skip_safety {
+        safety::validate_test_filesystem_path(&args.workspace)
+            .context("Safety validation failed")?;
+    } else {
+        warn!("SAFETY VALIDATION SKIPPED - this should only be used for testing!");
+    }
+
+    // Ensure workspace exists
+    if !args.workspace.exists() {
+        std::fs::create_dir_all(&args.workspace).context("Failed to create workspace directory")?;
+    }
+
+    // Create evidence collector
+    let mut evidence = EvidenceCollector::new(&args.workspace, &args.task)
+        .context("Failed to create evidence collector")?;
+
+    info!(
+        evidence_dir = %evidence.output_dir().display(),
+        "Evidence collection initialized"
+    );
+
+    // Write task prompt
+    evidence.write_task_prompt(&args.task).context("Failed to write task prompt")?;
+
+    // Run the agent session
+    let (exit_status, verification_results) = run_agent_session(&args, &mut evidence).await?;
+
+    // Finalize evidence collection
+    evidence
+        .finalize(&exit_status, verification_results.as_ref())
+        .context("Failed to finalize evidence collection")?;
+
+    info!(
+        evidence_dir = %evidence.output_dir().display(),
+        "Evidence collection complete - review REVIEW_THIS.md"
+    );
+
+    // Print summary
+    print_summary(&exit_status, &verification_results);
+
+    // Exit with appropriate code
+    let exit_code = match exit_status.completion_reason {
+        CompletionReason::Normal
+            if verification_results.as_ref().map(|r| r.tests_passed).unwrap_or(true) =>
+        {
+            0
+        }
+        _ => 1,
+    };
+
+    std::process::exit(exit_code);
+}
+
+/// Run the agent session and monitor for completion.
+async fn run_agent_session(
+    args: &Args,
+    evidence: &mut EvidenceCollector,
+) -> Result<(ExitStatus, Option<verification::VerificationResults>)> {
+    // Parse agent command
+    let agent_command = AcpLaunchCommand::from_command_string(&args.agent)
+        .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))?;
+
+    // Create session configuration
+    let session_id = format!("loop-driver-{}", uuid::Uuid::new_v4());
+    let config = AcpSessionConfig {
+        agent_command,
+        workspace_dir: Some(args.workspace.clone()),
+        initial_prompt: Some(args.task.clone()),
+        session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+        protocol_version: 1,
+        pty_cols: 120,
+        pty_rows: 40,
+        session_socket_grace_period_ms: 5000,
+        backlog_size: 0,
+        event_cache_size: 0,
+        sandbox_config: None,
+    };
+
+    info!(session_id = %session_id, "Creating ACP agent session");
+
+    // Create and start session
+    let mut session =
+        AcpAgentSession::new(session_id.clone(), config).context("Failed to create ACP session")?;
+
+    session.start().await.context("Failed to start ACP session")?;
+
+    info!(session_id = %session_id, "Agent session started, monitoring for completion");
+
+    // Monitor session with timeout
+    let timeout_duration = Duration::from_secs(args.timeout);
+    let completion_reason =
+        match timeout(timeout_duration, monitor_session(&mut session, evidence)).await {
+            Ok(Ok(reason)) => reason,
+            Ok(Err(e)) => {
+                error!(error = %e, "Session monitoring failed");
+                CompletionReason::Error
+            }
+            Err(_) => {
+                warn!(timeout_secs = args.timeout, "Session timed out");
+                session.stop().await.ok();
+                CompletionReason::Timeout
+            }
+        };
+
+    // Get final state
+    let final_state = session.state();
+    let exit_code = match final_state {
+        SessionState::Completed => Some(0),
+        SessionState::Failed => Some(1),
+        _ => None,
+    };
+
+    let exit_status = ExitStatus {
+        exit_code,
+        completion_reason: completion_reason.clone(),
+        ended_at: Utc::now(),
+    };
+
+    info!(
+        exit_code = ?exit_status.exit_code,
+        reason = ?exit_status.completion_reason,
+        "Session ended"
+    );
+
+    // Run verification
+    let verification_results = if matches!(completion_reason, CompletionReason::Normal) {
+        info!("Running automatic verification");
+        match run_verification(&args.workspace) {
+            Ok(results) => {
+                info!(
+                    tests_passed = results.tests_passed,
+                    files_exist = results.expected_files_exist,
+                    status_valid = results.status_file_valid,
+                    "Verification complete"
+                );
+                Some(results)
+            }
+            Err(e) => {
+                error!(error = %e, "Verification failed");
+                None
+            }
+        }
+    } else {
+        info!("Skipping verification due to abnormal completion");
+        None
+    };
+
+    Ok((exit_status, verification_results))
+}
+
+/// Monitor session for completion, capturing events as evidence.
+async fn monitor_session(
+    session: &mut AcpAgentSession,
+    evidence: &mut EvidenceCollector,
+) -> Result<CompletionReason> {
+    loop {
+        // Wait for events
+        if !session.wait_for_events().await {
+            // Session ended
+            debug!("Session ended normally");
+            return Ok(CompletionReason::Normal);
+        }
+
+        // Poll all available events
+        while let Some(event) = session.poll_event() {
+            process_event(&event, evidence);
+        }
+
+        // Check if session is in a terminal state
+        match session.state() {
+            SessionState::Completed => {
+                debug!("Session reached Completed state");
+                return Ok(CompletionReason::Normal);
+            }
+            SessionState::Failed => {
+                warn!("Session reached Failed state");
+                return Ok(CompletionReason::Error);
+            }
+            _ => {
+                // Continue monitoring
+            }
+        }
+    }
+}
+
+/// Process a single event and record it in evidence.
+fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) {
+    match event {
+        TaskEvent::RawAcpMessage { raw_json, .. } => {
+            // Record all ACP messages
+            evidence.record_acp_message(raw_json);
+        }
+        TaskEvent::Log { message, .. } => {
+            // Record as stdout
+            evidence.record_stdout(message);
+        }
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ..
+        } => {
+            debug!(execution_id = %execution_id, command = %command, "Command started");
+            evidence.record_stdout(&format!(">>> Command started: {}\n", command));
+        }
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            ..
+        } => {
+            debug!(execution_id = %execution_id, exit_code = ?exit_code, "Command completed");
+            evidence.record_stdout(&format!(
+                ">>> Command completed: {} (exit code: {:?})\n",
+                execution_id, exit_code
+            ));
+        }
+        TaskEvent::Status { status, .. } => {
+            debug!(status = ?status, "Status update");
+        }
+        _ => {
+            // Ignore other event types for now
+        }
+    }
+}
+
+/// Run verification on the workspace.
+fn run_verification(workspace: &Path) -> Result<verification::VerificationResults> {
+    let verifier = Verifier::new(workspace);
+    verifier.verify()
+}
+
+/// Print summary of the session.
+fn print_summary(
+    exit_status: &ExitStatus,
+    verification_results: &Option<verification::VerificationResults>,
+) {
+    println!("\n========================================");
+    println!("LOOP DRIVER SESSION SUMMARY");
+    println!("========================================");
+    println!();
+    println!("Completion reason: {:?}", exit_status.completion_reason);
+    println!("Exit code: {:?}", exit_status.exit_code);
+    println!(
+        "Ended at: {}",
+        exit_status.ended_at.format("%Y-%m-%d %H:%M:%S UTC")
+    );
+    println!();
+
+    if let Some(results) = verification_results {
+        println!("VERIFICATION RESULTS:");
+        println!("  Tests passed: {}", results.tests_passed);
+        println!("  Expected files exist: {}", results.expected_files_exist);
+        println!("  Status file valid: {}", results.status_file_valid);
+
+        if !results.missing_files.is_empty() {
+            println!("  Missing files: {:?}", results.missing_files);
+        }
+        println!();
+    }
+
+    println!("========================================");
+}

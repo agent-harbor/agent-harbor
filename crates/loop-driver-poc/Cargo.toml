@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "loop-driver-poc"
+description = "Loop Driver Proof-of-Concept - Rudimentary agent loop for M0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "loop-driver-poc"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+# AH dependencies
+ah-agents = { workspace = true }
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
