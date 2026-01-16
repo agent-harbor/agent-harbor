@@ -76,6 +76,7 @@ pub mod mock_multiplexer;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod proxy_handle;
+pub mod rest_task_harness;
 pub mod terminal;
 pub mod test_harness;
 pub mod test_template;
