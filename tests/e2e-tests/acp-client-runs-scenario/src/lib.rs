@@ -69,6 +69,7 @@ pub mod client;
 pub mod config_gen;
 pub mod filesystem;
 pub mod full_stack_orchestrator;
+pub mod harness_matrix;
 pub mod local_task_harness;
 pub mod matcher;
 pub mod matrix_runner;

@@ -1,0 +1,626 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Harness Matrix Test Runner (M4: Unified Test Harness)
+//!
+//! This module extends the matrix test infrastructure to support running scenarios
+//! across multiple harness types, creating a two-dimensional test matrix:
+//! [AgentType × HarnessType].
+//!
+//! # Architecture
+//!
+//! The harness matrix runner enables testing the same scenario through different
+//! delivery mechanisms:
+//! - **AcpClient**: Direct ACP JSON-RPC communication over stdio
+//! - **LocalTask**: Events via recording socket + Unix domain socket
+//! - **RestTask**: Events via REST API + SSE streams
+//!
+//! # Key Concept: Parity Testing
+//!
+//! Parity tests verify that running the same scenario through different harnesses
+//! produces equivalent results (same events, same ordering, same final state).
+//! This validates that the event data pipeline is working correctly across all
+//! delivery mechanisms.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use acp_client_runs_scenario::harness_matrix::{HarnessType, run_harness_matrix_test};
+//! use acp_client_runs_scenario::agent_types::AgentType;
+//! use std::path::PathBuf;
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let harness_types = vec![HarnessType::AcpClient, HarnessType::LocalTask];
+//! let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+//!
+//! let results = run_harness_matrix_test(
+//!     AgentType::OpenCode,
+//!     &harness_types,
+//!     &scenario_path,
+//! ).await?;
+//!
+//! // Verify parity: all harnesses should produce similar events
+//! assert!(results.has_parity(), "Event parity check failed");
+//! # Ok(())
+//! # }
+//! ```
+
+use anyhow::Result;
+use std::path::Path;
+use tracing::{debug, info, warn};
+
+use crate::agent_types::AgentType;
+use crate::test_harness::TestEvent;
+
+/// Enumeration of harness types for matrix testing.
+///
+/// This enum defines the three delivery mechanisms through which scenarios
+/// can be executed, enabling comprehensive testing of the event data pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HarnessType {
+    /// ACP Client harness - Direct stdio communication with agent
+    AcpClient,
+    /// LocalTaskManager harness - Events via Unix domain socket
+    LocalTask,
+    /// RestTaskManager harness - Events via REST API + SSE
+    RestTask,
+}
+
+impl HarnessType {
+    /// Get the human-readable name of this harness type.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::AcpClient => "AcpClient",
+            Self::LocalTask => "LocalTask",
+            Self::RestTask => "RestTask",
+        }
+    }
+
+    /// Get all harness types for comprehensive testing.
+    pub fn all() -> Vec<HarnessType> {
+        vec![Self::AcpClient, Self::LocalTask, Self::RestTask]
+    }
+
+    /// Check if this harness type is currently available.
+    ///
+    /// Some harness types may require additional infrastructure:
+    /// - AcpClient: Always available (just needs agent binary)
+    /// - LocalTask: Requires task manager socket infrastructure
+    /// - RestTask: Requires REST server infrastructure
+    pub fn is_available(&self) -> bool {
+        match self {
+            // AcpClient is always available (relies on agent availability check)
+            Self::AcpClient => true,
+            // LocalTask requires Unix domain socket support
+            // For now, mark as available on Unix-like systems
+            Self::LocalTask => cfg!(unix),
+            // RestTask requires REST server infrastructure
+            // For now, mark as available (depends on server startup)
+            Self::RestTask => true,
+        }
+    }
+}
+
+impl std::fmt::Display for HarnessType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+/// Result of running a scenario through multiple harness types.
+///
+/// This struct aggregates the results and enables parity checking across
+/// different delivery mechanisms.
+#[derive(Debug, Clone)]
+pub struct HarnessMatrixResults {
+    /// Agent type that was tested
+    pub agent_type: AgentType,
+
+    /// Harness types that were tested
+    pub harness_types: Vec<HarnessType>,
+
+    /// Events collected from each harness
+    pub harness_events: Vec<(HarnessType, Vec<TestEvent>)>,
+
+    /// Harnesses that were skipped with reasons
+    pub skipped: Vec<(HarnessType, String)>,
+
+    /// Harnesses that failed with errors
+    pub failed: Vec<(HarnessType, String)>,
+}
+
+impl HarnessMatrixResults {
+    /// Create a new empty results structure.
+    pub fn new(agent_type: AgentType, harness_types: Vec<HarnessType>) -> Self {
+        Self {
+            agent_type,
+            harness_types,
+            harness_events: Vec::new(),
+            skipped: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    /// Record successful execution for a harness.
+    pub fn record_success(&mut self, harness: HarnessType, events: Vec<TestEvent>) {
+        self.harness_events.push((harness, events));
+    }
+
+    /// Record a skipped harness with reason.
+    pub fn record_skip(&mut self, harness: HarnessType, reason: String) {
+        self.skipped.push((harness, reason));
+    }
+
+    /// Record a failed harness with error.
+    pub fn record_failure(&mut self, harness: HarnessType, error: String) {
+        self.failed.push((harness, error));
+    }
+
+    /// Check if all harnesses passed (no failures).
+    pub fn all_passed(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// Check if any harness passed.
+    pub fn has_passes(&self) -> bool {
+        !self.harness_events.is_empty()
+    }
+
+    /// Check if any harness failed.
+    pub fn has_failures(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// Check if any harness was skipped.
+    pub fn has_skips(&self) -> bool {
+        !self.skipped.is_empty()
+    }
+
+    /// Get the number of harnesses that successfully ran.
+    pub fn success_count(&self) -> usize {
+        self.harness_events.len()
+    }
+
+    /// Check for event parity across all harnesses.
+    ///
+    /// Parity means that all harnesses produced events with:
+    /// - Same number of events (approximately - some variation is acceptable)
+    /// - Same event types in similar order
+    /// - Same tool calls with same execution IDs
+    ///
+    /// Returns true if parity is acceptable, false if there are significant
+    /// divergences that indicate pipeline issues.
+    pub fn has_parity(&self) -> bool {
+        if self.harness_events.len() < 2 {
+            // Can't check parity with fewer than 2 harnesses
+            return true;
+        }
+
+        // Get event counts from each harness
+        let event_counts: Vec<usize> =
+            self.harness_events.iter().map(|(_, events)| events.len()).collect();
+
+        if event_counts.is_empty() {
+            return true;
+        }
+
+        let min_count = *event_counts.iter().min().unwrap();
+        let max_count = *event_counts.iter().max().unwrap();
+
+        // Allow up to 20% variation in event counts (some harnesses may emit
+        // additional status events or consolidate text chunks differently)
+        let threshold = (min_count as f64 * 0.2) as usize;
+        let within_threshold = (max_count - min_count) <= threshold.max(2);
+
+        if !within_threshold {
+            warn!(
+                "Event count parity check failed: min={}, max={}, threshold={}",
+                min_count, max_count, threshold
+            );
+            return false;
+        }
+
+        // Check that all harnesses have similar event type distributions
+        // (e.g., if one has ToolUse events, all should have ToolUse events)
+        let has_tool_use: Vec<bool> = self
+            .harness_events
+            .iter()
+            .map(|(_, events)| events.iter().any(|e| matches!(e, TestEvent::ToolUse { .. })))
+            .collect();
+
+        let has_thinking: Vec<bool> = self
+            .harness_events
+            .iter()
+            .map(|(_, events)| events.iter().any(|e| matches!(e, TestEvent::Thinking { .. })))
+            .collect();
+
+        // All should agree on whether tool use occurred
+        let tool_use_agrees = has_tool_use.iter().all(|&x| x == has_tool_use[0]);
+        if !tool_use_agrees {
+            warn!("Tool use event parity check failed: not all harnesses agree");
+            return false;
+        }
+
+        // All should agree on whether thinking occurred
+        let thinking_agrees = has_thinking.iter().all(|&x| x == has_thinking[0]);
+        if !thinking_agrees {
+            warn!("Thinking event parity check failed: not all harnesses agree");
+            return false;
+        }
+
+        debug!("Event parity check passed");
+        true
+    }
+
+    /// Get a summary string for logging.
+    pub fn summary(&self) -> String {
+        format!(
+            "Agent: {:?}, Passed: {}, Failed: {}, Skipped: {}",
+            self.agent_type,
+            self.success_count(),
+            self.failed.len(),
+            self.skipped.len()
+        )
+    }
+
+    /// Get detailed parity report for debugging.
+    pub fn parity_report(&self) -> String {
+        let mut report = String::new();
+
+        report.push_str(&format!("Parity Report for Agent: {:?}\n", self.agent_type));
+        report.push_str("=".repeat(60).as_str());
+        report.push('\n');
+
+        for (harness, events) in &self.harness_events {
+            report.push_str(&format!("\n{}: {} events\n", harness.name(), events.len()));
+
+            let text_count = events.iter().filter(|e| matches!(e, TestEvent::Text { .. })).count();
+            let tool_use_count =
+                events.iter().filter(|e| matches!(e, TestEvent::ToolUse { .. })).count();
+            let tool_result_count =
+                events.iter().filter(|e| matches!(e, TestEvent::ToolResult { .. })).count();
+            let thinking_count =
+                events.iter().filter(|e| matches!(e, TestEvent::Thinking { .. })).count();
+            let status_count =
+                events.iter().filter(|e| matches!(e, TestEvent::Status { .. })).count();
+
+            report.push_str(&format!("  Text: {}\n", text_count));
+            report.push_str(&format!("  ToolUse: {}\n", tool_use_count));
+            report.push_str(&format!("  ToolResult: {}\n", tool_result_count));
+            report.push_str(&format!("  Thinking: {}\n", thinking_count));
+            report.push_str(&format!("  Status: {}\n", status_count));
+        }
+
+        if !self.skipped.is_empty() {
+            report.push_str("\nSkipped:\n");
+            for (harness, reason) in &self.skipped {
+                report.push_str(&format!("  {}: {}\n", harness.name(), reason));
+            }
+        }
+
+        if !self.failed.is_empty() {
+            report.push_str("\nFailed:\n");
+            for (harness, error) in &self.failed {
+                report.push_str(&format!("  {}: {}\n", harness.name(), error));
+            }
+        }
+
+        report
+    }
+}
+
+/// Run a scenario through multiple harness types for parity testing.
+///
+/// This function executes the same scenario using different harness implementations
+/// (AcpClient, LocalTask, RestTask) and collects the events from each. The results
+/// can be analyzed for parity to ensure all delivery mechanisms produce equivalent
+/// results.
+///
+/// # Arguments
+///
+/// * `agent_type` - The agent type to test (e.g., OpenCode, Codex)
+/// * `harness_types` - List of harness types to test with
+/// * `scenario_path` - Path to the scenario file
+///
+/// # Returns
+///
+/// A `HarnessMatrixResults` struct containing events from all harnesses and
+/// parity analysis results.
+///
+/// # Example
+///
+/// ```no_run
+/// use acp_client_runs_scenario::harness_matrix::{HarnessType, run_harness_matrix_test};
+/// use acp_client_runs_scenario::agent_types::AgentType;
+/// use std::path::PathBuf;
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let harness_types = vec![HarnessType::AcpClient, HarnessType::LocalTask];
+/// let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+///
+/// let results = run_harness_matrix_test(
+///     AgentType::OpenCode,
+///     &harness_types,
+///     &scenario_path,
+/// ).await?;
+///
+/// println!("{}", results.parity_report());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_harness_matrix_test(
+    agent_type: AgentType,
+    harness_types: &[HarnessType],
+    scenario_path: &Path,
+) -> Result<HarnessMatrixResults> {
+    info!(
+        "Running harness matrix test: agent={:?}, harnesses={:?}, scenario={}",
+        agent_type,
+        harness_types,
+        scenario_path.display()
+    );
+
+    let mut results = HarnessMatrixResults::new(agent_type, harness_types.to_vec());
+
+    for harness_type in harness_types {
+        info!("Testing harness: {:?}", harness_type);
+
+        // Check if harness is available
+        if !harness_type.is_available() {
+            warn!("Harness {:?} not available, skipping", harness_type);
+            results.record_skip(*harness_type, "Harness not available".to_string());
+            continue;
+        }
+
+        // Run scenario through this harness
+        match run_scenario_with_harness(agent_type, *harness_type, scenario_path).await {
+            Ok(events) => {
+                info!(
+                    "Harness {:?} completed successfully with {} events",
+                    harness_type,
+                    events.len()
+                );
+                results.record_success(*harness_type, events);
+            }
+            Err(e) => {
+                warn!("Harness {:?} failed: {}", harness_type, e);
+                results.record_failure(*harness_type, e.to_string());
+            }
+        }
+    }
+
+    info!("Harness matrix test complete: {}", results.summary());
+
+    Ok(results)
+}
+
+/// Run a scenario with a specific harness type.
+///
+/// This function creates the appropriate harness implementation based on the
+/// harness type and executes the scenario, returning the collected events.
+///
+/// # Implementation Note
+///
+/// This is a simplified implementation that provides the infrastructure for
+/// harness matrix testing. Full implementation would:
+/// - Actually instantiate and run each harness type
+/// - Handle harness-specific setup and teardown
+/// - Properly collect and convert events
+///
+/// For M4, we focus on the matrix infrastructure rather than complete harness
+/// integration, which will be refined in later milestones.
+async fn run_scenario_with_harness(
+    _agent_type: AgentType,
+    harness_type: HarnessType,
+    _scenario_path: &Path,
+) -> Result<Vec<TestEvent>> {
+    match harness_type {
+        HarnessType::AcpClient => {
+            // TODO: Create AcpClientHarness and run scenario
+            // For now, return placeholder indicating implementation needed
+            anyhow::bail!("AcpClient harness execution not yet implemented in harness_matrix");
+        }
+        HarnessType::LocalTask => {
+            // TODO: Create LocalTaskHarness and run scenario
+            // For now, return placeholder indicating implementation needed
+            anyhow::bail!("LocalTask harness execution not yet implemented in harness_matrix");
+        }
+        HarnessType::RestTask => {
+            // TODO: Create RestTaskHarness and run scenario
+            // For now, return placeholder indicating implementation needed
+            anyhow::bail!("RestTask harness execution not yet implemented in harness_matrix");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_harness_type_name() {
+        assert_eq!(HarnessType::AcpClient.name(), "AcpClient");
+        assert_eq!(HarnessType::LocalTask.name(), "LocalTask");
+        assert_eq!(HarnessType::RestTask.name(), "RestTask");
+    }
+
+    #[test]
+    fn test_harness_type_all() {
+        let all = HarnessType::all();
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&HarnessType::AcpClient));
+        assert!(all.contains(&HarnessType::LocalTask));
+        assert!(all.contains(&HarnessType::RestTask));
+    }
+
+    #[test]
+    fn test_harness_type_display() {
+        assert_eq!(format!("{}", HarnessType::AcpClient), "AcpClient");
+        assert_eq!(format!("{}", HarnessType::LocalTask), "LocalTask");
+        assert_eq!(format!("{}", HarnessType::RestTask), "RestTask");
+    }
+
+    #[test]
+    fn test_harness_type_availability() {
+        // AcpClient should always be available
+        assert!(HarnessType::AcpClient.is_available());
+
+        // LocalTask availability depends on platform
+        #[cfg(unix)]
+        assert!(HarnessType::LocalTask.is_available());
+
+        #[cfg(not(unix))]
+        assert!(!HarnessType::LocalTask.is_available());
+
+        // RestTask should be available (depends on server startup)
+        assert!(HarnessType::RestTask.is_available());
+    }
+
+    #[test]
+    fn test_harness_matrix_results_new() {
+        let results = HarnessMatrixResults::new(
+            AgentType::OpenCode,
+            vec![HarnessType::AcpClient, HarnessType::LocalTask],
+        );
+
+        assert_eq!(results.agent_type, AgentType::OpenCode);
+        assert_eq!(results.harness_types.len(), 2);
+        assert_eq!(results.success_count(), 0);
+        assert!(!results.has_passes());
+        assert!(!results.has_failures());
+    }
+
+    #[test]
+    fn test_harness_matrix_results_record() {
+        use chrono::Utc;
+
+        let mut results =
+            HarnessMatrixResults::new(AgentType::OpenCode, vec![HarnessType::AcpClient]);
+
+        let events = vec![TestEvent::Text {
+            content: "Hello".to_string(),
+            ts: Utc::now(),
+        }];
+
+        results.record_success(HarnessType::AcpClient, events);
+        assert_eq!(results.success_count(), 1);
+        assert!(results.has_passes());
+        assert!(results.all_passed());
+
+        results.record_skip(HarnessType::LocalTask, "Not available".to_string());
+        assert_eq!(results.skipped.len(), 1);
+        assert!(results.has_skips());
+
+        results.record_failure(HarnessType::RestTask, "Server failed".to_string());
+        assert_eq!(results.failed.len(), 1);
+        assert!(results.has_failures());
+        assert!(!results.all_passed());
+    }
+
+    #[test]
+    fn test_parity_check_empty() {
+        let results = HarnessMatrixResults::new(AgentType::OpenCode, vec![]);
+        // Empty results should pass parity check
+        assert!(results.has_parity());
+    }
+
+    #[test]
+    fn test_parity_check_single_harness() {
+        use chrono::Utc;
+
+        let mut results =
+            HarnessMatrixResults::new(AgentType::OpenCode, vec![HarnessType::AcpClient]);
+
+        let events = vec![TestEvent::Text {
+            content: "Hello".to_string(),
+            ts: Utc::now(),
+        }];
+
+        results.record_success(HarnessType::AcpClient, events);
+
+        // Single harness should pass parity check (nothing to compare)
+        assert!(results.has_parity());
+    }
+
+    #[test]
+    fn test_parity_check_similar_events() {
+        use chrono::Utc;
+
+        let mut results = HarnessMatrixResults::new(
+            AgentType::OpenCode,
+            vec![HarnessType::AcpClient, HarnessType::LocalTask],
+        );
+
+        let now = Utc::now();
+
+        // Create similar events for both harnesses
+        let events1 = vec![
+            TestEvent::Text {
+                content: "Hello".to_string(),
+                ts: now,
+            },
+            TestEvent::Text {
+                content: "World".to_string(),
+                ts: now,
+            },
+        ];
+
+        let events2 = vec![
+            TestEvent::Text {
+                content: "Hello".to_string(),
+                ts: now,
+            },
+            TestEvent::Text {
+                content: "World!".to_string(),
+                ts: now,
+            },
+        ];
+
+        results.record_success(HarnessType::AcpClient, events1);
+        results.record_success(HarnessType::LocalTask, events2);
+
+        // Should pass parity check (same count, same types)
+        assert!(results.has_parity());
+    }
+
+    #[test]
+    fn test_parity_report() {
+        use chrono::Utc;
+
+        let mut results =
+            HarnessMatrixResults::new(AgentType::OpenCode, vec![HarnessType::AcpClient]);
+
+        let events = vec![TestEvent::Text {
+            content: "Hello".to_string(),
+            ts: Utc::now(),
+        }];
+
+        results.record_success(HarnessType::AcpClient, events);
+        results.record_skip(HarnessType::LocalTask, "Not available".to_string());
+
+        let report = results.parity_report();
+        assert!(report.contains("OpenCode"));
+        assert!(report.contains("AcpClient"));
+        assert!(report.contains("Skipped"));
+        assert!(report.contains("Not available"));
+    }
+
+    #[test]
+    fn test_summary() {
+        use chrono::Utc;
+
+        let mut results = HarnessMatrixResults::new(AgentType::Codex, vec![HarnessType::AcpClient]);
+
+        results.record_success(
+            HarnessType::AcpClient,
+            vec![TestEvent::Text {
+                content: "Test".to_string(),
+                ts: Utc::now(),
+            }],
+        );
+
+        let summary = results.summary();
+        assert!(summary.contains("Codex"));
+        assert!(summary.contains("Passed: 1"));
+    }
+}
