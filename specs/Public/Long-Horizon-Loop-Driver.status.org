@@ -29,7 +29,7 @@
 
 ** M0: Rudimentary Loop Driver (Single Task Execution)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Before building the full loop driver, we implement a minimal Rust version that

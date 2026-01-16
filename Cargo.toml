@@ -86,6 +86,8 @@ members = [
   "crates/config-core",
   # LLM API proxy
   "crates/llm-api-proxy",
+  # Loop driver crates
+  "crates/loop-driver-poc",
   "crates/mock-agent",
   "crates/sandbox-cgroups",
   # Sandbox crates
@@ -218,6 +220,7 @@ e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
 fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
 llm-api-proxy = { path = "./crates/llm-api-proxy" }
+loop-driver-poc = { path = "./crates/loop-driver-poc" }
 mock-agent = { path = "./crates/mock-agent" }
 network-enforcement = { path = "./tests/network-enforcement" }
 overlay-enforcement = { path = "./tests/overlay-enforcement" }

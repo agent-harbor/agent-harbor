@@ -1,0 +1,314 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Evidence capture for loop driver sessions.
+//!
+//! This module handles capturing all artifacts and evidence from agent sessions,
+//! including prompts, transcripts, diffs, and verification results.
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Evidence collector for a single agent session.
+///
+/// Creates a timestamped output directory and captures all session artifacts:
+/// - Task prompt
+/// - ACP message transcript
+/// - Agent stdout/stderr
+/// - Workspace changes (git diff)
+/// - Exit status
+/// - Verification results
+/// - Review summary
+pub struct EvidenceCollector {
+    /// Output directory for this session's evidence
+    output_dir: PathBuf,
+
+    /// Workspace directory being monitored
+    workspace_dir: PathBuf,
+
+    /// ACP transcript buffer
+    acp_transcript: Vec<String>,
+
+    /// Stdout capture buffer
+    stdout_buffer: Vec<String>,
+
+    /// Stderr capture buffer
+    stderr_buffer: Vec<String>,
+}
+
+/// Exit status information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitStatus {
+    /// Exit code (None if killed by signal)
+    pub exit_code: Option<i32>,
+
+    /// Completion reason
+    pub completion_reason: CompletionReason,
+
+    /// Timestamp when session ended
+    pub ended_at: DateTime<Utc>,
+}
+
+/// Reason for session completion
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CompletionReason {
+    /// Agent completed normally
+    Normal,
+
+    /// Session timed out
+    Timeout,
+
+    /// Agent crashed or exited with error
+    Error,
+
+    /// Manually stopped
+    Stopped,
+}
+
+impl EvidenceCollector {
+    /// Create a new evidence collector.
+    ///
+    /// This creates a timestamped output directory under:
+    /// `{workspace}/../loop-driver-runs/{timestamp}_{task_slug}/`
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace_dir` - The workspace directory being monitored
+    /// * `task_description` - Brief description of the task (used for directory name)
+    ///
+    /// # Returns
+    ///
+    /// A new evidence collector ready to capture session artifacts.
+    pub fn new(workspace_dir: &Path, task_description: &str) -> Result<Self> {
+        let workspace_parent =
+            workspace_dir.parent().context("Workspace must have a parent directory")?;
+
+        let runs_dir = workspace_parent.join("loop-driver-runs");
+        fs::create_dir_all(&runs_dir).context("Failed to create loop-driver-runs directory")?;
+
+        // Create slug from task description (alphanumeric + dashes, max 50 chars)
+        let task_slug: String = task_description
+            .chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-')
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .take(50)
+            .collect();
+
+        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let dir_name = format!("{}_{}", timestamp, task_slug);
+        let output_dir = runs_dir.join(dir_name);
+
+        fs::create_dir_all(&output_dir).context("Failed to create evidence output directory")?;
+
+        tracing::info!(
+            output_dir = %output_dir.display(),
+            "Created evidence collection directory"
+        );
+
+        Ok(Self {
+            output_dir,
+            workspace_dir: workspace_dir.to_path_buf(),
+            acp_transcript: Vec::new(),
+            stdout_buffer: Vec::new(),
+            stderr_buffer: Vec::new(),
+        })
+    }
+
+    /// Get the output directory path.
+    pub fn output_dir(&self) -> &Path {
+        &self.output_dir
+    }
+
+    /// Write the initial task prompt.
+    ///
+    /// Creates `01_task_prompt.txt` with the exact prompt sent to the agent.
+    pub fn write_task_prompt(&self, prompt: &str) -> Result<()> {
+        let path = self.output_dir.join("01_task_prompt.txt");
+        fs::write(&path, prompt).context("Failed to write task prompt")?;
+        tracing::debug!("Wrote task prompt to {}", path.display());
+        Ok(())
+    }
+
+    /// Record an ACP message in the transcript.
+    ///
+    /// Messages are buffered and written to `02_acp_transcript.jsonl` on finalize.
+    pub fn record_acp_message(&mut self, message: &str) {
+        self.acp_transcript.push(message.to_string());
+    }
+
+    /// Record stdout output.
+    pub fn record_stdout(&mut self, output: &str) {
+        self.stdout_buffer.push(output.to_string());
+    }
+
+    /// Record stderr output.
+    #[allow(dead_code)]
+    pub fn record_stderr(&mut self, output: &str) {
+        self.stderr_buffer.push(output.to_string());
+    }
+
+    /// Finalize evidence collection and write all artifacts.
+    ///
+    /// This writes:
+    /// - `02_acp_transcript.jsonl` - All ACP messages
+    /// - `03_agent_stdout.txt` - Captured stdout
+    /// - `04_agent_stderr.txt` - Captured stderr
+    /// - `05_workspace_diff.patch` - Git diff of workspace changes
+    /// - `06_exit_status.json` - Exit code and completion reason
+    /// - `07_auto_verification.json` - Verification results (if provided)
+    /// - `REVIEW_THIS.md` - Summary and checklist
+    pub fn finalize(
+        &self,
+        exit_status: &ExitStatus,
+        verification_results: Option<&super::verification::VerificationResults>,
+    ) -> Result<()> {
+        // Write ACP transcript
+        let transcript_path = self.output_dir.join("02_acp_transcript.jsonl");
+        let transcript_content = self.acp_transcript.join("\n");
+        fs::write(&transcript_path, transcript_content)
+            .context("Failed to write ACP transcript")?;
+
+        // Write stdout
+        let stdout_path = self.output_dir.join("03_agent_stdout.txt");
+        let stdout_content = self.stdout_buffer.join("");
+        fs::write(&stdout_path, stdout_content).context("Failed to write stdout")?;
+
+        // Write stderr
+        let stderr_path = self.output_dir.join("04_agent_stderr.txt");
+        let stderr_content = self.stderr_buffer.join("");
+        fs::write(&stderr_path, stderr_content).context("Failed to write stderr")?;
+
+        // Capture workspace diff (if it's a git repository)
+        let diff_path = self.output_dir.join("05_workspace_diff.patch");
+        let diff = self.capture_workspace_diff().unwrap_or_else(|_| {
+            "(Workspace is not a git repository or git diff failed)\n".to_string()
+        });
+        fs::write(&diff_path, diff).context("Failed to write workspace diff")?;
+
+        // Write exit status
+        let exit_status_path = self.output_dir.join("06_exit_status.json");
+        let exit_status_json =
+            serde_json::to_string_pretty(exit_status).context("Failed to serialize exit status")?;
+        fs::write(&exit_status_path, exit_status_json).context("Failed to write exit status")?;
+
+        // Write verification results if provided
+        if let Some(results) = verification_results {
+            let verification_path = self.output_dir.join("07_auto_verification.json");
+            let verification_json = serde_json::to_string_pretty(results)
+                .context("Failed to serialize verification results")?;
+            fs::write(&verification_path, verification_json)
+                .context("Failed to write verification results")?;
+        }
+
+        // Generate review summary
+        self.generate_review_summary(exit_status, verification_results)?;
+
+        tracing::info!(
+            output_dir = %self.output_dir.display(),
+            "Finalized evidence collection"
+        );
+
+        Ok(())
+    }
+
+    /// Capture git diff of workspace changes.
+    fn capture_workspace_diff(&self) -> Result<String> {
+        use std::process::Command;
+
+        let output = Command::new("git")
+            .arg("diff")
+            .arg("HEAD")
+            .current_dir(&self.workspace_dir)
+            .output()
+            .context("Failed to run git diff")?;
+
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            anyhow::bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }
+    }
+
+    /// Generate review summary markdown.
+    fn generate_review_summary(
+        &self,
+        exit_status: &ExitStatus,
+        verification_results: Option<&super::verification::VerificationResults>,
+    ) -> Result<()> {
+        let mut summary = String::new();
+
+        summary.push_str("# Loop Driver Session Review\n\n");
+        summary.push_str(&format!(
+            "**Session ended:** {}\n\n",
+            exit_status.ended_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        summary.push_str(&format!(
+            "**Completion reason:** {:?}\n\n",
+            exit_status.completion_reason
+        ));
+        summary.push_str(&format!("**Exit code:** {:?}\n\n", exit_status.exit_code));
+
+        summary.push_str("## Evidence Files\n\n");
+        summary.push_str("- `01_task_prompt.txt` - The exact prompt sent to the agent\n");
+        summary.push_str("- `02_acp_transcript.jsonl` - All ACP protocol messages\n");
+        summary.push_str("- `03_agent_stdout.txt` - Agent standard output\n");
+        summary.push_str("- `04_agent_stderr.txt` - Agent standard error\n");
+        summary.push_str("- `05_workspace_diff.patch` - Git diff of workspace changes\n");
+        summary.push_str("- `06_exit_status.json` - Exit status details\n");
+
+        if verification_results.is_some() {
+            summary.push_str("- `07_auto_verification.json` - Automated verification results\n");
+        }
+
+        summary.push_str("\n## Review Checklist\n\n");
+
+        if let Some(results) = verification_results {
+            summary.push_str(&format!(
+                "- [{}] Tests passed\n",
+                if results.tests_passed { "x" } else { " " }
+            ));
+            summary.push_str(&format!(
+                "- [{}] Expected files exist\n",
+                if results.expected_files_exist {
+                    "x"
+                } else {
+                    " "
+                }
+            ));
+            summary.push_str(&format!(
+                "- [{}] Status file valid\n",
+                if results.status_file_valid { "x" } else { " " }
+            ));
+        } else {
+            summary.push_str("- [ ] Tests passed (no verification run)\n");
+            summary.push_str("- [ ] Expected files exist (no verification run)\n");
+            summary.push_str("- [ ] Status file valid (no verification run)\n");
+        }
+
+        summary.push_str("- [ ] Code quality acceptable\n");
+        summary.push_str("- [ ] Changes match intent\n");
+        summary.push_str("- [ ] No security issues\n");
+        summary.push_str("- [ ] Documentation updated\n");
+
+        summary.push_str("\n## Next Steps\n\n");
+        summary.push_str("1. Review the workspace diff to understand what changed\n");
+        summary.push_str("2. Check the ACP transcript for agent reasoning\n");
+        summary.push_str("3. Verify tests and verification results\n");
+        summary.push_str("4. Decide whether to accept, reject, or iterate\n");
+
+        let review_path = self.output_dir.join("REVIEW_THIS.md");
+        fs::write(&review_path, summary).context("Failed to write review summary")?;
+
+        Ok(())
+    }
+}
