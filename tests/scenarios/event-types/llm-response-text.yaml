@@ -1,0 +1,23 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: LLM Response Text Event
+tags: [event-types, text, m2]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Say hello'
+        expectedResponse:
+          sessionId: 'text-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'text-test'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Hello! This is a text response test.'
+expect:
+  stopReason: end_turn

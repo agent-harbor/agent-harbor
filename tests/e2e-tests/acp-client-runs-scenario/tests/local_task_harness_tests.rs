@@ -33,6 +33,7 @@ use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::TestHarness;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
+use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -100,6 +101,7 @@ async fn test_local_task_harness_creation() -> Result<()> {
 /// launch a task but will likely fail because mock-agent binary is not available.
 /// The test verifies that the error is properly reported rather than silently ignored.
 #[tokio::test]
+#[serial]
 async fn test_local_task_harness_send_prompt_infrastructure() -> Result<()> {
     init_logging();
     info!("Test: test_local_task_harness_send_prompt_infrastructure");
@@ -240,6 +242,7 @@ async fn test_local_task_harness_stop_reason_tracking() -> Result<()> {
 /// This test demonstrates how to use TestEventMatcher to validate events
 /// received from LocalTaskHarness against scenario expectations.
 #[tokio::test]
+#[serial]
 async fn test_local_task_harness_event_verification() -> Result<()> {
     init_logging();
     info!("Test: test_local_task_harness_event_verification");

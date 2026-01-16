@@ -210,3 +210,4 @@ which = "7.0"
 
 [dev-dependencies]
 # Additional test dependencies if needed
+serial_test = { workspace = true }

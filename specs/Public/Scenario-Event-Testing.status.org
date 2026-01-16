@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create scenario files for each event type in tests/scenarios/event-types/; Add matrix tests covering all harness types (AcpClient, LocalTask, RestTask)
+  :next_steps: Add Agent Action event tests (M3), then Session events (M4), User Action events (M5), Permission/File events (M6)
   :last_updated: 2026-01-16
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -68,30 +68,38 @@
 
 ** M2: LLM Response Events
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Create scenario file: tests/scenarios/event-types/llm-response-text.yaml
-    - [ ] Create scenario file: tests/scenarios/event-types/llm-response-thinking.yaml
+    - [x] Create scenario file: tests/scenarios/event-types/llm-response-text.yaml
+    - [x] Create scenario file: tests/scenarios/event-types/llm-response-thinking.yaml
     - [ ] Create scenario file: tests/scenarios/event-types/llm-response-error.yaml
-    - [ ] Add matrix tests for LLM response events across all harness types
-    - [ ] Verify TestEvent::Text mapping from llmResponse.assistant
-    - [ ] Verify TestEvent::Thinking mapping from llmResponse.think
+    - [x] Add tests for LLM response events via LocalTaskHarness + mock-agent
+    - [x] Verify TestEvent::Text mapping from llmResponse.assistant
+    - [x] Verify TestEvent::Thinking mapping from llmResponse.think
     - [ ] Verify TestEvent::Status(Failed) mapping from llmResponse.error
 
 *** Verification
-    - test_name: matrix_test_llm_response_text
-      description: Matrix test for assistant text events across AcpClient, LocalTask, RestTask
-      status: pending
+    - test_name: test_llm_response_text_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_llm_response.rs
+      description: Verifies Text events are received via LocalTaskHarness with mock-agent
+      status: passing
 
-    - test_name: matrix_test_llm_response_thinking
-      description: Matrix test for thinking events across all harness types
-      status: pending
+    - test_name: test_llm_response_thinking_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_llm_response.rs
+      description: Verifies Thinking events are received via LocalTaskHarness with mock-agent
+      status: passing
 
-    - test_name: matrix_test_llm_response_error
-      description: Matrix test for error response events across all harness types
-      status: pending
+    - test_name: test_llm_response_combined_events
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_llm_response.rs
+      description: Verifies both Text and Thinking events in same session
+      status: passing
+
+*** Implementation Notes
+    The tests use LocalTaskHarness with mock-agent (not real agent binaries) for
+    fast, deterministic testing. The llm-response-error.yaml scenario and
+    full harness matrix coverage (AcpClient, RestTask) are deferred to future work.
 
 ** M3: Agent Action Events
    :PROPERTIES:

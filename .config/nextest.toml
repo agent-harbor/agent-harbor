@@ -81,6 +81,31 @@ retries = 0
 global-timeout = "10m"
 # Disable slow-timeout for single profile since we want tests to run to completion
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
+# Force all LocalTaskHarness tests to run serially to avoid socket conflicts
+test-threads = 1
+
+# Inherit test-group assignments from default profile
+[[profile.single.overrides]]
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs)'
+test-group = 'agentfs'
+
+[[profile.single.overrides]]
+filter = '''
+test(access_point_merges_models_with_prefixes)
+| test(acp_daemon_auto_spawns_and_routes)
+| test(acp_session_joining)
+| test(acp_full_relay)
+| package(acp-client-runs-scenario) & test(/^e2e_live_/)
+| package(acp-client-runs-scenario) & test(/^e2e_translation_/)
+| package(acp-client-runs-scenario) & test(/^e2e_codex_/)
+| package(acp-client-runs-scenario) & test(/^e2e_claude_code_/)
+| package(acp-client-runs-scenario) & test(/^e2e_goose_/)
+| package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
+| package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
+| package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
+| package(acp-client-runs-scenario) & test(/^matrix_/)
+'''
+test-group = 'access-point-daemons'
 
 # Override for matrix tests in default profile - these need longer timeouts
 [[profile.default.overrides]]
