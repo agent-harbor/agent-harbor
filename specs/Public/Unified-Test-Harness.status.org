@@ -533,8 +533,8 @@
    :depends_on: M2
    :END:
 
-   Implement TestHarness for RestTaskManager. This tests the event pipeline from
-   mock-agent through access-point to REST API and SSE streaming.
+   Implement TestHarness for RestTaskManager. This tests the event pipeline by
+   using RestTaskManager.launch_task() with mock-agent specified in the AgentChoice.
 
    *IMPORTANT*: This milestone may require fixes to the REST API event handling
    and SSE streaming infrastructure to ensure all ACP message types are correctly
@@ -542,63 +542,120 @@
 
    *Test Setup (RestTaskManager)*:
 
-   The RestTaskManager harness requires REST server infrastructure:
+   The RestTaskManager uses the same AgentChoice pattern as LocalTaskManager:
 
    1. *Spawn REST Server*:
-      - REST server (ah-rest-server) manages access-point internally
-      - Configure REST server to use mock-agent as agent backend
-      - REST server exposes /api/v1/* endpoints
-      - Health check: GET http://localhost:{port}/health
+      #+begin_src rust
+      // Spawn REST server (ah-rest-server) with ACP support
+      let server_config = ServerConfig {
+          rest_addr: "127.0.0.1:0".parse()?,  // Auto-allocate port
+          acp: AcpConfig { connection_limit: 10, .. },
+          ..Default::default()
+      };
+      let server = Server::with_state(server_config, deps).await?;
+      let server_addr = server.rest_addr();
+      tokio::spawn(async move { server.run().await });
+      #+end_src
 
-   2. *Access-Point Configuration* (via REST server):
-      - REST server spawns access-point with mock-agent
-      - Mock-agent command: `mock-agent --scenario {scenario_path}`
-      - Access-point handles ACP routing to REST session store
+   2. *Create RestTaskManager with REST client*:
+      #+begin_src rust
+      let client = RestClient::new(format!("http://{}", server_addr), auth_config)?;
+      let task_manager = GenericRestTaskManager::new(client);
+      #+end_src
 
-   3. *RestTaskManager Setup*:
-      - Create RestTaskManager with REST client pointing to server
-      - Use GenericRestTaskManager<RestClient>
-      - Call launch_task() to create session
-      - Subscribe via task_events_receiver() for TaskEvent stream
+   3. *Prepare CreateTaskRequest with mock-agent*:
+      #+begin_src rust
+      // Mock-agent CLI: mock-agent --scenario <path> [--scenario-name <name>]
+      let request = CreateTaskRequest {
+          prompt: "Test scenario".to_string(),
+          repo: RepoConfig { mode: GitMode::Clone, url: repo_url, branch: "main" },
+          runtime: RuntimeConfig::Local,
+          agents: vec![AgentChoice {
+              agent: AgentSoftwareBuild { software: "acp".into(), .. },
+              model: "mock".to_string(),
+              count: 1,
+              acp_stdio_launch_command: Some(AcpLaunchCommand::from_command_string(
+                  "mock-agent --scenario tests/scenarios/e2e/simple_text.yaml"
+              )?),
+              ..Default::default()
+          }],
+          ..Default::default()
+      };
+      #+end_src
 
-   4. *SSE Event Flow*:
-      - Mock-agent outputs ACP messages → access-point routes
-      - Access-point sends events to REST server session store
-      - REST server streams events via SSE at /sessions/{id}/events
-      - RestTaskManager receives SessionEvent via SSE
-      - SessionEvent converted to TaskEvent
-      - Test runner converts TaskEvent → TestEvent
+   4. *Launch task and subscribe to SSE events*:
+      #+begin_src rust
+      let response = task_manager.launch_task(params).await?;
+      let session_id = response.session_ids[0].clone();
+      let mut rx = task_manager.task_events_receiver(&session_id);
+
+      // Events arrive via SSE at GET /api/v1/sessions/{session_id}/events
+      while let Ok(task_event) = rx.recv().await {
+          let test_event = convert_task_event_to_test_event(task_event);
+          // ... validate event
+      }
+      #+end_src
+
+   5. *Event Flow*:
+      #+begin_src
+      Test Runner
+          │
+          └─▶ RestTaskManager.launch_task(params)
+                  │ POST /api/v1/tasks
+                  │   body: CreateTaskRequest { agents: [{ acp_stdio_launch_command: "mock-agent ..." }] }
+                  ▼
+          ┌──────────────────────────────────────────────────────────────┐
+          │ REST Server (ah-rest-server)                                 │
+          │   └─▶ SessionService.create_session()                        │
+          │         └─▶ spawns: ah agent start --agent acp               │
+          │               └─▶ mock-agent --scenario scenario.yaml        │
+          │                       │ ACP JSON-RPC (stdout)                │
+          │                       ▼                                      │
+          │               SessionStore.broadcast(SessionEvent)           │
+          └──────────────────────────┬───────────────────────────────────┘
+                                     │ SSE: GET /api/v1/sessions/{id}/events
+                                     ▼
+          ┌──────────────────────────────────────────────────────────────┐
+          │ RestTaskManager.task_events_receiver()                       │
+          │   └─▶ stream_session_events() via SSE                        │
+          │         └─▶ convert_session_event() → TaskEvent              │
+          │               └─▶ broadcast::Sender<TaskEvent>               │
+          └──────────────────────────────────────────────────────────────┘
+                                     │
+                                     ▼
+                        Test harness converts TaskEvent → TestEvent
+      #+end_src
 
    *Event Pipeline Fixes (Potential)*:
 
    The following areas may require fixes to pass this milestone:
 
-   1. *Access-Point → REST Session Store*:
-      - Ensure all ACP message types are captured
-      - Verify session store receives complete event stream
-      - Check event ordering preservation
+   1. *REST Server Agent Spawning*:
+      - Ensure AgentChoice.acp_stdio_launch_command is respected
+      - Verify mock-agent is spawned with correct --scenario argument
 
    2. *REST API SessionEvent Format* (ah-rest-api-contract):
       - File: crates/ah-rest-api-contract/src/types.rs
-      - Verify SessionEvent enum covers all event types
-      - Check SSZ encoding/decoding for all variants
+      - Verify SessionEvent enum covers all event types (Status, Log, ToolUse, etc.)
+      - Ensure JSON serialization is correct for SSE transport
 
    3. *SSE Streaming* (ah-rest-server):
       - File: crates/ah-rest-server/src/handlers/sessions.rs
-      - Verify SSE connection doesn't drop events
-      - Check event serialization for SSE transport
+      - Verify SSE connection includes history (backlog) then live events
+      - Check event serialization: `Event::default().event("session").data(json)`
 
    4. *REST Client Event Reception* (ah-rest-client):
-      - File: crates/ah-rest-client/src/lib.rs
-      - Verify stream_session_events() handles all event types
-      - Check error handling and reconnection
+      - File: crates/ah-rest-client/src/sse.rs
+      - Verify SessionEventStream.connect() handles all event types
+      - Check error handling and automatic reconnection
 
 *** Deliverables
     - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs
     - [ ] Implement TestHarness for RestTaskHarness:
-          - Spawn REST server with mock-agent backend
+          - Spawn REST server with ACP support
           - Create RestTaskManager with REST client
-          - Launch task and subscribe to events
+          - Build CreateTaskRequest with mock-agent acp_stdio_launch_command
+          - Launch task and subscribe to SSE events via task_events_receiver()
           - Convert TaskEvent → TestEvent
     - [ ] Create RestTaskHarnessBuilder:
           - scenario_path: PathBuf
