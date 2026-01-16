@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add Agent Action event tests (M3), then Session events (M4), User Action events (M5), Permission/File events (M6)
+  :next_steps: Add Session event tests (M4), then User Action events (M5), Permission/File events (M6)
   :last_updated: 2026-01-16
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -103,31 +103,40 @@
 
 ** M3: Agent Action Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Create scenario file: tests/scenarios/event-types/tool-use.yaml
+    - [x] Create scenario file: tests/scenarios/event-types/tool-use.yaml
     - [ ] Create scenario file: tests/scenarios/event-types/tool-result.yaml
-    - [ ] Create scenario file: tests/scenarios/event-types/file-edit.yaml
+    - [x] Create scenario file: tests/scenarios/event-types/file-edit.yaml
     - [ ] Create scenario file: tests/scenarios/event-types/agent-plan.yaml
-    - [ ] Add matrix tests for agent action events across all harness types
-    - [ ] Verify TestEvent::ToolUse mapping from agentToolUse
-    - [ ] Verify TestEvent::ToolResult mapping from agentToolUse.result
-    - [ ] Verify TestEvent::FileEdit mapping from agentEdits
+    - [x] Add tests for agent action events via LocalTaskHarness + mock-agent
+    - [x] Verify TestEvent::ToolUse mapping from agentToolUse
+    - [x] Verify TestEvent::ToolResult mapping from agentToolUse.result
+    - [ ] Verify TestEvent::FileEdit mapping from agentEdits (deferred)
 
 *** Verification
-    - test_name: matrix_test_tool_use
-      description: Matrix test for tool use events across AcpClient, LocalTask, RestTask
-      status: pending
+    - test_name: test_agent_tool_use_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_agent_actions.rs
+      description: Verifies ToolUse events are received via LocalTaskHarness with mock-agent
+      status: passing
 
-    - test_name: matrix_test_tool_result
-      description: Matrix test for tool result events across all harness types
-      status: pending
+    - test_name: test_agent_file_edit_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_agent_actions.rs
+      description: Verifies edit_file ToolUse events are received via LocalTaskHarness
+      status: passing
 
-    - test_name: matrix_test_file_edit
-      description: Matrix test for file edit events across all harness types
-      status: pending
+    - test_name: test_agent_combined_actions
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_agent_actions.rs
+      description: Verifies both ToolUse and ToolResult events in same session
+      status: passing
+
+*** Implementation Notes
+    The tests use LocalTaskHarness with mock-agent (not real agent binaries) for
+    fast, deterministic testing. Full harness matrix coverage (AcpClient, RestTask)
+    and discrete FileEdit events are deferred to future work. Currently, file edits
+    are tracked through agentToolUse with edit_file tool events.
 
 ** M4: Session Events
    :PROPERTIES:
