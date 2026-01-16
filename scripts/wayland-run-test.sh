@@ -116,6 +116,14 @@ if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
   fi
 fi
 
+# ffmpeg is required for combined record+stream mode (uses tee muxer)
+if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
+  if ! command -v ffmpeg &>/dev/null; then
+    echo "Error: ffmpeg not found. Required for simultaneous recording and streaming." >&2
+    exit 1
+  fi
+fi
+
 if [[ "$STREAM" == "1" ]]; then
   if ! command -v "$PLAYER" &>/dev/null; then
     echo "Warning: $PLAYER not found. Streaming may not work." >&2
@@ -226,6 +234,13 @@ fi
 export XDG_SESSION_TYPE=wayland
 unset DISPLAY
 
+# Build player command line arguments
+# For mpv: use --no-config for deterministic behavior (no user config surprises in CI)
+PLAYER_ARGS="--no-terminal"
+if [[ "$PLAYER" == "mpv" ]]; then
+  PLAYER_ARGS="--no-config --no-terminal"
+fi
+
 # Start video capture if requested
 if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
   # Both recording and streaming
@@ -233,13 +248,14 @@ if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
   VIDEO_FILE="$RECORDING_DIR/wayland-test-$(date +%Y%m%d-%H%M%S).mp4"
   echo "Recording to $VIDEO_FILE and streaming to $PLAYER..."
 
-  # wf-recorder for recording, pipe output to player for streaming
-  # Note: Streaming Wayland directly is more complex than X11
-  # For now, we record to file and could implement streaming in a future iteration
-  wf-recorder -f "$VIDEO_FILE" &>/dev/null &
+  # Use wf-recorder to output to stdout in matroska format, then use ffmpeg tee muxer
+  # to split the stream to both a file (MP4) and the player (mpegts)
+  wf-recorder -f - -c h264 -m matroska 2>/dev/null |
+    ffmpeg -f matroska -i pipe:0 \
+      -c:v copy -f tee "[f=mp4]$VIDEO_FILE|[f=mpegts]pipe:1" 2>/dev/null |
+    $PLAYER $PLAYER_ARGS - &
   RECORDER_PID=$!
-  echo "Warning: Simultaneous recording and streaming for Wayland is not yet fully implemented."
-  echo "Recording to file only. Streaming support planned for future milestone."
+  STREAM_PID=$RECORDER_PID
 
 elif [[ "$RECORD" == "1" ]]; then
   # Recording only
@@ -252,9 +268,13 @@ elif [[ "$RECORD" == "1" ]]; then
 
 elif [[ "$STREAM" == "1" ]]; then
   # Streaming only
-  echo "Warning: Wayland streaming is not yet implemented."
-  echo "This feature is planned for milestone M11."
-  echo "Continuing without streaming..."
+  echo "Streaming to $PLAYER..."
+
+  # Use wf-recorder to output to stdout in matroska format, then pipe to mpv
+  # mpv can handle matroska container directly
+  wf-recorder -f - -c h264 -m matroska 2>/dev/null |
+    $PLAYER $PLAYER_ARGS - &
+  STREAM_PID=$!
 fi
 
 # Give video capture a moment to start
