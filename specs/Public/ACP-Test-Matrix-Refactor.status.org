@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create tests/matrix_thinking.rs for Anthropic thinking block tests
+  :next_steps: Deprecate live_codex.rs after verifying matrix test coverage
   :last_updated: 2026-01-16
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -253,7 +253,8 @@
 
 ** M4: Agent-Specific Matrix Tests (Thinking Blocks)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M3
    :END:
 
