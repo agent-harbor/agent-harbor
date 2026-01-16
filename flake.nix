@@ -12,6 +12,10 @@
     ];
   };
 
+  # IMPORTANT: Do NOT use `git+file:./vendor/<submodule>` style URLs for flake inputs!
+  # Submodule-based subflakes cause `narHash` mismatch errors in CI because the hash
+  # of the submodule content differs between local checkouts and CI environments.
+  # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
     nixos-modules.url = "github:metacraft-labs/nixos-modules";
 
@@ -47,9 +51,9 @@
       url = "github:metacraft-labs/codetracer-python-recorder?dir=nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Local opencode build from vendor submodule (supports local modifications)
-    opencode-local = {
-      url = "git+file:./vendor/opencode";
+    opencode = {
+      # WARN: `rev` should be kept in sync with <./.git/modules/vendor/opencode/HEAD>
+      url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -65,7 +69,7 @@
       sosumi-docs-downloader,
       pjdfstest-src,
       codetracer-python-recorder,
-      opencode-local,
+      opencode,
       flake-parts,
       ...
     }:
@@ -102,9 +106,9 @@
                   overlays = [ rust-overlay.overlays.default ];
                   config.allowUnfree = true;
                 };
-                # Wrapper for local opencode build from vendor submodule
+                # Wrapper for opencode from flake input (provides `opencode-local` binary)
                 opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
-                  exec ${opencode-local.packages.${system}.default}/bin/opencode "$@"
+                  exec ${lib.getExe opencode.packages.${system}.default} "$@"
                 '';
               in
               [
