@@ -11,6 +11,9 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-mux-core",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
  "ah-scenario-format",
  "anthropic-ai-sdk",
  "anyhow",
@@ -29,6 +32,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "which 7.0.3",
 ]
