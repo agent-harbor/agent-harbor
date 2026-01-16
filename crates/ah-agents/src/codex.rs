@@ -850,6 +850,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

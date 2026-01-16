@@ -236,6 +236,12 @@ pub enum TuiSubcommands {
         /// the user's actual HOME to discover its configuration files.
         #[arg(long = "session-home")]
         session_home: Option<std::path::PathBuf>,
+        /// Path to task manager socket for direct event forwarding
+        ///
+        /// When specified, ACP TaskEvents will be forwarded to this socket for
+        /// integration with LocalTaskManager or RestTaskManager
+        #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
+        task_manager_socket: Option<std::path::PathBuf>,
     },
 }
 
@@ -364,6 +370,7 @@ impl TuiArgs {
                 non_interactive,
                 output_format,
                 session_home,
+                task_manager_socket,
             }) => {
                 let acp_command =
                     ah_domain_types::AcpLaunchCommand::from_command_string(&acp_agent_cmd)
@@ -375,6 +382,7 @@ impl TuiArgs {
                     non_interactive,
                     output_format,
                     session_home,
+                    task_manager_socket,
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }

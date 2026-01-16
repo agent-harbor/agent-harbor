@@ -33,6 +33,9 @@ struct Args {
     /// the user's actual HOME to discover its configuration files.
     #[arg(long = "session-home")]
     session_home: Option<PathBuf>,
+    /// Path to task manager socket for direct event forwarding
+    #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
+    task_manager_socket: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -47,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
         non_interactive: args.non_interactive,
         output_format: args.output_format,
         session_home: args.session_home,
+        task_manager_socket: args.task_manager_socket,
     })
     .await
     .context("acp client failed")

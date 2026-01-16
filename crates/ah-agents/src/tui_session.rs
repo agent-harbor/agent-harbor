@@ -111,8 +111,9 @@ impl TuiSessionConfig {
             pty_cols: self.pty_cols,
             pty_rows: self.pty_rows,
             session_socket_grace_period_ms: 5000,
-            backlog_size: 0,     // TUI doesn't need broadcast/backlog
-            event_cache_size: 0, // TUI consumes events directly
+            backlog_size: 0,           // TUI doesn't need broadcast/backlog
+            event_cache_size: 0,       // TUI consumes events directly
+            task_manager_socket: None, // TUI doesn't use task manager socket by default
         }
     }
 }

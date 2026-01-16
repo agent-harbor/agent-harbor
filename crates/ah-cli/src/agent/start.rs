@@ -168,6 +168,19 @@ pub struct AgentStartArgs {
     /// Servers from this file are merged with --mcp-server flags
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
+
+    /// Path to task manager socket for direct event forwarding
+    ///
+    /// When specified, ACP-compliant agents will forward TaskEvents directly
+    /// to the task manager socket, enabling structured event streaming without
+    /// relying on PTY output parsing. This can also be set via the
+    /// AH_TASK_MANAGER_SOCKET environment variable.
+    #[arg(
+        long = "task-manager-socket",
+        value_name = "PATH",
+        env = "AH_TASK_MANAGER_SOCKET"
+    )]
+    pub task_manager_socket: Option<PathBuf>,
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
@@ -607,6 +620,11 @@ impl AgentStartArgs {
         };
         config = config.output_config(output_config);
 
+        // Set task manager socket path if provided
+        if let Some(socket_path) = &self.task_manager_socket {
+            config = config.task_manager_socket(socket_path.clone());
+        }
+
         // Set model based on agent type and precedence rules
         let model = match agent_type {
             AgentType::Codex => {
@@ -927,6 +945,7 @@ mod tests {
             prompt: Some("test".to_string()),
             agent_flags: None,
             mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
+            task_manager_socket: None,
         };
 
         let result = args.build_agent_config(AgentType::Claude);
@@ -1005,6 +1024,7 @@ mod tests {
             prompt: Some("test".to_string()),
             agent_flags: None,
             mcp_config: Some(config_path),
+            task_manager_socket: None,
         };
 
         let result = args.build_agent_config(AgentType::Claude);

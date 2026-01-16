@@ -370,6 +370,10 @@ pub struct AcpClientConfig {
     ///
     /// This policy is documented in specs/Public/Credentials-Management.md.
     pub session_home: Option<PathBuf>,
+    /// Optional path to task manager socket for direct event forwarding.
+    /// When specified, TaskEvents will be forwarded to this socket for
+    /// integration with LocalTaskManager or RestTaskManager.
+    pub task_manager_socket: Option<PathBuf>,
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
@@ -846,7 +850,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     let uses_tui_format = matches!(output_format, ah_domain_types::OutputFormat::Text);
     let run_viewer = uses_tui_format
         && std::io::stdout().is_terminal()
-        && std::env::var("AH_TASK_MANAGER_SOCKET").is_err()
+        && config.task_manager_socket.is_none()
         && std::env::var("AH_RECORDER_IPC_SOCKET").is_err();
 
     tracing::debug!(
@@ -975,9 +979,14 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     let mut tool_registry = HashMap::<String, AgentActivityRow>::new();
 
     // Optional: forward TaskEvents to the task-manager socket when recording.
+    // The socket path is passed through configuration, not environment variables.
     let socket_session_id = std::env::var("AH_SESSION_ID").unwrap_or_else(|_| session_id.clone());
-    let socket_forwarder = if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
-        spawn_task_event_forwarder(socket_path, socket_session_id.clone()).await
+    let socket_forwarder = if let Some(socket_path) = &config.task_manager_socket {
+        spawn_task_event_forwarder(
+            socket_path.to_string_lossy().to_string(),
+            socket_session_id.clone(),
+        )
+        .await
     } else {
         None
     };

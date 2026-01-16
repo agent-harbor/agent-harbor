@@ -607,6 +607,7 @@ mod tests {
             session_socket_dir: temp_dir,
             sandbox_config: None,
             initial_prompt: None,
+            task_manager_socket: None,
             protocol_version: 1,
             pty_cols: 120,
             pty_rows: 40,
