@@ -18,13 +18,20 @@ pub struct TmuxMultiplexer {
     session_name: String,
     /// If true, assume session already exists and don't call ensure_session()
     assume_session_exists: bool,
+    /// Optional socket name for test sessions (set via TMUX_TEST_SOCKET env var)
+    test_socket: Option<String>,
 }
 
 impl Default for TmuxMultiplexer {
     fn default() -> Self {
+        // Check for test session environment variables
+        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
+        let session_name = std::env::var("TMUX_TEST_SESSION").unwrap_or_else(|_| "ah".to_string());
+
         Self {
-            session_name: "ah".to_string(),
+            session_name,
             assume_session_exists: false,
+            test_socket,
         }
     }
 }
@@ -35,18 +42,26 @@ impl TmuxMultiplexer {
     }
 
     pub fn with_session_name(session_name: String) -> Self {
+        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
         Self {
             session_name,
             assume_session_exists: false,
+            test_socket,
         }
     }
 
     /// Create a tmux multiplexer that assumes the session already exists
     /// (useful for testing with continuous sessions)
     pub fn with_existing_session(session_name: String) -> Self {
+        let test_socket = std::env::var("TMUX_TEST_SOCKET").ok();
+
         // Wait for the session to be ready
         for _ in 0..10 {
-            if Command::new("tmux")
+            let mut cmd = Command::new("tmux");
+            if let Some(ref socket) = test_socket {
+                cmd.args(["-L", socket]);
+            }
+            if cmd
                 .args(["has-session", "-t", &session_name])
                 .output()
                 .map(|o| o.status.success())
@@ -59,7 +74,101 @@ impl TmuxMultiplexer {
         Self {
             session_name,
             assume_session_exists: true,
+            test_socket,
         }
+    }
+
+    /// Clean up stale tmux sockets that may prevent new servers from starting
+    ///
+    /// This is critical for CI environments and test runs where tmux servers may have
+    /// been terminated unexpectedly, leaving stale socket files that prevent new
+    /// servers from starting.
+    ///
+    /// The function checks for stale sockets by:
+    /// 1. Looking in TMUX_TMPDIR or /tmp/tmux-$UID
+    /// 2. Testing if the server is actually running by listing sessions
+    /// 3. Removing sockets for servers that don't respond
+    #[instrument(fields(component = "ah_mux", operation = "cleanup_stale_sockets"))]
+    fn cleanup_stale_tmux_sockets() {
+        use std::env;
+        use std::fs;
+        use std::os::unix::fs::FileTypeExt;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        // Get user ID for socket directory path
+        // On Unix, tmux creates sockets in /tmp/tmux-$UID or $TMUX_TMPDIR/tmux-$UID
+        let uid = Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().to_string().parse::<u32>().ok())
+            .unwrap_or(1000); // Fallback to 1000 if we can't get UID
+
+        // Determine tmux socket directory
+        // tmux uses TMUX_TMPDIR if set, otherwise /tmp/tmux-$UID
+        let socket_dir = if let Ok(tmpdir) = env::var("TMUX_TMPDIR") {
+            PathBuf::from(tmpdir).join(format!("tmux-{}", uid))
+        } else {
+            PathBuf::from("/tmp").join(format!("tmux-{}", uid))
+        };
+
+        debug!(socket_dir = %socket_dir.display(), "Checking for stale tmux sockets");
+
+        if !socket_dir.exists() {
+            debug!("Socket directory does not exist, nothing to clean up");
+            return;
+        }
+
+        // Read all socket files in the directory
+        let entries = match fs::read_dir(&socket_dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(error = %e, "Failed to read tmux socket directory");
+                return;
+            }
+        };
+
+        for entry in entries.flatten() {
+            let socket_path = entry.path();
+            let socket_name = socket_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            // Skip non-socket files
+            // Check if this is a socket by checking the file type
+            let is_socket =
+                socket_path.metadata().ok().map(|m| m.file_type().is_socket()).unwrap_or(false);
+
+            if !socket_name.is_empty() && is_socket {
+                // Try to list sessions on this socket to see if server is alive
+                let test_output = std::process::Command::new("tmux")
+                    .args(["-L", socket_name, "list-sessions"])
+                    .output();
+
+                match test_output {
+                    Ok(output) if output.status.success() => {
+                        debug!(socket = %socket_name, "Socket is active with running server");
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        if stderr.contains("server exited") || stderr.contains("no server running")
+                        {
+                            info!(socket = %socket_name, "Removing stale socket");
+                            if let Err(e) = fs::remove_file(&socket_path) {
+                                warn!(socket = %socket_name, error = %e, "Failed to remove stale socket");
+                            }
+                        } else {
+                            debug!(socket = %socket_name, stderr = %stderr, "Socket test returned error");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(socket = %socket_name, error = %e, "Failed to test socket");
+                    }
+                }
+            }
+        }
+
+        debug!("Stale socket cleanup completed");
     }
 
     /// Run a tmux command and return its output
@@ -67,7 +176,14 @@ impl TmuxMultiplexer {
     fn run_tmux_command(&self, args: &[&str]) -> Result<String, MuxError> {
         debug!("Executing tmux command");
 
-        let output = Command::new("tmux").args(args).output().map_err(|e| {
+        let mut cmd = Command::new("tmux");
+
+        // If we have a test socket, use it to ensure we connect to the test session
+        if let Some(ref socket) = self.test_socket {
+            cmd.args(["-L", socket.as_str()]);
+        }
+
+        let output = cmd.args(args).output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 error!("tmux command not found");
                 MuxError::NotAvailable("tmux")
@@ -405,33 +521,54 @@ impl TestMultiplexer for TmuxMultiplexer {
             return None;
         }
 
+        // Clean up any stale tmux sockets before starting
+        // This is critical for CI environments where previous test runs may have left
+        // stale sockets that prevent new tmux servers from starting
+        Self::cleanup_stale_tmux_sockets();
+
         // Kill any existing session with this name first
         let _ = Command::new("tmux").args(["kill-session", "-t", name]).output();
 
         // Give it a moment to clean up
         thread::sleep(Duration::from_millis(100));
 
-        // Create a new detached session
-        let create_output =
-            Command::new("tmux").args(["new-session", "-d", "-s", name]).output().ok()?;
+        // Use a unique socket name for this test session to ensure complete isolation
+        // This prevents conflicts with user's existing tmux sessions
+        let socket_name = format!("test-{}", name);
+
+        // Create a new detached session using a custom socket
+        let create_output = Command::new("tmux")
+            .args(["-L", &socket_name, "new-session", "-d", "-s", name])
+            .output()
+            .ok()?;
 
         if !create_output.status.success() {
+            let stderr = String::from_utf8_lossy(&create_output.stderr);
+            error!(
+                stderr = %stderr,
+                "Failed to create tmux session - this may indicate a stale socket issue"
+            );
             return None;
         }
 
         // Give it a moment to start
         thread::sleep(Duration::from_millis(200));
 
-        // Verify the session exists
-        let verify_output = Command::new("tmux").args(["has-session", "-t", name]).output().ok()?;
+        // Verify the session exists (using the same socket)
+        let verify_output = Command::new("tmux")
+            .args(["-L", &socket_name, "has-session", "-t", name])
+            .output()
+            .ok()?;
 
         if verify_output.status.success() {
-            // For tmux, we don't strictly need to set TMUX env var if we use -t session_name
-            // But setting it might help some tools detect we are "inside" tmux.
-            // However, setting TMUX env var usually implies we are INSIDE a client attached to it.
-            // Since we are running outside, let's return empty env vars for now,
-            // as TmuxMultiplexer uses session_name explicit targeting.
-            Some((name.to_string(), Vec::new()))
+            // Return the socket name as an environment variable
+            // The multiplexer will need to use this socket to connect to the test session
+            // We use TMUX_TEST_SOCKET as a custom env var for test sessions
+            let env_vars = vec![
+                ("TMUX_TEST_SOCKET".to_string(), socket_name.clone()),
+                ("TMUX_TEST_SESSION".to_string(), name.to_string()),
+            ];
+            Some((name.to_string(), env_vars))
         } else {
             None
         }
@@ -440,7 +577,16 @@ impl TestMultiplexer for TmuxMultiplexer {
     fn stop_session(session_id: &str) {
         use std::process::Command;
 
-        let _ = Command::new("tmux").args(["kill-session", "-t", session_id]).output();
+        // Try to find the socket name from environment
+        // If TMUX_TEST_SOCKET is set, use that socket to kill the session
+        if let Ok(socket_name) = std::env::var("TMUX_TEST_SOCKET") {
+            let _ = Command::new("tmux")
+                .args(["-L", &socket_name, "kill-session", "-t", session_id])
+                .output();
+        } else {
+            // Fall back to default socket
+            let _ = Command::new("tmux").args(["kill-session", "-t", session_id]).output();
+        }
     }
 }
 

@@ -319,7 +319,14 @@ impl Multiplexer for ScreenMultiplexer {
 
         let _ = stuff_command.output();
 
-        let pane_id = std::env::var("WINDOW").unwrap_or_default();
+        // For screen, we don't have reliable pane IDs like tmux
+        // Screen's window concept is different - it's more like a window manager
+        // We'll return the session name as the "pane ID" since operations need the session
+        // In reality, screen commands operate on the current window or need -p to specify
+        // For now, return an identifier that includes session and window info
+        // The actual window targeting in run_command will use session-level commands
+        let pane_id = format!("{}:screen", session_name);
+
         info!(pane_id = %pane_id, direction = ?dir, "Pane split successfully");
         Ok(pane_id)
     }
@@ -390,21 +397,33 @@ impl Multiplexer for ScreenMultiplexer {
 
     #[instrument(skip(self), fields(component = "ah-mux", operation = "focus_window", window_id = %window))]
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
-        debug!(window_id = %window, "Focusing window (reattaching to session)");
+        debug!(window_id = %window, "Focusing window (selecting in screen)");
 
-        // Reattach to the session (this brings it to the foreground)
-        // Note: This behaves differently depending on if we are in a terminal or not.
-        // If running programmatically, this might hang until detach.
-        let output = Command::new("screen").arg("-r").arg(window).output().map_err(|e| {
-            error!(error = %e, window_id = %window, "Failed to reattach to screen session");
-            MuxError::Other(format!("Failed to reattach to screen session: {}", e))
-        })?;
+        // Get session name from environment or use default
+        let session_name = std::env::var("STY").unwrap_or_else(|_| {
+            warn!("STY environment variable not set, assuming session 'ah'");
+            "ah".to_string()
+        });
+
+        // Use screen -X select to switch to a window by title
+        // Screen can select by window title using the select command
+        let output = Command::new("screen")
+            .arg("-S")
+            .arg(&session_name)
+            .arg("-X")
+            .arg("select")
+            .arg(window)
+            .output()
+            .map_err(|e| {
+                error!(error = %e, window_id = %window, "Failed to select screen window");
+                MuxError::Other(format!("Failed to select screen window: {}", e))
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            error!(stderr = %stderr, window_id = %window, "Screen reattach failed");
+            error!(stderr = %stderr, window_id = %window, "Screen window selection failed");
             return Err(MuxError::CommandFailed(format!(
-                "screen reattach failed: {}",
+                "screen window selection failed: {}",
                 stderr
             )));
         }

@@ -786,6 +786,18 @@ test-mux-wezterm:
 test-mux-tilix:
     env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_tilix_comprehensive -- --nocapture
 
+# Run tmux comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
+# tmux is a PTY-based terminal multiplexer that does NOT need any display server
+# Explicitly unset DISPLAY to prove it works without X11
+test-mux-tmux:
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_tmux_comprehensive -- --nocapture
+
+# Run GNU Screen comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
+# screen is a PTY-based terminal multiplexer that does NOT need any display server
+# Explicitly unset DISPLAY to prove it works without X11
+test-mux-screen:
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_screen_comprehensive -- --nocapture
+
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
     just build-cgroup-tests
