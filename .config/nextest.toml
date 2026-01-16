@@ -51,6 +51,7 @@ test-group = 'agentfs'
 #   - e2e_access_point_* (direct access-point mode tests - M31)
 #   - e2e_acp_client_* (ah acp client tests - M32)
 #   - e2e_full_stack_* (full Agent Harbor + LLM Proxy integration tests - M33)
+#   - matrix_* (matrix tests that run across multiple agents - M1, M2, etc.)
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
@@ -64,6 +65,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
 | package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
 | package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
+| package(acp-client-runs-scenario) & test(/^matrix_/)
 '''
 test-group = 'access-point-daemons'
 
@@ -72,4 +74,13 @@ status-level = "fail"
 final-status-level = "fail"
 success-output = "immediate"
 retries = 0
-global-timeout = "1m"
+# Increased from 1m to 10m to accommodate matrix tests that run across multiple agents
+# Matrix tests run 4 agents sequentially, each needing ~2min for tool call scenarios
+global-timeout = "10m"
+# Disable slow-timeout for single profile since we want tests to run to completion
+slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
+
+# Override for matrix tests in default profile - these need longer timeouts
+[[profile.default.overrides]]
+filter = 'package(acp-client-runs-scenario) & test(/^matrix_/)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }

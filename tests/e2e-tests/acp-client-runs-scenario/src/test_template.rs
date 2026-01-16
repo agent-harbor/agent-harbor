@@ -206,15 +206,22 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
-            // 9. Execute scenario - send a simple prompt for now
-            // This is a minimal implementation - full scenario execution
-            // would involve running through the scenario timeline
-            info!("Sending test prompt...");
+            // 9. Execute scenario - extract and send the initial prompt from the scenario
+            // The scenario's effective_initial_prompt() method returns the first user input
+            // from the timeline, which is what the proxy expects to receive
+            let ctx = context.lock().await;
+            let prompt_text = ctx
+                .scenario
+                .effective_initial_prompt()
+                .unwrap_or_else(|| "Say hello".to_string());
+            drop(ctx); // Release lock before async operation
+
+            info!("Sending prompt from scenario: {}", prompt_text);
             let prompt_response = connection
                 .prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: "Say hello".to_string(),
+                        text: prompt_text,
                         annotations: None,
                         meta: None,
                     })],
@@ -323,5 +330,69 @@ mod tests {
 
         // Verify we documented all steps
         assert_eq!(expected_steps.len(), 10, "Should have 10 steps in flow");
+    }
+
+    #[test]
+    fn test_scenario_prompt_extraction() {
+        // Verify that we can extract prompts from scenario files
+        // This test ensures the test template will send the correct prompts
+        let scenarios_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("scenarios")
+            .join("e2e");
+
+        // Test simple_text.yaml
+        let simple_text = scenarios_dir.join("simple_text.yaml");
+        if simple_text.exists() {
+            let scenario =
+                Scenario::from_file(&simple_text).expect("Failed to load simple_text.yaml");
+            assert_eq!(
+                scenario.effective_initial_prompt(),
+                Some("Say hello".to_string()),
+                "simple_text.yaml should have 'Say hello' as initial prompt"
+            );
+        }
+
+        // Test tool_read_file.yaml
+        let tool_read = scenarios_dir.join("tool_read_file.yaml");
+        if tool_read.exists() {
+            let scenario =
+                Scenario::from_file(&tool_read).expect("Failed to load tool_read_file.yaml");
+            assert_eq!(
+                scenario.effective_initial_prompt(),
+                Some("Read the contents of config.json".to_string()),
+                "tool_read_file.yaml should have correct initial prompt"
+            );
+        }
+
+        // Test tool_write_file.yaml
+        let tool_write = scenarios_dir.join("tool_write_file.yaml");
+        if tool_write.exists() {
+            let scenario =
+                Scenario::from_file(&tool_write).expect("Failed to load tool_write_file.yaml");
+            assert_eq!(
+                scenario.effective_initial_prompt(),
+                Some("Create a file called output.txt with the text \"Hello, World!\"".to_string()),
+                "tool_write_file.yaml should have correct initial prompt"
+            );
+        }
+
+        // Test tool_terminal.yaml
+        let tool_terminal = scenarios_dir.join("tool_terminal.yaml");
+        if tool_terminal.exists() {
+            let scenario =
+                Scenario::from_file(&tool_terminal).expect("Failed to load tool_terminal.yaml");
+            assert_eq!(
+                scenario.effective_initial_prompt(),
+                Some("List the files in the current directory".to_string()),
+                "tool_terminal.yaml should have correct initial prompt"
+            );
+        }
     }
 }
