@@ -1,0 +1,330 @@
+# Running GUI Tests on Linux
+
+This guide explains how to run the terminal multiplexer GUI tests in various modes on Linux, including headless execution, video recording, and live streaming.
+
+## Overview
+
+The test suite includes 6 terminal multiplexers divided into two categories:
+
+| Category      | Multiplexers          | Display Required     |
+| ------------- | --------------------- | -------------------- |
+| GUI terminals | kitty, wezterm, tilix | Yes (X11 or Wayland) |
+| PTY-based     | tmux, screen, zellij  | No (terminal only)   |
+
+GUI terminals need a display server (X11 or Wayland) to run. PTY-based multiplexers work in any terminal environment.
+
+## Quick Reference
+
+```bash
+# Run all tests (GUI in Xvfb + PTY without display)
+just test-mux-all
+
+# Run only GUI tests in headless X11
+just test-mux-gui-all
+
+# Run only PTY tests (no display needed)
+just test-mux-pty-all
+
+# Run with video recording
+just test-mux-gui-all --record
+
+# Run in your current desktop session (windows will appear)
+just test-mux-gui-all-local
+```
+
+## Headless X11 Testing (Xvfb)
+
+### Running All GUI Tests
+
+The recommended way to run GUI tests is in a single Xvfb session:
+
+```bash
+just test-mux-gui-all
+```
+
+This runs kitty, wezterm, and tilix tests sequentially in ONE virtual display, which is efficient and creates only one recording if enabled.
+
+### Running Individual Tests
+
+For debugging specific multiplexers:
+
+```bash
+just test-mux-kitty      # Kitty only
+just test-mux-wezterm    # WezTerm only
+just test-mux-tilix      # Tilix only
+```
+
+> **Note:** Each individual target launches its own Xvfb instance. For full test runs, prefer `test-mux-gui-all` to avoid the overhead of multiple Xvfb startups.
+
+### Video Recording
+
+Record the virtual display to an MP4 file:
+
+```bash
+just test-mux-gui-all --record
+```
+
+Or use the environment variable:
+
+```bash
+HEADLESS_GUI_RECORD=1 just test-mux-gui-all
+```
+
+**Recording location:** `target/test-recordings/test-YYYYMMDD-HHMMSS.mp4`
+
+### Live Streaming
+
+Watch the tests run in real-time via mpv:
+
+```bash
+just test-mux-gui-all --stream
+```
+
+Or:
+
+```bash
+HEADLESS_GUI_STREAM=1 just test-mux-gui-all
+```
+
+This opens an mpv window showing the Xvfb display contents.
+
+### Recording + Streaming
+
+Do both simultaneously:
+
+```bash
+just test-mux-gui-all --record --stream
+```
+
+This saves a recording AND shows a live view.
+
+## Headless Wayland Testing (Weston/Cage)
+
+### Running Wayland Tests
+
+WezTerm supports both X11 and Wayland. To test in headless Wayland:
+
+```bash
+just test-mux-wayland-all
+```
+
+Or individually:
+
+```bash
+just test-mux-wezterm-wayland
+```
+
+### Wayland Video Recording
+
+```bash
+just test-mux-wayland-all --record
+```
+
+**Recording location:** `target/test-recordings/wayland-test-YYYYMMDD-HHMMSS.mp4`
+
+> **Technical note:** Wayland recording uses Cage compositor (instead of Weston) because it supports the `wlr-screencopy` protocol required by wf-recorder.
+
+### Wayland Live Streaming
+
+```bash
+just test-mux-wayland-all --stream
+```
+
+## Local Desktop Testing
+
+To run tests in your current desktop session (useful for observing GUI behavior):
+
+```bash
+just test-mux-gui-all-local
+```
+
+> **Warning:** This will spawn actual windows on your display and may interrupt your workflow. The test windows will appear and disappear as tests run.
+
+## PTY-Based Tests (No Display)
+
+Terminal multiplexers that run inside a terminal (tmux, screen, zellij) don't need any display server:
+
+```bash
+just test-mux-pty-all
+```
+
+Individual tests:
+
+```bash
+just test-mux-tmux
+just test-mux-screen
+just test-mux-zellij
+```
+
+These tests explicitly unset `DISPLAY` to verify they work in pure TTY environments.
+
+## Complete Test Suite
+
+Run everything (GUI + PTY):
+
+```bash
+just test-mux-all
+```
+
+With recording for GUI tests:
+
+```bash
+just test-mux-all --record
+```
+
+## Running Arbitrary Programs
+
+The wrapper scripts can run any program, not just tests.
+
+### X11/Xvfb
+
+```bash
+# Run any command in a virtual X11 display
+just xvfb-run <command> [args...]
+
+# With recording
+just xvfb-run-record <command> [args...]
+
+# With streaming
+just xvfb-run-stream <command> [args...]
+
+# Examples:
+just xvfb-run firefox --screenshot /tmp/screenshot.png https://example.com
+just xvfb-run-record glxgears
+just xvfb-run-stream kitty
+```
+
+### Wayland
+
+```bash
+# Run any command in a headless Wayland compositor
+just wayland-run <command> [args...]
+
+# With recording
+just wayland-run-record <command> [args...]
+
+# With streaming
+just wayland-run-stream <command> [args...]
+
+# Examples:
+just wayland-run weston-info
+just wayland-run-record wezterm
+```
+
+### Direct Script Usage
+
+For more control, use the scripts directly:
+
+```bash
+# X11
+./scripts/xvfb-run-test.sh [--record] [--stream] <command> [args...]
+
+# Wayland
+./scripts/wayland-run-test.sh [--record] [--stream] <command> [args...]
+```
+
+## Configuration
+
+### Environment Variables
+
+| Variable                     | Default                  | Description                    |
+| ---------------------------- | ------------------------ | ------------------------------ |
+| `HEADLESS_GUI_RECORD`        | `0`                      | Set to `1` to enable recording |
+| `HEADLESS_GUI_STREAM`        | `0`                      | Set to `1` to enable streaming |
+| `HEADLESS_GUI_RECORDING_DIR` | `target/test-recordings` | Directory for recordings       |
+| `HEADLESS_GUI_RESOLUTION`    | `1920x1080`              | Display resolution             |
+| `HEADLESS_GUI_DEPTH`         | `24`                     | Color depth                    |
+| `HEADLESS_GUI_FRAMERATE`     | `30`                     | Video framerate                |
+| `HEADLESS_GUI_PLAYER`        | `mpv`                    | Video player for streaming     |
+
+### Example: Custom Recording Directory
+
+```bash
+HEADLESS_GUI_RECORDING_DIR=/tmp/my-recordings just test-mux-gui-all --record
+```
+
+## Output Files
+
+### Recording Files
+
+All recordings are saved to `target/test-recordings/` (or `$HEADLESS_GUI_RECORDING_DIR`):
+
+```
+target/test-recordings/
+├── test-20260116-143052.mp4           # X11 recording
+├── test-20260116-144523.mp4           # Another X11 recording
+└── wayland-test-20260116-150312.mp4   # Wayland recording
+```
+
+File naming:
+
+- X11: `test-YYYYMMDD-HHMMSS.mp4`
+- Wayland: `wayland-test-YYYYMMDD-HHMMSS.mp4`
+
+### Viewing Recordings
+
+```bash
+# Play a recording
+mpv target/test-recordings/test-20260116-143052.mp4
+
+# Get recording info
+ffprobe target/test-recordings/test-20260116-143052.mp4
+```
+
+## Troubleshooting
+
+### "Xvfb not found"
+
+Ensure you're in the nix development shell:
+
+```bash
+nix develop
+# or if using direnv, it should activate automatically
+```
+
+### "weston not found" or "wf-recorder not found"
+
+The nix shell needs to be reloaded after recent flake updates:
+
+```bash
+direnv reload
+# or
+exit  # exit current shell
+nix develop  # re-enter
+```
+
+### Tests pass locally but fail in CI
+
+- GUI tests require the `bare-metal` runner label for hardware access
+- Check if `XDG_RUNTIME_DIR` is set (required for Wayland)
+- Review the uploaded recording artifacts for visual debugging
+
+### GLX/OpenGL errors with Kitty
+
+Kitty is GPU-accelerated but falls back to software rendering in Xvfb. Minor GLX warnings are expected and don't affect test results:
+
+```
+[glfw error 65544]: process_desktop_settings: failed with error...
+```
+
+### Recording file is empty or very small
+
+- Ensure the command ran long enough to capture frames
+- Check that ffmpeg/wf-recorder started before the command finished
+- Try increasing the test timeout
+
+## CI Integration
+
+The GitHub Actions workflow (`.github/workflows/gui-tests.yml`) runs:
+
+1. **gui-tests-x11**: All GUI tests in Xvfb with recording
+2. **gui-tests-wayland**: WezTerm in headless Weston with recording
+3. **pty-tests**: All PTY tests without display
+
+On test failure, recordings are uploaded as artifacts and retained for 7 days.
+
+## See Also
+
+- [Headless GUI Testing Status](../../specs/Public/Headless-GUI-Testing-Linux.status.org) - Implementation status and technical details
+- [xvfb-run-test.sh](../../scripts/xvfb-run-test.sh) - X11 wrapper script
+- [wayland-run-test.sh](../../scripts/wayland-run-test.sh) - Wayland wrapper script
