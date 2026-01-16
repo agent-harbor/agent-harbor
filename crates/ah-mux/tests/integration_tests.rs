@@ -1180,7 +1180,6 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", feature = "tilix"))]
     #[serial_test::file_serial]
-    #[ignore = "TODO: Fix infrastructure issues with tilix"]
     fn test_tilix_comprehensive() {
         let log_file =
             init_tracing_with_file("tilix_comprehensive").expect("Failed to initialize tracing");
