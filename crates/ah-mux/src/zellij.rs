@@ -319,36 +319,38 @@ impl Multiplexer for ZellijMultiplexer {
         )
     )]
     fn run_command(&self, pane: &PaneId, cmd: &str, opts: &CommandOptions) -> Result<(), MuxError> {
-        // Launch a new pane in the appropriate Zellij session:
+        // Send a command to the focused pane in the appropriate Zellij session:
         // - inside Zellij: use `ZELLIJ_SESSION_NAME`
         // - outside Zellij: derive the session name from the pane identifier.
         let session_name_env = std::env::var("ZELLIJ_SESSION_NAME").ok();
         let session_name =
             session_name_env.as_deref().unwrap_or_else(|| pane_to_session_name(pane));
 
-        let mut zellij_cmd = Command::new("zellij");
-        zellij_cmd.arg("--session").arg(session_name).arg("run");
+        // First, send the command text to the focused pane
+        let mut write_chars_cmd = Command::new("zellij");
+        write_chars_cmd
+            .arg("--session")
+            .arg(session_name)
+            .arg("action")
+            .arg("write-chars");
 
         if let Some(env) = opts.env {
             for (key, value) in env {
-                zellij_cmd.env(key, value);
+                write_chars_cmd.env(key, value);
             }
-        }
-
-        if let Some(cwd) = opts.cwd {
-            zellij_cmd.arg("--cwd").arg(cwd);
         }
 
         // Treat `cmd` as a full shell command line for parity with other
         // multiplexers. Invoke it via `sh -lc` so complex commands work.
-        zellij_cmd.arg("--").arg("sh").arg("-lc").arg(cmd);
+        let full_cmd = format!("sh -lc {}", cmd);
+        write_chars_cmd.arg(full_cmd);
 
-        let output = zellij_cmd.output().map_err(|e| {
+        let output = write_chars_cmd.output().map_err(|e| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_run_command",
                 error = %e,
-                "Failed to execute zellij run command"
+                "Failed to execute zellij action write-chars command"
             );
             if e.kind() == std::io::ErrorKind::NotFound {
                 MuxError::NotAvailable("zellij")
@@ -360,7 +362,44 @@ impl Multiplexer for ZellijMultiplexer {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(MuxError::CommandFailed(format!(
-                "zellij run failed: {}",
+                "zellij action write-chars failed: {}",
+                stderr
+            )));
+        }
+
+        // Then, send an Enter key (ASCII 13) to execute the command
+        let mut write_enter_cmd = Command::new("zellij");
+        write_enter_cmd
+            .arg("--session")
+            .arg(session_name)
+            .arg("action")
+            .arg("write")
+            .arg("13");
+
+        if let Some(env) = opts.env {
+            for (key, value) in env {
+                write_enter_cmd.env(key, value);
+            }
+        }
+
+        let output = write_enter_cmd.output().map_err(|e| {
+            error!(
+                component = "ah-mux",
+                operation = "zellij_run_command",
+                error = %e,
+                "Failed to execute zellij action write enter command"
+            );
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MuxError::NotAvailable("zellij")
+            } else {
+                MuxError::Io(e)
+            }
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij action write 13 failed: {}",
                 stderr
             )));
         }
@@ -650,6 +689,24 @@ mod tests {
             name
         );
         None
+    }
+
+    /// Helper to count panes in a Zellij session using dump-layout
+    fn count_panes_in_session(session_name: &str) -> Option<usize> {
+        let output = Command::new("zellij")
+            .args(["--session", session_name, "action", "dump-layout"])
+            .output()
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        let layout_str = String::from_utf8_lossy(&output.stdout);
+        // Count occurrences of "pane" in the KDL layout output
+        // This is a simple heuristic - each pane block in KDL contains "pane"
+        let pane_count = layout_str.matches("pane").count();
+        Some(pane_count)
     }
 
     /// Helper to kill the Zellij session
@@ -1895,5 +1952,130 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         let windows_after = mux.list_windows(Some(&session_name)).unwrap_or_default();
         assert!(windows_after.is_empty() || !windows_after.iter().any(|w| w == &session_name));
+    }
+
+    #[test]
+    #[serial_test::file_serial]
+    fn test_run_command_does_not_create_panes() {
+        init_tracing();
+
+        // Skip this test in CI: zellij behaviour have limitations in our CI
+        if std::env::var("CI").is_ok() {
+            eprintln!("Skipping test_run_command_does_not_create_panes in CI");
+            return;
+        }
+
+        let session_name = format!("test-no-new-panes-{}", std::process::id());
+
+        // Start Zellij session
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => panic!(
+                "Zellij is not available or failed to start. Please install Zellij to run this test."
+            ),
+        };
+
+        env::set_var("ZELLIJ_SESSION_NAME", &session);
+
+        let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
+
+        // Get initial pane count
+        let initial_pane_count =
+            count_panes_in_session(&session).expect("Failed to get initial pane count");
+        debug!("Initial pane count: {}", initial_pane_count);
+
+        // Run a command using run_command (the new implementation)
+        let cmd_opts = CommandOptions {
+            cwd: None,
+            env: None,
+        };
+        let pane_id = format!("zellij-pane-{}", session);
+
+        mux.run_command(&pane_id, "echo 'test command execution'", &cmd_opts)
+            .expect("Failed to run command");
+
+        // Give a moment for any potential pane creation to complete
+        thread::sleep(Duration::from_millis(500));
+
+        // Get pane count after running command
+        let after_pane_count =
+            count_panes_in_session(&session).expect("Failed to get pane count after command");
+        debug!("Pane count after run_command: {}", after_pane_count);
+
+        // Verify that no new panes were created
+        assert_eq!(
+            initial_pane_count, after_pane_count,
+            "run_command should not create new panes. Initial: {}, After: {}",
+            initial_pane_count, after_pane_count
+        );
+
+        env::remove_var("ZELLIJ_SESSION_NAME");
+        kill_zellij_session(&session);
+    }
+
+    #[test]
+    #[serial_test::file_serial]
+    fn test_split_pane_creates_new_panes() {
+        init_tracing();
+
+        // Skip this test in CI: zellij behaviour have limitations in our CI
+        if std::env::var("CI").is_ok() {
+            eprintln!("Skipping test_split_pane_creates_new_panes in CI");
+            return;
+        }
+
+        let session_name = format!("test-split-creates-panes-{}", std::process::id());
+
+        // Start Zellij session
+        let session = match start_zellij_session(&session_name) {
+            Some(s) => s,
+            None => panic!(
+                "Zellij is not available or failed to start. Please install Zellij to run this test."
+            ),
+        };
+
+        env::set_var("ZELLIJ_SESSION_NAME", &session);
+
+        let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
+
+        // Get initial pane count
+        let initial_pane_count =
+            count_panes_in_session(&session).expect("Failed to get initial pane count");
+        debug!("Initial pane count before split: {}", initial_pane_count);
+
+        // Split pane (this should create a new pane)
+        let cmd_opts = CommandOptions {
+            cwd: None,
+            env: None,
+        };
+
+        mux.split_pane(
+            Some(&session),
+            None,
+            SplitDirection::Vertical,
+            None,
+            &cmd_opts,
+            Some("echo 'split pane test'"),
+        )
+        .expect("Failed to split pane");
+
+        // Give a moment for pane creation to complete
+        thread::sleep(Duration::from_millis(500));
+
+        // Get pane count after splitting
+        let after_split_pane_count =
+            count_panes_in_session(&session).expect("Failed to get pane count after split");
+        debug!("Pane count after split_pane: {}", after_split_pane_count);
+
+        // Verify that a new pane was created
+        assert!(
+            after_split_pane_count > initial_pane_count,
+            "split_pane should create new panes. Initial: {}, After: {}",
+            initial_pane_count,
+            after_split_pane_count
+        );
+
+        env::remove_var("ZELLIJ_SESSION_NAME");
+        kill_zellij_session(&session);
     }
 }
