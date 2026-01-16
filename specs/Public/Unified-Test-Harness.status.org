@@ -175,6 +175,67 @@
    - Has nix flake for easy local builds
    - Supports ACP mode via `goose acp` subcommand
 
+   *IMPORTANT*: Enabling Goose may require fixes in multiple codebases:
+   - *LLM API Proxy* (crates/llm-api-proxy): Goose uses OpenAI-style API; the proxy's
+     response format or streaming behavior may need adjustments
+   - *Goose itself* (vendor/goose): ACP protocol handling, tool execution format,
+     or message routing may need patches
+   - *AgentBehavior trait*: Once Goose works, its quirks must be documented in the
+     agent_types.rs behavior implementation
+
+** Agent Quirks and Behavioral Differences
+
+   The ACP protocol specification defines expected behaviors, but agents do not
+   implement the spec identically. The matrix testing infrastructure handles these
+   differences through the =AgentBehavior= trait.
+
+*** Current Quirk Status
+
+    *Confirmed Quirks* (OpenCode only):
+    | Agent    | Quirk                        | Expected Behavior              | Actual Behavior                |
+    |----------+------------------------------+--------------------------------+--------------------------------|
+    | OpenCode | Cancellation stop reason     | =StopReason::Cancelled=        | =StopReason::EndTurn=          |
+    | OpenCode | Mode update notifications    | Emits =CurrentModeUpdate=      | Does NOT emit mode updates     |
+    | OpenCode | Permission request timing    | Proactive permission requests  | Only on-demand before actions  |
+
+    *Assumed Spec-Compliant* (pending confirmation):
+    - Codex: No quirks documented yet; marked as spec-compliant by default
+    - ClaudeCode: No quirks documented yet; marked as spec-compliant by default
+    - Goose: Excluded from tests; quirks unknown
+
+*** Quirk Validation Status
+
+    The current matrix test infrastructure provides the framework for quirk handling,
+    but *empirical validation is incomplete*:
+
+    1. *OpenCode*: Quirks confirmed through live E2E testing
+    2. *Codex*: Assumed compliant - needs live testing to confirm or discover quirks
+    3. *ClaudeCode*: Assumed compliant - needs live testing to confirm or discover quirks
+    4. *Goose*: Not yet testable - mock proxy integration issues block testing
+
+    *Key Gap*: Running the full matrix test suite with live agents would reveal
+    additional quirks. The current "assumed compliant" status for Codex and ClaudeCode
+    should be validated through comprehensive E2E testing.
+
+*** Behavior-Aware Assertions
+
+    The unified test harness must integrate with the existing =AgentBehavior= trait
+    (defined in tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs):
+
+    #+begin_src rust
+    pub trait AgentBehavior: Send + Sync {
+        fn expected_cancellation_stop_reason(&self) -> StopReason;
+        fn emits_mode_updates(&self) -> bool;
+        fn emits_permission_requests_proactively(&self) -> bool;
+        fn known_quirks(&self) -> Vec<&'static str>;
+    }
+    #+end_src
+
+    The =TestHarness= trait implementations should use =AgentBehavior= to:
+    - Adjust expected stop reasons per agent
+    - Skip mode update assertions for agents that don't emit them
+    - Handle permission request timing differences
+
 * Milestones
 
 ** M0: TestHarness Trait Definition
@@ -541,6 +602,28 @@
    Vendor the Goose repository to enable local builds and modifications for
    fixing the mock proxy integration issues.
 
+   *IMPORTANT*: This milestone requires experimentation and debugging across multiple
+   codebases. The Goose agent currently hangs when receiving prompt responses from
+   the mock LLM proxy. Fixing this may involve:
+
+   1. *LLM API Proxy fixes* (crates/llm-api-proxy):
+      - OpenAI streaming response format compatibility
+      - SSE event structure (data: prefix, event types)
+      - Response headers (Content-Type, Transfer-Encoding)
+      - Tool call response format for OpenAI function calling
+
+   2. *Goose codebase modifications* (vendor/goose):
+      - ACP message parsing and validation
+      - Response timeout handling
+      - Streaming response consumption
+      - Tool execution ID handling
+
+   3. *Debugging approach*:
+      - Enable verbose logging in both proxy and Goose
+      - Capture raw HTTP traffic for analysis
+      - Compare with known-working OpenAI API calls
+      - Test with real OpenAI API to isolate proxy vs Goose issues
+
 *** Deliverables
     - [ ] Add Goose as git submodule in vendor/goose:
           - git submodule add https://github.com/block/goose vendor/goose
@@ -549,9 +632,18 @@
           - Create goose-local-wrapper similar to opencode-local-wrapper
           - Add goose-local to aiCodingAgentsForSystem list
     - [ ] Verify goose-local builds successfully in nix dev shell
+    - [ ] Debug Goose hang issue:
+          - Capture HTTP traffic between Goose and proxy
+          - Compare request/response format with working agents
+          - Identify root cause (proxy format vs Goose parsing)
+    - [ ] Apply fixes to LLM API Proxy if needed:
+          - Document what was wrong in proxy
+          - Ensure fix doesn't break other agents
+    - [ ] Apply fixes to Goose if needed:
+          - Document patches made to vendor/goose
+          - Consider upstreaming fixes to block/goose
     - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/goose_harness_test.rs
     - [ ] Test goose-local with simple_text scenario via AcpClientHarness
-    - [ ] Document any Goose modifications needed for compatibility
 
 *** Verification
     - test_name: test_goose_local_builds
@@ -567,6 +659,8 @@
 *** Key Source Files
     - vendor/goose/ (new submodule)
     - flake.nix (goose-local input)
+    - crates/llm-api-proxy/src/test_server.rs (potential fixes)
+    - crates/llm-api-proxy/src/openai_routes.rs (potential fixes)
 
 ** M6: Enable Goose in All Test Matrix Dimensions
    :PROPERTIES:
@@ -575,17 +669,25 @@
    :END:
 
    Once Goose is vendored and the unified harness is complete, enable Goose
-   in all test matrix dimensions.
+   in all test matrix dimensions. This milestone also includes documenting any
+   Goose-specific quirks discovered during testing.
 
 *** Deliverables
-    - [ ] Investigate and fix Goose mock proxy integration issue:
-          - Debug why Goose hangs on prompt response
-          - Check OpenAI API format compatibility
-          - Fix in vendor/goose if needed, or in llm-api-proxy
-    - [ ] Update matrix_simple.rs to include Goose
+    - [ ] Update matrix_simple.rs to include Goose in agent list
     - [ ] Update matrix_tools.rs to include Goose (if tool calls work)
+    - [ ] Run simple_text scenario with Goose, observe and document any quirks:
+          - Cancellation stop reason behavior
+          - Mode update emission behavior
+          - Permission request timing
+          - Any other deviations from ACP spec
+    - [ ] Update AgentBehavior implementation for Goose in agent_types.rs:
+          - Implement expected_cancellation_stop_reason()
+          - Implement emits_mode_updates()
+          - Implement emits_permission_requests_proactively()
+          - Populate known_quirks() with discovered deviations
     - [ ] Run full matrix tests with Goose across all harness types
-    - [ ] Document any Goose-specific quirks or limitations
+    - [ ] Update Quirk Status table in this status file with Goose findings
+    - [ ] Add Goose-specific test scenarios if needed (for unique behaviors)
 
 *** Verification
     - test_name: matrix_goose_simple_text_all_harnesses
@@ -593,8 +695,14 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
 
+    - test_name: test_goose_behavior_documented
+      description: Goose AgentBehavior implementation matches observed behavior
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
+
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+    - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs (AgentBehavior for Goose)
     - vendor/goose/ (potential fixes)
 
 * References
@@ -607,5 +715,7 @@
   - crates/ah-core/src/rest_task_manager.rs - RestTaskManager implementation
   - crates/mock-agent/src/executor.rs - Mock-agent ACP implementation
   - crates/ah-agents/src/session_entry.rs - UnifiedSessionEntry for access-point
+  - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentBehavior trait and quirks
+  - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs - Behavior-aware assertions
   - https://github.com/block/goose - Goose AI coding agent
 
