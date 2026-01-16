@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create tests/matrix_tools.rs with tool call matrix tests
+  :next_steps: Create tests/matrix_multi_turn.rs with multi-turn conversation matrix tests
   :last_updated: 2026-01-16
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -149,7 +149,8 @@
 
 ** M2: Tool Call Matrix Tests (Parallel with Old Tests)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M1
    :END:
 
