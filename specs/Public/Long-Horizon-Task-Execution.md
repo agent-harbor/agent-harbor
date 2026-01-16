@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2025-12-14
+last_updated: 2026-01-15
 ---
 
 # Long-Horizon Task Execution
@@ -64,34 +64,203 @@ This specification defines the architecture and behaviors for:
 - **Research Agent**: Activated if the implementation agent is detected to have abandoned goals due to technical difficulties. It uses web search to find solutions and forks the session from the point of divergence.
 - **Anti-Halting Measures**: A set of localized measures that ensure agents (implementation, review, etc.) do not get stuck, transparent to the supervisor.
 
+## Execution Loop
+
+The long-horizon execution loop is driven by a simple state machine that launches agents via the `ah acp` command. All agents run as **ACP servers** (not just external programs) because the loop driver may need to send **follow-up messages** to agents when they fail to deliver on their goals—for example, when the agent claims tests pass but verification shows they don't, or when output doesn't conform to the required schema.
+
+### Loop Structure
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  STEP 1: Launch Implementation Agent (via `ah acp`)                     │
+│                                                                         │
+│  Prompt: "Read the status file at <path> and implement the next         │
+│           milestone. Update deliverable checkboxes as you complete      │
+│           them. Signal completion by updating the milestone status."    │
+│                                                                         │
+│  → Loop driver monitors ACP session for completion signal               │
+│  → Anti-halting measures run transparently (stall detection, etc.)      │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  STEP 2: Launch Coordinator Review Agent (via `ah acp`)                 │
+│                                                                         │
+│  The coordinator examines the implementation agent's changes and logs   │
+│  to determine:                                                          │
+│    a) Whether abandonment occurred (agent deviated due to blockers)     │
+│    b) Which review agents should be invoked for this milestone          │
+│                                                                         │
+│  Output: JSON with either:                                              │
+│    - { "outcome": "deliver-expert-help", ... } → triggers research      │
+│    - { "outcome": "request-reviews", "reviewers": [...] }               │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  STEP 3: Launch Review Agents (via `ah acp`)                            │
+│                                                                         │
+│  Execution modes:                                                       │
+│    • SEQUENTIAL: Each reviewer runs in the main workspace, seeing       │
+│      fixes from previous reviewers. Simpler but slower.                 │
+│                                                                         │
+│    • PARALLEL: Requires AgentFS workspace branching. Each reviewer      │
+│      gets an isolated copy-on-write workspace via:                      │
+│        FsSnapshotProvider::branch_from_snapshot()                       │
+│      Fixes are merged after all reviewers complete.                     │
+│                                                                         │
+│  Each reviewer outputs JSON per the Shared Review Harness schema.       │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  STEP 4: Launch Supervisor Agent (via `ah acp`)                         │
+│                                                                         │
+│  The supervisor:                                                        │
+│    1. Merges fixes from review agents (resolving conflicts)             │
+│    2. Runs the project test suite to verify integrity                   │
+│    3. Updates the status file to reflect progress                       │
+│    4. Decides next action:                                              │
+│       - CONTINUE_DEVELOPMENT → loop back to Step 1 (same milestone)     │
+│       - NEW_REVIEW_ROUND → loop back to Step 3 (re-review merged code)  │
+│       - DEVELOPMENT_COMPLETE → exit loop successfully                   │
+│       - NOTIFY_MANAGEMENT → pause for human input                       │
+│       - STOP_DEVELOPMENT → exit loop with failure                       │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why ACP Instead of Simple Subprocess Execution?
+
+The loop driver uses the [Agent Control Protocol (ACP)](ACP.md) for all agent interactions because:
+
+1. **Verification and Correction**: The driver can send follow-up prompts when agents fail to deliver on their claims. For example:
+   - Agent claims "all tests pass" but the loop driver runs verification and finds failures → send correction request with actual test output
+   - Reviewer outputs malformed JSON → request schema-compliant output
+   - Agent marks deliverable complete but verification criteria fail → request fixes
+
+2. **Structured Communication**: ACP provides typed messages for tool calls, terminal commands, and completion signals—enabling reliable detection of agent state and verification of claims.
+
+3. **Unified Infrastructure**: The same `ah acp` command and ACP client infrastructure handles all agent types (implementation, review, supervisor), simplifying the loop driver implementation.
+
+### Workspace Isolation for Parallel Reviews
+
+When `[code_review] parallel = true`, reviewers need isolated workspaces so they can make changes without interfering with each other. The loop driver handles this by:
+
+1. **Creating a base snapshot** before launching reviewers (calling internal snapshot functions)
+2. **Launching reviewer sessions via ACP** - using `_ah/branch_create` to spawn sessions that branch from the snapshot
+
+Since the loop driver is part of the same binary, it calls internal functions directly rather than spawning external processes.
+
+**v1 (Sequential)**: Uses existing `AcpAgentSession` infrastructure:
+
+```rust
+// Launch reviewer sessions sequentially using AcpAgentSession
+for reviewer in selected_reviewers {
+    let config = AcpSessionConfig {
+        agent_command: reviewer.agent_command(),
+        workspace_dir: Some(workspace_path.clone()),
+        initial_prompt: Some(reviewer.prompt.clone()),
+        ..Default::default()
+    };
+    let mut session = AcpAgentSession::new(session_id, config)?;
+    session.start().await?;
+
+    // Wait for reviewer to complete, collect JSON output
+    let result = wait_for_completion(&mut session).await?;
+    reviewer_results.push(parse_reviewer_output(result)?);
+}
+```
+
+**Future (Parallel with branching)**: Uses ACP extension methods once implemented:
+
+```rust
+// Create base snapshot (internal function call)
+let snapshot = ah_snapshot_service::take_snapshot(SnapshotRequest {
+    workspace: &workspace_path,
+    label: Some("pre-review-m3".into()),
+    ..Default::default()
+}).await?;
+
+// Launch reviewer sessions via _ah/branch_create (see ACP.extensions.md)
+for reviewer in selected_reviewers {
+    let response = acp_client.request("_ah/branch_create", json!({
+        "sessionId": impl_session_id,
+        "from": { "snapshotId": snapshot.id },
+        "branch": {
+            "name": format!("review-{}", reviewer.name),
+            "prompt": reviewer.prompt,
+            "agents": [{ "type": reviewer.agent_type }],
+            "agentStartOptions": { "workingCopy": "worktree" }
+        }
+    })).await?;
+    // response.newSessions contains the ACP session IDs
+}
+```
+
+The `_ah/branch_create` method (documented in [ACP.extensions.md](../ACP.extensions.md)) handles workspace branching and session creation. Each reviewer works in their own branch, and their changes are merged after completion.
+
+Without CoW filesystem support (AgentFS, ZFS, Btrfs), reviews fall back to sequential execution in the shared workspace.
+
 ## Agent Anti-Halting
 
-Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The supervisor generally does not need to care about this; it relies on the underlying infrastructure to keep agents moving. See [Agent Anti-Halting](Agent-Anti-Halting.md).
+Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The loop driver (not the supervisor agent) applies these measures transparently to all agent sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md).
 
-## Supervisor Agent
+## Implementation Agent (Step 1)
+
+The implementation agent is the primary coding agent that executes milestone work. See [Implementation-Agent.md](Implementation-Agent.md) for the full prompt specification.
+
+The implementation agent is launched with a prompt instructing it to:
+
+1. Read the status file and understand the current milestone goals
+2. Implement the required deliverables
+3. Update deliverable checkboxes as work is completed
+4. Run verification criteria to confirm correctness
+5. Signal completion by updating the milestone status
+
+### Completion Detection
+
+The loop driver monitors the ACP session for completion signals:
+
+1. **Explicit Signal**: Agent updates milestone status to "completed" in the status file
+2. **Session End**: Agent terminates normally (exit code 0)
+3. **Implicit Idle**: Agent produces no tool calls for a configured duration (with anti-halting measures having been attempted)
+
+Upon detecting completion, the loop driver proceeds to Step 2 (Coordinator).
+
+## Supervisor Agent (Step 4)
+
+The Supervisor Agent is invoked after all review agents complete. It is **stateless**—each invocation is a fresh session that analyzes the current state and makes a decision.
 
 ### Role and Responsibilities
 
-The Supervisor Agent is **stateless**. Its lifecycle is:
+The Supervisor Agent's lifecycle is:
 
-1. **Wake Up**: Triggered when an implementation agent finishes or when a round of code reviews completes.
-2. **Analyze Context**: It examines:
-   - Original changeset from the implementation agent.
-   - Diffs and feedback from Code Review Agents (if applicable).
-   - Current `.status.org` file.
-3. **Merge & Decide**: It decides how to merge valid changes and determines the next step:
-   - **Continue Current Milestone**: If work is incomplete or needs more iteration.
-   - **Next Milestone**: If criteria are met.
-   - **New Review Round**: If changes were substantial and need re-verification.
-4. **Terminate**: The supervisor session ends. A new, fresh supervisor instance will be started for the next decision point.
+1. **Analyze Context**: It examines:
+   - Original changeset from the implementation agent
+   - Diffs and JSON reports from Code Review Agents
+   - Patches generated by reviewers (files to merge)
+   - Current `.status.org` file
+2. **Merge Fixes**: Apply reviewer patches, resolving conflicts if multiple reviewers modified the same files
+3. **Verify Integrity**: Run the project's full test suite to ensure merged changes don't break the build
+4. **Update Status**: Reflect progress in the `.status.org` file
+5. **Decide Next Step**:
+   - **Continue Current Milestone**: If work is incomplete or needs more iteration
+   - **Next Milestone**: If all verification criteria are met
+   - **New Review Round**: If merged changes are substantial and need re-verification
+   - **Notify Management**: If human input is needed
+   - **Stop Development**: If insurmountable blockers are encountered
+6. **Terminate**: The supervisor session ends. The loop driver reads its decision and proceeds accordingly.
 
-### Early Abandonment Detection & Research
+### Coordinator Review Agent (Step 2)
 
-Before launching expensive code review loops, early detection mechanisms assess if the implementation agent faced technical roadblocks.
+The coordinator review agent is the first agent launched after the implementation agent completes. Its dual responsibility is to:
 
-### Research Agent Prompt (Abandonment Recovery)
+1. **Detect abandonment**: Determine if the implementation agent deviated from the plan due to technical blockers (in which case, research intervention is needed)
+2. **Select reviewers**: If no abandonment, decide which specialized review agents should examine the changes
 
-### Abandonment Detector Prompt
+This two-in-one design avoids launching expensive review loops when the implementation work needs research intervention first.
+
+### Coordinator Prompt
 
 ```text
 Your role is Senior Engineering Manager
@@ -162,41 +331,61 @@ If abandonment is detected:
 3. It creates a **forked session** (`ah agent start --from-snapshot <SNAPSHOT_ID>`) from the "best moment" (the branch point) where the implementation agent took a wrong turn.
 4. It injects targeted, helpful instructions to unstuck the agent.
 
-### Status File Integration
+### Coordinator Decision Flow (Step 2)
 
-The supervisor orchestrates work through **status files** (`.status.org`) that track implementation progress. See [Status-Files.md](Status-Files.md) for the complete specification.
-
-#### Implementation Agent Responsibility
-
-Implementation agents are responsible for keeping status files up to date. The supervisor relies on these updates to understand the agent's intent and progress.
-
-### Supervisor Decision Flow
+The Coordinator examines the implementation agent's work and decides the next action:
 
 ```mermaid
 flowchart TD
-    start[Wake Up] --> analyze[Analyze Changes & Reports]
+    start[Coordinator Launch] --> analyze[Analyze Changes & Logs]
     analyze --> abandonment{Abandonment Detected?}
 
-    abandonment -->|Yes| launch_research[Launch Research Agent]
-    launch_research --> fork[Fork Session at Branch Point]
-    fork --> terminate_sup[Terminate Supervisor]
+    abandonment -->|Yes| research[Output: deliver-expert-help]
+    research --> done_coord[Coordinator Done]
 
-    abandonment -->|No| reviews_done{Reviews Complete?}
-
-    reviews_done -->|No| launch_reviews[Launch Code Review Agents]
-    launch_reviews --> terminate_sup
-
-    reviews_done -->|Yes| merge[Merge Fixes & Changes]
-    merge --> decision{Decision?}
-
-    decision -->|Continue Milestone| continue[Trigger Implementation Agent]
-    decision -->|Next Milestone| next[Trigger Implementation Agent (Next M)]
-    decision -->|New Review Round| new_reviews[Trigger Review Agents]
-
-    continue --> terminate_sup
-    next --> terminate_sup
-    new_reviews --> terminate_sup
+    abandonment -->|No| select[Select Reviewers]
+    select --> output[Output: request-reviews]
+    output --> done_coord
 ```
+
+### Supervisor Decision Flow (Step 4)
+
+The Supervisor merges reviewer fixes and decides how to proceed:
+
+```mermaid
+flowchart TD
+    start[Supervisor Launch] --> merge[Merge Reviewer Fixes]
+    merge --> test[Run Test Suite]
+    test --> pass{Tests Pass?}
+
+    pass -->|No| fix[Fix or Revert]
+    fix --> test
+
+    pass -->|Yes| update[Update Status File]
+    update --> decision{Decision?}
+
+    decision -->|Continue Milestone| continue[CONTINUE_DEVELOPMENT]
+    decision -->|Next Milestone| next[CONTINUE_DEVELOPMENT]
+    decision -->|Re-Review| review[NEW_REVIEW_ROUND]
+    decision -->|All Done| complete[DEVELOPMENT_COMPLETE]
+    decision -->|Need Help| notify[NOTIFY_MANAGEMENT]
+    decision -->|Fatal| stop[STOP_DEVELOPMENT]
+
+    continue --> done_sup[Supervisor Done]
+    next --> done_sup
+    review --> done_sup
+    complete --> done_sup
+    notify --> done_sup
+    stop --> done_sup
+```
+
+### Status File Integration
+
+The loop driver orchestrates work through **status files** (`.status.org`) that track implementation progress. See [Status-Files.md](Status-Files.md) for the complete specification.
+
+#### Implementation Agent Responsibility
+
+Implementation agents are responsible for keeping status files up to date. The loop driver monitors these updates to detect completion and progress.
 
 ### Supervisor Prompts
 
@@ -296,9 +485,28 @@ Produce a JSON object in `/tmp/supervisor_decision.json`.
 - `${reviewer_outputs}`: Consolidated list of reviewer name, json output, and path to the generated patch file (if any).
 - `${management_feedback}`: A list of messages/interventions from the user.
 
-## Automated Code Review
+## Automated Code Review (Step 3)
 
-At milestone completion (when verification criteria pass), the supervisor launches multiple specialized review agents in parallel. Each agent focuses on a specific quality aspect. Crucially, strictly following the **"Fix, Don't Just Complain"** philosophy, reviewers are expected to **confirm findings** (e.g., by creating a reproduction test case) and **implement fixes** directly in their isolated workspace. They report back with the specific improvements made.
+After the Coordinator (Step 2) determines which reviewers are needed, the loop driver launches those review agents. Each agent focuses on a specific quality aspect. Crucially, following the **"Fix, Don't Just Complain"** philosophy, reviewers are expected to **confirm findings** (e.g., by creating a reproduction test case) and **implement fixes** directly in their workspace. They report back with the specific improvements made.
+
+### Sequential vs Parallel Execution
+
+The loop driver supports two execution modes for review agents:
+
+**Sequential Mode** (`[code_review] parallel = false`):
+
+- Reviewers run one at a time in the main workspace
+- Each reviewer sees fixes applied by previous reviewers
+- Simpler to implement, no workspace isolation required
+- Slower overall execution time
+
+**Parallel Mode** (`[code_review] parallel = true`):
+
+- Requires [FS Snapshot](FS-Snapshots/FS-Snapshots-Overview.md) support (AgentFS, ZFS, or Btrfs)
+- Each reviewer gets an isolated copy-on-write workspace branch
+- Reviewers run concurrently, reducing wall-clock time
+- Fixes must be merged after all reviewers complete (potential conflicts)
+- Falls back to sequential if CoW filesystem unavailable
 
 ### Execution & Verification Loop
 
@@ -659,9 +867,30 @@ External research uses [Browser Automation](Browser-Automation/README.md):
 The following example demonstrates end-to-end long-horizon execution:
 
 ```bash
-# Start supervisor on a development plan
-ah agent start specs/Public/MVP.status.org
+# Start the long-horizon execution loop on a development plan
+ah long-horizon run specs/Public/MVP.status.org
+
+# Or with explicit configuration
+ah long-horizon run specs/Public/MVP.status.org \
+  --impl-agent claude-code \
+  --review-mode parallel \
+  --max-retries 3
 ```
+
+The `ah long-horizon run` command:
+
+1. Parses the status file to determine the current milestone
+2. Starts the execution loop (Steps 1-4 as described above)
+3. Launches agents via `ah acp` sessions
+4. Continues until all milestones complete, human intervention is requested, or a fatal error occurs
+
+### Version 1 Limitations
+
+The initial implementation (v1) has the following limitations:
+
+- **No Research Agent**: The coordinator will detect abandonment but cannot invoke external research. Instead, it will flag the situation for human intervention.
+- **Sequential Reviews Only**: Parallel review execution requires AgentFS integration, which may not be available in v1.
+- **Single Implementation Agent**: Multi-agent collaboration on parallel sub-tasks is planned for future versions.
 
 ## Security Considerations
 

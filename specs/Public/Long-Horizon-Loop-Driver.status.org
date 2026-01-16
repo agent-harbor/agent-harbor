@@ -1,0 +1,602 @@
+#+TITLE: Long-Horizon Loop Driver Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0: Test opencode/grok-code agent for simple tasks in test filesystem
+  :last_updated: 2026-01-16
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the execution loop that drives long-horizon task execution from status files
+  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Status-Files.md][Status-Files.md]], [[file:../ACP.extensions.md][ACP.extensions.md]]
+  :END:
+
+  The Long-Horizon Loop Driver is the orchestration component that executes the
+  4-step loop described in Long-Horizon-Task-Execution.md:
+
+  1. Launch Implementation Agent - works on current milestone
+  2. Launch Coordinator Review Agent - decides which reviewers to invoke
+  3. Launch Review Agents - in parallel (with branching) or sequential
+  4. Launch Supervisor Agent - merges fixes and decides next action
+
+  All agents are launched as ACP sessions. The loop driver manages session
+  lifecycle, sends follow-up messages when verification fails, and handles
+  workspace snapshots for parallel review execution.
+
+* Milestones
+
+** M0: Rudimentary Loop Driver (Single Task Execution)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Before building the full loop driver, we implement a minimal Rust version that
+   reuses existing ACP infrastructure to launch an implementation agent with a
+   single task. This is NOT a loop yet - it simply:
+
+   1. Launches opencode-local via ACP (using existing ~AcpAgentSession~)
+   2. Sends a simple coding task (e.g., "create a hello world project")
+   3. Monitors for completion (session end or idle timeout)
+   4. Validates expected files were created
+
+   This establishes the foundation for the full loop by proving:
+   - The ACP session infrastructure works with opencode-local
+   - Safety guards prevent execution outside test filesystem
+   - We can programmatically detect agent completion
+
+   *Out of scope for PoC:*
+   - Anti-halting features (stall detection, process diagnostics, follow-up messages)
+   - Multiple milestones / looping
+   - Coordinator, reviewers, supervisor agents
+   - Workspace branching / snapshots
+
+*** Deliverables
+    - [ ] Standalone Rust binary: ~loop-driver-poc~ (single task, no loop)
+    - [ ] Safety guards that refuse to run outside test filesystem
+    - [ ] Integration with existing ~AcpAgentSession~ from ~ah-agents~ crate
+    - [ ] Completion detection (session end, exit code, idle timeout)
+    - [ ] Automatic verification: run tests, validate status file structure
+    - [ ] Structured run output directory with timestamped naming
+    - [ ] ~REVIEW_THIS.md~ generated for each run with checklist
+    - [ ] Test repository template with runnable tests and ~AGENTS.md~
+
+*** Verification
+
+**** Automatic Verification (performed by loop driver)
+    The loop driver performs these checks automatically after agent completion:
+
+    1. *Test execution*: Run the test command specified in status file/AGENTS.md
+       - Capture test output
+       - Record pass/fail status
+       - If tests fail, this is logged (future: send follow-up to agent)
+
+    2. *Status file validation*:
+       - Parse status file structure (valid org-mode)
+       - Check milestone status field was updated
+       - Verify deliverable checkboxes were modified
+
+    3. *Expected files check*:
+       - Verify files mentioned in deliverables exist
+       - Basic sanity checks (non-empty, valid syntax where applicable)
+
+    Results are saved to ~07_auto_verification.json~:
+    #+begin_src json
+    {
+      "tests_passed": true,
+      "test_output": "...",
+      "status_file_valid": true,
+      "status_file_updated": true,
+      "expected_files_exist": ["src/main.py", "README.md"],
+      "missing_files": [],
+      "overall_result": "PASS"
+    }
+    #+end_src
+
+**** Evidence Capture
+    The PoC captures all agent activity to a timestamped run directory:
+
+    #+begin_example
+    /AH_test_zfs/test_dataset/loop-driver-runs/
+    └── 2026-01-16T14-30-00_m0_hello-world/
+        ├── REVIEW_THIS.md              # Summary + auto-verification results
+        ├── 01_task_prompt.txt          # Exact prompt sent to agent
+        ├── 02_acp_transcript.jsonl     # Full ACP message log
+        ├── 03_agent_stdout.txt         # Agent's stdout
+        ├── 04_agent_stderr.txt         # Agent's stderr
+        ├── 05_workspace_diff.patch     # Git diff of changes
+        ├── 06_exit_status.json         # Exit code, completion reason
+        ├── 07_auto_verification.json   # Loop's automatic checks
+        └── workspace/                  # Snapshot of final workspace state
+    #+end_example
+
+**** Manual Review (only if auto-verification passes)
+    The ~REVIEW_THIS.md~ shows auto-verification results prominently.
+    If all automatic checks pass, manual review confirms:
+
+    - [ ] Agent's approach was reasonable (not gaming tests)
+    - [ ] Code quality is acceptable
+    - [ ] No suspicious file access patterns in transcript
+
+**** Test Repository Template
+    Test projects should be simple but realistic multi-milestone efforts.
+
+    *Example: Task Tracker CLI*
+
+    A command-line task manager - simple enough for a free-tier model,
+    but naturally breaks into multiple milestones:
+
+    #+begin_example
+    task-tracker/
+    ├── AGENTS.md                 # Instructions for agents
+    ├── task-tracker.status.org   # Multi-milestone status file
+    ├── src/
+    │   └── (agent creates this)
+    ├── tests/
+    │   ├── test_add_task.py      # Pre-written test skeletons
+    │   ├── test_list_tasks.py
+    │   └── test_complete_task.py
+    └── pytest.ini
+    #+end_example
+
+    *Status file with multiple milestones:*
+    #+begin_src org
+    #+TITLE: Task Tracker CLI
+
+    * Document
+      :PROPERTIES:
+      :current_milestone: M1
+      :END:
+
+    * Milestones
+
+    ** M1: Core Data Model
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] Task class with id, title, status fields
+        - [ ] TaskStore class for in-memory storage
+        - [ ] Save/load tasks to JSON file
+
+    *** Verification
+        pytest tests/test_add_task.py
+
+    ** M2: CLI Interface
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] ~task add "title"~ command
+        - [ ] ~task list~ command
+        - [ ] ~task complete <id>~ command
+
+    *** Verification
+        pytest tests/test_list_tasks.py tests/test_complete_task.py
+
+    ** M3: Polish & Edge Cases
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] Handle empty task list gracefully
+        - [ ] Error messages for invalid task IDs
+        - [ ] ~--help~ for all commands
+
+    *** Verification
+        pytest tests/
+    #+end_src
+
+    *Pre-written test skeletons* (agent must make them pass):
+    #+begin_src python
+    # tests/test_add_task.py
+    def test_add_task():
+        from src.task_store import TaskStore
+        store = TaskStore()
+        task = store.add("Buy groceries")
+        assert task.title == "Buy groceries"
+        assert task.status == "pending"
+
+    def test_persist_tasks():
+        from src.task_store import TaskStore
+        store = TaskStore("tasks.json")
+        store.add("Test task")
+        store.save()
+
+        store2 = TaskStore("tasks.json")
+        store2.load()
+        assert len(store2.tasks) == 1
+    #+end_src
+
+    This structure ensures:
+    - Tests exist before agent starts (can't be gamed easily)
+    - Each milestone has clear, testable deliverables
+    - Natural progression from data model → CLI → polish
+
+*** Implementation Details
+    This is a Rust implementation that reuses the existing ACP infrastructure:
+
+    - ~AcpAgentSession~ from ~crates/ah-agents/src/acp_session.rs~
+    - ~AcpSessionConfig~ for session configuration
+    - Existing workspace preparation and sandbox infrastructure
+
+    Testing uses ~opencode-local~ with the ~opencode/grok-code~ model (free tier).
+
+    The test filesystem at ~/AH_test_zfs/test_dataset/~ provides:
+    - Isolation from host filesystem
+    - Fast CoW snapshots for branching
+    - Safe cleanup without affecting real projects
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_session.rs - AcpAgentSession implementation
+    - crates/ah-agents/src/acp.rs - ACP protocol types and client
+    - crates/ah-cli/src/agent/start.rs - Reference for agent launching CLI
+    - scripts/manual-test-agent-start.py - Reference for test setup patterns
+
+*** Outstanding Tasks
+    - [x] Research opencode CLI interface and ACP compatibility
+          ~opencode-local acp~ provides ACP server mode.
+          Available in nix dev shell.
+          Model: ~opencode/grok-code~ (free tier)
+    - [x] Verify test filesystem exists at ~/AH_test_zfs/test_dataset/~
+    - [x] Study existing ACP infrastructure in ~ah-agents~ crate
+    - [ ] Create ~crates/loop-driver-poc~ binary crate
+    - [ ] Implement safety guards (test filesystem validation)
+    - [ ] Wire up ~AcpAgentSession~ to launch opencode-local
+    - [ ] Implement completion detection
+    - [ ] Implement automatic verification (run tests, validate status file)
+    - [ ] Implement structured run output (timestamped dirs, numbered files)
+    - [ ] Generate ~REVIEW_THIS.md~ with auto-verification results
+    - [ ] Create test repository template (AGENTS.md, tests/, status file)
+
+*** Development Environment Setup
+
+    **** Prerequisites
+    1. Test filesystem exists at ~/AH_test_zfs/test_dataset/~ (created via ~just create-test-filesystems~)
+    2. ~opencode-local~ available in nix dev shell (already vendored)
+    3. OpenRouter API key or free grok-code model credentials
+
+    **** Safety Guards (CRITICAL)
+
+    During development, we MUST prevent accidental execution in the host filesystem.
+    The loop driver and test harness include guards:
+
+    1. *Path validation*: Refuse to run unless workspace path starts with known
+       test filesystem prefixes:
+       - ~/AH_test_zfs/~ (ZFS test pool)
+       - ~/tmp/~ or ~$TMPDIR~ (temporary directories)
+       - ~$PROJECT_ROOT/test-runs/~ (fallback test directory)
+
+    2. *Environment variable*: Require ~AH_ALLOW_TEST_FILESYSTEM=1~ to be set
+       (defense in depth)
+
+    3. *Wrapper scripts*: All manual test scripts validate location before
+       creating repos or launching agents
+
+    #+begin_src rust
+    /// Validates workspace is in an allowed test filesystem location.
+    /// Returns error if workspace could interfere with host filesystem.
+    fn validate_test_filesystem_path(workspace: &Path) -> Result<()> {
+        let allowed_prefixes = [
+            PathBuf::from("/AH_test_zfs"),
+            PathBuf::from("/tmp"),
+            std::env::var("TMPDIR").map(PathBuf::from).unwrap_or_default(),
+            project_root().join("test-runs"),
+        ];
+
+        let workspace = workspace.canonicalize()?;
+        for prefix in &allowed_prefixes {
+            if workspace.starts_with(prefix) {
+                return Ok(());
+            }
+        }
+
+        bail!(
+            "SAFETY: Workspace '{}' is not in an allowed test filesystem.\n\
+             Allowed prefixes: {:?}\n\
+             Set AH_ALLOW_TEST_FILESYSTEM=1 and use --force to override.",
+            workspace.display(),
+            allowed_prefixes
+        )
+    }
+    #+end_src
+
+    **** Test Filesystem Layout
+    #+begin_example
+    /AH_test_zfs/test_dataset/
+    └── loop-driver-m0/
+        ├── repo/                    # Git repo for agent to work in
+        │   ├── .git/
+        │   └── hello.status.org     # Minimal status file
+        └── user-home/               # Isolated $HOME for agent
+            └── .ah/                 # Agent Harbor config
+    #+end_example
+
+    **** Standalone PoC Binary (~loop-driver-poc~)
+
+    A minimal Rust binary that launches an ACP session:
+
+    #+begin_src rust
+    // crates/loop-driver-poc/src/main.rs
+
+    #[tokio::main]
+    async fn main() -> Result<()> {
+        let args = Args::parse();
+
+        // Safety check - refuse to run outside test filesystem
+        validate_test_filesystem_path(&args.workspace)?;
+
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand::from_command_string("opencode-local acp"),
+            workspace_dir: Some(args.workspace.clone()),
+            initial_prompt: Some(args.task.clone()),
+            ..Default::default()
+        };
+
+        let session_id = SessionId::new();
+        let mut session = AcpAgentSession::new(session_id, config)?;
+        session.start().await?;
+
+        // Wait for completion (session end or idle timeout)
+        let result = wait_for_completion(&mut session, args.timeout).await?;
+
+        println!("Session completed with exit code: {:?}", result.exit_code);
+        Ok(())
+    }
+    #+end_src
+
+    **** Usage
+
+    #+begin_src bash
+    # Build the PoC binary
+    cargo build -p loop-driver-poc
+
+    # Run a single task in a test filesystem workspace
+    ./target/debug/loop-driver-poc \
+        --workspace /AH_test_zfs/test_dataset/my-test-repo \
+        --task "Create a hello world Python project with src/main.py and README.md"
+    #+end_src
+
+    **** Manual Test Script
+
+    A Python script sets up the test environment and invokes the PoC binary:
+
+    #+begin_src python
+    # scripts/test-long-horizon-m0.py
+
+    def main():
+        # 1. Validate we're in test filesystem
+        workspace = Path("/AH_test_zfs/test_dataset/loop-driver-m0/repo")
+        assert str(workspace).startswith("/AH_test_zfs"), "Must run in test filesystem"
+
+        # 2. Initialize git repo
+        workspace.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=workspace)
+
+        # 3. Run the PoC binary
+        result = subprocess.run([
+            "./target/debug/loop-driver-poc",
+            "--workspace", str(workspace),
+            "--task", "Create a hello world Python project with src/main.py"
+        ])
+
+        # 4. Verify expected files
+        assert (workspace / "src" / "main.py").exists()
+        print("SUCCESS: Hello world project created")
+    #+end_src
+
+    Script location: ~scripts/test-long-horizon-m0.py~
+
+** M1: Implementation Agent Session Management
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Launch implementation agent via ACP session (using existing AcpAgentSession)
+    - [ ] Generate implementation prompt from status file (milestone goals, deliverables)
+    - [ ] Monitor session for completion signals (status file update, session end, idle)
+    - [ ] Capture session logs for coordinator analysis
+    - [ ] Handle verification failures with follow-up messages
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m1-<timestamp>/~):
+    - Full ACP session transcript
+    - Generated prompt (from status file parsing)
+    - Status file before/after
+    - Verification command outputs
+    - Follow-up messages sent (if any)
+
+    Manual review checklist:
+    - [ ] Prompt correctly reflects status file milestone goals
+    - [ ] Agent updated deliverable checkboxes as it worked
+    - [ ] Completion detected correctly (status update or session end)
+    - [ ] If verification failed, follow-up message was sent with correct context
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: Coordinator Review Agent
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Launch coordinator agent after implementation completes
+    - [ ] Pass implementation logs and diff summary to coordinator
+    - [ ] Parse coordinator JSON output (abandonment detection or reviewer selection)
+    - [ ] Handle abandonment case (v1: flag for human intervention, no research agent)
+    - [ ] Extract selected reviewer list for Step 3
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m2-<timestamp>/~):
+    - Implementation agent logs passed to coordinator
+    - Diff summary passed to coordinator
+    - Coordinator's full session transcript
+    - Coordinator's JSON output file
+    - Parsed reviewer list or abandonment signal
+
+    Manual review checklist:
+    - [ ] Coordinator received correct context (logs, diff)
+    - [ ] Coordinator's analysis reasoning is sound
+    - [ ] JSON output matches expected schema
+    - [ ] Selected reviewers are appropriate for the changes
+    - [ ] (If abandonment) Research brief accurately describes the blocker
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Sequential Review Execution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Launch review agents sequentially (one at a time)
+    - [ ] Each reviewer works in the shared workspace
+    - [ ] Parse reviewer JSON output (Shared Review Harness schema)
+    - [ ] Collect fixes_applied, blocking_issues, warnings from each reviewer
+    - [ ] Handle schema validation failures with follow-up messages
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m3-<timestamp>/~):
+    - Each reviewer's full session transcript
+    - Each reviewer's JSON output file
+    - Workspace diffs after each reviewer
+    - Schema validation results
+    - Any follow-up messages sent for invalid output
+
+    Manual review checklist:
+    - [ ] Reviewers launched in correct sequence
+    - [ ] Each reviewer saw fixes from previous reviewers
+    - [ ] JSON outputs conform to Shared Review Harness schema
+    - [ ] fixes_applied accurately describe changes made
+    - [ ] blocking_issues are legitimate blockers
+    - [ ] (If invalid JSON) Follow-up message correctly requested fix
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: Supervisor Agent & Decision Loop
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Launch supervisor agent after reviews complete
+    - [ ] Pass reviewer outputs and patches to supervisor
+    - [ ] Parse supervisor JSON decision (CONTINUE, NEW_REVIEW_ROUND, COMPLETE, etc.)
+    - [ ] Execute decision: loop back to Step 1/3, exit, or flag for human
+    - [ ] Update status file based on supervisor's changes
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m4-<timestamp>/~):
+    - Reviewer outputs passed to supervisor
+    - Supervisor's full session transcript
+    - Supervisor's JSON decision file
+    - Status file before/after supervisor changes
+    - Test suite output (run by supervisor)
+    - Loop iteration count and state transitions
+
+    Manual review checklist:
+    - [ ] Supervisor received all reviewer outputs
+    - [ ] Patches were merged correctly (or conflicts flagged)
+    - [ ] Test suite was run after merging
+    - [ ] Decision reasoning is sound
+    - [ ] Status file updates reflect actual progress
+    - [ ] Loop transitioned to correct next state
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: ACP Extension Methods
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Implement _ah/session/new extension method (multi-agent session creation)
+    - [ ] Implement _ah/branch_create extension method (branch from snapshot + launch)
+    - [ ] Implement _ah/snapshot_create extension method
+    - [ ] Wire extensions to existing AcpAgentSession and snapshot infrastructure
+    - [ ] Add extension capability advertisement during ACP initialize
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m5-<timestamp>/~):
+    - ACP initialize response (capability advertisement)
+    - Request/response logs for each extension method
+    - Snapshot metadata (IDs, paths, providers)
+    - Branch workspace paths and isolation proof
+    - Session IDs created via _ah/session/new
+
+    Manual review checklist:
+    - [ ] Extensions advertised in ACP capabilities
+    - [ ] _ah/snapshot_create returns valid snapshot ID
+    - [ ] _ah/branch_create creates isolated workspace from snapshot
+    - [ ] _ah/session/new launches agent in branched workspace
+    - [ ] Multiple branches from same snapshot are isolated from each other
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: Parallel Review Execution (AgentFS Integration)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create base snapshot before launching reviewers
+    - [ ] Launch reviewers in parallel via _ah/branch_create
+    - [ ] Each reviewer gets isolated workspace branch
+    - [ ] Wait for all reviewers to complete
+    - [ ] Merge reviewer fixes back to main workspace
+    - [ ] Handle merge conflicts (flag for supervisor)
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m6-<timestamp>/~):
+    - Base snapshot creation log
+    - Each reviewer's branch path and session ID
+    - Parallel execution timeline (start/end times)
+    - Each reviewer's session transcript and JSON output
+    - Merge operation logs (success or conflicts)
+    - Final workspace diff after merge
+
+    Manual review checklist:
+    - [ ] All reviewers ran in parallel (overlapping timestamps)
+    - [ ] Each reviewer's workspace was isolated (no cross-contamination)
+    - [ ] Fixes from all reviewers were merged correctly
+    - [ ] Merge conflicts were detected and flagged (if any)
+    - [ ] (If CoW unavailable) Fallback to sequential worked correctly
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+* References
+  - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] - Main specification
+  - [[file:Implementation-Agent.md][Implementation-Agent.md]] - Implementation agent prompt
+  - [[file:Status-Files.md][Status-Files.md]] - Status file format specification
+  - [[file:../ACP.extensions.md][ACP.extensions.md]] - ACP extension methods
+  - [[file:Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]] - Review agent specifications
+  - [[file:Agent-Anti-Halting.md][Agent-Anti-Halting.md]] - Anti-halting measures (applied by infrastructure)
