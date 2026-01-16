@@ -106,6 +106,11 @@ pub struct AcpSessionConfig {
 
     /// Maximum translated events to cache (0 = disabled)
     pub event_cache_size: usize,
+
+    /// Optional path to task manager socket for direct event forwarding
+    /// When specified, TaskEvents will be forwarded to this socket for
+    /// integration with LocalTaskManager or RestTaskManager
+    pub task_manager_socket: Option<PathBuf>,
 }
 
 impl Default for AcpSessionConfig {
@@ -123,6 +128,7 @@ impl Default for AcpSessionConfig {
             session_socket_grace_period_ms: 5000,
             backlog_size: 0,
             event_cache_size: 0,
+            task_manager_socket: None,
         }
     }
 }

@@ -1141,6 +1141,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
         };
 
         // This should fail because no credentials are available
@@ -1733,6 +1734,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -1801,6 +1803,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -1858,6 +1861,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -1924,6 +1928,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2007,6 +2012,7 @@ mod tests {
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2054,6 +2060,7 @@ mod tests {
             mcp_servers: vec![], // No MCP servers
             acp_binary: None,
             acp_stdio_command: None,
+            task_manager_socket: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();

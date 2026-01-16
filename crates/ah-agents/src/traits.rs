@@ -70,6 +70,10 @@ pub struct AgentLaunchConfig {
 
     /// Output configuration combining TUI style, format, and flavor
     pub output_config: AgentOutputConfig,
+
+    /// Optional path to task manager socket for direct event forwarding
+    /// When specified, ACP agents will forward TaskEvents to this socket
+    pub task_manager_socket: Option<PathBuf>,
 }
 
 /// Agent version information
@@ -307,6 +311,7 @@ impl AgentLaunchConfig {
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
+            task_manager_socket: None,
         }
     }
 
@@ -423,6 +428,12 @@ impl AgentLaunchConfig {
             args: args_vec,
         });
         self.acp_binary = Some(binary_path);
+        self
+    }
+
+    /// Set the task manager socket path for direct event forwarding
+    pub fn task_manager_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.task_manager_socket = Some(socket.into());
         self
     }
 }

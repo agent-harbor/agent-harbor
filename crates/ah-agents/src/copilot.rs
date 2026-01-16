@@ -1452,6 +1452,7 @@ mod tests {
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
             mcp_servers,
+            task_manager_socket: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1569,6 +1570,7 @@ mod tests {
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
             mcp_servers,
+            task_manager_socket: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1615,6 +1617,7 @@ mod tests {
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
             mcp_servers: vec![], // No MCP servers
+            task_manager_socket: None,
         };
 
         let result = agent.prepare_launch(config).await;

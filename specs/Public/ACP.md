@@ -122,18 +122,30 @@ task_event_to_session_event()
     │ Converts to wire format
     ▼
 TaskManagerMessage::SessionEvent
-    │ Unix socket (AH_TASK_MANAGER_SOCKET env var)
+    │ Unix socket (config.task_manager_socket)
     ▼
 LocalTaskManager / RestTaskManager
 ```
 
 ### Enabling Direct Event Forwarding
 
-The direct path is enabled by setting the `AH_TASK_MANAGER_SOCKET` environment variable before launching the ACP agent. When set, `ah-tui/src/acp_client.rs:spawn_task_event_forwarder()` creates a forwarder that:
+The direct path is enabled by passing the `--task-manager-socket <path>` CLI parameter to `ah agent start` (or setting the `AH_TASK_MANAGER_SOCKET` environment variable as a fallback). The socket path flows through the configuration chain:
 
-1. Subscribes to TaskEvents from the AcpAgentSession
-2. Converts each TaskEvent to SessionEvent format
-3. Sends as `TaskManagerMessage::SessionEvent` over the socket
+1. **CLI Layer** (`ah agent start --task-manager-socket /path/to/socket`):
+   - Parameter captured in `AgentStartArgs::task_manager_socket`
+   - Passed to `AgentLaunchConfig::task_manager_socket`
+
+2. **Agent Executor Layer** (`ah-agents/src/acp.rs`):
+   - `AcpAgent::prepare_launch()` passes socket to `ah tui acp-client --task-manager-socket`
+
+3. **TUI Client Layer** (`ah-tui/src/acp_client.rs`):
+   - `AcpClientConfig::task_manager_socket` field holds the path
+   - `spawn_task_event_forwarder()` creates a forwarder that:
+     - Subscribes to TaskEvents from the AcpAgentSession
+     - Converts each TaskEvent to SessionEvent format
+     - Sends as `TaskManagerMessage::SessionEvent` over the socket
+
+**Configuration flows through Rust types**, not environment variable checks in library code. The `AH_TASK_MANAGER_SOCKET` environment variable is only handled by clap at the CLI boundary.
 
 This is **preferred over PTY parsing** for ACP-compliant agents because:
 

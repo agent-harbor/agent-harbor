@@ -372,6 +372,11 @@ impl AgentExecutor for AcpAgent {
             cmd.env("ACP_SNAPSHOT_CMD", snapshot_cmd);
         }
 
+        // Pass task manager socket path for direct event forwarding
+        if let Some(socket_path) = &config.task_manager_socket {
+            cmd.arg("--task-manager-socket").arg(socket_path);
+        }
+
         // Keep IO attached for interactive usage; higher layers can still pipe
         // the stdio when recording sessions.
         cmd.stdin(Stdio::inherit());
