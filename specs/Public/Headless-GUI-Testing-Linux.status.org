@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Get kitty multiplexer test passing in Xvfb (M1)
+  :next_steps: Implement M6-M12 (video recording, Wayland, CI integration)
   :last_updated: 2026-01-16
-  :current_milestone: M1
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -112,7 +112,7 @@
 
 ** M1: Kitty in Xvfb
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Get the kitty multiplexer test passing in Xvfb.
@@ -158,7 +158,7 @@
 
 ** M2: WezTerm in Xvfb
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Get the WezTerm multiplexer test passing in Xvfb.
@@ -201,7 +201,7 @@
 
 ** M3: Tilix in Xvfb
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Get the Tilix multiplexer test passing in Xvfb.
@@ -223,7 +223,7 @@
 
 ** M4: Terminal-Only Multiplexers (tmux, screen)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Investigate and fix the terminal-only multiplexer tests. These should NOT need
@@ -278,7 +278,7 @@
 
 ** M5: Zellij
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Get the Zellij multiplexer test passing. Zellij is a terminal multiplexer (like
