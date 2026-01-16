@@ -149,12 +149,37 @@ else
 fi
 
 if [[ "$USE_CAGE" == "1" ]]; then
-  echo "Starting Cage compositor (with wlr-screencopy support) on socket $SOCKET in $XDG_RUNTIME_DIR..."
+  echo "Starting Cage compositor (with wlr-screencopy support) in $XDG_RUNTIME_DIR..."
+
+  # Remember existing wayland sockets to detect which one Cage creates
+  EXISTING_SOCKETS=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v '\.lock$' || true)
 
   # Cage needs to run a command. We'll run a dummy sleep that we'll kill later.
   # Set WLR_BACKENDS=headless to run without physical display
+  # Note: Cage auto-generates socket names (wayland-0, wayland-1, etc.)
   WLR_BACKENDS=headless cage -d -- sh -c 'sleep 3600' &>/dev/null &
   COMPOSITOR_PID=$!
+
+  # Wait briefly for Cage to create its socket
+  sleep 0.5
+
+  # Find the new socket Cage created
+  NEW_SOCKET=""
+  for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
+    [[ "$sock" == *.lock ]] && continue
+    if ! echo "$EXISTING_SOCKETS" | grep -q "^${sock}$"; then
+      NEW_SOCKET=$(basename "$sock")
+      break
+    fi
+  done
+
+  if [[ -z "$NEW_SOCKET" ]]; then
+    # Fallback to wayland-0 if detection failed
+    NEW_SOCKET="wayland-0"
+  fi
+
+  SOCKET="$NEW_SOCKET"
+  echo "Cage created socket: $SOCKET"
 else
   echo "Starting Weston headless compositor on socket $SOCKET..."
 
@@ -176,6 +201,16 @@ cleanup() {
   if [[ -n "${RECORDER_PID:-}" ]]; then
     echo "Stopping video recorder..."
     kill -INT "$RECORDER_PID" 2>/dev/null || true
+    # Wait up to 5 seconds for graceful shutdown, then force kill
+    for i in {1..50}; do
+      if ! kill -0 "$RECORDER_PID" 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+    # Force kill if still running
+    if kill -0 "$RECORDER_PID" 2>/dev/null; then
+      echo "Force killing video recorder..."
+      kill -9 "$RECORDER_PID" 2>/dev/null || true
+    fi
     wait "$RECORDER_PID" 2>/dev/null || true
   fi
 
@@ -188,7 +223,18 @@ cleanup() {
   # Stop compositor (Weston or Cage)
   if [[ -n "${COMPOSITOR_PID:-}" ]]; then
     echo "Stopping $COMPOSITOR (PID $COMPOSITOR_PID)..."
+    # First try SIGTERM
     kill "$COMPOSITOR_PID" 2>/dev/null || true
+    # Wait up to 3 seconds for graceful shutdown
+    for i in {1..30}; do
+      if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+    # Force kill if still running (Cage with sleep can be stubborn)
+    if kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+      echo "Force killing $COMPOSITOR..."
+      kill -9 "$COMPOSITOR_PID" 2>/dev/null || true
+    fi
     wait "$COMPOSITOR_PID" 2>/dev/null || true
   fi
 
@@ -242,6 +288,14 @@ if [[ "$PLAYER" == "mpv" ]]; then
 fi
 
 # Start video capture if requested
+# NOTE: wf-recorder with headless Wayland compositors is unreliable due to colorspace
+# metadata issues. The recorder may capture only a single frame before exiting.
+# For reliable recordings, prefer X11/Xvfb testing with xvfb-run-test.sh --record.
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  echo "Warning: Wayland recording with headless compositor may be unreliable."
+  echo "         For reliable recordings, use X11/Xvfb testing instead."
+fi
+
 if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
   # Both recording and streaming
   mkdir -p "$RECORDING_DIR"

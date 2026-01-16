@@ -114,7 +114,9 @@ Or individually:
 just test-mux-wezterm-wayland
 ```
 
-### Wayland Video Recording
+### Wayland Video Recording (Limited)
+
+> **Known limitation:** Video recording with headless Wayland compositors is currently unreliable. The wf-recorder tool may only capture a single frame due to colorspace metadata changes between frames in headless mode. For reliable recordings, prefer X11/Xvfb testing with `just test-mux-gui-all --record`.
 
 ```bash
 just test-mux-wayland-all --record
@@ -122,7 +124,7 @@ just test-mux-wayland-all --record
 
 **Recording location:** `target/test-recordings/wayland-test-YYYYMMDD-HHMMSS.mp4`
 
-> **Technical note:** Wayland recording uses Cage compositor (instead of Weston) because it supports the `wlr-screencopy` protocol required by wf-recorder.
+> **Technical note:** Wayland recording uses Cage compositor (instead of Weston) because it supports the `wlr-screencopy` protocol required by wf-recorder. However, the headless backend may produce inconsistent colorspace metadata that causes wf-recorder to exit early.
 
 ### Wayland Live Streaming
 
