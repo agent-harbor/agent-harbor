@@ -39,6 +39,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::Parser;
 use evidence::{CompletionReason, EvidenceCollector, ExitStatus};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -485,7 +486,11 @@ async fn monitor_session(
 
         // Poll all available events
         while let Some(event) = session.poll_event() {
-            process_event(&event, evidence);
+            // Check if this event signals completion
+            if process_event(&event, evidence) {
+                debug!("Detected completion from ACP response");
+                return Ok(CompletionReason::Normal);
+            }
         }
 
         // Check if session is in a terminal state
@@ -506,15 +511,31 @@ async fn monitor_session(
 }
 
 /// Process a single event and record it in evidence.
-fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) {
+/// Returns true if the event indicates the session has completed.
+fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) -> bool {
     match event {
         TaskEvent::RawAcpMessage { raw_json, .. } => {
             // Record all ACP messages
             evidence.record_acp_message(raw_json);
+
+            // Check if this is a completion response
+            // ACP spec: session/prompt response includes {"result": {"stopReason": "end_turn"}}
+            if let Ok(msg) = serde_json::from_str::<Value>(raw_json) {
+                if let Some(result) = msg.get("result") {
+                    if let Some(stop_reason) = result.get("stopReason") {
+                        if let Some(reason_str) = stop_reason.as_str() {
+                            info!(stop_reason = reason_str, "Detected session completion");
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
         TaskEvent::Log { message, .. } => {
             // Record as stdout
             evidence.record_stdout(message);
+            false
         }
         TaskEvent::SandboxCommandStarted {
             execution_id,
@@ -523,6 +544,7 @@ fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) {
         } => {
             debug!(execution_id = %execution_id, command = %command, "Command started");
             evidence.record_stdout(&format!(">>> Command started: {}\n", command));
+            false
         }
         TaskEvent::SandboxCommandCompleted {
             execution_id,
@@ -534,12 +556,15 @@ fn process_event(event: &TaskEvent, evidence: &mut EvidenceCollector) {
                 ">>> Command completed: {} (exit code: {:?})\n",
                 execution_id, exit_code
             ));
+            false
         }
         TaskEvent::Status { status, .. } => {
             debug!(status = ?status, "Status update");
+            false
         }
         _ => {
             // Ignore other event types for now
+            false
         }
     }
 }
