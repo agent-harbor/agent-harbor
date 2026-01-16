@@ -570,8 +570,12 @@ impl Multiplexer for WezTermMultiplexer {
         }
 
         // Add initial command or default shell
+        // Always start a shell after the command to keep the pane alive
+        // This ensures the pane doesn't immediately close when the command finishes
         if let Some(initial_cmd_val) = initial_cmd {
             shell_cmd_parts.push(initial_cmd_val.to_string());
+            // After the command runs, start a shell to keep the pane open
+            shell_cmd_parts.push("exec bash -l".to_string());
         } else {
             shell_cmd_parts.push("bash -l".to_string());
         }
@@ -872,14 +876,17 @@ impl TestMultiplexer for WezTermMultiplexer {
             return None;
         }
 
-        // Start a new WezTerm process with a named workspace
-        let mut child = Command::new("wezterm")
-            .args(["start", "--always-new-process", "--workspace", name])
-            .spawn()
-            .ok()?;
+        // For headless testing (e.g., in Xvfb), start the mux server in daemon mode
+        // This allows us to test WezTerm functionality without requiring a GUI window
+        // The daemon mode works even in environments with broken/missing X11
+        let daemon_result = Command::new("wezterm-mux-server").arg("--daemonize").spawn();
 
-        // Give WezTerm time to start and establish CLI connection
-        thread::sleep(Duration::from_secs(3));
+        if daemon_result.is_err() {
+            return None;
+        }
+
+        // Give the mux server time to start
+        thread::sleep(Duration::from_secs(2));
 
         // Verify CLI connectivity by listing windows
         let list_check =
@@ -893,9 +900,7 @@ impl TestMultiplexer for WezTermMultiplexer {
             }
         }
 
-        // CLI verification failed - kill the spawned process to prevent leaks
-        let _ = child.kill();
-        let _ = child.wait();
+        // CLI verification failed
         None
     }
 
@@ -938,6 +943,10 @@ impl TestMultiplexer for WezTermMultiplexer {
 
         // Give it a moment to clean up
         std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // Kill the mux-server daemon process
+        // This ensures a clean shutdown for headless testing
+        let _ = Command::new("pkill").args(["-f", "wezterm-mux-server"]).output();
     }
 }
 
