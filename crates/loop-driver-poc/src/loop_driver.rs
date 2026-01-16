@@ -11,6 +11,7 @@
 //! 3. Review agents execution
 //! 4. Supervisor agent execution
 
+use crate::acp_extensions::{AcpExtensionClient, HarborCapabilities};
 use crate::coordinator::{self, CoordinatorConfig, CoordinatorOutput};
 use crate::evidence::EvidenceCollector;
 use crate::review_runner::{self, ReviewConfig};
@@ -437,5 +438,143 @@ impl LoopDriver {
         .context("Coordinator execution failed")?;
 
         Ok(coordinator_output)
+    }
+
+    /// Check if an extension client has Harbor extension support.
+    ///
+    /// This is a convenience method for checking if the ACP server supports
+    /// Harbor-specific extensions like snapshots, branching, and multi-agent sessions.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The ACP extension client to check
+    ///
+    /// # Returns
+    ///
+    /// `true` if Harbor extensions are supported, `false` otherwise.
+    #[allow(dead_code)] // Reserved for future M6 implementation
+    pub fn has_extension_support(client: &AcpExtensionClient) -> bool {
+        client.has_harbor_extensions()
+    }
+
+    /// Get Harbor capabilities from an extension client.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The ACP extension client
+    ///
+    /// # Returns
+    ///
+    /// The Harbor capabilities if available, None otherwise.
+    #[allow(dead_code)] // Reserved for future M6 implementation
+    pub fn get_capabilities(client: &AcpExtensionClient) -> Option<&HarborCapabilities> {
+        client.capabilities()
+    }
+
+    /// Create a snapshot before launching parallel reviewers.
+    ///
+    /// This method will be used in M6 to create filesystem snapshots before
+    /// launching parallel review agents. Each reviewer can then branch from
+    /// this snapshot to work in isolation.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The ACP extension client
+    /// * `label` - Human-readable label for the snapshot
+    ///
+    /// # Returns
+    ///
+    /// The snapshot ID on success, or an error if snapshots are not supported.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let snapshot_id = driver.create_snapshot_for_reviews(&client, "before-reviews").await?;
+    /// // Later: branch from snapshot for each reviewer
+    /// ```
+    #[allow(dead_code)] // Reserved for future M6 implementation
+    pub async fn create_snapshot_for_reviews(
+        &self,
+        client: &AcpExtensionClient,
+        label: &str,
+    ) -> Result<String> {
+        if !client.has_snapshot_support() {
+            anyhow::bail!(
+                "Cannot create snapshot: Harbor snapshot extensions not available on ACP server"
+            );
+        }
+
+        let snapshot = client
+            .snapshot_create(label)
+            .await
+            .context("Failed to create snapshot for reviews")?;
+
+        info!(
+            snapshot_id = %snapshot.id,
+            label = %label,
+            provider = %snapshot.provider,
+            "Created snapshot for parallel reviews"
+        );
+
+        Ok(snapshot.id)
+    }
+
+    /// Create a branch from a snapshot for isolated review work.
+    ///
+    /// This method will be used in M6 to create isolated workspaces for
+    /// parallel review agents. Each reviewer gets their own branch from
+    /// the snapshot.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The ACP extension client
+    /// * `snapshot_id` - ID of the snapshot to branch from
+    /// * `reviewer_name` - Name of the reviewer (used for branch naming)
+    /// * `prompt` - Initial prompt for the review session
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (branch ID, list of session IDs) on success.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let (branch_id, sessions) = driver.create_review_branch(
+    ///     &client,
+    ///     "snap-123",
+    ///     "security-reviewer",
+    ///     "Review for security vulnerabilities",
+    /// ).await?;
+    /// ```
+    #[allow(dead_code)] // Reserved for future M6 implementation
+    pub async fn create_review_branch(
+        &self,
+        client: &AcpExtensionClient,
+        snapshot_id: &str,
+        reviewer_name: &str,
+        prompt: &str,
+    ) -> Result<(String, Vec<String>)> {
+        if !client.has_snapshot_support() {
+            anyhow::bail!(
+                "Cannot create branch: Harbor snapshot extensions not available on ACP server"
+            );
+        }
+
+        let branch_name = format!("review-{}", reviewer_name);
+
+        let (branch, session_ids) = client
+            .branch_create(snapshot_id, &branch_name, prompt)
+            .await
+            .context("Failed to create review branch")?;
+
+        info!(
+            branch_id = %branch.branch_id,
+            snapshot_id = %snapshot_id,
+            reviewer = %reviewer_name,
+            sessions = session_ids.len(),
+            "Created review branch with isolated workspace"
+        );
+
+        Ok((branch.branch_id, session_ids))
     }
 }
