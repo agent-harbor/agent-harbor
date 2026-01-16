@@ -41,7 +41,8 @@
 
 ** M0: Matrix Infrastructure (Additive Only)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :END:
 
    Create the core infrastructure for matrix-based testing. All changes are additive -
