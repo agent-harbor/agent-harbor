@@ -700,6 +700,11 @@
       status: pending
       file: crates/ah-core/src/agent_executor.rs
 
+    - name: Update ACP.md TaskManager Event Pipeline section
+      description: Update documentation to reflect CLI parameter approach instead of env var checks
+      status: pending
+      file: specs/Public/ACP.md
+
 *** Verification
     - name: Existing tests still pass
       description: M2 tests pass without changes (env var still works via clap)
