@@ -82,25 +82,36 @@
 
 *** LocalTaskManager Harness (New)
     #+begin_src
-    ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-    │ Test Runner  │     │ Access-Point │────▶│ Mock-Agent   │
-    │              │────▶│ (UDS)        │     │ (scenario    │
-    │ LocalTask    │     └──────┬───────┘     │  player)     │
-    │ Manager      │            │             └──────────────┘
-    └──────┬───────┘            │
-           │                    ▼
-           │            ┌──────────────┐
-           └───────────▶│ Recording    │
-                        │ Socket       │
-                        │ (TaskEvent)  │
-                        └──────────────┘
+    ┌──────────────────────────────────────────────────────────────┐
+    │ Test Runner                                                  │
+    │                                                              │
+    │  LocalTaskManager.launch_task(params)                        │
+    │    params.acp_stdio_launch_command = "mock-agent --scenario" │
+    │    params.record = true                                      │
+    │                                                              │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ spawns
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ ah agent record --task-manager-socket /tmp/ah/tm.sock        │
+    │   └─▶ ah agent start --agent acp                             │
+    │         └─▶ mock-agent --scenario scenario.yaml              │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ TaskManagerMessage::SessionEvent
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ task-manager-socket (/tmp/ah/task-manager.sock)              │
+    │   └─▶ LocalTaskManager.handle_recorder_connection()          │
+    │         └─▶ session_event_to_task_event()                    │
+    │               └─▶ broadcast::Sender<TaskEvent>               │
+    └──────────────────────────────────────────────────────────────┘
     #+end_src
 
-    - Test runner spawns access-point daemon
-    - Access-point spawns mock-agent with scenario file
-    - LocalTaskManager connects to recording socket
-    - Events flow: Mock-Agent → Access-Point → Recording Socket → TaskEvent broadcast
-    - *Critical Path*: ACP messages must be converted to SessionEvent then TaskEvent
+    - Test runner creates LocalTaskManager and calls launch_task()
+    - TaskLaunchParams specifies mock-agent via acp_stdio_launch_command
+    - LocalTaskManager internally wraps with `ah agent record --task-manager-socket`
+    - Events flow: Mock-Agent → PTY → ah agent record → socket → LocalTaskManager
+    - *Critical Path*: PTY event detection and SessionEvent → TaskEvent conversion
 
 *** RestTaskManager Harness (New)
     #+begin_src
@@ -372,8 +383,8 @@
    :depends_on: M1
    :END:
 
-   Implement TestHarness for LocalTaskManager. This tests the event pipeline from
-   mock-agent through access-point to the recording socket and TaskEvent broadcast.
+   Implement TestHarness for LocalTaskManager. This tests the event pipeline by
+   using LocalTaskManager.launch_task() with mock-agent as the ACP agent.
 
    *IMPORTANT*: This milestone may require fixes to the event data pipeline in
    crates/ah-core/src/local_task_manager.rs and related infrastructure to ensure
@@ -381,39 +392,81 @@
 
    *Test Setup (LocalTaskManager)*:
 
-   The LocalTaskManager harness requires a different test setup:
+   The LocalTaskManager handles all command construction internally:
 
-   1. *Spawn Access-Point*:
-      - Command: `ah agent access-point --acp-uds {socket_path} --acp-agent-cmd "mock-agent --scenario {scenario}"`
-      - Access-point listens on Unix domain socket
-      - Access-point spawns mock-agent as downstream agent
-      - Disable standard agent discovery: `--acp-standard-agents false`
+   1. *Create LocalTaskManager*:
+      #+begin_src rust
+      let config = AgentExecutionConfig {
+          config_file: None,
+          mcp_config_path: None,
+          recording_disabled: false,  // Enable recording to socket
+      };
+      let task_manager = LocalTaskManager::new(config, multiplexer)?;
+      #+end_src
 
-   2. *Mock-Agent Configuration*:
-      - mock-agent reads scenario YAML file
-      - Responds to ACP protocol messages based on scenario timeline
-      - Outputs ACP JSON-RPC to stdout (consumed by access-point)
+   2. *Prepare TaskLaunchParams with mock-agent*:
+      #+begin_src rust
+      let params = TaskLaunchParams::builder()
+          .starting_point(StartingPoint::RepositoryBranch { ... })
+          .description("Test scenario")
+          .agents(vec![AgentChoice {
+              agent: AgentDescriptor { software: AgentSoftware::Acp, ... },
+              model: "mock-model",
+              count: 1,
+              acp_stdio_launch_command: Some(AcpLaunchCommand::from_command_string(
+                  "mock-agent --scenario scenario.yaml"
+              )),
+          }])
+          .task_id("test-task-123")
+          .record(true)
+          .build()?;
+      #+end_src
 
-   3. *LocalTaskManager Setup*:
-      - Create LocalTaskManager instance with recording enabled
-      - Configure to connect to access-point socket
-      - Subscribe to TaskEvent broadcast channel
-      - Wait for events via task_events_receiver()
+   3. *Launch task and subscribe to events*:
+      #+begin_src rust
+      let result = task_manager.launch_task(params).await;
+      let session_id = result.session_ids().unwrap()[0];
+      let mut rx = task_manager.task_events_receiver(&session_id);
+      #+end_src
 
-   4. *Event Flow Verification*:
-      - Mock-agent outputs ACP messages → access-point routes them
-      - Access-point sends SessionEvent to recording socket
-      - LocalTaskManager converts SessionEvent → TaskEvent
-      - Test runner receives TaskEvent and converts to TestEvent
+   4. *Resulting Command Structure*:
+      LocalTaskManager internally constructs:
+      #+begin_src bash
+      ah agent record \
+        --session-id <session_id> \
+        --task-manager-socket /tmp/ah/task-manager.sock \
+        -- \
+        ah agent start --agent acp \
+          --acp-agent-cmd "mock-agent --scenario scenario.yaml" \
+          --prompt "<description>"
+      #+end_src
+
+   5. *Event Flow*:
+      #+begin_src
+      mock-agent (ACP JSON-RPC stdout)
+          ↓
+      ah agent start (ACP protocol handler)
+          ↓
+      PTY output with embedded events
+          ↓
+      ah agent record (PTY recorder)
+          ↓ TaskManagerMessage::SessionEvent
+      task-manager-socket (/tmp/ah/task-manager.sock)
+          ↓
+      LocalTaskManager.handle_recorder_connection()
+          ↓ session_event_to_task_event()
+      broadcast::Sender<TaskEvent>
+          ↓
+      task_events_receiver() → TestEvent conversion
+      #+end_src
 
    *Event Pipeline Fixes (Potential)*:
 
    The following areas may require fixes to pass this milestone:
 
-   1. *ACP Message → SessionEvent Conversion* (ah-agents):
-      - Ensure all ACP notification types are converted
-      - Handle tool call updates (ToolCallUpdate variants)
-      - Preserve execution IDs for tool correlation
+   1. *ACP Message → PTY Event Detection* (ah-tui record):
+      - Ensure PTY heuristics detect ACP event markers
+      - Or direct SessionEvent passing via recorder protocol
 
    2. *SessionEvent → TaskEvent Conversion* (ah-core):
       - File: crates/ah-core/src/local_task_manager.rs (session_event_to_task_event)
@@ -429,13 +482,13 @@
 *** Deliverables
     - [ ] Create tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs
     - [ ] Implement TestHarness for LocalTaskHarness:
-          - Spawn access-point with mock-agent
           - Create LocalTaskManager with recording enabled
-          - Subscribe to TaskEvent broadcast
+          - Construct TaskLaunchParams with mock-agent as acp_stdio_launch_command
+          - Call launch_task() and subscribe to task_events_receiver()
           - Convert TaskEvent → TestEvent
     - [ ] Create LocalTaskHarnessBuilder:
           - scenario_path: PathBuf
-          - socket_path: Option<PathBuf> (auto-generate if None)
+          - working_dir: PathBuf
           - timeout: Duration
     - [ ] Implement TaskEvent → TestEvent conversion:
           - TaskEvent::Status → TestEvent::Status
@@ -450,7 +503,7 @@
 
 *** Verification
     - test_name: test_local_task_harness_simple_text
-      description: LocalTaskHarness runs simple_text scenario via mock-agent + access-point
+      description: LocalTaskHarness runs simple_text scenario via LocalTaskManager + mock-agent
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs
 
@@ -466,7 +519,10 @@
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs (new)
-    - crates/ah-core/src/local_task_manager.rs (potential fixes)
+    - crates/ah-core/src/local_task_manager.rs (launch_task, session_event_to_task_event)
+    - crates/ah-core/src/agent_executor.rs (get_agent_command, record wrapper)
+    - crates/ah-core/src/task_manager_wire.rs (TaskManagerMessage protocol)
+    - crates/ah-tui/src/record.rs (PTY recorder, socket connection)
     - crates/ah-core/src/task_manager_wire.rs (potential fixes)
     - crates/ah-agents/src/session_entry.rs (potential fixes)
     - crates/mock-agent/src/executor.rs (reference for ACP output)
