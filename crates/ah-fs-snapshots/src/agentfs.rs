@@ -206,19 +206,19 @@ impl AgentFsProvider {
         let control = workspace.control.clone();
 
         let (branch_id, current_snapshot) = if let Some(existing_branch_id) = branch_id {
-            // Reuse existing branch - just bind to it
+            // Reuse existing branch
+            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
             tracing::info!(
                 branch_id = %existing_branch_id,
                 "Reusing existing AgentFS branch"
             );
-            control.branch_bind(existing_branch_id, Some(std::process::id()))?;
             (existing_branch_id.to_string(), None)
         } else {
             // Create new snapshot and branch
+            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
             let snapshot = control.snapshot_create(None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
-            control.branch_bind(&branch.id, Some(std::process::id()))?;
             (branch.id, Some(snapshot.id))
         };
 
@@ -941,9 +941,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                         )));
                     }
 
+                    // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
                     let branch_name = format!("branch-{}", generate_unique_id());
                     let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
-                    control.branch_bind(&branch.id, Some(std::process::id()))?;
 
                     let cleanup_token = generate_unique_id();
                     let session = FuseSession {
@@ -1009,9 +1009,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                 )));
             }
 
+            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
-            control.branch_bind(&branch.id, Some(std::process::id()))?;
 
             let cleanup_token = generate_unique_id();
             let session = FuseSession {
@@ -1417,10 +1417,10 @@ impl AgentFsProvider {
             let control = workspace.control.clone();
 
             // Create new snapshot and branch
+            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
             let snapshot = control.snapshot_create(None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
-            control.branch_bind(&branch.id, Some(std::process::id()))?;
 
             let cleanup_token = generate_unique_id();
             let session = FuseSession {
@@ -1769,6 +1769,9 @@ mod fuse {
             }
         }
 
+        /// Bind a process to a branch (interpose mode only).
+        /// In FUSE mode, branch binding is not needed - access happens via /branches/<id>/... paths.
+        #[allow(dead_code)]
         pub fn branch_bind(&self, branch: &str, pid: Option<u32>) -> Result<()> {
             let request = Request::branch_bind(branch.to_string(), pid);
             match self.send_request(request)? {
