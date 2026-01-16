@@ -93,11 +93,17 @@
                                │ spawns
                                ▼
     ┌──────────────────────────────────────────────────────────────┐
-    │ ah agent record --task-manager-socket /tmp/ah/tm.sock        │
-    │   └─▶ ah agent start --agent acp                             │
-    │         └─▶ mock-agent --scenario scenario.yaml              │
+    │ ah agent start --agent acp                                   │
+    │   └─▶ mock-agent --scenario scenario.yaml                    │
+    │         │ ACP JSON-RPC (stdout)                              │
+    │         ▼                                                    │
+    │   AcpAgentSession (when AH_TASK_MANAGER_SOCKET is set)       │
+    │     └─▶ ah-acp-bridge::acp_message_to_task_events()          │
+    │           └─▶ TaskEvent                                      │
+    │                 └─▶ task_event_to_session_event()            │
+    │                       └─▶ TaskManagerMessage::SessionEvent   │
     └──────────────────────────┬───────────────────────────────────┘
-                               │ TaskManagerMessage::SessionEvent
+                               │ Unix socket (direct semantic events)
                                ▼
     ┌──────────────────────────────────────────────────────────────┐
     │ task-manager-socket (/tmp/ah/task-manager.sock)              │
@@ -107,11 +113,17 @@
     └──────────────────────────────────────────────────────────────┘
     #+end_src
 
+    *Key Architecture Note*: For ACP agents (mock-agent), the event flow uses direct
+    JSON-RPC parsing via ah-acp-bridge, NOT PTY output parsing. This is much more
+    efficient and reliable:
+
     - Test runner creates LocalTaskManager and calls launch_task()
     - TaskLaunchParams specifies mock-agent via acp_stdio_launch_command
-    - LocalTaskManager internally wraps with `ah agent record --task-manager-socket`
-    - Events flow: Mock-Agent → PTY → ah agent record → socket → LocalTaskManager
-    - *Critical Path*: PTY event detection and SessionEvent → TaskEvent conversion
+    - `ah agent start --agent acp` runs with AH_TASK_MANAGER_SOCKET env var
+    - *Direct ACP Path*: mock-agent stdout → ah-acp-bridge parses JSON-RPC →
+      TaskEvent → SessionEvent → TaskManagerMessage::SessionEvent → socket
+    - No PTY parsing needed for ACP agents - semantic events are extracted directly
+    - *Critical Path*: Ensure AH_TASK_MANAGER_SOCKET is set to enable direct forwarding
 
 *** RestTaskManager Harness (New)
     #+begin_src
@@ -151,7 +163,57 @@
 ** Event Data Pipeline Analysis
 
    The event data pipeline must correctly transform ACP protocol messages through
-   multiple conversion stages. Potential issues may exist at each stage:
+   multiple conversion stages. Potential issues may exist at each stage.
+
+*** Two Event Paths: Direct ACP vs PTY Parsing
+
+    *IMPORTANT*: For ACP-compliant agents (like mock-agent), Harbor supports a
+    *direct JSON-RPC parsing path* that bypasses PTY output parsing entirely.
+    This path is more efficient and reliable:
+
+    *Direct ACP Path* (for ACP agents like mock-agent):
+    #+begin_src
+    mock-agent stdout (JSON-RPC lines)
+        │
+        ▼
+    AcpAgentSession (ah-agents crate)
+        │ Parses JSON-RPC directly
+        ▼
+    ah-acp-bridge::acp_message_to_task_events()
+        │ Semantic conversion
+        ▼
+    TaskEvent
+        │ task_event_to_session_event()
+        ▼
+    TaskManagerMessage::SessionEvent
+        │ Unix socket (AH_TASK_MANAGER_SOCKET)
+        ▼
+    LocalTaskManager / RestTaskManager
+    #+end_src
+
+    *PTY Parsing Path* (for non-ACP agents like OpenCode, Codex):
+    #+begin_src
+    Agent PTY output (terminal escape codes + text)
+        │
+        ▼
+    PassthroughRecorder
+        │ Screen parsing heuristics
+        ▼
+    TaskManagerMessage::PtyData
+        │ Unix socket
+        ▼
+    LocalTaskManager (requires screen → SessionEvent conversion)
+    #+end_src
+
+    The test harness should leverage the *direct ACP path* for mock-agent testing,
+    as it provides:
+    - Exact semantic events (no parsing heuristics)
+    - Reliable event ordering
+    - Full ACP message coverage
+    - No loss of information
+
+    The `AH_TASK_MANAGER_SOCKET` environment variable enables direct event forwarding
+    in `ah-tui/src/acp_client.rs:spawn_task_event_forwarder()`.
 
 *** Stage 1: Mock-Agent ACP Output
     - Mock-agent reads scenario YAML
