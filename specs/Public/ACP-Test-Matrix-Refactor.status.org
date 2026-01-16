@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement matrix_runner.rs with run_matrix_test() function; add AgentCapabilities to agent_types.rs
+  :next_steps: Create tests/matrix_tools.rs with tool call matrix tests
   :last_updated: 2026-01-16
-  :current_milestone: M0
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -97,7 +97,8 @@
 
 ** M1: First Matrix Test with Equivalence Verification
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-16
    :depends_on: M0
    :END:
 
