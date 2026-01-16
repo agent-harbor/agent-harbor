@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process as stdprocess;
+use tracing::info;
 use uuid;
 
 // Import snapshot types from parent and traits
@@ -181,6 +182,14 @@ pub struct AgentStartArgs {
         env = "AH_TASK_MANAGER_SOCKET"
     )]
     pub task_manager_socket: Option<PathBuf>,
+
+    /// Session ID for task manager socket forwarding
+    ///
+    /// Used when `ah agent start` is launched by `ah agent record` to correlate events.
+    /// This session ID will be sent to the task manager socket for event identification.
+    /// This can also be set via the AH_SESSION_ID environment variable.
+    #[arg(long = "session-id", value_name = "ID", env = "AH_SESSION_ID")]
+    pub session_id: Option<String>,
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
@@ -228,6 +237,12 @@ impl AgentStartArgs {
         // Convert CLI agent type to core agent type
         let agent_type: AgentType = self.agent.clone();
 
+        tracing::info!(
+            agent = ?agent_type,
+            task_manager_socket = ?self.task_manager_socket,
+            "AgentStartArgs::run() called"
+        );
+
         // Validate command-line arguments
         self.validate_args()?;
 
@@ -245,6 +260,11 @@ impl AgentStartArgs {
             }
         };
 
+        // Check if we need to run an ACP agent with task manager socket forwarding.
+        // When a task manager socket is provided, we cannot use exec() because we need
+        // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
+        let is_acp_with_socket = agent_type == AgentType::Acp && self.task_manager_socket.is_some();
+
         // Handle LLM API proxy configuration
         let config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key = self
@@ -257,6 +277,18 @@ impl AgentStartArgs {
         } else {
             self.build_agent_config(agent_type)?
         };
+
+        // If ACP with socket forwarding, use the special path
+        if is_acp_with_socket {
+            tracing::info!("Using ACP socket forwarding path");
+            let result = self.run_acp_with_socket_forwarding(config).await;
+            if let Err(ref e) = result {
+                tracing::error!("ACP socket forwarding failed: {:?}", e);
+            }
+            return result;
+        }
+
+        tracing::info!("Using standard exec path (no socket forwarding)");
 
         // Execute the agent (replace current process)
         if self.sandbox {
@@ -735,6 +767,128 @@ impl AgentStartArgs {
         Ok(base_dir.join("agents").join(agent_name))
     }
 
+    /// Run an ACP agent with task manager socket forwarding.
+    ///
+    /// This is used when `--task-manager-socket` is provided. Instead of exec'ing
+    /// the agent directly, we spawn an AcpAgentSession and forward events to the socket.
+    async fn run_acp_with_socket_forwarding(
+        &self,
+        config: AgentLaunchConfig,
+    ) -> anyhow::Result<()> {
+        use ah_agents::AcpSessionConfig;
+        use ah_core::task_manager::TaskEvent;
+        use ah_core::task_manager_wire::TaskManagerMessage;
+        use ah_domain_types::{AgentActivitySink, AgentActivitySource};
+        use tokio::net::UnixStream;
+
+        let socket_path = self.task_manager_socket.as_ref().unwrap();
+        // Use the passed session ID, or generate a new one if not provided
+        let session_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("acp-session-{}", uuid::Uuid::new_v4()));
+
+        info!(
+            session_id = %session_id,
+            socket_path = %socket_path.display(),
+            "Starting ACP agent with task manager socket forwarding"
+        );
+
+        // Connect to the task manager socket
+        let mut socket = UnixStream::connect(socket_path)
+            .await
+            .context("Failed to connect to task manager socket")?;
+
+        // Send session ID (length-prefixed) as expected by LocalTaskManager
+        use tokio::io::AsyncWriteExt;
+        let session_id_bytes = session_id.as_bytes();
+        let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
+        socket
+            .write_all(&session_id_len)
+            .await
+            .context("Failed to write session ID length")?;
+        socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
+
+        let (_reader, writer) = socket.into_split();
+
+        // Get the ACP agent command from config
+        let acp_command = config
+            .acp_stdio_command
+            .ok_or_else(|| anyhow::anyhow!("No ACP agent command configured"))?;
+
+        // Create ACP session configuration
+        let session_config = AcpSessionConfig {
+            agent_command: acp_command,
+            workspace_dir: Some(config.working_dir.clone()),
+            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            sandbox_config: None,
+            initial_prompt: config.prompt.clone(),
+            protocol_version: 1,
+            pty_cols: 120,
+            pty_rows: 40,
+            session_socket_grace_period_ms: 5000,
+            backlog_size: 0,
+            event_cache_size: 0,
+            task_manager_socket: self.task_manager_socket.clone(),
+        };
+
+        // Create and start ACP session
+        info!("Creating AcpAgentSession with config: {:?}", session_config);
+        let mut session = ah_agents::AcpAgentSession::new(session_id.clone(), session_config)
+            .context("Failed to create ACP session")?;
+        info!("AcpAgentSession created successfully");
+
+        // Create channel for events
+        let (event_tx, mut event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, TaskEvent)>();
+
+        // Spawn background task to write to socket
+        let mut writer = writer;
+        tokio::spawn(async move {
+            while let Some((sid, event)) = event_rx.recv().await {
+                if let Some(session_event) = task_event_to_session_event(&sid, &event) {
+                    let msg = TaskManagerMessage::SessionEvent(session_event);
+                    if let Err(e) = msg.write_to(&mut writer).await {
+                        tracing::error!("Failed to forward event to task manager socket: {}", e);
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Create simple sink that sends to channel
+        struct ChannelSink {
+            tx: tokio::sync::mpsc::UnboundedSender<(String, TaskEvent)>,
+        }
+
+        impl AgentActivitySink<TaskEvent> for ChannelSink {
+            fn on_event(&mut self, session_id: &str, event: &TaskEvent) -> bool {
+                self.tx.send((session_id.to_string(), event.clone())).is_ok()
+            }
+
+            fn on_session_ended(&mut self, _session_id: &str, _exit_code: Option<i32>) {
+                // Channel will be dropped when sink is dropped
+            }
+        }
+
+        // Attach the forwarding sink
+        let sink = Box::new(ChannelSink { tx: event_tx });
+        session.attach_sink(sink);
+
+        // Start the session
+        info!("Starting ACP session...");
+        session.start().await.context("Failed to start ACP session")?;
+        info!("ACP session started, waiting for completion...");
+
+        // Wait for the session to complete
+        session.run_until_ended().await.context("ACP session failed")?;
+        info!("ACP session completed");
+
+        info!(session_id = %session_id, "ACP session completed");
+
+        Ok(())
+    }
+
     /// Run legacy agent implementations (not yet migrated to ah-agents)
     async fn run_legacy_agent(&self, agent_type: AgentType) -> anyhow::Result<()> {
         match agent_type {
@@ -743,6 +897,166 @@ impl AgentStartArgs {
             AgentType::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
         }
+    }
+}
+
+/// Convert TaskEvent to SessionEvent for task manager socket forwarding.
+///
+/// This function is based on the implementation in ah-tui/src/acp_client.rs
+/// and performs the same conversions. Returns None for events that don't have
+/// a corresponding SessionEvent representation.
+fn task_event_to_session_event(
+    _session_id: &str,
+    event: &ah_core::task_manager::TaskEvent,
+) -> Option<ah_rest_api_contract::types::SessionEvent> {
+    use ah_core::task_manager::TaskEvent;
+    use ah_rest_api_contract::types::{SessionEvent, SessionLogLevel};
+
+    match event {
+        TaskEvent::Thought {
+            thought,
+            reasoning,
+            ts,
+        } => Some(SessionEvent::thought(
+            thought.clone(),
+            reasoning.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::Status { status, ts } => Some(SessionEvent::status(
+            map_task_state_to_session_status(status),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::Log {
+            level,
+            message,
+            tool_execution_id,
+            ts,
+        } => Some(SessionEvent::log(
+            map_log_level_to_session_level(level),
+            message.clone(),
+            tool_execution_id.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::ToolUse {
+            tool_name,
+            tool_args,
+            tool_execution_id,
+            status,
+            ts,
+        } => Some(SessionEvent::tool_use(
+            tool_name.clone(),
+            tool_args.to_string(),
+            tool_execution_id.clone(),
+            map_tool_status_to_session_status(status),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::ToolResult {
+            tool_name,
+            tool_output,
+            tool_execution_id,
+            status,
+            ts,
+        } => Some(SessionEvent::tool_result(
+            tool_name.clone(),
+            tool_output.clone(),
+            tool_execution_id.clone(),
+            map_tool_status_to_session_status(status),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::FileEdit {
+            file_path,
+            lines_added,
+            lines_removed,
+            description,
+            ts,
+        } => Some(SessionEvent::file_edit(
+            file_path.clone(),
+            *lines_added,
+            *lines_removed,
+            description.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::UserInput { .. } => None,
+        TaskEvent::SandboxCommandStarted {
+            execution_id,
+            command,
+            ts,
+            ..
+        } => Some(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!("[sandbox] Starting {}: {}", execution_id, command),
+            Some(execution_id.clone()),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::SandboxCommandCompleted {
+            execution_id,
+            exit_code,
+            ts,
+            ..
+        } => Some(SessionEvent::log(
+            SessionLogLevel::Info,
+            format!(
+                "[sandbox] Completed {}: exit code {:?}",
+                execution_id, exit_code
+            ),
+            Some(execution_id.clone()),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::RawAcpMessage { .. } => None,
+    }
+}
+
+/// Map TaskState to SessionStatus
+fn map_task_state_to_session_status(
+    state: &ah_domain_types::TaskState,
+) -> ah_rest_api_contract::types::SessionStatus {
+    use ah_domain_types::TaskState;
+    use ah_rest_api_contract::types::SessionStatus;
+
+    match state {
+        TaskState::Draft => SessionStatus::Queued,
+        TaskState::Queued => SessionStatus::Queued,
+        TaskState::Provisioning => SessionStatus::Provisioning,
+        TaskState::Running => SessionStatus::Running,
+        TaskState::Pausing => SessionStatus::Pausing,
+        TaskState::Paused => SessionStatus::Paused,
+        TaskState::Resuming => SessionStatus::Resuming,
+        TaskState::Stopping => SessionStatus::Stopping,
+        TaskState::Stopped => SessionStatus::Stopped,
+        TaskState::Completed => SessionStatus::Completed,
+        TaskState::Failed => SessionStatus::Failed,
+        TaskState::Cancelled => SessionStatus::Cancelled,
+        TaskState::Merged => SessionStatus::Completed,
+    }
+}
+
+/// Map LogLevel to SessionLogLevel
+fn map_log_level_to_session_level(
+    level: &ah_domain_types::LogLevel,
+) -> ah_rest_api_contract::types::SessionLogLevel {
+    use ah_domain_types::LogLevel;
+    use ah_rest_api_contract::types::SessionLogLevel;
+
+    match level {
+        LogLevel::Error => SessionLogLevel::Error,
+        LogLevel::Warn => SessionLogLevel::Warn,
+        LogLevel::Info => SessionLogLevel::Info,
+        LogLevel::Debug => SessionLogLevel::Debug,
+        LogLevel::Trace => SessionLogLevel::Debug,
+    }
+}
+
+/// Map ToolStatus to SessionToolStatus
+fn map_tool_status_to_session_status(
+    status: &ah_domain_types::task::ToolStatus,
+) -> ah_rest_api_contract::types::SessionToolStatus {
+    use ah_domain_types::task::ToolStatus;
+    use ah_rest_api_contract::types::SessionToolStatus;
+
+    match status {
+        ToolStatus::Started => SessionToolStatus::Started,
+        ToolStatus::Completed => SessionToolStatus::Completed,
+        ToolStatus::Failed => SessionToolStatus::Failed,
     }
 }
 
@@ -946,6 +1260,7 @@ mod tests {
             agent_flags: None,
             mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
             task_manager_socket: None,
+            session_id: None,
         };
 
         let result = args.build_agent_config(AgentType::Claude);
@@ -1025,6 +1340,7 @@ mod tests {
             agent_flags: None,
             mcp_config: Some(config_path),
             task_manager_socket: None,
+            session_id: None,
         };
 
         let result = args.build_agent_config(AgentType::Claude);

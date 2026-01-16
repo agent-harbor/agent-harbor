@@ -59,6 +59,9 @@ pub struct LocalTaskHarness {
     #[allow(dead_code)]
     scenario: Scenario,
 
+    /// Path to the scenario file (needed to pass to mock-agent)
+    scenario_path: PathBuf,
+
     /// Working directory for the test
     working_dir: PathBuf,
 
@@ -84,15 +87,22 @@ impl LocalTaskHarness {
     /// # Arguments
     ///
     /// * `scenario` - Loaded scenario to execute
+    /// * `scenario_path` - Path to the scenario file (passed to mock-agent)
     /// * `working_dir` - Working directory for the test session
     /// * `timeout` - Timeout for operations
     ///
     /// # Returns
     ///
     /// A new LocalTaskHarness instance ready to execute scenarios.
-    pub fn new(scenario: Scenario, working_dir: PathBuf, timeout: Duration) -> Self {
+    pub fn new(
+        scenario: Scenario,
+        scenario_path: PathBuf,
+        working_dir: PathBuf,
+        timeout: Duration,
+    ) -> Self {
         Self {
             scenario,
+            scenario_path,
             working_dir,
             timeout,
             task_manager: None,
@@ -126,10 +136,11 @@ impl LocalTaskHarness {
             .context("Failed to create LocalTaskManager")?;
 
         // Build the agent launch command for mock-agent
-        // Note: In a real scenario, this would point to an actual ACP agent binary
-        // For testing, we use a simple echo command since mock-agent may not be available
-        // In a full implementation, this would use an actual scenario-aware agent
-        let mock_agent_cmd = "echo 'mock-agent placeholder'".to_string();
+        // The mock-agent binary reads scenarios and replays ACP responses.
+        // The --scenario argument specifies which scenario file to use.
+        // This enables the full M2 event flow:
+        //   mock-agent → ah agent start --agent acp → AH_TASK_MANAGER_SOCKET → LocalTaskManager
+        let mock_agent_cmd = format!("mock-agent --scenario {}", self.scenario_path.display());
 
         info!("Mock agent command: {}", mock_agent_cmd);
 
@@ -169,7 +180,8 @@ impl LocalTaskHarness {
             .focus(false)
             .record(true) // CRITICAL: Enable recording to get events
             .task_id(task_id.clone())
-            .output_config(AgentOutputConfig::default());
+            .output_config(AgentOutputConfig::default())
+            .headless(true); // CRITICAL: Enable headless mode for tests without TTY
 
         // Add the agent choice using agents() method
         builder = builder.agents(vec![agent_choice]);
@@ -461,7 +473,12 @@ impl LocalTaskHarnessBuilder {
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        Ok(LocalTaskHarness::new(scenario, working_dir, self.timeout))
+        Ok(LocalTaskHarness::new(
+            scenario,
+            self.scenario_path,
+            working_dir,
+            self.timeout,
+        ))
     }
 }
 
@@ -482,7 +499,7 @@ mod tests {
             return Ok(());
         }
 
-        let harness = LocalTaskHarnessBuilder::new(scenario_path)
+        let harness = LocalTaskHarnessBuilder::new(scenario_path.clone())
             .working_dir(temp_dir.path().to_path_buf())
             .timeout(Duration::from_secs(10))
             .build()
@@ -490,6 +507,8 @@ mod tests {
 
         assert_eq!(harness.timeout, Duration::from_secs(10));
         assert!(harness.working_dir.exists());
+        // Verify scenario_path is stored for mock-agent command generation
+        assert_eq!(harness.scenario_path, scenario_path);
 
         Ok(())
     }

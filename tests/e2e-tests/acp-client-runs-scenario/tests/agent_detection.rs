@@ -121,6 +121,25 @@ fn test_check_goose_available() -> Result<()> {
 }
 
 #[test]
+fn test_check_mock_agent_available() -> Result<()> {
+    init_logging();
+    info!("Test: test_check_mock_agent_available");
+
+    let temp_dir = TempDir::new()?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    let is_available = launcher.is_agent_available(AgentType::MockAgent);
+
+    info!(
+        "MockAgent available: {} (binary: {})",
+        is_available,
+        AgentType::MockAgent.binary_name()
+    );
+
+    Ok(())
+}
+
+#[test]
 fn test_agent_type_properties() {
     init_logging();
     info!("Test: test_agent_type_properties");
@@ -140,10 +159,17 @@ fn test_agent_type_properties() {
     assert_eq!(AgentType::ClaudeCode.acp_args(), Vec::<&str>::new());
     assert_eq!(AgentType::ClaudeCode.proxy_agent_type(), "claude-code");
 
-    // Test Goose
-    assert_eq!(AgentType::Goose.binary_name(), "goose");
+    // Test Goose (uses goose-local wrapper for vendor v1.19.0)
+    assert_eq!(AgentType::Goose.binary_name(), "goose-local");
     assert_eq!(AgentType::Goose.acp_args(), vec!["acp"]);
     assert_eq!(AgentType::Goose.proxy_agent_type(), "goose");
+
+    // Test MockAgent (spec-compliant reference implementation)
+    assert_eq!(AgentType::MockAgent.binary_name(), "mock-agent");
+    assert_eq!(AgentType::MockAgent.acp_args(), Vec::<&str>::new());
+    assert_eq!(AgentType::MockAgent.proxy_agent_type(), "mock-agent");
+    assert!(AgentType::MockAgent.requires_scenario_arg());
+    assert!(!AgentType::MockAgent.requires_proxy());
 
     info!("All agent type properties verified");
 }
@@ -187,6 +213,14 @@ fn test_agent_behavior_factory() {
         StopReason::Cancelled
     );
     assert!(goose_behavior.emits_mode_updates());
+
+    // Test MockAgent behavior (spec-compliant reference implementation)
+    let mock_behavior = get_agent_behavior(AgentType::MockAgent);
+    assert_eq!(
+        mock_behavior.expected_cancellation_stop_reason(),
+        StopReason::Cancelled
+    );
+    assert!(mock_behavior.emits_mode_updates());
 
     info!("All agent behaviors verified");
 }

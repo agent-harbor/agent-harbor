@@ -117,24 +117,38 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // 4. Allocate port
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
+    // 4-5. Spawn proxy (if needed) and agent
+    // MockAgent doesn't need the proxy because it replays scenarios directly
+    let agent = if agent_type.requires_proxy() {
+        // Production agents: spawn proxy then agent
+        let port = allocate_port().await.context("Failed to allocate port")?;
+        info!("Allocated port: {}", port);
 
-    // 5. Spawn proxy and agent
-    info!("Spawning LLM API Proxy for {:?}...", agent_type);
-    let _proxy = orchestrator
-        .spawn_proxy_for_agent(scenario_path, port, agent_type, None)
-        .await
-        .context("Failed to spawn proxy")?;
-    info!("Proxy spawned successfully");
+        info!("Spawning LLM API Proxy for {:?}...", agent_type);
+        let _proxy = orchestrator
+            .spawn_proxy_for_agent(scenario_path, port, agent_type, None)
+            .await
+            .context("Failed to spawn proxy")?;
+        info!("Proxy spawned successfully");
 
-    info!("Spawning agent {:?}...", agent_type);
-    let agent = orchestrator
-        .spawn_agent_by_type(agent_type, port)
-        .await
-        .context("Failed to spawn agent")?;
-    info!("Agent spawned with PID: {}", agent.pid());
+        info!("Spawning agent {:?}...", agent_type);
+        let agent = orchestrator
+            .spawn_agent_by_type(agent_type, port)
+            .await
+            .context("Failed to spawn agent")?;
+        info!("Agent spawned with PID: {}", agent.pid());
+        agent
+    } else {
+        // MockAgent: spawn directly with scenario path (no proxy needed)
+        info!("Spawning MockAgent with scenario (no proxy needed)...");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let agent = launcher
+            .spawn_mock_agent(scenario_path, &session_id)
+            .await
+            .context("Failed to spawn mock agent")?;
+        info!("MockAgent spawned with PID: {}", agent.pid());
+        agent
+    };
 
     // 6. Connect ACP client
     let stdin = agent.stdin().context("Failed to get agent stdin")?;

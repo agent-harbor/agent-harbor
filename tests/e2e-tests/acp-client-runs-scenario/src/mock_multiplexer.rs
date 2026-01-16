@@ -3,35 +3,52 @@
 
 //! Mock multiplexer for testing LocalTaskManager
 //!
-//! This module provides a minimal multiplexer implementation that doesn't
-//! actually create windows or panes, but allows testing the LocalTaskManager
-//! harness without requiring a real terminal multiplexer (tmux, kitty, etc).
+//! This module provides a minimal multiplexer implementation that spawns real
+//! processes but doesn't create terminal windows or panes. This allows testing
+//! the LocalTaskManager event flow without requiring a real terminal multiplexer.
 //!
-//! The mock multiplexer simply records the commands that would be executed
-//! and allows tests to verify the harness infrastructure.
+//! # Process Spawning
+//!
+//! When `split_pane` is called with an `initial_cmd`, this multiplexer:
+//! 1. Records the command for test verification
+//! 2. Actually spawns the process as a child (without terminal attachment)
+//! 3. Tracks the spawned process for cleanup
+//!
+//! This enables testing the full event flow:
+//! ```text
+//! LocalTaskManager → MockMultiplexer.split_pane(cmd) → spawn(cmd)
+//!                                                      → process connects to socket
+//!                                                      → events flow to LocalTaskManager
+//! ```
 
 use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
+use std::collections::HashMap;
+use std::process::Child;
 use std::sync::{Arc, Mutex};
+use tracing::{debug, info, warn};
 
-/// Mock multiplexer that doesn't perform actual terminal operations
+/// Mock multiplexer that spawns real processes without terminal UI
 ///
-/// This is useful for unit testing the LocalTaskManager harness infrastructure
-/// without requiring a real multiplexer to be installed and running.
+/// This is useful for testing the LocalTaskManager harness infrastructure
+/// including the full event flow from spawned agents. Unlike a real multiplexer,
+/// processes are spawned as detached children without terminal attachment.
 #[derive(Clone)]
 pub struct MockMultiplexer {
     /// Shared state for tracking operations
     state: Arc<Mutex<MockState>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct MockState {
     next_window_id: usize,
     next_pane_id: usize,
     windows: Vec<String>,
     panes: Vec<String>,
     commands: Vec<String>,
+    /// Map from pane_id to spawned child process
+    processes: HashMap<String, Child>,
 }
 
 impl MockMultiplexer {
@@ -48,11 +65,61 @@ impl MockMultiplexer {
         let state = self.state.lock().unwrap();
         state.commands.clone()
     }
+
+    /// Get the number of running processes
+    #[allow(dead_code)]
+    pub fn process_count(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.processes.len()
+    }
+
+    /// Kill all spawned processes and wait for them to terminate
+    pub fn kill_all_processes(&self) {
+        let mut state = self.state.lock().unwrap();
+        for (pane_id, mut child) in state.processes.drain() {
+            info!("Killing process for pane {}", pane_id);
+            if let Err(e) = child.kill() {
+                warn!("Failed to kill process for pane {}: {}", pane_id, e);
+            }
+            // Wait for the process to prevent zombies
+            match child.wait() {
+                Ok(status) => debug!("Process for pane {} exited with: {}", pane_id, status),
+                Err(e) => warn!("Failed to wait for process {}: {}", pane_id, e),
+            }
+        }
+    }
+
+    /// Spawn a command using the shell
+    ///
+    /// The command is executed via `sh -c` to support shell syntax
+    /// (pipes, environment variables, etc.)
+    fn spawn_command(cmd: &str) -> Result<Child, std::io::Error> {
+        info!("MockMultiplexer: spawning command: {}", cmd);
+
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    }
 }
 
 impl Default for MockMultiplexer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for MockMultiplexer {
+    fn drop(&mut self) {
+        // Only clean up if we're the last reference to the state
+        // (Arc strong_count == 1 means we're the only owner)
+        if Arc::strong_count(&self.state) == 1 {
+            debug!("MockMultiplexer: cleaning up spawned processes on drop");
+            self.kill_all_processes();
+        }
     }
 }
 
@@ -98,6 +165,31 @@ impl Multiplexer for MockMultiplexer {
 
         let cmd = initial_cmd.unwrap_or("");
         state.commands.push(format!("split_pane(dir={:?}, cmd={})", dir, cmd));
+
+        // If a command is provided, actually spawn it
+        // This enables testing the full event flow from spawned agents
+        if let Some(command) = initial_cmd {
+            if !command.is_empty() {
+                match Self::spawn_command(command) {
+                    Ok(child) => {
+                        info!(
+                            "MockMultiplexer: spawned process {} for pane {}",
+                            child.id(),
+                            pane_id
+                        );
+                        state.processes.insert(pane_id.clone(), child);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "MockMultiplexer: failed to spawn command '{}': {}",
+                            command, e
+                        );
+                        // Don't fail - still return the pane_id for recording
+                        // The test will detect missing events if needed
+                    }
+                }
+            }
+        }
 
         Ok(pane_id)
     }
@@ -190,5 +282,54 @@ mod tests {
         assert_eq!(commands.len(), 2);
         assert!(commands[0].contains("open_window"));
         assert!(commands[1].contains("split_pane"));
+    }
+
+    #[test]
+    fn test_mock_multiplexer_spawns_processes() {
+        let mux = MockMultiplexer::new();
+
+        // Spawn a process that sleeps briefly
+        let pane_id = mux
+            .split_pane(
+                None,
+                None,
+                SplitDirection::Vertical,
+                None,
+                &CommandOptions::default(),
+                Some("sleep 0.1"),
+            )
+            .unwrap();
+
+        assert!(pane_id.starts_with("mock-pane-"));
+
+        // Verify process was spawned
+        assert_eq!(mux.process_count(), 1, "Should have spawned 1 process");
+
+        // Wait a bit for the process to complete
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // Kill all processes (the sleep should already be done, but cleanup anyway)
+        mux.kill_all_processes();
+        assert_eq!(mux.process_count(), 0, "Processes should be cleaned up");
+    }
+
+    #[test]
+    fn test_mock_multiplexer_no_spawn_without_cmd() {
+        let mux = MockMultiplexer::new();
+
+        // Split pane without a command
+        let _pane_id = mux
+            .split_pane(
+                None,
+                None,
+                SplitDirection::Vertical,
+                None,
+                &CommandOptions::default(),
+                None,
+            )
+            .unwrap();
+
+        // No process should be spawned
+        assert_eq!(mux.process_count(), 0, "Should not spawn without command");
     }
 }

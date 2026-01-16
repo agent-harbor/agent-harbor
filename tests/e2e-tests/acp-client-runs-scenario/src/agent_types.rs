@@ -136,12 +136,19 @@ impl AgentType {
     ///
     /// # Returns
     /// The name of the executable to spawn for this agent type
+    ///
+    /// # Notes
+    ///
+    /// - **Goose**: Uses `goose-local` wrapper which runs the vendor goose v1.19.0
+    ///   instead of the nix-ai-tools goose v1.13.1. The v1.13.1 has a critical ACP
+    ///   stdio bug where it ignores all stdin input. See `GooseBehavior` for details.
     pub fn binary_name(&self) -> &'static str {
         match self {
             AgentType::OpenCode => "opencode-local",
             AgentType::Codex => "codex-acp",
             AgentType::ClaudeCode => "claude-code-acp",
-            AgentType::Goose => "goose",
+            // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
+            AgentType::Goose => "goose-local",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -150,14 +157,41 @@ impl AgentType {
     ///
     /// # Returns
     /// Vector of arguments to pass when spawning the agent in ACP mode
+    ///
+    /// # Note on MockAgent
+    /// MockAgent requires a scenario path which must be passed separately via
+    /// `scenario_args()`. The `acp_args()` returns an empty vector for MockAgent
+    /// because there's no "acp" subcommand - it runs in ACP mode by default.
     pub fn acp_args(&self) -> Vec<&'static str> {
         match self {
             AgentType::OpenCode => vec!["acp"],
             AgentType::Codex => vec![], // codex-acp binary launches directly in ACP mode
             AgentType::ClaudeCode => vec![], // claude-code-acp binary launches directly in ACP mode
             AgentType::Goose => vec!["acp"],
-            AgentType::MockAgent => vec!["--mode", "acp"],
+            AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
+    }
+
+    /// Check if this agent type requires a scenario path argument
+    ///
+    /// MockAgent requires a scenario file to replay, while production agents
+    /// use the LLM API Proxy which injects scenarios via the LLM API.
+    ///
+    /// # Returns
+    /// `true` if the agent needs a scenario path passed via command line
+    pub fn requires_scenario_arg(&self) -> bool {
+        matches!(self, AgentType::MockAgent)
+    }
+
+    /// Check if this agent type requires the LLM API Proxy
+    ///
+    /// Production agents need the proxy to mock LLM responses, while MockAgent
+    /// replays scenarios directly without needing the proxy.
+    ///
+    /// # Returns
+    /// `true` if the agent needs the LLM API Proxy running
+    pub fn requires_proxy(&self) -> bool {
+        !matches!(self, AgentType::MockAgent)
     }
 
     /// Get the agent type identifier for the LLM API Proxy
@@ -189,6 +223,35 @@ impl AgentType {
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
+    }
+
+    /// Check if this agent type is currently testable
+    ///
+    /// Some agents have known critical bugs that prevent them from being tested
+    /// in the E2E matrix. This method returns `false` for agents with such bugs,
+    /// allowing matrix tests to skip them gracefully.
+    ///
+    /// # Returns
+    /// `true` if the agent can be tested, `false` if it has critical bugs
+    ///
+    /// # Currently All Agents Are Testable
+    ///
+    /// Note: Goose was previously untestable due to an ACP stdio bug in nix-ai-tools
+    /// v1.13.1, but this is now fixed by using `goose-local` wrapper which runs
+    /// the vendor goose v1.19.0 that properly handles ACP stdio communication.
+    pub fn is_testable(&self) -> bool {
+        // All agents are currently testable
+        // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
+        true
+    }
+
+    /// Get the reason why an agent is not testable, if applicable
+    ///
+    /// # Returns
+    /// `Some(reason)` if the agent is not testable, `None` otherwise
+    pub fn untestable_reason(&self) -> Option<&'static str> {
+        // All agents are currently testable
+        None
     }
 
     /// Get the capabilities for this agent type
@@ -382,6 +445,22 @@ impl AgentBehavior for ClaudeCodeBehavior {
 /// Behavior implementation for Goose agent
 ///
 /// Goose is Block's agent with native ACP support via 'goose acp' subcommand.
+///
+/// # Version Notes
+///
+/// **Fixed: ACP Stdio Communication Bug**
+///
+/// The nix-ai-tools goose binary (v1.13.1) had a critical bug where the `goose acp`
+/// command did not respond to ACP requests sent via stdio. This has been resolved
+/// by using the `goose-local` wrapper which runs the vendor goose v1.19.0.
+///
+/// The vendor v1.19.0 binary properly handles ACP stdio communication:
+/// - Reads JSON-RPC messages from stdin
+/// - Responds with proper ACP protocol responses to stdout
+/// - Successfully completes the ACP handshake
+///
+/// The `goose-local` wrapper is configured in the project's flake.nix to use
+/// the vendor goose build, which includes all required dependencies (libxcb, dbus).
 pub struct GooseBehavior;
 
 impl AgentBehavior for GooseBehavior {
@@ -401,7 +480,8 @@ impl AgentBehavior for GooseBehavior {
     }
 
     fn known_quirks(&self) -> Vec<&'static str> {
-        // No known quirks yet - will document as discovered
+        // No known quirks - using vendor v1.19.0 via goose-local wrapper
+        // (nix-ai-tools v1.13.1 had ACP stdio bug, fixed by using vendor)
         vec![]
     }
 }
@@ -480,7 +560,29 @@ mod tests {
     #[test]
     fn test_agent_type_acp_args() {
         assert_eq!(AgentType::OpenCode.acp_args(), vec!["acp"]);
-        assert_eq!(AgentType::MockAgent.acp_args(), vec!["--mode", "acp"]);
+        // MockAgent doesn't use acp subcommand - it needs --scenario <path> instead
+        assert_eq!(AgentType::MockAgent.acp_args(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn test_agent_requires_scenario_arg() {
+        // Only MockAgent requires scenario path argument
+        assert!(AgentType::MockAgent.requires_scenario_arg());
+        assert!(!AgentType::OpenCode.requires_scenario_arg());
+        assert!(!AgentType::Codex.requires_scenario_arg());
+        assert!(!AgentType::ClaudeCode.requires_scenario_arg());
+        assert!(!AgentType::Goose.requires_scenario_arg());
+    }
+
+    #[test]
+    fn test_agent_requires_proxy() {
+        // MockAgent doesn't need proxy (it IS the mock)
+        assert!(!AgentType::MockAgent.requires_proxy());
+        // Production agents need proxy to mock LLM responses
+        assert!(AgentType::OpenCode.requires_proxy());
+        assert!(AgentType::Codex.requires_proxy());
+        assert!(AgentType::ClaudeCode.requires_proxy());
+        assert!(AgentType::Goose.requires_proxy());
     }
 
     #[test]
@@ -678,5 +780,61 @@ mod tests {
                 agent_type
             );
         }
+    }
+
+    #[test]
+    fn test_agent_testability() {
+        // Test is_testable() and untestable_reason() for all agent types
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Goose,
+            AgentType::MockAgent,
+        ];
+
+        // All agents should be testable
+        // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
+        assert!(
+            AgentType::OpenCode.is_testable(),
+            "OpenCode should be testable"
+        );
+        assert!(AgentType::Codex.is_testable(), "Codex should be testable");
+        assert!(
+            AgentType::ClaudeCode.is_testable(),
+            "ClaudeCode should be testable"
+        );
+        assert!(
+            AgentType::Goose.is_testable(),
+            "Goose should be testable (using vendor v1.19.0)"
+        );
+        assert!(
+            AgentType::MockAgent.is_testable(),
+            "MockAgent should be testable"
+        );
+
+        // All agents should have no untestable reason
+        for agent in agents {
+            assert!(
+                agent.untestable_reason().is_none(),
+                "Agent {:?} should have no untestable reason",
+                agent
+            );
+        }
+
+        // Count testable agents
+        let testable_count = agents.iter().filter(|a| a.is_testable()).count();
+        assert_eq!(testable_count, 5, "All 5 agents should be testable");
+    }
+
+    #[test]
+    fn test_goose_uses_local_wrapper() {
+        // Verify Goose uses goose-local wrapper which runs vendor v1.19.0
+        // This is important because nix-ai-tools goose v1.13.1 had ACP stdio bug
+        assert_eq!(
+            AgentType::Goose.binary_name(),
+            "goose-local",
+            "Goose should use goose-local wrapper (vendor v1.19.0)"
+        );
     }
 }
