@@ -449,31 +449,55 @@ impl ViewModel {
 
     fn handle_increment_decrement_value(&mut self, increment: bool) -> bool {
         if let Some(modal) = self.active_modal.as_mut() {
-            if let ModalType::AgentSelection { options } = &mut modal.modal_type {
+            if let ModalType::AgentSelection {
+                options,
+                group_states,
+            } = &mut modal.modal_type
+            {
                 // Find the currently selected filtered option
                 let selected_filtered_option = modal.filtered_options.get(modal.selected_index);
 
-                if let Some(FilteredOption::Option { text, .. }) = selected_filtered_option {
-                    // Parse the model name from the text (format: "Model Name (xCOUNT)")
-                    if let Some(model_name) = text.split(" (x").next().map(|s| s.trim()) {
-                        // Find the model in options and increment/decrement its count
-                        for option in options.iter_mut() {
-                            if option.name == model_name {
-                                if increment {
-                                    option.count = option.count.saturating_add(1);
-                                } else {
-                                    option.count = option.count.saturating_sub(1);
+                match selected_filtered_option {
+                    Some(FilteredOption::Option { text, .. }) => {
+                        // Parse the model name from the text (format: "Model Name (xCOUNT)")
+                        if let Some(model_name) = text.split(" (x").next().map(|s| s.trim()) {
+                            // Find the model in options and increment/decrement its count
+                            for option in options.iter_mut() {
+                                if option.name == model_name {
+                                    if increment {
+                                        option.count = option.count.saturating_add(1);
+                                    } else {
+                                        option.count = option.count.saturating_sub(1);
+                                    }
+                                    option.is_selected = option.count > 0;
+
+                                    // Update the filtered options to reflect the new count, preserving the current filter
+                                    Self::update_model_selection_filtered_options(modal);
+
+                                    self.needs_redraw = true;
+                                    return true;
                                 }
-                                option.is_selected = option.count > 0;
-
-                                // Update the filtered options to reflect the new count, preserving the current filter
+                            }
+                        }
+                    }
+                    Some(FilteredOption::Separator { label }) => {
+                        // Toggle expand/collapse for this group when using increment/decrement
+                        if let Some(label) = label {
+                            // Strip tree arrow prefix (e.g. "▾ " or "▸ ") to get the group key
+                            let group_key =
+                                label.trim_start_matches('▾').trim_start_matches('▸').trim();
+                            if !group_key.is_empty() {
+                                let entry =
+                                    group_states.entry(group_key.to_string()).or_insert(true);
+                                // Right/increment → expand, Left/decrement → collapse
+                                *entry = increment;
                                 Self::update_model_selection_filtered_options(modal);
-
                                 self.needs_redraw = true;
                                 return true;
                             }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -529,68 +553,74 @@ impl ViewModel {
         modal.filtered_options = filtered;
     }
 
+    /// Derive a group label for a model name used in the tree view header.
+    ///
+    /// Currently we group by the first whitespace-delimited token of the
+    /// display name, which corresponds to the agent family (e.g. "Claude",
+    /// "GPT-5"). This keeps the grouping logic UI-focused and avoids
+    /// depending on internal enum formatting.
+    fn group_label_for_model_name(name: &str) -> String {
+        name.split_whitespace().next().unwrap_or("Other").to_string()
+    }
+
     /// Update filtered options for model selection, preserving the current filter
+    /// and honoring the tree-style expand/collapse state.
     fn update_model_selection_filtered_options(modal: &mut ModalViewModel) {
-        if let ModalType::AgentSelection { options } = &modal.modal_type {
+        if let ModalType::AgentSelection {
+            options,
+            group_states,
+        } = &mut modal.modal_type
+        {
             let query = modal.input_value.to_lowercase();
             let mut filtered: Vec<FilteredOption> = Vec::new();
 
-            // First, add models that match the filter
-            let matching_count = options
-                .iter()
-                .enumerate()
-                .filter(|(_i, option)| {
-                    if query.is_empty() {
-                        true // Show all options when no query
-                    } else {
-                        option.name.to_lowercase().contains(&query)
+            // Build grouped list: group label -> models in that group that should be visible
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                Vec<(usize, &AgentSelectionViewModel)>,
+            > = std::collections::BTreeMap::new();
+
+            for (i, opt) in options.iter().enumerate() {
+                let name_lc = opt.name.to_lowercase();
+                let matches_query = query.is_empty() || name_lc.contains(&query);
+                let include_non_matching_selected =
+                    !query.is_empty() && !matches_query && opt.count > 0;
+
+                if matches_query || include_non_matching_selected {
+                    let group_label = ViewModel::group_label_for_model_name(&opt.name);
+                    grouped.entry(group_label).or_default().push((i, opt));
+                }
+            }
+
+            // If nothing matched and there is no selection, fall back to showing all models
+            if grouped.is_empty() && query.is_empty() {
+                for (i, opt) in options.iter().enumerate() {
+                    let group_label = ViewModel::group_label_for_model_name(&opt.name);
+                    grouped.entry(group_label).or_default().push((i, opt));
+                }
+            }
+
+            // Construct the filtered options with group headers and indented children.
+            for (group_label, items) in grouped {
+                let expanded = group_states.get(&group_label).copied().unwrap_or(true);
+                let header_text = if expanded {
+                    format!("▾ {}", group_label)
+                } else {
+                    format!("▸ {}", group_label)
+                };
+                filtered.push(FilteredOption::Separator {
+                    label: Some(header_text),
+                });
+
+                if expanded {
+                    for (i, opt) in items {
+                        filtered.push(FilteredOption::Option {
+                            // Indent children under the group header for a tree-like appearance.
+                            text: format!("  {} (x{})", opt.name, opt.count),
+                            selected: false,
+                            original_index: Some(i),
+                        });
                     }
-                })
-                .count();
-
-            let matching_options: Vec<FilteredOption> = options
-                .iter()
-                .enumerate()
-                .filter(|(_i, option)| {
-                    if query.is_empty() {
-                        true // Show all options when no query
-                    } else {
-                        option.name.to_lowercase().contains(&query)
-                    }
-                })
-                .map(|(i, opt)| FilteredOption::Option {
-                    text: format!("{} (x{})", opt.name, opt.count),
-                    selected: false,
-                    original_index: Some(i),
-                })
-                .collect();
-
-            filtered.extend(matching_options);
-
-            // Then, add models that don't match but have non-zero counts
-            if !query.is_empty() {
-                let already_selected: Vec<FilteredOption> = options
-                    .iter()
-                    .enumerate()
-                    .filter(|(_i, option)| {
-                        !option.name.to_lowercase().contains(&query) && option.count > 0
-                    })
-                    .map(|(i, opt)| FilteredOption::Option {
-                        text: format!("{} (x{})", opt.name, opt.count),
-                        selected: false,
-                        original_index: Some(i),
-                    })
-                    .collect();
-
-                if !already_selected.is_empty() && matching_count > 0 {
-                    // Add separator only if there are matching options above
-                    filtered.push(FilteredOption::Separator {
-                        label: Some("Already Selected".to_string()),
-                    });
-                    filtered.extend(already_selected);
-                } else if !already_selected.is_empty() {
-                    // If no matching options, just add the already selected ones without separator
-                    filtered.extend(already_selected);
                 }
             }
 
@@ -599,11 +629,10 @@ impl ViewModel {
                 modal.selected_index = 0;
             }
 
-            // Mark the selected option
-            if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                if let FilteredOption::Option { selected, .. } = &mut filtered[modal.selected_index]
-                {
-                    *selected = true;
+            // Mark the selected option (tree headers are not selectable for model choice)
+            for (idx, option) in filtered.iter_mut().enumerate() {
+                if let FilteredOption::Option { selected, .. } = option {
+                    *selected = idx == modal.selected_index;
                 }
             }
 
@@ -646,20 +675,27 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
-            ModalType::AgentSelection { options } => {
-                if options.is_empty() {
+            ModalType::AgentSelection { .. } => {
+                if modal.filtered_options.is_empty() {
                     return false;
                 }
                 match direction {
                     NavigationDirection::Next => {
-                        modal.selected_index = (modal.selected_index + 1) % options.len();
+                        modal.selected_index =
+                            (modal.selected_index + 1) % modal.filtered_options.len();
                     }
                     NavigationDirection::Previous => {
                         if modal.selected_index == 0 {
-                            modal.selected_index = options.len() - 1;
+                            modal.selected_index = modal.filtered_options.len() - 1;
                         } else {
                             modal.selected_index -= 1;
                         }
+                    }
+                }
+
+                for (idx, option) in modal.filtered_options.iter_mut().enumerate() {
+                    if let FilteredOption::Option { selected, .. } = option {
+                        *selected = idx == modal.selected_index;
                     }
                 }
                 self.needs_redraw = true;
@@ -851,7 +887,7 @@ impl ViewModel {
 
                 modal.filtered_options = filtered;
             }
-            ModalType::AgentSelection { options } => {
+            ModalType::AgentSelection { options, .. } => {
                 // For model selection, filter the available model options
                 let query = modal.input_value.to_lowercase();
                 let mut filtered: Vec<FilteredOption> = options
@@ -1014,7 +1050,7 @@ impl ViewModel {
                     // Inline filtering logic to avoid double borrow
                     let query = modal.input_value.to_lowercase();
                     let mut filtered: Vec<FilteredOption> =
-                        if let ModalType::AgentSelection { options } = &modal.modal_type {
+                        if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                             let mut result = Vec::new();
 
                             // First, add models that match the filter
@@ -1931,7 +1967,7 @@ impl ViewModel {
                 }
                 _ => {} // Other modal types don't need selection handling
             },
-            ModalType::AgentSelection { options } => {
+            ModalType::AgentSelection { options, .. } => {
                 // Apply all selected models with their counts to the current draft card
                 if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                     if let Some(card) = self.draft_cards.get_mut(idx) {
@@ -2097,6 +2133,8 @@ pub enum MouseAction {
     ModelIncrementCount(usize),
     ModelDecrementCount(usize),
     ModalSelectOption(usize),
+    /// Toggle expand/collapse of an agent group header in the model selection tree
+    ToggleAgentGroup(usize),
     ModalApplyChanges,
     ModalCancelChanges,
     LaunchOptionsSelectAction(usize),
@@ -2328,6 +2366,9 @@ pub enum ModalType {
     },
     AgentSelection {
         options: Vec<AgentSelectionViewModel>,
+        /// Per-group expansion state for the tree-style agent selector.
+        /// Key is a human-readable group label (e.g. "Claude", "GPT-5").
+        group_states: std::collections::HashMap<String, bool>,
     },
     Settings {
         fields: Vec<SettingsFieldViewModel>,
@@ -3465,57 +3506,51 @@ impl ViewModel {
                             }
                             false
                         }
-                        ModalType::AgentSelection { options } => {
-                            // Get the currently selected option
+                        ModalType::AgentSelection {
+                            options,
+                            group_states,
+                        } => {
+                            // Get the currently selected row in the tree (group header or model)
                             let selected_filtered_option =
                                 modal.filtered_options.get(modal.selected_index);
 
-                            if let Some(FilteredOption::Option {
-                                text,
-                                original_index,
-                                ..
-                            }) = selected_filtered_option
-                            {
-                                if let Some(idx) = original_index {
-                                    // Use original_index for reliable selection
-                                    let is_zero_count =
-                                        options.get(*idx).map(|o| o.count == 0).unwrap_or(false);
-
-                                    if is_zero_count {
-                                        // If current row has 0 count: select only this model with count 1, remove all others
-                                        for (i, option) in options.iter_mut().enumerate() {
-                                            if i == *idx {
-                                                option.count = 1;
-                                                option.is_selected = true;
-                                            } else {
-                                                option.count = 0;
-                                                option.is_selected = false;
-                                            }
-                                        }
-                                    } else {
-                                        // If current row has non-zero count: keep all current non-zero count models
-                                        for option in options.iter_mut() {
-                                            option.is_selected = option.count > 0;
+                            match selected_filtered_option {
+                                Some(FilteredOption::Separator { label }) => {
+                                    // Activate on a group header → toggle expand/collapse
+                                    if let Some(label) = label {
+                                        let group_key = label
+                                            .trim_start_matches('▾')
+                                            .trim_start_matches('▸')
+                                            .trim();
+                                        if !group_key.is_empty() {
+                                            let entry = group_states
+                                                .entry(group_key.to_string())
+                                                .or_insert(true);
+                                            // Toggle expanded/collapsed on activation
+                                            *entry = !*entry;
+                                            Self::update_model_selection_filtered_options(modal);
+                                            self.needs_redraw = true;
+                                            return true;
                                         }
                                     }
-                                } else {
-                                    // Fallback to name parsing if index is missing
-                                    // Parse the model name from the text (format: "Model Name (xCOUNT)")
-                                    if let Some(selected_model_name) =
-                                        text.split(" (x").next().map(|s| s.trim())
-                                    {
-                                        // Parse the current count
-                                        let current_count = text
-                                            .split(" (x")
-                                            .nth(1)
-                                            .and_then(|s| {
-                                                s.trim_end_matches(')').parse::<u32>().ok()
-                                            })
-                                            .unwrap_or(0);
+                                    false
+                                }
+                                Some(FilteredOption::Option {
+                                    text,
+                                    original_index,
+                                    ..
+                                }) => {
+                                    if let Some(idx) = original_index {
+                                        // Use original_index for reliable selection
+                                        let is_zero_count = options
+                                            .get(*idx)
+                                            .map(|o| o.count == 0)
+                                            .unwrap_or(false);
 
-                                        if current_count == 0 {
-                                            for option in options.iter_mut() {
-                                                if option.name == selected_model_name {
+                                        if is_zero_count {
+                                            // If current row has 0 count: select only this model with count 1, remove all others
+                                            for (i, option) in options.iter_mut().enumerate() {
+                                                if i == *idx {
                                                     option.count = 1;
                                                     option.is_selected = true;
                                                 } else {
@@ -3524,19 +3559,52 @@ impl ViewModel {
                                                 }
                                             }
                                         } else {
+                                            // If current row has non-zero count: keep all current non-zero count models
                                             for option in options.iter_mut() {
                                                 option.is_selected = option.count > 0;
                                             }
                                         }
-                                    }
-                                }
-                            }
+                                    } else {
+                                        // Fallback to name parsing if index is missing
+                                        // Parse the model name from the text (format: "Model Name (xCOUNT)")
+                                        if let Some(selected_model_name) =
+                                            text.split(" (x").next().map(|s| s.trim())
+                                        {
+                                            // Parse the current count
+                                            let current_count = text
+                                                .split(" (x")
+                                                .nth(1)
+                                                .and_then(|s| {
+                                                    s.trim_end_matches(')').parse::<u32>().ok()
+                                                })
+                                                .unwrap_or(0);
 
-                            // Apply all current selections and close modal
-                            let modal_type = modal.modal_type.clone();
-                            self.apply_modal_selection(modal_type, String::new());
-                            // Focus returns to task description (handled by apply_modal_selection)
-                            true
+                                            if current_count == 0 {
+                                                for option in options.iter_mut() {
+                                                    if option.name == selected_model_name {
+                                                        option.count = 1;
+                                                        option.is_selected = true;
+                                                    } else {
+                                                        option.count = 0;
+                                                        option.is_selected = false;
+                                                    }
+                                                }
+                                            } else {
+                                                for option in options.iter_mut() {
+                                                    option.is_selected = option.count > 0;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Apply all current selections and close modal
+                                    let modal_type = modal.modal_type.clone();
+                                    self.apply_modal_selection(modal_type, String::new());
+                                    // Focus returns to task description (handled by apply_modal_selection)
+                                    true
+                                }
+                                _ => false,
+                            }
                         }
                         #[allow(unreachable_patterns)]
                         ModalType::LaunchOptions { view_model } => {
@@ -3597,31 +3665,9 @@ impl ViewModel {
             KeyboardOperation::DeleteToEndOfLine => {
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value.clear();
-                    // Inline update logic for AgentSelection
-                    if let ModalType::AgentSelection { options } = &modal.modal_type {
-                        let mut filtered: Vec<FilteredOption> = options
-                            .iter()
-                            .enumerate()
-                            .map(|(i, opt)| FilteredOption::Option {
-                                text: format!("{} (x{})", opt.name, opt.count),
-                                selected: false,
-                                original_index: Some(i),
-                            })
-                            .collect();
-
-                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                            modal.selected_index = 0;
-                        }
-
-                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                            if let FilteredOption::Option { selected, .. } =
-                                &mut filtered[modal.selected_index]
-                            {
-                                *selected = true;
-                            }
-                        }
-
-                        modal.filtered_options = filtered;
+                    // Inline update logic for AgentSelection: rebuild tree view
+                    if matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
+                        Self::update_model_selection_filtered_options(modal);
                     }
                     self.needs_redraw = true;
                     true
@@ -6287,7 +6333,7 @@ impl ViewModel {
                         ..
                     }) = modal.filtered_options.get(index)
                     {
-                        if let crate::view_model::ModalType::AgentSelection { options } =
+                        if let crate::view_model::ModalType::AgentSelection { options, .. } =
                             &mut modal.modal_type
                         {
                             if *orig_idx < options.len() {
@@ -6306,7 +6352,7 @@ impl ViewModel {
                         ..
                     }) = modal.filtered_options.get(index)
                     {
-                        if let crate::view_model::ModalType::AgentSelection { options } =
+                        if let crate::view_model::ModalType::AgentSelection { options, .. } =
                             &mut modal.modal_type
                         {
                             if *orig_idx < options.len() && options[*orig_idx].count > 0 {
@@ -6318,10 +6364,35 @@ impl ViewModel {
                     }
                 }
             }
+            MouseAction::ToggleAgentGroup(index) => {
+                if let Some(modal) = &mut self.active_modal {
+                    if let ModalType::AgentSelection { group_states, .. } = &mut modal.modal_type {
+                        if let Some(FilteredOption::Separator { label }) =
+                            modal.filtered_options.get(index)
+                        {
+                            if let Some(label) = label {
+                                let group_key =
+                                    label.trim_start_matches('▾').trim_start_matches('▸').trim();
+                                if !group_key.is_empty() {
+                                    let entry =
+                                        group_states.entry(group_key.to_string()).or_insert(true);
+                                    *entry = !*entry;
+                                    // Keep the selection on this header row
+                                    modal.selected_index =
+                                        index.min(modal.filtered_options.len().saturating_sub(1));
+                                    Self::update_model_selection_filtered_options(modal);
+                                    self.needs_redraw = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             MouseAction::ModalSelectOption(index) => {
                 if let Some(modal) = &self.active_modal {
                     match &modal.modal_type {
-                        ModalType::AgentSelection { options } => {
+                        ModalType::AgentSelection { options, .. } => {
                             // For ModelSelection modals, get the option name from the options array
                             // using the filtered index map
                             if let Some(FilteredOption::Option {
@@ -7755,27 +7826,26 @@ fn create_modal_view_model(
 
             // Find selected index (first model with count > 0, or 0 if none)
             let selected_index = model_options.iter().position(|opt| opt.is_selected).unwrap_or(0);
+            // Initialize all groups as expanded by default
+            let mut group_states = std::collections::HashMap::new();
+            for opt in &model_options {
+                let label = ViewModel::group_label_for_model_name(&opt.name);
+                group_states.entry(label).or_insert(true);
+            }
 
-            // Create initial filtered options (all models with their counts)
-            let filtered_options: Vec<FilteredOption> = model_options
-                .iter()
-                .enumerate()
-                .map(|(i, opt)| FilteredOption::Option {
-                    text: format!("{} (x{})", opt.name, opt.count),
-                    selected: i == selected_index,
-                    original_index: Some(i),
-                })
-                .collect();
-
-            Some(ModalViewModel {
+            let mut modal_vm = ModalViewModel {
                 title: "Agent Selection".to_string(),
                 input_value: String::new(),
-                filtered_options,
+                filtered_options: Vec::new(),
                 selected_index,
                 modal_type: ModalType::AgentSelection {
                     options: model_options,
+                    group_states,
                 },
-            })
+            };
+            ViewModel::update_model_selection_filtered_options(&mut modal_vm);
+
+            Some(modal_vm)
         }
         ModalState::LaunchOptions => {
             // Launch options modal is created directly by open_launch_options_modal

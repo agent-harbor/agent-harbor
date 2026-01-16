@@ -1089,6 +1089,11 @@ pub fn render_model_selection_modal_with_hit_regions(
 
         for (i, (global_idx, option_item)) in visible_options.into_iter().enumerate() {
             let y = options_area.y + i as u16;
+            // Shared layout: [name column] [count] [-] [+]
+            let model_name_width = options_area.width.saturating_sub(8); // Reserve space for count and buttons
+            let count_x = options_area.x + model_name_width;
+            let minus_x = count_x + 3;
+            let plus_x = minus_x + 2;
 
             match option_item {
                 crate::view_model::agents_selector_model::FilteredOption::Option {
@@ -1096,13 +1101,7 @@ pub fn render_model_selection_modal_with_hit_regions(
                     ..
                 } => {
                     if let Some(option) = options.get(*orig_idx) {
-                        // Layout: [model name] [count] [-] [+]
-                        let model_name_width = options_area.width.saturating_sub(8); // Reserve space for count and buttons
-                        let count_x = options_area.x + model_name_width;
-                        let minus_x = count_x + 3;
-                        let plus_x = minus_x + 2;
-
-                        // Model name
+                        // Model name (leaf row)
                         let style = if global_idx == modal.selected_index {
                             Style::default()
                                 .fg(theme.bg)
@@ -1176,20 +1175,29 @@ pub fn render_model_selection_modal_with_hit_regions(
                     }
                 }
                 crate::view_model::agents_selector_model::FilteredOption::Separator { label } => {
-                    // Render separator
+                    // Render group header aligned with model names and make it clickable
                     let label_text = label.as_deref().unwrap_or("");
-                    let separator_style = Style::default().fg(theme.muted);
-                    let line = Line::from(vec![Span::styled(
-                        format!("--- {} ---", label_text),
-                        separator_style,
-                    )]);
-                    let rect = Rect {
+                    let is_selected = global_idx == modal.selected_index;
+                    let header_style = if is_selected {
+                        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.muted)
+                    };
+
+                    let header_span = Span::styled(
+                        format!("{:<width$}", label_text, width = model_name_width as usize),
+                        header_style,
+                    );
+                    let header_rect = Rect {
                         x: options_area.x,
                         y,
-                        width: options_area.width,
+                        width: model_name_width,
                         height: 1,
                     };
-                    frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), rect);
+                    frame.render_widget(Paragraph::new(Line::from(header_span)), header_rect);
+
+                    // Clicking the header toggles expand/collapse for that agent group
+                    hit_registry.register(header_rect, MouseAction::ToggleAgentGroup(global_idx));
                 }
                 _ => {}
             }
@@ -1518,6 +1526,17 @@ mod tests {
             selected_index: 0,
             modal_type: ModalType::AgentSelection {
                 options: options.clone(),
+                // In tests, keep all groups expanded by default. Group key
+                // matches the production logic: first token of the name.
+                group_states: {
+                    let mut m = std::collections::HashMap::new();
+                    for opt in &options {
+                        let label =
+                            opt.name.split_whitespace().next().unwrap_or("Other").to_string();
+                        m.entry(label).or_insert(true);
+                    }
+                    m
+                },
             },
         };
 
@@ -1596,6 +1615,15 @@ mod tests {
             selected_index: 0,
             modal_type: ModalType::AgentSelection {
                 options: options.clone(),
+                group_states: {
+                    let mut m = std::collections::HashMap::new();
+                    for opt in &options {
+                        let label =
+                            opt.name.split_whitespace().next().unwrap_or("Other").to_string();
+                        m.entry(label).or_insert(true);
+                    }
+                    m
+                },
             },
         };
 

@@ -2170,7 +2170,7 @@ mod mouse {
         // Check that modal is open and has options
         assert!(vm.active_modal.is_some(), "Modal should be open");
         if let Some(modal) = &vm.active_modal {
-            if let ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert!(!options.is_empty(), "Options should not be empty");
                 assert_eq!(options[0].count, 1); // Default agent selection
             } else {
@@ -2181,7 +2181,7 @@ mod mouse {
         // Increment count
         vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 2);
             }
         }
@@ -2189,7 +2189,7 @@ mod mouse {
         // Increment again
         vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 3);
             }
         }
@@ -2197,7 +2197,7 @@ mod mouse {
         // Decrement
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 2);
             }
         }
@@ -2206,7 +2206,7 @@ mod mouse {
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
         if let Some(modal) = &vm.active_modal {
-            if let ModalType::AgentSelection { options } = &modal.modal_type {
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 0);
             }
         }
@@ -4010,7 +4010,7 @@ mod mouse {
         // Verify we have a model selection modal
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     // Should have some options
                     assert!(!options.is_empty());
 
@@ -4041,7 +4041,7 @@ mod mouse {
         // Verify the count was incremented
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
@@ -4061,7 +4061,7 @@ mod mouse {
         );
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
@@ -4077,7 +4077,7 @@ mod mouse {
         });
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
@@ -4097,7 +4097,7 @@ mod mouse {
         );
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
@@ -4208,7 +4208,7 @@ mod mouse {
         // Verify the count was incremented
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
@@ -4224,7 +4224,7 @@ mod mouse {
         });
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
@@ -4240,7 +4240,7 @@ mod mouse {
         });
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
@@ -4260,7 +4260,7 @@ mod mouse {
         );
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
@@ -4405,7 +4405,7 @@ mod mouse {
         // Verify we have a model selection modal with multiple options
         let initial_selected_index = if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     assert!(
                         options.len() >= 2,
                         "Need at least 2 options to test navigation"
@@ -4430,7 +4430,7 @@ mod mouse {
         // Verify selection moved to next option
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     let expected_index = (initial_selected_index + 1) % options.len();
                     assert_eq!(
                         modal.selected_index, expected_index,
@@ -4482,7 +4482,7 @@ mod mouse {
         // Get the total number of options
         let options_len = if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options } => {
+                ModalType::AgentSelection { options, .. } => {
                     assert!(
                         options.len() >= 2,
                         "Need at least 2 options to test wraparound"
