@@ -63,15 +63,18 @@ pub mod agent_handle;
 pub mod agent_launcher;
 pub mod agent_types;
 pub mod assertions;
+pub mod assertions_matrix;
 pub mod client;
 pub mod config_gen;
 pub mod filesystem;
 pub mod full_stack_orchestrator;
 pub mod matcher;
+pub mod matrix_runner;
 pub mod orchestrator;
 pub mod port_allocator;
 pub mod proxy_handle;
 pub mod terminal;
+pub mod test_template;
 
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};

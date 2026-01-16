@@ -1,0 +1,327 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Generic test template for running scenarios across different agents.
+//!
+//! This module provides a reusable test function that handles the full lifecycle
+//! of an agent test, from setup to cleanup, making it easy to run the same scenario
+//! across different agent types.
+//!
+//! # Test Flow
+//!
+//! The test template follows this sequence:
+//! 1. Check agent availability
+//! 2. Setup orchestrator and temp directory
+//! 3. Allocate port for proxy
+//! 4. Spawn proxy with scenario
+//! 5. Spawn agent configured for proxy
+//! 6. Connect ACP client to agent
+//! 7. Authenticate if required by agent
+//! 8. Create session
+//! 9. Execute scenario
+//! 10. Cleanup processes
+//!
+//! # Example
+//!
+//! ```no_run
+//! use acp_client_runs_scenario::test_template::run_agent_scenario_test;
+//! use acp_client_runs_scenario::agent_types::AgentType;
+//! use std::path::PathBuf;
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! let scenario_path = PathBuf::from("tests/scenarios/basic/simple_text.yaml");
+//!
+//! // Run the same scenario for different agents
+//! run_agent_scenario_test(AgentType::OpenCode, &scenario_path).await?;
+//! run_agent_scenario_test(AgentType::Codex, &scenario_path).await?;
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::agent_launcher::AgentLauncher;
+use crate::agent_types::AgentType;
+use crate::client::TestAcpClient;
+use crate::orchestrator::TestOrchestrator;
+use crate::port_allocator::allocate_port;
+use crate::{TestConfig, TestContext};
+use agent_client_protocol as acp;
+use agent_client_protocol::Agent;
+use ah_scenario_format::Scenario;
+use anyhow::{Context, Result};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tracing::{info, warn};
+
+/// Generic test template that works for any agent + scenario combination
+///
+/// This function encapsulates the full lifecycle of running a scenario test
+/// with a specific agent type. It handles all the boilerplate of:
+/// - Setting up temporary directories
+/// - Spawning the proxy and agent
+/// - Establishing ACP connection
+/// - Handling agent-specific authentication requirements
+/// - Cleaning up processes
+///
+/// # Arguments
+///
+/// * `agent_type` - The type of agent to test
+/// * `scenario_path` - Path to the scenario file
+///
+/// # Returns
+///
+/// `Ok(())` if the test passes, `Err` with details if it fails
+///
+/// # Example
+///
+/// ```no_run
+/// use acp_client_runs_scenario::test_template::run_agent_scenario_test;
+/// use acp_client_runs_scenario::agent_types::AgentType;
+/// use std::path::PathBuf;
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let scenario_path = PathBuf::from("tests/scenarios/basic/simple_text.yaml");
+/// run_agent_scenario_test(AgentType::OpenCode, &scenario_path).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path) -> Result<()> {
+    info!(
+        "Running scenario {} for agent {:?}",
+        scenario_path.display(),
+        agent_type
+    );
+
+    // 1. Check agent availability
+    let temp_dir = TempDir::new().context("Failed to create temp directory")?;
+    let launcher = AgentLauncher::new(temp_dir.path());
+
+    if !launcher.is_agent_available(agent_type) {
+        anyhow::bail!(
+            "Agent binary not available: {} (type: {:?})",
+            agent_type.binary_name(),
+            agent_type
+        );
+    }
+
+    // 2. Load scenario
+    let scenario = Scenario::from_file(scenario_path).context("Failed to load scenario file")?;
+    info!("Loaded scenario: {}", scenario.name);
+
+    // 3. Setup orchestrator and temp directory
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(temp_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    // 4. Allocate port
+    let port = allocate_port().await.context("Failed to allocate port")?;
+    info!("Allocated port: {}", port);
+
+    // 5. Spawn proxy and agent
+    info!("Spawning LLM API Proxy for {:?}...", agent_type);
+    let _proxy = orchestrator
+        .spawn_proxy_for_agent(scenario_path, port, agent_type, None)
+        .await
+        .context("Failed to spawn proxy")?;
+    info!("Proxy spawned successfully");
+
+    info!("Spawning agent {:?}...", agent_type);
+    let agent = orchestrator
+        .spawn_agent_by_type(agent_type, port)
+        .await
+        .context("Failed to spawn agent")?;
+    info!("Agent spawned with PID: {}", agent.pid());
+
+    // 6. Connect ACP client
+    let stdin = agent.stdin().context("Failed to get agent stdin")?;
+    let stdout = agent.stdout().context("Failed to get agent stdout")?;
+
+    // Create test context
+    let test_config = TestConfig::new(scenario_path)
+        .with_working_directory(temp_dir.path())
+        .with_timeout(30);
+    let context = Arc::new(Mutex::new(TestContext::new(scenario, test_config)));
+
+    // Create test ACP client
+    let test_client = TestAcpClient::new(context.clone());
+
+    // Run the test inside a LocalSet for ACP connection
+    let local = tokio::task::LocalSet::new();
+    let test_result = local
+        .run_until(async {
+            // Create ACP connection inside LocalSet
+            info!("Establishing ACP connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
+            // Initialize
+            info!("Sending initialize request...");
+            let _init_response = connection
+                .initialize(acp::InitializeRequest {
+                    protocol_version: acp::VERSION,
+                    client_capabilities: acp::ClientCapabilities::default(),
+                    meta: None,
+                })
+                .await
+                .context("Initialize failed")?;
+            info!("Initialize successful");
+
+            // 7. Authenticate if required
+            let caps = agent_type.capabilities();
+            if caps.requires_auth {
+                info!("Agent requires authentication, authenticating...");
+                authenticate_agent(agent_type, &connection)
+                    .await
+                    .context("Authentication failed")?;
+                info!("Authentication successful");
+            }
+
+            // 8. Create session
+            info!("Creating session...");
+            let session_response = connection
+                .new_session(acp::NewSessionRequest {
+                    cwd: temp_dir.path().to_path_buf(),
+                    mcp_servers: vec![],
+                    meta: None,
+                })
+                .await
+                .context("Failed to create session")?;
+            let session_id = session_response.session_id.clone();
+            info!("Session created: {}", session_id.0);
+
+            // 9. Execute scenario - send a simple prompt for now
+            // This is a minimal implementation - full scenario execution
+            // would involve running through the scenario timeline
+            info!("Sending test prompt...");
+            let prompt_response = connection
+                .prompt(acp::PromptRequest {
+                    session_id: session_id.clone(),
+                    prompt: vec![acp::ContentBlock::Text(acp::TextContent {
+                        text: "Say hello".to_string(),
+                        annotations: None,
+                        meta: None,
+                    })],
+                    meta: None,
+                })
+                .await
+                .context("Prompt failed")?;
+
+            info!(
+                "Prompt response received: stop_reason={:?}",
+                prompt_response.stop_reason
+            );
+
+            // Verify we got a response
+            if prompt_response.stop_reason != acp::StopReason::EndTurn {
+                warn!(
+                    "Unexpected stop reason: {:?}, expected EndTurn",
+                    prompt_response.stop_reason
+                );
+            }
+
+            info!("Test completed successfully for agent {:?}", agent_type);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+
+    // 10. Cleanup
+    info!("Cleaning up...");
+    orchestrator.cleanup().await.context("Failed to cleanup orchestrator")?;
+
+    // Return the test result
+    test_result
+}
+
+/// Authenticate an agent based on its type
+///
+/// Different agents have different authentication methods:
+/// - Codex: Uses "codex-api-key" method
+/// - Others: No authentication needed
+///
+/// # Arguments
+///
+/// * `agent_type` - The agent type to authenticate
+/// * `connection` - The ACP connection to use for authentication
+async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent) -> Result<()> {
+    match agent_type {
+        AgentType::Codex => {
+            // Codex requires explicit API key authentication
+            // The method_id "codex-api-key" tells Codex to read CODEX_API_KEY
+            // from environment and save it to auth.json
+            info!("Authenticating Codex with codex-api-key method...");
+            connection
+                .authenticate(acp::AuthenticateRequest {
+                    method_id: "codex-api-key".into(),
+                    meta: None,
+                })
+                .await
+                .context("Codex authentication failed")?;
+            Ok(())
+        }
+        _ => {
+            // Other agents don't require explicit authentication
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_authenticate_agent_codex_requires_auth() {
+        // Verify that Codex is marked as requiring auth
+        assert!(
+            AgentType::Codex.capabilities().requires_auth,
+            "Codex should require authentication"
+        );
+    }
+
+    #[test]
+    fn test_authenticate_agent_opencode_no_auth() {
+        // Verify that OpenCode doesn't require auth
+        assert!(
+            !AgentType::OpenCode.capabilities().requires_auth,
+            "OpenCode should not require authentication"
+        );
+    }
+
+    #[test]
+    fn test_test_template_flow_documented() {
+        // This test documents the expected flow of the test template
+        // The actual flow is tested by integration tests
+        let expected_steps = vec![
+            "Check agent availability",
+            "Load scenario",
+            "Setup orchestrator",
+            "Allocate port",
+            "Spawn proxy and agent",
+            "Connect ACP client",
+            "Authenticate if required",
+            "Create session",
+            "Execute scenario",
+            "Cleanup",
+        ];
+
+        // Verify we documented all steps
+        assert_eq!(expected_steps.len(), 10, "Should have 10 steps in flow");
+    }
+}

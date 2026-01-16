@@ -38,6 +38,59 @@
 
 use agent_client_protocol::StopReason;
 
+/// Declarative capabilities for each agent type
+///
+/// This struct describes the features and behaviors that an agent type supports,
+/// enabling matrix tests to make intelligent decisions about test execution:
+/// - Skip scenarios that require unsupported features
+/// - Adjust assertion expectations based on capabilities
+/// - Select appropriate API styles for agent configuration
+///
+/// # Example
+/// ```no_run
+/// use acp_client_runs_scenario::agent_types::AgentType;
+///
+/// let agent = AgentType::ClaudeCode;
+/// let caps = agent.capabilities();
+///
+/// if caps.supports_thinking {
+///     // This agent can handle thinking block scenarios
+/// }
+///
+/// if caps.requires_auth {
+///     // Need to authenticate before creating sessions
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCapabilities {
+    /// Whether agent supports Anthropic thinking blocks
+    ///
+    /// Thinking blocks are streamed via `SessionUpdate::AgentThoughtChunk`
+    /// and represent the agent's internal reasoning before generating responses.
+    /// Currently only Claude-based agents support this feature.
+    pub supports_thinking: bool,
+
+    /// Whether agent requires authentication before use
+    ///
+    /// Some agents (like Codex) require explicit authentication via the
+    /// `authenticate` method before creating sessions. Others may use
+    /// environment variables or config files for credentials.
+    pub requires_auth: bool,
+
+    /// Preferred API style (OpenAI or Anthropic)
+    ///
+    /// This determines how the agent expects to communicate with the LLM backend.
+    /// - OpenAI style: Uses Chat Completions API format
+    /// - Anthropic style: Uses Messages API format with native thinking support
+    pub preferred_api_style: crate::config_gen::ApiStyle,
+
+    /// Whether agent supports multimodal (images, audio, etc.)
+    ///
+    /// Multimodal agents can handle rich content like images in prompts and
+    /// responses. This affects which scenarios can be run with the agent.
+    pub supports_multimodal: bool,
+}
+
 /// Enumeration of supported agent types for testing
 ///
 /// Each agent type may have different behavioral characteristics and
@@ -135,6 +188,59 @@ impl AgentType {
             AgentType::ClaudeCode => crate::config_gen::ApiStyle::Anthropic,
             AgentType::Goose => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
+        }
+    }
+
+    /// Get the capabilities for this agent type
+    ///
+    /// This provides a declarative description of what features and behaviors
+    /// this agent type supports, enabling matrix tests to skip incompatible
+    /// scenarios or adjust expectations accordingly.
+    ///
+    /// # Returns
+    /// An `AgentCapabilities` struct describing this agent's capabilities
+    ///
+    /// # Example
+    /// ```no_run
+    /// use acp_client_runs_scenario::agent_types::AgentType;
+    ///
+    /// let caps = AgentType::ClaudeCode.capabilities();
+    /// if caps.supports_thinking {
+    ///     // Run thinking-specific tests
+    /// }
+    /// ```
+    pub fn capabilities(&self) -> AgentCapabilities {
+        match self {
+            AgentType::OpenCode => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
+            AgentType::Codex => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: true,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
+            AgentType::ClaudeCode => AgentCapabilities {
+                supports_thinking: true,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::Anthropic,
+                supports_multimodal: true,
+            },
+            AgentType::Goose => AgentCapabilities {
+                supports_thinking: false,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
+            AgentType::MockAgent => AgentCapabilities {
+                supports_thinking: true,
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: true,
+            },
         }
     }
 }
@@ -448,5 +554,129 @@ mod tests {
         assert!(quirks.iter().any(|q| q.contains("EndTurn")));
         assert!(quirks.iter().any(|q| q.contains("CurrentModeUpdate")));
         assert!(quirks.iter().any(|q| q.contains("Permission")));
+    }
+
+    #[test]
+    fn test_agent_capabilities_all_agents() {
+        // Verify capabilities are defined for all agent types
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Goose,
+            AgentType::MockAgent,
+        ];
+
+        for agent_type in agents {
+            let caps = agent_type.capabilities();
+
+            // Verify capabilities struct is properly populated
+            // (just checking it doesn't panic and returns reasonable values)
+            match agent_type {
+                AgentType::ClaudeCode => {
+                    assert!(caps.supports_thinking, "ClaudeCode should support thinking");
+                    assert!(
+                        caps.supports_multimodal,
+                        "ClaudeCode should support multimodal"
+                    );
+                    assert_eq!(
+                        caps.preferred_api_style,
+                        crate::config_gen::ApiStyle::Anthropic
+                    );
+                }
+                AgentType::Codex => {
+                    assert!(caps.requires_auth, "Codex should require authentication");
+                    assert_eq!(
+                        caps.preferred_api_style,
+                        crate::config_gen::ApiStyle::OpenAi
+                    );
+                }
+                AgentType::OpenCode => {
+                    assert!(!caps.supports_thinking, "OpenCode doesn't support thinking");
+                    assert!(!caps.requires_auth, "OpenCode doesn't require auth");
+                }
+                AgentType::MockAgent => {
+                    // MockAgent is spec-compliant so should support everything
+                    assert!(caps.supports_thinking);
+                    assert!(caps.supports_multimodal);
+                }
+                _ => {
+                    // Just verify we can get capabilities for all types
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_agent_capabilities_thinking_support() {
+        // Only Anthropic-based agents should support thinking blocks
+        assert!(
+            AgentType::ClaudeCode.capabilities().supports_thinking,
+            "ClaudeCode should support thinking"
+        );
+        assert!(
+            AgentType::MockAgent.capabilities().supports_thinking,
+            "MockAgent should support thinking (spec-compliant)"
+        );
+
+        assert!(
+            !AgentType::OpenCode.capabilities().supports_thinking,
+            "OpenCode should not support thinking"
+        );
+        assert!(
+            !AgentType::Codex.capabilities().supports_thinking,
+            "Codex should not support thinking"
+        );
+        assert!(
+            !AgentType::Goose.capabilities().supports_thinking,
+            "Goose should not support thinking"
+        );
+    }
+
+    #[test]
+    fn test_agent_capabilities_auth_requirements() {
+        // Only Codex currently requires explicit authentication
+        assert!(
+            AgentType::Codex.capabilities().requires_auth,
+            "Codex requires authentication"
+        );
+
+        assert!(
+            !AgentType::OpenCode.capabilities().requires_auth,
+            "OpenCode doesn't require auth"
+        );
+        assert!(
+            !AgentType::ClaudeCode.capabilities().requires_auth,
+            "ClaudeCode doesn't require auth"
+        );
+        assert!(
+            !AgentType::Goose.capabilities().requires_auth,
+            "Goose doesn't require auth"
+        );
+        assert!(
+            !AgentType::MockAgent.capabilities().requires_auth,
+            "MockAgent doesn't require auth"
+        );
+    }
+
+    #[test]
+    fn test_agent_capabilities_api_style_matches_preferred() {
+        // Verify capabilities.preferred_api_style matches AgentType.preferred_api_style()
+        let agents = [
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::ClaudeCode,
+            AgentType::Goose,
+            AgentType::MockAgent,
+        ];
+
+        for agent_type in agents {
+            assert_eq!(
+                agent_type.capabilities().preferred_api_style,
+                agent_type.preferred_api_style(),
+                "Capabilities API style should match preferred_api_style() for {:?}",
+                agent_type
+            );
+        }
     }
 }
