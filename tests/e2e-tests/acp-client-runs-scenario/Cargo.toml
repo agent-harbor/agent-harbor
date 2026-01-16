@@ -83,18 +83,28 @@ path = "tests/agent_detection.rs"
 harness = true
 
 [[test]]
-name = "live_codex"
-path = "tests/live_codex.rs"
+name = "matrix_simple"
+path = "tests/matrix_simple.rs"
 harness = true
 
 [[test]]
-name = "live_claude_code"
-path = "tests/live_claude_code.rs"
+name = "matrix_tools"
+path = "tests/matrix_tools.rs"
 harness = true
 
 [[test]]
-name = "live_goose"
-path = "tests/live_goose.rs"
+name = "matrix_multi_turn"
+path = "tests/matrix_multi_turn.rs"
+harness = true
+
+[[test]]
+name = "matrix_advanced"
+path = "tests/matrix_advanced.rs"
+harness = true
+
+[[test]]
+name = "matrix_thinking"
+path = "tests/matrix_thinking.rs"
 harness = true
 
 [[test]]

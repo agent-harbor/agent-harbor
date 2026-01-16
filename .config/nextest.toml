@@ -13,7 +13,9 @@ final-status-level = "skip"
 # Mark tests "slow" after 30s and kill them after 2 periods (60s),
 # with a 10s grace period before SIGKILL (Unix).
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
-global-timeout = "5m"
+# Increased from 5m to 15m to accommodate matrix tests that run across multiple agents
+# Matrix tests run 4 agents sequentially, each needing ~2min for scenarios
+global-timeout = "15m"
 
 # Serialize AgentFS tests across all crates to prevent daemon contention.
 # The #[serial_test::file_serial(agentfs)] attribute only works within a single
