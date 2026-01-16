@@ -13,6 +13,7 @@
 
 use crate::coordinator::{self, CoordinatorConfig, CoordinatorOutput};
 use crate::evidence::EvidenceCollector;
+use crate::review_runner::{self, ReviewConfig, ReviewResults};
 use crate::session::{SessionConfig, SessionResult, SessionRunner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -58,8 +59,11 @@ impl Default for LoopConfig {
 #[derive(Debug)]
 #[allow(dead_code)] // Complete and Error variants reserved for future milestones
 pub enum LoopResult {
-    /// Coordinator requests reviews - list of reviewer IDs
-    RequestReviews(Vec<String>),
+    /// Reviews completed - ready for supervisor (M3)
+    ReviewsComplete {
+        /// Results from all reviewers
+        review_results: ReviewResults,
+    },
 
     /// Coordinator detected abandonment - needs human intervention
     /// For M2, we just flag this - no research agent yet
@@ -97,14 +101,14 @@ impl LoopDriver {
         Self { config }
     }
 
-    /// Run the full loop: Implementation → Coordinator
+    /// Run the full loop: Implementation → Coordinator → Reviews
     ///
-    /// For M2, this implements steps 1-2 of the long-horizon loop:
+    /// For M3, this implements steps 1-3 of the long-horizon loop:
     /// 1. Launch implementation agent
     /// 2. Launch coordinator agent to detect abandonment or select reviewers
+    /// 3. Launch review agents sequentially (NEW in M3)
     ///
     /// Future milestones will add:
-    /// 3. Launch review agents
     /// 4. Launch supervisor agent
     ///
     /// # Arguments
@@ -118,7 +122,7 @@ impl LoopDriver {
         info!(
             status_file = %status_file_path.display(),
             workspace = %self.config.workspace_dir.display(),
-            "Starting long-horizon loop (M2: Implementation + Coordinator)"
+            "Starting long-horizon loop (M3: Implementation + Coordinator + Reviews)"
         );
 
         // Parse status file to get task description for evidence directory
@@ -176,6 +180,72 @@ impl LoopDriver {
             .await
             .context("Coordinator agent failed")?;
 
+        // STEP 3: Run review agents (M3)
+        let final_result = match coordinator_result {
+            CoordinatorOutput::RequestReviews {
+                reviewers,
+                reasoning,
+            } => {
+                info!(
+                    reviewers = ?reviewers,
+                    reasoning = %reasoning,
+                    "STEP 3: Launching review agents sequentially"
+                );
+
+                // Get diff summary for reviewers
+                let diff_summary_path = evidence.output_dir().join("05_workspace_diff.patch");
+                let diff_summary =
+                    std::fs::read_to_string(&diff_summary_path).with_context(|| {
+                        format!(
+                            "Failed to read diff summary: {}",
+                            diff_summary_path.display()
+                        )
+                    })?;
+
+                // Create review configuration
+                let review_config = ReviewConfig {
+                    agent_command: self.config.coordinator_agent_command.clone(),
+                    timeout: std::time::Duration::from_secs(self.config.coordinator_timeout_secs),
+                };
+
+                // Get available reviewers
+                let available_reviewers = coordinator::get_default_reviewers();
+
+                // Run reviews sequentially
+                let review_results = review_runner::run_reviews_sequential(
+                    &self.config.workspace_dir,
+                    &reviewers,
+                    &available_reviewers,
+                    &diff_summary,
+                    &review_config,
+                    &mut evidence,
+                )
+                .await
+                .context("Review execution failed")?;
+
+                info!(
+                    all_passed = review_results.all_passed,
+                    reviewer_count = review_results.reviewer_outputs.len(),
+                    "Review agents completed"
+                );
+
+                LoopResult::ReviewsComplete { review_results }
+            }
+            CoordinatorOutput::DeliverExpertHelp {
+                branch_point_id,
+                expert_feedback,
+            } => {
+                info!(
+                    branch_point = %branch_point_id,
+                    "Coordinator detected abandonment - needs expert help"
+                );
+                LoopResult::NeedsExpertHelp {
+                    branch_point: branch_point_id,
+                    feedback: expert_feedback,
+                }
+            }
+        };
+
         // Finalize evidence
         session_runner
             .finalize(&session_result)
@@ -186,7 +256,7 @@ impl LoopDriver {
             "Loop execution complete - review evidence"
         );
 
-        Ok(coordinator_result)
+        Ok(final_result)
     }
 
     /// Run the coordinator step.
@@ -206,7 +276,7 @@ impl LoopDriver {
         &self,
         _session_result: &SessionResult,
         evidence: &mut EvidenceCollector,
-    ) -> Result<LoopResult> {
+    ) -> Result<CoordinatorOutput> {
         // Read status file content (before session)
         let status_file_before_path = evidence.output_dir().join("08_status_file_before.org");
         let status_file_content =
@@ -255,34 +325,6 @@ impl LoopDriver {
         .await
         .context("Coordinator execution failed")?;
 
-        // Convert coordinator output to loop result
-        let result = match coordinator_output {
-            CoordinatorOutput::DeliverExpertHelp {
-                branch_point_id,
-                expert_feedback,
-            } => {
-                info!(
-                    branch_point = %branch_point_id,
-                    "Coordinator detected abandonment - needs expert help"
-                );
-                LoopResult::NeedsExpertHelp {
-                    branch_point: branch_point_id,
-                    feedback: expert_feedback,
-                }
-            }
-            CoordinatorOutput::RequestReviews {
-                reviewers,
-                reasoning,
-            } => {
-                info!(
-                    reviewers = ?reviewers,
-                    reasoning = %reasoning,
-                    "Coordinator selected reviewers"
-                );
-                LoopResult::RequestReviews(reviewers)
-            }
-        };
-
-        Ok(result)
+        Ok(coordinator_output)
     }
 }
