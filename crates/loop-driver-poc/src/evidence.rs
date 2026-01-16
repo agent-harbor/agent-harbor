@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 /// - Exit status
 /// - Verification results
 /// - Review summary
+#[derive(Clone)]
 pub struct EvidenceCollector {
     /// Output directory for this session's evidence
     output_dir: PathBuf,
@@ -37,6 +38,9 @@ pub struct EvidenceCollector {
 
     /// Stderr capture buffer
     stderr_buffer: Vec<String>,
+
+    /// Coordinator ACP transcript buffer
+    coordinator_transcript: Vec<String>,
 }
 
 /// Exit status information
@@ -118,6 +122,7 @@ impl EvidenceCollector {
             acp_transcript: Vec::new(),
             stdout_buffer: Vec::new(),
             stderr_buffer: Vec::new(),
+            coordinator_transcript: Vec::new(),
         })
     }
 
@@ -180,6 +185,38 @@ impl EvidenceCollector {
         self.stderr_buffer.push(output.to_string());
     }
 
+    /// Write the coordinator prompt.
+    ///
+    /// Creates `11_coordinator_prompt.txt` with the full prompt sent to the coordinator.
+    pub fn write_coordinator_prompt(&self, prompt: &str) -> Result<()> {
+        let path = self.output_dir.join("11_coordinator_prompt.txt");
+        fs::write(&path, prompt).context("Failed to write coordinator prompt")?;
+        tracing::debug!("Wrote coordinator prompt to {}", path.display());
+        Ok(())
+    }
+
+    /// Record a coordinator ACP message in the transcript.
+    ///
+    /// Messages are buffered and written to `12_coordinator_transcript.jsonl` on finalize.
+    pub fn record_coordinator_acp_message(&mut self, message: &str) {
+        self.coordinator_transcript.push(message.to_string());
+    }
+
+    /// Write the coordinator output JSON.
+    ///
+    /// Creates `13_coordinator_output.json` with the parsed coordinator decision.
+    pub fn write_coordinator_output(
+        &self,
+        output: &crate::coordinator::CoordinatorOutput,
+    ) -> Result<()> {
+        let path = self.output_dir.join("13_coordinator_output.json");
+        let json = serde_json::to_string_pretty(output)
+            .context("Failed to serialize coordinator output")?;
+        fs::write(&path, json).context("Failed to write coordinator output")?;
+        tracing::debug!("Wrote coordinator output to {}", path.display());
+        Ok(())
+    }
+
     /// Finalize evidence collection and write all artifacts.
     ///
     /// This writes:
@@ -222,6 +259,15 @@ impl EvidenceCollector {
         self.capture_status_file_diff().unwrap_or_else(|e| {
             tracing::debug!("Could not capture status file diff: {}", e);
         });
+
+        // Write coordinator transcript if present
+        if !self.coordinator_transcript.is_empty() {
+            let coordinator_transcript_path =
+                self.output_dir.join("12_coordinator_transcript.jsonl");
+            let transcript_content = self.coordinator_transcript.join("\n");
+            fs::write(&coordinator_transcript_path, transcript_content)
+                .context("Failed to write coordinator transcript")?;
+        }
 
         // Write exit status
         let exit_status_path = self.output_dir.join("06_exit_status.json");
@@ -339,6 +385,15 @@ impl EvidenceCollector {
         }
         if self.output_dir.join("10_status_file_diff.patch").exists() {
             summary.push_str("- `10_status_file_diff.patch` - Status file changes\n");
+        }
+        if self.output_dir.join("11_coordinator_prompt.txt").exists() {
+            summary.push_str("- `11_coordinator_prompt.txt` - Coordinator agent prompt\n");
+        }
+        if self.output_dir.join("12_coordinator_transcript.jsonl").exists() {
+            summary.push_str("- `12_coordinator_transcript.jsonl` - Coordinator ACP messages\n");
+        }
+        if self.output_dir.join("13_coordinator_output.json").exists() {
+            summary.push_str("- `13_coordinator_output.json` - Coordinator decision output\n");
         }
 
         summary.push_str("\n## Review Checklist\n\n");

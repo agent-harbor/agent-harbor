@@ -19,7 +19,9 @@
 //! This tool includes safety guards that refuse to run unless the workspace
 //! is in an allowed test filesystem location (e.g., /AH_test_zfs/, /tmp/, test-runs/).
 
+mod coordinator;
 mod evidence;
+mod loop_driver;
 mod prompt;
 mod safety;
 mod session;
@@ -48,12 +50,16 @@ struct Args {
     workspace: PathBuf,
 
     /// Task prompt to send to the agent (required if --status-file not provided)
-    #[arg(short, long, required_unless_present = "status_file")]
+    #[arg(short, long)]
     task: Option<String>,
 
     /// Status file to execute (M1 mode)
-    #[arg(short, long, conflicts_with = "task")]
+    #[arg(short, long)]
     status_file: Option<PathBuf>,
+
+    /// Run full loop: Implementation + Coordinator (M2 mode)
+    #[arg(long, requires = "status_file")]
+    run_loop: bool,
 
     /// Timeout in seconds (default: 600)
     #[arg(long, default_value = "600")]
@@ -103,8 +109,13 @@ async fn main() -> Result<()> {
 
     // Determine mode and run appropriate workflow
     if let Some(status_file_path) = &args.status_file {
-        // M1 mode: Run from status file
-        run_from_status_file(&args, status_file_path).await
+        if args.run_loop {
+            // M2 mode: Run full loop (Implementation + Coordinator)
+            run_full_loop(&args, status_file_path).await
+        } else {
+            // M1 mode: Run from status file (implementation only)
+            run_from_status_file(&args, status_file_path).await
+        }
     } else if let Some(task) = &args.task {
         // M0 mode: Run with task prompt
         run_from_task_prompt(&args, task).await
@@ -152,6 +163,83 @@ async fn run_from_task_prompt(args: &Args, task: &str) -> Result<()> {
             0
         }
         _ => 1,
+    };
+
+    std::process::exit(exit_code);
+}
+
+/// Run in M2 mode: execute full loop (Implementation + Coordinator).
+async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
+    info!(
+        status_file = %status_file_path.display(),
+        "Running in M2 mode - full loop (Implementation + Coordinator)"
+    );
+
+    // Validate status file exists
+    if !status_file_path.exists() {
+        anyhow::bail!("Status file not found: {}", status_file_path.display());
+    }
+
+    // Create loop configuration
+    let loop_config = loop_driver::LoopConfig {
+        workspace_dir: args.workspace.clone(),
+        status_file_path: status_file_path.to_path_buf(),
+        implementation_agent_command: args.agent.clone(),
+        coordinator_agent_command: args.agent.clone(),
+        implementation_timeout_secs: args.timeout,
+        coordinator_timeout_secs: args.timeout,
+    };
+
+    // Create and run loop driver
+    let mut driver = loop_driver::LoopDriver::new(loop_config);
+    let result = driver.run(status_file_path).await.context("Loop driver execution failed")?;
+
+    // Print summary based on result
+    println!("\n========================================");
+    println!("LOOP DRIVER M2 SUMMARY");
+    println!("========================================");
+    println!();
+
+    match &result {
+        loop_driver::LoopResult::RequestReviews(reviewers) => {
+            println!("Outcome: Coordinator selected reviewers");
+            println!("Reviewers: {:?}", reviewers);
+            println!();
+            println!("Next step: Launch review agents (not yet implemented in M2)");
+        }
+        loop_driver::LoopResult::NeedsExpertHelp {
+            branch_point,
+            feedback,
+        } => {
+            println!("Outcome: Coordinator detected abandonment");
+            println!("Branch point: {}", branch_point);
+            println!("Expert feedback needed:");
+            println!("{}", feedback);
+            println!();
+            println!(
+                "Next step: Human intervention required (research agent not yet implemented in M2)"
+            );
+        }
+        loop_driver::LoopResult::Complete => {
+            println!("Outcome: Implementation complete");
+            println!();
+            println!("This shouldn't happen in normal M2 flow");
+        }
+        loop_driver::LoopResult::Error(msg) => {
+            println!("Outcome: Error occurred");
+            println!("Error: {}", msg);
+            println!();
+        }
+    }
+
+    println!("========================================");
+
+    // Exit with appropriate code
+    let exit_code = match result {
+        loop_driver::LoopResult::RequestReviews(_) => 0,
+        loop_driver::LoopResult::NeedsExpertHelp { .. } => 1,
+        loop_driver::LoopResult::Complete => 0,
+        loop_driver::LoopResult::Error(_) => 1,
     };
 
     std::process::exit(exit_code);
