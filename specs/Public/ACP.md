@@ -98,6 +98,52 @@ The ACP implementation uses unified shared infrastructure across all integration
 
 ---
 
+## TaskManager Event Pipeline
+
+When running ACP agents in the context of Harbor's TaskManager infrastructure (LocalTaskManager, RestTaskManager), events can flow through a **direct semantic path** that bypasses PTY output parsing entirely:
+
+### Direct ACP Event Path
+
+```
+ACP Agent stdout (JSON-RPC)
+    │
+    ▼
+AcpAgentSession (ah-agents crate)
+    │ Parses JSON-RPC directly from stdout
+    ▼
+ah-acp-bridge::acp_message_to_task_events()
+    │ Converts ACP messages to TaskEvents:
+    │   SessionUpdate::AgentThoughtChunk → TaskEvent::Thought
+    │   SessionUpdate::ToolCall → TaskEvent::ToolUse
+    │   SessionUpdate::ToolCallUpdate → TaskEvent::ToolResult
+    │   etc.
+    ▼
+task_event_to_session_event()
+    │ Converts to wire format
+    ▼
+TaskManagerMessage::SessionEvent
+    │ Unix socket (AH_TASK_MANAGER_SOCKET env var)
+    ▼
+LocalTaskManager / RestTaskManager
+```
+
+### Enabling Direct Event Forwarding
+
+The direct path is enabled by setting the `AH_TASK_MANAGER_SOCKET` environment variable before launching the ACP agent. When set, `ah-tui/src/acp_client.rs:spawn_task_event_forwarder()` creates a forwarder that:
+
+1. Subscribes to TaskEvents from the AcpAgentSession
+2. Converts each TaskEvent to SessionEvent format
+3. Sends as `TaskManagerMessage::SessionEvent` over the socket
+
+This is **preferred over PTY parsing** for ACP-compliant agents because:
+
+- Semantic events are extracted directly from the JSON-RPC protocol
+- No heuristic screen parsing is required
+- All ACP message types are preserved
+- Event ordering is guaranteed
+
+---
+
 ## Open Items / Future Work
 
 - Formalize policy mapping (allow-network/containers/KVM) from Harbor config into ACP capability advertisement.
