@@ -29,26 +29,42 @@
   TestOrchestrator) provides excellent foundations - this refactoring adds a thin
   matrix runner layer on top.
 
+** Refactoring Safety Principles
+
+   1. *Additive First*: New matrix tests are added alongside old tests, not replacing them
+   2. *Parallel Validation*: Old and new tests run together until equivalence is verified
+   3. *Regression Gates*: Each milestone requires full test suite to pass
+   4. *Phased Deprecation*: Old tests are deprecated one file at a time, not all at once
+   5. *Explicit Coverage Mapping*: Each old test function maps to a specific matrix test
+
 * Milestones
 
-** M0: Matrix Infrastructure
+** M0: Matrix Infrastructure (Additive Only)
    :PROPERTIES:
    :status: planned
    :END:
 
-   Create the core infrastructure for matrix-based testing: a generic test runner,
-   reusable test template, behavior-aware assertions, and agent capability declarations.
+   Create the core infrastructure for matrix-based testing. All changes are additive -
+   new files only, no modifications to existing test logic. The existing test suite
+   MUST continue to pass unchanged.
+
+   Existing infrastructure to leverage:
+   - AgentType enum: src/agent_types.rs:46-79
+   - AgentBehavior trait: src/agent_types.rs (expected_cancellation_stop_reason, etc.)
+   - AgentLauncher: src/agent_launcher.rs (spawn_agent, detect_available_agents)
+   - TestOrchestrator: src/orchestrator.rs (spawn_proxy_for_agent, spawn_agent_by_type)
 
 *** Deliverables
-    - [ ] Add AgentCapabilities struct to agent_types.rs
+    - [ ] Add AgentCapabilities struct to agent_types.rs (additive - new struct only)
     - [ ] Create matrix_runner.rs with run_matrix_test() function
     - [ ] Create test_template.rs with run_agent_scenario_test() function
     - [ ] Create assertions_matrix.rs with behavior-aware assertion helpers
     - [ ] Update mod.rs to export new modules
+    - [ ] Verify full test suite passes with no regressions
 
 *** Verification
-    - test_name: test_agent_capabilities_codex
-      description: Verifies AgentCapabilities correctly reports Codex capabilities
+    - test_name: test_agent_capabilities_all_agents
+      description: Verifies AgentCapabilities correctly reports capabilities for all agent types
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs
 
@@ -57,10 +73,20 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs
 
-    - test_name: test_scenario_compatibility_check
-      description: Verifies scenario compatibility filtering by agent capabilities
+    - test_name: test_matrix_runner_collect_results
+      description: Verifies matrix runner correctly aggregates pass/fail/skip results
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs
+
+    - test_name: test_scenario_compatibility_thinking
+      description: Verifies thinking scenarios are skipped for non-Anthropic agents
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/matrix_runner.rs
+
+    - test_name: just_test_rust_m0
+      description: Full test suite passes with no regressions from infrastructure addition
+      status: pending
+      file: Justfile
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs - AgentCapabilities addition
@@ -68,28 +94,27 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/test_template.rs - Reusable template (new)
     - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs - Behavior-aware assertions (new)
 
-*** Implementation References
-    Existing infrastructure to leverage:
-    - AgentType enum: src/agent_types.rs:46-79
-    - AgentBehavior trait: src/agent_types.rs (expected_cancellation_stop_reason, etc.)
-    - AgentLauncher: src/agent_launcher.rs (spawn_agent, detect_available_agents)
-    - TestOrchestrator: src/orchestrator.rs (spawn_proxy_for_agent, spawn_agent_by_type)
-
-** M1: First Matrix Test File
+** M1: First Matrix Test with Equivalence Verification
    :PROPERTIES:
    :status: planned
    :depends_on: M0
    :END:
 
-   Create the first matrix test file as proof of concept, converting the simple_text
-   tests from per-agent files to a single matrix test.
+   Create the first matrix test file. Critically, we verify that the matrix test
+   produces EQUIVALENT results to the existing per-agent tests. Both old and new
+   tests run - if either fails, the milestone is not complete.
+
+   Coverage mapping for this milestone:
+   - e2e_codex_simple_text → matrix_simple_text[Codex]
+   - e2e_claude_code_simple_text → matrix_simple_text[ClaudeCode]
+   - e2e_goose_simple_text → matrix_simple_text[Goose]
 
 *** Deliverables
     - [ ] Create tests/matrix_simple.rs with matrix_simple_text test
-    - [ ] Verify test runs against all 4 agents (OpenCode, Codex, ClaudeCode, Goose)
+    - [ ] Verify matrix test runs against all 4 agents
     - [ ] Verify graceful skip when agent binary not available
-    - [ ] Compare results with existing per-agent tests
-    - [ ] Document any behavioral differences discovered
+    - [ ] Run BOTH matrix AND old tests - both must pass
+    - [ ] Document equivalence in test comments
 
 *** Verification
     - test_name: matrix_simple_text
@@ -97,29 +122,49 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
 
-    - test_name: matrix_simple_text_long
-      description: Long text streaming scenario runs across all available agents
+    - test_name: e2e_codex_simple_text
+      description: OLD TEST - must still pass alongside matrix test
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs
+
+    - test_name: e2e_claude_code_simple_text
+      description: OLD TEST - must still pass alongside matrix test
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs
+
+    - test_name: e2e_goose_simple_text
+      description: OLD TEST - must still pass alongside matrix test
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs
+
+    - test_name: just_test_rust_m1
+      description: Full test suite passes including both old and new tests
+      status: pending
+      file: Justfile
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_simple.rs - First matrix test file (new)
 
-** M2: Tool Call Matrix Tests
+** M2: Tool Call Matrix Tests (Parallel with Old Tests)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
    :END:
 
-   Expand matrix coverage to tool call scenarios, which are more complex and
-   exercise the full ACP tool call workflow.
+   Expand matrix coverage to tool call scenarios. Old tests continue to run
+   alongside new matrix tests for validation.
+
+   Coverage mapping for this milestone:
+   - e2e_codex_tool_call → matrix_tool_call[Codex]
+   - e2e_claude_code_tool_call → matrix_tool_call[ClaudeCode]
+   - e2e_goose_tool_call → matrix_tool_call[Goose]
 
 *** Deliverables
     - [ ] Create tests/matrix_tools.rs with tool call matrix tests
     - [ ] Test tool_read_file scenario across all agents
     - [ ] Test tool_write_file scenario across all agents
     - [ ] Test tool_terminal scenario across all agents
-    - [ ] Test multi_tool scenarios across all agents
+    - [ ] Verify BOTH matrix AND old tool tests pass
 
 *** Verification
     - test_name: matrix_tool_read_file
@@ -127,20 +172,30 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
 
-    - test_name: matrix_tool_write_file
-      description: File write tool scenario runs across all available agents
+    - test_name: matrix_tool_call
+      description: Generic tool call scenario runs across all available agents
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
 
-    - test_name: matrix_tool_terminal
-      description: Terminal tool scenario runs across all available agents
+    - test_name: e2e_codex_tool_call
+      description: OLD TEST - must still pass alongside matrix test
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs
 
-    - test_name: matrix_multi_tool_sequential
-      description: Sequential multi-tool scenario runs across all agents
+    - test_name: e2e_claude_code_tool_call
+      description: OLD TEST - must still pass alongside matrix test
       status: pending
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs
+
+    - test_name: e2e_goose_tool_call
+      description: OLD TEST - must still pass alongside matrix test
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs
+
+    - test_name: just_test_rust_m2
+      description: Full test suite passes including both old and new tests
+      status: pending
+      file: Justfile
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_tools.rs - Tool call matrix tests (new)
@@ -152,14 +207,15 @@
    :END:
 
    Add matrix tests for multi-turn conversations and other advanced scenarios.
+   These expand coverage beyond what the old per-agent tests covered.
 
 *** Deliverables
     - [ ] Create tests/matrix_multi_turn.rs with conversation matrix tests
     - [ ] Create tests/matrix_advanced.rs for complex scenarios
     - [ ] Test multi_turn_basic across all agents
-    - [ ] Test multi_turn_context across all agents
     - [ ] Test file_edits scenarios across all agents
     - [ ] Test permissions scenarios across all agents
+    - [ ] Full test suite continues to pass
 
 *** Verification
     - test_name: matrix_multi_turn_basic
@@ -182,11 +238,16 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs
 
+    - test_name: just_test_rust_m3
+      description: Full test suite passes
+      status: pending
+      file: Justfile
+
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_multi_turn.rs - Multi-turn matrix tests (new)
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_advanced.rs - Advanced matrix tests (new)
 
-** M4: Agent-Specific Matrix Tests
+** M4: Agent-Specific Matrix Tests (Thinking Blocks)
    :PROPERTIES:
    :status: planned
    :depends_on: M3
@@ -199,7 +260,7 @@
     - [ ] Create tests/matrix_thinking.rs for thinking block tests
     - [ ] Test thinking scenarios on ClaudeCode (and future Anthropic-compatible agents)
     - [ ] Verify automatic skip for non-Anthropic agents
-    - [ ] Test API style scenarios with appropriate agent filtering
+    - [ ] Full test suite continues to pass
 
 *** Verification
     - test_name: matrix_thinking_simple
@@ -212,39 +273,113 @@
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs
 
+    - test_name: just_test_rust_m4
+      description: Full test suite passes
+      status: pending
+      file: Justfile
+
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs - Thinking block matrix tests (new)
 
-** M5: Deprecate Legacy Per-Agent Tests
+** M5: Deprecate live_codex.rs (Phased - Step 1 of 3)
    :PROPERTIES:
    :status: planned
    :depends_on: M4
    :END:
 
-   Mark the old per-agent test files as deprecated and eventually remove them
-   once matrix coverage is complete and verified.
+   Deprecate live_codex.rs ONLY after verifying complete coverage by matrix tests.
+   This is the first of three phased deprecation steps - one file at a time.
+
+   Coverage verification required before deletion:
+   - e2e_codex_simple_text → verified by matrix_simple_text[Codex] in M1
+   - e2e_codex_tool_call → verified by matrix_tool_call[Codex] in M2
 
 *** Deliverables
-    - [ ] Add deprecation warnings to live_codex.rs
-    - [ ] Add deprecation warnings to live_claude_code.rs
-    - [ ] Add deprecation warnings to live_goose.rs
-    - [ ] Update documentation to reference matrix tests
-    - [ ] Verify no functionality loss from deprecation
-    - [ ] Remove deprecated files after validation period
+    - [ ] Verify coverage mapping: every test in live_codex.rs has matrix equivalent
+    - [ ] Add #[deprecated] attribute to all tests in live_codex.rs
+    - [ ] Add deprecation comment pointing to matrix equivalents
+    - [ ] Run full test suite - all tests (deprecated + matrix) must pass
+    - [ ] After 1 week validation: delete live_codex.rs
 
 *** Verification
-    - test_name: verify_matrix_coverage_complete
-      description: Verify matrix tests cover all scenarios from deprecated files
+    - test_name: verify_codex_coverage_complete
+      description: Script to verify all live_codex.rs tests have matrix equivalents
       status: pending
+
+    - test_name: just_test_rust_m5
+      description: Full test suite passes with deprecated tests
+      status: pending
+      file: Justfile
 
 *** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_codex.rs - To be deprecated
+
+** M6: Deprecate live_claude_code.rs (Phased - Step 2 of 3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Deprecate live_claude_code.rs after live_codex.rs has been successfully removed.
+
+   Coverage verification required before deletion:
+   - e2e_claude_code_simple_text → verified by matrix_simple_text[ClaudeCode] in M1
+   - e2e_claude_code_tool_call → verified by matrix_tool_call[ClaudeCode] in M2
+
+*** Deliverables
+    - [ ] Verify coverage mapping: every test in live_claude_code.rs has matrix equivalent
+    - [ ] Add #[deprecated] attribute to all tests
+    - [ ] After 1 week validation: delete live_claude_code.rs
+
+*** Verification
+    - test_name: verify_claude_code_coverage_complete
+      description: Script to verify all live_claude_code.rs tests have matrix equivalents
+      status: pending
+
+    - test_name: just_test_rust_m6
+      description: Full test suite passes
+      status: pending
+      file: Justfile
+
+*** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_claude_code.rs - To be deprecated
+
+** M7: Deprecate live_goose.rs (Phased - Step 3 of 3)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :END:
+
+   Deprecate live_goose.rs - final step of phased deprecation.
+
+   Coverage verification required before deletion:
+   - e2e_goose_simple_text → verified by matrix_simple_text[Goose] in M1
+   - e2e_goose_tool_call → verified by matrix_tool_call[Goose] in M2
+
+*** Deliverables
+    - [ ] Verify coverage mapping: every test in live_goose.rs has matrix equivalent
+    - [ ] Add #[deprecated] attribute to all tests
+    - [ ] After 1 week validation: delete live_goose.rs
+    - [ ] Update documentation to only reference matrix tests
+    - [ ] Create contributor guide for adding new agents via matrix
+
+*** Verification
+    - test_name: verify_goose_coverage_complete
+      description: Script to verify all live_goose.rs tests have matrix equivalents
+      status: pending
+
+    - test_name: just_test_rust_m7
+      description: Full test suite passes after all deprecations complete
+      status: pending
+      file: Justfile
+
+*** Key Source Files
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_goose.rs - To be deprecated
 
 *** Outstanding Tasks
     - [ ] Create migration guide for contributors
-    - [ ] Update CI/CD configuration if needed
+    - [ ] Update README with matrix test documentation
+    - [ ] Add "How to add a new agent" guide
 
 * References
 
