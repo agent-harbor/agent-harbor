@@ -72,19 +72,19 @@ export default function SandboxDemo() {
 
   return (
     <motion.div
-      className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-auto sm:aspect-square lg:aspect-square font-mono text-[15px] flex flex-col leading-relaxed"
+      className="bg-gray-975 rounded-xl shadow-2xl overflow-hidden border border-gray-800 aspect-square font-mono text-[15px] flex flex-col leading-relaxed"
       whileHover={{ borderColor: 'rgba(0, 255, 247, 0.3)' }}
       transition={{ duration: 0.3 }}
     >
-      <div className="bg-gray-950 px-4 py-3 flex items-center gap-2 border-b border-gray-800">
+      <div className="bg-gray-950 px-3 sm:px-4 py-2 sm:py-3 flex items-center gap-2 border-b border-gray-800 shrink-0">
         <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
         <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
         <div className="w-2.5 h-2.5 rounded-full bg-green-500/80"></div>
         <span className="ml-2 text-xs text-gray-500 font-mono opacity-60">sandbox-cow — zsh</span>
       </div>
 
-      <div className="p-4 flex flex-col h-full overflow-hidden bg-[#0d1117] text-gray-300">
-        <div className="font-mono text-[15px] space-y-1">
+      <div className="p-2 sm:p-4 flex flex-col flex-1 min-h-0 overflow-hidden bg-[#0d1117] text-gray-300">
+        <div className="font-mono text-[15px] space-y-0.5 sm:space-y-1">
           {/* Always render all lines to reserve space, control visibility with motion opacity */}
           {/* Line 1: ah prompt */}
           <motion.p
@@ -147,15 +147,15 @@ export default function SandboxDemo() {
             animate={{ opacity: visibleLines >= 6 ? 1 : 0 }}
             transition={{ duration: 0.3 }}
           >
-            <span className="text-purple-400">➜</span>
-            <span className="text-gray-300">{typedCommand}</span>
+            <span className="text-purple-400 shrink-0">➜</span>
+            <span className="text-gray-300 wrap-break-word min-w-0">{typedCommand}</span>
           </motion.p>
 
           <div className="text-gray-400 pl-4 border-l border-gray-800 ml-1"></div>
         </div>
       </div>
 
-      <div className="mt-auto pt-2 pb-2 px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117]">
+      <div className="mt-auto pt-1 sm:pt-2 pb-1 sm:pb-2 px-2 sm:px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117] shrink-0">
         {/* <span>
           <span className="text-gray-400 font-bold">FS</span> CoW
         </span>
