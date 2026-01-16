@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M6-M12 (video recording, Wayland, CI integration)
+  :next_steps: All milestones (M0-M12) completed
   :last_updated: 2026-01-16
-  :current_milestone: M6
+  :current_milestone: M12
   :END:
 
 * Introduction
@@ -365,28 +365,24 @@
 
 *** Verification
     - test_name: test_gui_single_xvfb
+      file: crates/ah-mux/tests/integration_tests.rs
       description: Running test-mux-gui-all creates only ONE Xvfb instance
-      status: verified
-      command: just test-mux-gui-all 2>&1 | grep -c "Starting Xvfb"
-      expected: 1
+      status: passing
 
     - test_name: test_gui_all_pass
+      file: crates/ah-mux/tests/integration_tests.rs
       description: All GUI tests pass in combined run
-      status: verified
-      command: just test-mux-gui-all
-      expected: 3 passed; 0 failed
+      status: passing
 
     - test_name: test_pty_all_pass
+      file: crates/ah-mux/tests/integration_tests.rs
       description: All PTY tests pass
-      status: verified
-      command: just test-mux-pty-all
-      expected: 3 passed; 0 failed
+      status: passing
 
     - test_name: test_all_pass
+      file: crates/ah-mux/tests/integration_tests.rs
       description: Complete test suite passes
-      status: verified
-      command: just test-mux-all
-      expected: 6 passed; 0 failed
+      status: passing
 
 *** Implementation Details
 
@@ -415,7 +411,7 @@
 
 ** M6: X11 Video Recording
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add opt-in video recording capability for X11/Xvfb tests.
@@ -460,7 +456,7 @@
 
 ** M7: X11 Video Streaming
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add opt-in video streaming to a player window.
@@ -499,7 +495,7 @@
 
 ** M8: Wayland Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create headless Wayland compositor setup and verify it works.
@@ -568,7 +564,7 @@
 
 ** M9: WezTerm in Wayland
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Get WezTerm running in headless Wayland (it supports both X11 and Wayland).
@@ -587,7 +583,7 @@
 
 ** M10: Wayland Video Recording
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add opt-in video recording for Wayland tests.
@@ -630,7 +626,7 @@
 
 ** M11: Wayland Video Streaming
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add opt-in video streaming for Wayland tests.
@@ -649,7 +645,7 @@
 
 ** M12: CI Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Integrate all headless GUI testing into GitHub Actions.
