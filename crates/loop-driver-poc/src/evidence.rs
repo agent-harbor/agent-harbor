@@ -136,6 +136,32 @@ impl EvidenceCollector {
         Ok(())
     }
 
+    /// Write the status file before session starts.
+    ///
+    /// Creates `08_status_file_before.org` with the status file content.
+    pub fn write_status_file_before(&self, status_file_path: &Path) -> Result<()> {
+        let content = fs::read_to_string(status_file_path).with_context(|| {
+            format!("Failed to read status file: {}", status_file_path.display())
+        })?;
+        let path = self.output_dir.join("08_status_file_before.org");
+        fs::write(&path, content).context("Failed to write status file before")?;
+        tracing::debug!("Wrote status file before to {}", path.display());
+        Ok(())
+    }
+
+    /// Write the status file after session ends.
+    ///
+    /// Creates `09_status_file_after.org` with the status file content.
+    pub fn write_status_file_after(&self, status_file_path: &Path) -> Result<()> {
+        let content = fs::read_to_string(status_file_path).with_context(|| {
+            format!("Failed to read status file: {}", status_file_path.display())
+        })?;
+        let path = self.output_dir.join("09_status_file_after.org");
+        fs::write(&path, content).context("Failed to write status file after")?;
+        tracing::debug!("Wrote status file after to {}", path.display());
+        Ok(())
+    }
+
     /// Record an ACP message in the transcript.
     ///
     /// Messages are buffered and written to `02_acp_transcript.jsonl` on finalize.
@@ -192,6 +218,11 @@ impl EvidenceCollector {
         });
         fs::write(&diff_path, diff).context("Failed to write workspace diff")?;
 
+        // Capture status file diff (if before and after exist)
+        self.capture_status_file_diff().unwrap_or_else(|e| {
+            tracing::debug!("Could not capture status file diff: {}", e);
+        });
+
         // Write exit status
         let exit_status_path = self.output_dir.join("06_exit_status.json");
         let exit_status_json =
@@ -239,6 +270,35 @@ impl EvidenceCollector {
         }
     }
 
+    /// Capture diff between status file before and after.
+    fn capture_status_file_diff(&self) -> Result<()> {
+        let before_path = self.output_dir.join("08_status_file_before.org");
+        let after_path = self.output_dir.join("09_status_file_after.org");
+
+        // Only create diff if both files exist
+        if !before_path.exists() || !after_path.exists() {
+            return Ok(());
+        }
+
+        use std::process::Command;
+
+        let output = Command::new("diff")
+            .arg("-u")
+            .arg(&before_path)
+            .arg(&after_path)
+            .output()
+            .context("Failed to run diff")?;
+
+        // diff returns non-zero when files differ, which is expected
+        let diff_content = String::from_utf8_lossy(&output.stdout).to_string();
+
+        let diff_path = self.output_dir.join("10_status_file_diff.patch");
+        fs::write(&diff_path, diff_content).context("Failed to write status file diff")?;
+
+        tracing::debug!("Wrote status file diff to {}", diff_path.display());
+        Ok(())
+    }
+
     /// Generate review summary markdown.
     fn generate_review_summary(
         &self,
@@ -268,6 +328,17 @@ impl EvidenceCollector {
 
         if verification_results.is_some() {
             summary.push_str("- `07_auto_verification.json` - Automated verification results\n");
+        }
+
+        // Status file artifacts (if present)
+        if self.output_dir.join("08_status_file_before.org").exists() {
+            summary.push_str("- `08_status_file_before.org` - Status file before session\n");
+        }
+        if self.output_dir.join("09_status_file_after.org").exists() {
+            summary.push_str("- `09_status_file_after.org` - Status file after session\n");
+        }
+        if self.output_dir.join("10_status_file_diff.patch").exists() {
+            summary.push_str("- `10_status_file_diff.patch` - Status file changes\n");
         }
 
         summary.push_str("\n## Review Checklist\n\n");
