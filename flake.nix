@@ -482,6 +482,9 @@
                   pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
                   pkgs.ffmpeg # Video recording/streaming from X11
                   pkgs.mpv # Video player for live streaming
+                  pkgs.weston # Wayland compositor for headless testing
+                  pkgs.wayland-utils # wayland-info for verifying Wayland is working
+                  pkgs.wf-recorder # Wayland video recording
                 ];
 
                 # Linux-specific packages

@@ -768,6 +768,26 @@ xvfb-run-record *args:
 xvfb-run-stream *args:
     ./scripts/xvfb-run-test.sh --stream {{args}}
 
+# Test that Wayland infrastructure works correctly
+# Verifies: Weston starts, WAYLAND_DISPLAY is set, wayland-info can query the compositor
+test-wayland-infrastructure:
+    output="$(./scripts/wayland-run-test.sh wayland-info 2>/dev/null)" && echo "$output" | grep -q "interface:" && echo "✅ Wayland infrastructure test passed"
+
+# Run a command in headless Wayland compositor
+# Usage: just wayland-run <command> [args...]
+wayland-run *args:
+    ./scripts/wayland-run-test.sh {{args}}
+
+# Run a command in Wayland with video recording
+# Usage: just wayland-run-record <command> [args...]
+wayland-run-record *args:
+    ./scripts/wayland-run-test.sh --record {{args}}
+
+# Run a command in Wayland with video streaming to player
+# Usage: just wayland-run-stream <command> [args...]
+wayland-run-stream *args:
+    ./scripts/wayland-run-test.sh --stream {{args}}
+
 # Run ALL GUI multiplexer tests in a SINGLE Xvfb session (one server, one recording)
 # This is the RECOMMENDED way to run GUI tests in CI and for full test runs
 # Runs kitty, WezTerm, and Tilix tests sequentially in one Xvfb instance

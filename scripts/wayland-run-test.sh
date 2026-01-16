@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# wayland-run-test.sh - Run commands in a headless Wayland compositor (Weston)
+#
+# This script starts a headless Weston compositor, sets WAYLAND_DISPLAY to point
+# to it, and runs the provided command. The Weston compositor is automatically
+# cleaned up when the command finishes.
+#
+# Usage:
+#   ./scripts/wayland-run-test.sh <command> [args...]
+#   ./scripts/wayland-run-test.sh --record <command> [args...]
+#   ./scripts/wayland-run-test.sh --stream <command> [args...]
+#   ./scripts/wayland-run-test.sh --record --stream <command> [args...]
+#
+# Options:
+#   --record    Record the Wayland display to a video file (MP4)
+#   --stream    Stream the Wayland display to a video player (mpv)
+#
+# Environment variables:
+#   HEADLESS_GUI_RECORD=1          Enable video recording (same as --record)
+#   HEADLESS_GUI_STREAM=1          Enable video streaming (same as --stream)
+#   HEADLESS_GUI_RECORDING_DIR     Directory for recordings (default: target/test-recordings)
+#   HEADLESS_GUI_PLAYER            Video player for streaming (default: mpv)
+#   HEADLESS_GUI_RESOLUTION        Display resolution (default: 1920x1080)
+#   HEADLESS_GUI_FRAMERATE         Video framerate (default: 30)
+#
+# Examples:
+#   # Run wayland-info to verify Weston works
+#   ./scripts/wayland-run-test.sh wayland-info
+#
+#   # Run cargo test with headless Wayland
+#   ./scripts/wayland-run-test.sh cargo test --package ah-mux test_wezterm
+#
+#   # Run with video recording
+#   ./scripts/wayland-run-test.sh --record cargo test --package ah-mux test_wezterm
+#
+#   # Run with video streaming (live view)
+#   HEADLESS_GUI_STREAM=1 ./scripts/wayland-run-test.sh cargo test --package ah-mux test_wezterm
+
+set -euo pipefail
+
+# Configuration with defaults
+RESOLUTION="${HEADLESS_GUI_RESOLUTION:-1920x1080}"
+FRAMERATE="${HEADLESS_GUI_FRAMERATE:-30}"
+RECORDING_DIR="${HEADLESS_GUI_RECORDING_DIR:-target/test-recordings}"
+PLAYER="${HEADLESS_GUI_PLAYER:-mpv}"
+
+# Parse options
+RECORD="${HEADLESS_GUI_RECORD:-0}"
+STREAM="${HEADLESS_GUI_STREAM:-0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --record)
+    RECORD=1
+    shift
+    ;;
+  --stream)
+    STREAM=1
+    shift
+    ;;
+  --)
+    shift
+    break
+    ;;
+  -*)
+    echo "Unknown option: $1" >&2
+    echo "Usage: $0 [--record] [--stream] [--] <command> [args...]" >&2
+    exit 1
+    ;;
+  *)
+    break
+    ;;
+  esac
+done
+
+if [[ $# -eq 0 ]]; then
+  echo "Usage: $0 [--record] [--stream] [--] <command> [args...]" >&2
+  exit 1
+fi
+
+# Verify required tools are available
+for tool in weston wayland-info; do
+  if ! command -v "$tool" &>/dev/null; then
+    echo "Error: $tool not found. Ensure weston and wayland-utils are in your nix dev shell." >&2
+    exit 1
+  fi
+done
+
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  if ! command -v wf-recorder &>/dev/null; then
+    echo "Error: wf-recorder not found. Required for video recording/streaming." >&2
+    exit 1
+  fi
+fi
+
+if [[ "$STREAM" == "1" ]]; then
+  if ! command -v "$PLAYER" &>/dev/null; then
+    echo "Warning: $PLAYER not found. Streaming may not work." >&2
+  fi
+fi
+
+# XDG_RUNTIME_DIR is required by Weston for socket creation.
+# On modern distros with systemd, this is typically /run/user/$UID.
+# In containerized/nix shells it might not exist, so create a temp dir.
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || [[ ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
+  export XDG_RUNTIME_DIR="$(mktemp -d)"
+  echo "Warning: XDG_RUNTIME_DIR not set, using temp dir: $XDG_RUNTIME_DIR"
+  CLEANUP_XDG=1
+fi
+
+# Create unique socket name to avoid conflicts in parallel test runs
+SOCKET="wayland-test-$$"
+
+echo "Starting Weston headless compositor on socket $SOCKET..."
+
+# Start Weston with headless backend
+# Note: Different Weston versions may use different backend names
+# Try --backend=headless-backend.so first, fall back to --backend=headless if needed
+weston --backend=headless-backend.so --socket="$SOCKET" &>/dev/null &
+WESTON_PID=$!
+
+# Set the Wayland display for child processes
+export WAYLAND_DISPLAY="$SOCKET"
+
+# Cleanup function
+cleanup() {
+  local exit_code=$?
+
+  # Stop wf-recorder if running
+  if [[ -n "${RECORDER_PID:-}" ]]; then
+    echo "Stopping video recorder..."
+    kill -INT "$RECORDER_PID" 2>/dev/null || true
+    wait "$RECORDER_PID" 2>/dev/null || true
+  fi
+
+  # Stop streaming player if running
+  if [[ -n "${STREAM_PID:-}" ]]; then
+    kill "$STREAM_PID" 2>/dev/null || true
+    wait "$STREAM_PID" 2>/dev/null || true
+  fi
+
+  # Stop Weston
+  if [[ -n "${WESTON_PID:-}" ]]; then
+    echo "Stopping Weston (PID $WESTON_PID)..."
+    kill "$WESTON_PID" 2>/dev/null || true
+    wait "$WESTON_PID" 2>/dev/null || true
+  fi
+
+  # Clean up XDG_RUNTIME_DIR if we created it
+  if [[ "${CLEANUP_XDG:-0}" == "1" ]]; then
+    rm -rf "$XDG_RUNTIME_DIR"
+  fi
+
+  # Report recording location
+  if [[ -n "${VIDEO_FILE:-}" ]] && [[ -f "$VIDEO_FILE" ]]; then
+    echo "Recording saved: $VIDEO_FILE"
+    if command -v ffprobe &>/dev/null; then
+      DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$VIDEO_FILE" 2>/dev/null || echo "unknown")
+      SIZE=$(du -h "$VIDEO_FILE" | cut -f1)
+      echo "  Duration: ${DURATION}s, Size: $SIZE"
+    fi
+  fi
+
+  exit $exit_code
+}
+
+trap cleanup EXIT
+
+# Wait for Weston to be ready (up to 5 seconds)
+echo "Waiting for Weston to be ready..."
+for i in {1..50}; do
+  if wayland-info &>/dev/null 2>&1; then
+    echo "Weston is ready on socket $SOCKET"
+    break
+  fi
+  sleep 0.1
+done
+
+# Final check to ensure Weston is actually ready - fail early with clear error message
+# rather than letting tests fail cryptically with "can't connect to Wayland display" errors
+if ! wayland-info &>/dev/null 2>&1; then
+  echo "ERROR: Weston did not become ready on $WAYLAND_DISPLAY" >&2
+  exit 1
+fi
+
+# Force Wayland mode for applications that support multiple display backends
+# This ensures GUI applications use Wayland instead of attempting X11
+export XDG_SESSION_TYPE=wayland
+unset DISPLAY
+
+# Start video capture if requested
+if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
+  # Both recording and streaming
+  mkdir -p "$RECORDING_DIR"
+  VIDEO_FILE="$RECORDING_DIR/wayland-test-$(date +%Y%m%d-%H%M%S).mp4"
+  echo "Recording to $VIDEO_FILE and streaming to $PLAYER..."
+
+  # wf-recorder for recording, pipe output to player for streaming
+  # Note: Streaming Wayland directly is more complex than X11
+  # For now, we record to file and could implement streaming in a future iteration
+  wf-recorder -f "$VIDEO_FILE" &>/dev/null &
+  RECORDER_PID=$!
+  echo "Warning: Simultaneous recording and streaming for Wayland is not yet fully implemented."
+  echo "Recording to file only. Streaming support planned for future milestone."
+
+elif [[ "$RECORD" == "1" ]]; then
+  # Recording only
+  mkdir -p "$RECORDING_DIR"
+  VIDEO_FILE="$RECORDING_DIR/wayland-test-$(date +%Y%m%d-%H%M%S).mp4"
+  echo "Recording to $VIDEO_FILE..."
+
+  wf-recorder -f "$VIDEO_FILE" &>/dev/null &
+  RECORDER_PID=$!
+
+elif [[ "$STREAM" == "1" ]]; then
+  # Streaming only
+  echo "Warning: Wayland streaming is not yet implemented."
+  echo "This feature is planned for milestone M11."
+  echo "Continuing without streaming..."
+fi
+
+# Give video capture a moment to start
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  sleep 0.5
+fi
+
+# Run the command
+echo "Running: $*"
+echo "---"
+"$@"
