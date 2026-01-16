@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M4: Supervisor Agent & Decision Loop
+  :next_steps: Implement M5: ACP Extension Methods
   :last_updated: 2026-01-16
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -492,7 +492,7 @@
 
 ** M4: Supervisor Agent & Decision Loop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables

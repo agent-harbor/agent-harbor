@@ -19,6 +19,7 @@
 //! This tool includes safety guards that refuse to run unless the workspace
 //! is in an allowed test filesystem location (e.g., /AH_test_zfs/, /tmp/, test-runs/).
 
+mod acp_extensions;
 mod coordinator;
 mod evidence;
 mod loop_driver;
