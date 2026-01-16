@@ -178,6 +178,43 @@ impl EvidenceCollector {
         self.acp_transcript.push(message.to_string());
     }
 
+    /// Flush implementation evidence to disk.
+    ///
+    /// This writes the ACP transcript, stdout, stderr, and workspace diff to disk
+    /// so they can be read by subsequent agents (e.g., the coordinator).
+    /// Call this after the implementation agent completes but before running other agents.
+    pub fn flush_implementation_evidence(&self) -> Result<()> {
+        // Write ACP transcript
+        let transcript_path = self.output_dir.join("02_acp_transcript.jsonl");
+        let transcript_content = self.acp_transcript.join("\n");
+        fs::write(&transcript_path, transcript_content)
+            .context("Failed to write ACP transcript")?;
+        tracing::debug!(
+            "Flushed ACP transcript ({} messages) to {}",
+            self.acp_transcript.len(),
+            transcript_path.display()
+        );
+
+        // Write stdout
+        let stdout_path = self.output_dir.join("03_agent_stdout.txt");
+        let stdout_content = self.stdout_buffer.join("");
+        fs::write(&stdout_path, stdout_content).context("Failed to write stdout")?;
+
+        // Write stderr
+        let stderr_path = self.output_dir.join("04_agent_stderr.txt");
+        let stderr_content = self.stderr_buffer.join("");
+        fs::write(&stderr_path, stderr_content).context("Failed to write stderr")?;
+
+        // Capture workspace diff (if it's a git repository)
+        let diff_path = self.output_dir.join("05_workspace_diff.patch");
+        let diff = self.capture_workspace_diff().unwrap_or_else(|_| {
+            "(Workspace is not a git repository or git diff failed)\n".to_string()
+        });
+        fs::write(&diff_path, diff).context("Failed to write workspace diff")?;
+
+        Ok(())
+    }
+
     /// Record stdout output.
     pub fn record_stdout(&mut self, output: &str) {
         self.stdout_buffer.push(output.to_string());
