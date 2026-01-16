@@ -458,26 +458,23 @@ impl ViewModel {
                 let selected_filtered_option = modal.filtered_options.get(modal.selected_index);
 
                 match selected_filtered_option {
-                    Some(FilteredOption::Option { text, .. }) => {
-                        // Parse the model name from the text (format: "Model Name (xCOUNT)")
-                        if let Some(model_name) = text.split(" (x").next().map(|s| s.trim()) {
-                            // Find the model in options and increment/decrement its count
-                            for option in options.iter_mut() {
-                                if option.name == model_name {
-                                    if increment {
-                                        option.count = option.count.saturating_add(1);
-                                    } else {
-                                        option.count = option.count.saturating_sub(1);
-                                    }
-                                    option.is_selected = option.count > 0;
-
-                                    // Update the filtered options to reflect the new count, preserving the current filter
-                                    Self::update_model_selection_filtered_options(modal);
-
-                                    self.needs_redraw = true;
-                                    return true;
-                                }
+                    Some(FilteredOption::Option {
+                        original_index: Some(idx),
+                        ..
+                    }) => {
+                        if let Some(option) = options.get_mut(*idx) {
+                            if increment {
+                                option.count = option.count.saturating_add(1);
+                            } else {
+                                option.count = option.count.saturating_sub(1);
                             }
+                            option.is_selected = option.count > 0;
+
+                            // Update the filtered options to reflect the new count, preserving the current filter
+                            Self::update_model_selection_filtered_options(modal);
+
+                            self.needs_redraw = true;
+                            return true;
                         }
                     }
                     Some(FilteredOption::Separator { label }) => {
@@ -615,8 +612,9 @@ impl ViewModel {
                 if expanded {
                     for (i, opt) in items {
                         filtered.push(FilteredOption::Option {
-                            // Indent children under the group header for a tree-like appearance.
-                            text: format!("  {} (x{})", opt.name, opt.count),
+                            // Indent children under the group header for a tree-like
+                            // appearance; count is rendered separately in the view.
+                            text: format!("  {}", opt.name),
                             selected: false,
                             original_index: Some(i),
                         });
@@ -1044,77 +1042,10 @@ impl ViewModel {
                     return true;
                 }
                 ModalType::AgentSelection { .. } => {
-                    // Model selection modals use search input similar to search modals
+                    // Model selection modals use the same tree-style filtering as other
+                    // operations; update the tree whenever the query changes.
                     modal.input_value.push(ch);
-
-                    // Inline filtering logic to avoid double borrow
-                    let query = modal.input_value.to_lowercase();
-                    let mut filtered: Vec<FilteredOption> =
-                        if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                            let mut result = Vec::new();
-
-                            // First, add models that match the filter
-                            let matching_options: Vec<FilteredOption> = options
-                                .iter()
-                                .enumerate()
-                                .filter(|(_i, option)| {
-                                    if query.is_empty() {
-                                        true // Show all options when no query
-                                    } else {
-                                        option.name.to_lowercase().contains(&query)
-                                    }
-                                })
-                                .map(|(i, opt)| FilteredOption::Option {
-                                    text: format!("{} (x{})", opt.name, opt.count),
-                                    selected: false,
-                                    original_index: Some(i),
-                                })
-                                .collect();
-
-                            result.extend(matching_options.clone());
-
-                            // Then, add models that don't match but have non-zero counts
-                            if !query.is_empty() {
-                                let already_selected: Vec<FilteredOption> = options
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_i, option)| {
-                                        !option.name.to_lowercase().contains(&query)
-                                            && option.count > 0
-                                    })
-                                    .map(|(i, opt)| FilteredOption::Option {
-                                        text: format!("{} (x{})", opt.name, opt.count),
-                                        selected: false,
-                                        original_index: Some(i),
-                                    })
-                                    .collect();
-
-                                result.extend(already_selected);
-                            }
-
-                            result
-                        } else {
-                            Vec::new()
-                        };
-
-                    // Reset selected index if it's out of bounds
-                    if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                        modal.selected_index = 0;
-                    }
-
-                    // Mark the selected option (skip separators)
-                    let mut selectable_index = 0;
-                    for item in filtered.iter_mut() {
-                        if let FilteredOption::Option { selected, .. } = item {
-                            if selectable_index == modal.selected_index {
-                                *selected = true;
-                                break;
-                            }
-                            selectable_index += 1;
-                        }
-                    }
-
-                    modal.filtered_options = filtered;
+                    Self::update_model_selection_filtered_options(modal);
                     self.needs_redraw = true;
                     return true;
                 }

@@ -1097,6 +1097,7 @@ pub fn render_model_selection_modal_with_hit_regions(
 
             match option_item {
                 crate::view_model::agents_selector_model::FilteredOption::Option {
+                    text,
                     original_index: Some(orig_idx),
                     ..
                 } => {
@@ -1111,8 +1112,10 @@ pub fn render_model_selection_modal_with_hit_regions(
                             Style::default().fg(theme.text)
                         };
 
+                        // Use the preformatted text from the filtered option so
+                        // indentation under the group header is preserved.
                         let name_span = Span::styled(
-                            format!("{:.width$}", option.name, width = model_name_width as usize),
+                            format!("{:<width$}", text, width = model_name_width as usize),
                             style,
                         );
                         let model_name_rect = Rect {
