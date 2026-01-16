@@ -1535,7 +1535,7 @@ VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
 # This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := `gcc --print-file-name=libstdc++.so.6 | xargs dirname`
+EVALS_LD_LIBRARY_PATH := `c++ --print-file-name=libstdc++.so.6 | xargs dirname`
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
