@@ -56,6 +56,11 @@
       url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Local goose build from vendor submodule (supports local modifications)
+    goose-local = {
+      url = "git+file:./vendor/goose";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -70,6 +75,7 @@
       pjdfstest-src,
       codetracer-python-recorder,
       opencode,
+      goose-local,
       flake-parts,
       ...
     }:
@@ -110,6 +116,10 @@
                 opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
                   exec ${lib.getExe opencode.packages.${system}.default} "$@"
                 '';
+                # Wrapper for local goose build from vendor submodule
+                goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
+                  exec ${goose-local.defaultPackage.${system}}/bin/goose "$@"
+                '';
               in
               [
                 pkgs.goose-cli
@@ -121,6 +131,7 @@
                 pkgs.windsurf
                 codex.packages.${system}.codex-rs
                 opencode-local-wrapper
+                goose-local-wrapper
                 nix-ai-tools.packages.${system}.copilot-cli
                 nix-ai-tools.packages.${system}.crush
                 # nix-ai-tools.packages.${system}.groq-code-cli
