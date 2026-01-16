@@ -217,6 +217,105 @@ impl EvidenceCollector {
         Ok(())
     }
 
+    /// Write the reviewer prompt.
+    ///
+    /// Creates `14_reviewer_<n>_prompt.txt` with the full prompt sent to the reviewer.
+    ///
+    /// # Arguments
+    ///
+    /// * `reviewer_index` - Index of the reviewer (0-based)
+    /// * `prompt` - The prompt text
+    pub fn write_reviewer_prompt(&self, reviewer_index: usize, prompt: &str) -> Result<()> {
+        let path = self.output_dir.join(format!("14_reviewer_{}_prompt.txt", reviewer_index));
+        fs::write(&path, prompt).context("Failed to write reviewer prompt")?;
+        tracing::debug!(
+            "Wrote reviewer {} prompt to {}",
+            reviewer_index,
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Record a reviewer ACP message in the transcript.
+    ///
+    /// Messages are buffered in a reviewer-specific buffer and written to
+    /// `15_reviewer_<n>_transcript.jsonl` on finalize.
+    ///
+    /// # Arguments
+    ///
+    /// * `reviewer_index` - Index of the reviewer (0-based)
+    /// * `message` - The ACP message
+    pub fn record_reviewer_acp_message(&mut self, reviewer_index: usize, message: &str) {
+        // For simplicity in M3, we write immediately rather than buffering
+        // This avoids needing to maintain per-reviewer buffers
+        let path = self.output_dir.join(format!("15_reviewer_{}_transcript.jsonl", reviewer_index));
+
+        // Append to file
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    error = %e,
+                    "Failed to open reviewer transcript file for appending"
+                );
+                // Create a dummy file handle that will fail silently
+                std::fs::File::create("/dev/null").unwrap()
+            });
+
+        use std::io::Write;
+        writeln!(file, "{}", message).ok();
+    }
+
+    /// Write the reviewer output JSON.
+    ///
+    /// Creates `16_reviewer_<n>_output.json` with the parsed reviewer output.
+    ///
+    /// # Arguments
+    ///
+    /// * `reviewer_index` - Index of the reviewer (0-based)
+    /// * `output` - The reviewer output
+    pub fn write_reviewer_output(
+        &self,
+        reviewer_index: usize,
+        output: &crate::review_runner::ReviewerOutput,
+    ) -> Result<()> {
+        let path = self.output_dir.join(format!("16_reviewer_{}_output.json", reviewer_index));
+        let json =
+            serde_json::to_string_pretty(output).context("Failed to serialize reviewer output")?;
+        fs::write(&path, json).context("Failed to write reviewer output")?;
+        tracing::debug!(
+            "Wrote reviewer {} output to {}",
+            reviewer_index,
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Write the reviewer workspace diff.
+    ///
+    /// Creates `17_reviewer_<n>_workspace_diff.patch` with the workspace changes
+    /// after the reviewer completed.
+    ///
+    /// # Arguments
+    ///
+    /// * `reviewer_index` - Index of the reviewer (0-based)
+    /// * `diff` - The diff content
+    pub fn write_reviewer_diff(&self, reviewer_index: usize, diff: &str) -> Result<()> {
+        let path = self.output_dir.join(format!(
+            "17_reviewer_{}_workspace_diff.patch",
+            reviewer_index
+        ));
+        fs::write(&path, diff).context("Failed to write reviewer diff")?;
+        tracing::debug!(
+            "Wrote reviewer {} diff to {}",
+            reviewer_index,
+            path.display()
+        );
+        Ok(())
+    }
+
     /// Finalize evidence collection and write all artifacts.
     ///
     /// This writes:
@@ -394,6 +493,53 @@ impl EvidenceCollector {
         }
         if self.output_dir.join("13_coordinator_output.json").exists() {
             summary.push_str("- `13_coordinator_output.json` - Coordinator decision output\n");
+        }
+
+        // Reviewer artifacts (numbered 14-17 for each reviewer)
+        let mut reviewer_index = 0;
+        while self
+            .output_dir
+            .join(format!("14_reviewer_{}_prompt.txt", reviewer_index))
+            .exists()
+        {
+            summary.push_str(&format!(
+                "- `14_reviewer_{}_prompt.txt` - Reviewer {} prompt\n",
+                reviewer_index, reviewer_index
+            ));
+            if self
+                .output_dir
+                .join(format!("15_reviewer_{}_transcript.jsonl", reviewer_index))
+                .exists()
+            {
+                summary.push_str(&format!(
+                    "- `15_reviewer_{}_transcript.jsonl` - Reviewer {} ACP messages\n",
+                    reviewer_index, reviewer_index
+                ));
+            }
+            if self
+                .output_dir
+                .join(format!("16_reviewer_{}_output.json", reviewer_index))
+                .exists()
+            {
+                summary.push_str(&format!(
+                    "- `16_reviewer_{}_output.json` - Reviewer {} output\n",
+                    reviewer_index, reviewer_index
+                ));
+            }
+            if self
+                .output_dir
+                .join(format!(
+                    "17_reviewer_{}_workspace_diff.patch",
+                    reviewer_index
+                ))
+                .exists()
+            {
+                summary.push_str(&format!(
+                    "- `17_reviewer_{}_workspace_diff.patch` - Reviewer {} workspace changes\n",
+                    reviewer_index, reviewer_index
+                ));
+            }
+            reviewer_index += 1;
         }
 
         summary.push_str("\n## Review Checklist\n\n");

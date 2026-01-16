@@ -23,6 +23,7 @@ mod coordinator;
 mod evidence;
 mod loop_driver;
 mod prompt;
+mod review_runner;
 mod safety;
 mod session;
 mod status_file;
@@ -196,16 +197,27 @@ async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
 
     // Print summary based on result
     println!("\n========================================");
-    println!("LOOP DRIVER M2 SUMMARY");
+    println!("LOOP DRIVER M3 SUMMARY");
     println!("========================================");
     println!();
 
     match &result {
-        loop_driver::LoopResult::RequestReviews(reviewers) => {
-            println!("Outcome: Coordinator selected reviewers");
-            println!("Reviewers: {:?}", reviewers);
+        loop_driver::LoopResult::ReviewsComplete { review_results } => {
+            println!("Outcome: Reviews completed");
+            println!("Total reviewers: {}", review_results.reviewer_outputs.len());
+            println!("All reviews passed: {}", review_results.all_passed);
             println!();
-            println!("Next step: Launch review agents (not yet implemented in M2)");
+
+            for (i, output) in review_results.reviewer_outputs.iter().enumerate() {
+                println!("Reviewer {} Summary:", i + 1);
+                println!("  Verdict: {:?}", output.verdict);
+                println!("  Fixes applied: {}", output.fixes_applied.len());
+                println!("  Blocking issues: {}", output.blocking_issues.len());
+                println!("  Warnings: {}", output.warnings.len());
+                println!();
+            }
+
+            println!("Next step: Launch supervisor agent (not yet implemented in M3)");
         }
         loop_driver::LoopResult::NeedsExpertHelp {
             branch_point,
@@ -216,14 +228,12 @@ async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
             println!("Expert feedback needed:");
             println!("{}", feedback);
             println!();
-            println!(
-                "Next step: Human intervention required (research agent not yet implemented in M2)"
-            );
+            println!("Next step: Human intervention required (research agent not yet implemented)");
         }
         loop_driver::LoopResult::Complete => {
             println!("Outcome: Implementation complete");
             println!();
-            println!("This shouldn't happen in normal M2 flow");
+            println!("This shouldn't happen in normal M3 flow");
         }
         loop_driver::LoopResult::Error(msg) => {
             println!("Outcome: Error occurred");
@@ -236,7 +246,9 @@ async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
 
     // Exit with appropriate code
     let exit_code = match result {
-        loop_driver::LoopResult::RequestReviews(_) => 0,
+        loop_driver::LoopResult::ReviewsComplete { review_results } => {
+            if review_results.all_passed { 0 } else { 1 }
+        }
         loop_driver::LoopResult::NeedsExpertHelp { .. } => 1,
         loop_driver::LoopResult::Complete => 0,
         loop_driver::LoopResult::Error(_) => 1,
