@@ -115,24 +115,38 @@
 
 *** RestTaskManager Harness (New)
     #+begin_src
-    ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-    │ Test Runner  │     │ REST Server  │     │ Access-Point │
-    │              │────▶│ (HTTP/SSE)   │────▶│ (internal)   │
-    │ RestTask     │     └──────────────┘     └──────┬───────┘
-    │ Manager      │                                 │
-    └──────────────┘                                 ▼
-                                              ┌──────────────┐
-                                              │ Mock-Agent   │
-                                              │ (scenario    │
-                                              │  player)     │
-                                              └──────────────┘
+    Test Runner
+        │
+        └─▶ RestTaskManager.launch_task(params)
+                │ params.agents[0].acp_stdio_launch_command = "mock-agent --scenario X.yaml"
+                │
+                │ POST /api/v1/tasks
+                │   body: CreateTaskRequest { agents: [{ acp_stdio_launch_command: ... }] }
+                ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ REST Server (ah-rest-server)                                 │
+    │   └─▶ SessionService.create_session()                        │
+    │         └─▶ spawns: ah agent start --agent acp               │
+    │               └─▶ mock-agent --scenario X.yaml               │
+    │                       │ ACP JSON-RPC (stdout)                │
+    │                       ▼                                      │
+    │               SessionStore.broadcast(SessionEvent)           │
+    └──────────────────────────┬───────────────────────────────────┘
+                               │ SSE: GET /api/v1/sessions/{id}/events
+                               ▼
+    ┌──────────────────────────────────────────────────────────────┐
+    │ RestTaskManager.task_events_receiver()                       │
+    │   └─▶ stream_session_events() via SSE                        │
+    │         └─▶ convert_session_event() → TaskEvent              │
+    │               └─▶ broadcast::Sender<TaskEvent>               │
+    └──────────────────────────────────────────────────────────────┘
     #+end_src
 
-    - Test runner spawns REST server (which internally manages access-point)
-    - REST server spawns access-point with mock-agent
-    - RestTaskManager connects via HTTP, receives events via SSE
-    - Events flow: Mock-Agent → Access-Point → Session Store → SSE → TaskEvent
-    - *Critical Path*: ACP messages must be converted to SessionEvent for REST API
+    - Test runner creates RestTaskManager with REST client pointing to server
+    - launch_task(params) sends CreateTaskRequest with mock-agent via acp_stdio_launch_command
+    - REST server internally handles agent spawning (respects acp_stdio_launch_command)
+    - Events flow: Mock-Agent → REST Server → SessionStore → SSE → RestTaskManager
+    - *Critical Path*: SessionEvent → TaskEvent conversion and SSE streaming reliability
 
 ** Event Data Pipeline Analysis
 
