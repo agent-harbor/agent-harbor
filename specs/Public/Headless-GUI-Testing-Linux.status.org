@@ -300,6 +300,119 @@
     - crates/ah-mux/src/zellij.rs
     - crates/ah-mux/tests/integration_tests.rs
 
+** M5.5: Combined Test Targets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add combined Justfile targets to run all GUI tests in a SINGLE Xvfb session and all PTY
+   tests together. This solves the architecture problem where running individual test targets
+   (test-mux-kitty, test-mux-wezterm, test-mux-tilix) would each launch separate Xvfb instances.
+
+*** Motivation
+    Running individual GUI test targets creates multiple problems:
+    - Each test launches its own Xvfb instance (3 servers for 3 tests)
+    - Each test creates its own recording file (if recording enabled)
+    - Wastes resources and time spinning up/down Xvfb servers
+    - Complicates CI where you want one artifact for all GUI tests
+
+    The combined targets run all GUI tests sequentially in ONE Xvfb session, creating at most
+    ONE recording file for the entire GUI test suite.
+
+*** Deliverables
+    - [X] ~just test-mux-gui-all~ - Run ALL GUI tests in single Xvfb
+    - [X] ~just test-mux-gui-all-local~ - Run ALL GUI tests in local display (for debugging)
+    - [X] ~just test-mux-pty-all~ - Run ALL PTY tests without display
+    - [X] ~just test-mux-all~ - Run complete multiplexer test suite (GUI + PTY)
+    - [X] Support ~--record~ flag passthrough to ~test-mux-gui-all~
+    - [X] Consistent Wayland suppression across all GUI tests
+
+*** Target Descriptions
+
+    *test-mux-gui-all [--record]*
+    - Runs kitty, WezTerm, and Tilix tests in ONE Xvfb session
+    - Uses --test-threads=1 to run tests sequentially
+    - Forces X11 backend with WAYLAND_DISPLAY unset, XDG_SESSION_TYPE=x11
+    - Optional --record flag creates single video of all GUI tests
+    - RECOMMENDED for CI and full test runs
+
+    *test-mux-gui-all-local*
+    - Runs same tests as test-mux-gui-all but WITHOUT Xvfb wrapper
+    - Tests spawn windows on your current display (X11 or Wayland)
+    - Useful for debugging when you want to SEE the test windows
+    - WARNING: Will interrupt your desktop workflow
+
+    *test-mux-pty-all*
+    - Runs tmux, GNU Screen, and Zellij tests sequentially
+    - Explicitly unsets DISPLAY to verify no X11 dependency
+    - These are pure PTY-based multiplexers
+
+    *test-mux-all [--record]*
+    - Master target that runs complete test suite
+    - GUI tests in Xvfb, PTY tests without display
+    - Passes --record to GUI tests if specified
+
+*** Individual Test Targets
+
+    The individual targets (test-mux-kitty, test-mux-wezterm, test-mux-tilix) remain
+    available for:
+    - Quick single-test runs during development
+    - Debugging specific multiplexer issues
+    - Bisecting test failures
+
+    However, they are NOT recommended for full test runs since each launches its own
+    Xvfb instance.
+
+*** Verification
+    - test_name: test_gui_single_xvfb
+      description: Running test-mux-gui-all creates only ONE Xvfb instance
+      status: verified
+      command: just test-mux-gui-all 2>&1 | grep -c "Starting Xvfb"
+      expected: 1
+
+    - test_name: test_gui_all_pass
+      description: All GUI tests pass in combined run
+      status: verified
+      command: just test-mux-gui-all
+      expected: 3 passed; 0 failed
+
+    - test_name: test_pty_all_pass
+      description: All PTY tests pass
+      status: verified
+      command: just test-mux-pty-all
+      expected: 3 passed; 0 failed
+
+    - test_name: test_all_pass
+      description: Complete test suite passes
+      status: verified
+      command: just test-mux-all
+      expected: 6 passed; 0 failed
+
+*** Implementation Details
+
+    The key to running multiple tests in one Xvfb session is passing multiple test filters
+    to the test binary:
+
+    #+begin_src bash
+    # CORRECT - runs all 3 tests in same Xvfb
+    just test-mux-gui-all
+    → ./scripts/xvfb-run-test.sh cargo test -- \
+        test_kitty_comprehensive test_wezterm_comprehensive test_tilix_comprehensive
+
+    # INCORRECT - would launch 3 separate Xvfb instances
+    just test-mux-kitty && just test-mux-wezterm && just test-mux-tilix
+    #+end_src
+
+    Environment variables for Wayland suppression:
+    - WAYLAND_DISPLAY (unset) - prevents Wayland socket detection
+    - XDG_SESSION_TYPE=x11 - tells apps we're in X11 session
+    - KITTY_DISABLE_WAYLAND=1 - kitty-specific Wayland disable
+    - LIBGL_ALWAYS_SOFTWARE=1 - use software rendering (more stable in Xvfb)
+
+*** Key Source Files
+    - Justfile (lines 771-807)
+    - scripts/xvfb-run-test.sh
+
 ** M6: X11 Video Recording
    :PROPERTIES:
    :status: planned

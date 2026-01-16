@@ -768,6 +768,48 @@ xvfb-run-record *args:
 xvfb-run-stream *args:
     ./scripts/xvfb-run-test.sh --stream {{args}}
 
+# Run ALL GUI multiplexer tests in a SINGLE Xvfb session (one server, one recording)
+# This is the RECOMMENDED way to run GUI tests in CI and for full test runs
+# Runs kitty, WezTerm, and Tilix tests sequentially in one Xvfb instance
+# Force X11 backend (not Wayland) and software GL rendering for compatibility
+# Usage: just test-mux-gui-all           # Run tests in Xvfb
+#        just test-mux-gui-all --record  # Run tests with video recording
+test-mux-gui-all *args:
+    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 KITTY_DISABLE_WAYLAND=1 ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 test_kitty_comprehensive test_wezterm_comprehensive test_tilix_comprehensive
+
+# Run ALL GUI multiplexer tests in LOCAL desktop session (for debugging)
+# This will spawn windows on your current display - useful for observing test behavior
+# Does NOT use Xvfb - runs tests directly on your X11/Wayland display
+# WARNING: Test windows will be visible and may interfere with other desktop activities
+test-mux-gui-all-local:
+    cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 test_kitty_comprehensive test_wezterm_comprehensive test_tilix_comprehensive
+
+# Run ALL terminal multiplexer tests (PTY-based, no display needed)
+# Tests tmux, GNU Screen, and Zellij sequentially without any X11/Wayland
+# These are pure PTY-based multiplexers that work in headless environments
+test-mux-pty-all:
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 test_tmux_comprehensive test_screen_comprehensive test_zellij_comprehensive
+
+# Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
+# This is the master target that runs the complete multiplexer test suite
+# GUI tests run in a single Xvfb session, PTY tests run without display
+# Usage: just test-mux-all           # Run all tests
+#        just test-mux-all --record  # Run all tests with GUI recording
+test-mux-all *args:
+    @echo "========================================="
+    @echo "Running GUI tests in Xvfb..."
+    @echo "========================================="
+    just test-mux-gui-all {{args}}
+    @echo ""
+    @echo "========================================="
+    @echo "Running PTY tests..."
+    @echo "========================================="
+    just test-mux-pty-all
+
+# Individual test targets (for single-test debugging)
+# NOTE: For full test runs, prefer test-mux-gui-all which runs all GUI tests
+#       in a single Xvfb session instead of launching separate Xvfb instances
+
 # Run kitty comprehensive test inside Xvfb (M1: Kitty in Xvfb)
 # Tests all kitty multiplexer operations in headless X11 environment
 # Force X11 backend (not Wayland) and software GL rendering for compatibility
@@ -778,13 +820,13 @@ test-mux-kitty:
 # Tests all WezTerm multiplexer operations in headless X11 environment
 # Force X11 backend (not Wayland) and software GL rendering for compatibility
 test-mux-wezterm:
-    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --nocapture
+    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 KITTY_DISABLE_WAYLAND=1 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --nocapture
 
 # Run Tilix comprehensive test inside Xvfb (M3: Tilix in Xvfb)
 # Tests all Tilix multiplexer operations in headless X11 environment
 # Force X11 backend (not Wayland) and software GL rendering for compatibility
 test-mux-tilix:
-    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_tilix_comprehensive -- --nocapture
+    env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=x11 KITTY_DISABLE_WAYLAND=1 ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_tilix_comprehensive -- --nocapture
 
 # Run tmux comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # tmux is a PTY-based terminal multiplexer that does NOT need any display server
