@@ -76,6 +76,26 @@ impl KittyMultiplexer {
         Ok(kitty)
     }
 
+    /// Create a KittyMultiplexer instance for testing without configuration checks
+    ///
+    /// This constructor is used by the test framework, which starts its own kitty
+    /// instance with a temporary configuration. It only verifies that kitty is installed.
+    ///
+    /// # Returns
+    /// * `Ok(KittyMultiplexer)` if kitty is installed
+    /// * `Err(MuxError)` if kitty is not available
+    pub fn new_for_testing() -> Result<Self, MuxError> {
+        let kitty = Self::default();
+
+        // Only check if kitty is installed, not the user's configuration
+        // The test framework will start its own kitty instance with proper config
+        if !kitty.check_kitty_installed()? {
+            return Err(MuxError::NotAvailable("kitty"));
+        }
+
+        Ok(kitty)
+    }
+
     pub fn with_socket_path(socket_path: String) -> Self {
         Self {
             socket_path: Some(socket_path),
@@ -564,13 +584,25 @@ impl Multiplexer for KittyMultiplexer {
             }
         }
 
-        let check_config = self.check_configuration();
-        if let Err(e) = check_config {
-            warn!("Kitty configuration check failed: {}", e);
-            return false;
+        // In testing mode, skip configuration checks - the test framework
+        // will start its own kitty instance with proper configuration
+        #[cfg(feature = "testing")]
+        {
+            debug!("Testing mode enabled - skipping configuration checks");
+            true
         }
 
-        true
+        // In production, verify configuration is correct
+        #[cfg(not(feature = "testing"))]
+        {
+            let check_config = self.check_configuration();
+            if let Err(e) = check_config {
+                warn!("Kitty configuration check failed: {}", e);
+                return false;
+            }
+
+            true
+        }
     }
 
     fn version(&self) -> Option<String> {
@@ -691,7 +723,10 @@ impl Multiplexer for KittyMultiplexer {
         // Add initial command if specified (after -- separator as documented)
         // See: https://sw.kovidgoyal.net/kitty/launch/
         // Note: We wrap the command in bash -c to handle complex command lines with arguments
+        // We use --hold to keep the window open after the command completes, so the window
+        // doesn't immediately close and can still receive focus/commands
         if let Some(cmd) = initial_cmd {
+            args.push("--hold".to_string());
             args.push("--".to_string());
             args.push("bash".to_string());
             args.push("-c".to_string());
@@ -732,8 +767,10 @@ impl Multiplexer for KittyMultiplexer {
 
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
         // Send literal text to the pane
+        // Note: kitty's send-text command sends the text as-is, without adding a newline
+        // unless one is included in the text parameter itself
         let match_arg = format!("id:{}", pane);
-        self.run_kitty_command(&["send-text", "--match", &match_arg, "--no-newline", text])?;
+        self.run_kitty_command(&["send-text", "--match", &match_arg, text])?;
         Ok(())
     }
 
