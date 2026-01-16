@@ -1,0 +1,39 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Agent Permission Request Event
+tags: [event-types, permission, m6]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Execute a risky command'
+        expectedResponse:
+          sessionId: 'permission-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'permission-test'
+  - agentPermissionRequest:
+      sessionId: 'permission-test'
+      toolCall:
+        toolCallId: 'perm-1'
+        name: 'bash'
+        kind: 'terminal/execute'
+      options:
+        - id: 'allow'
+          label: 'Allow'
+          kind: 'allow_once'
+        - id: 'reject'
+          label: 'Reject'
+          kind: 'reject_once'
+      decision:
+        outcome: selected
+        optionId: 'allow'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I received permission and executed the command successfully.'
+expect:
+  stopReason: end_turn
