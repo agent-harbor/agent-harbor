@@ -206,16 +206,27 @@
 *** Quirk Validation Status
 
     The current matrix test infrastructure provides the framework for quirk handling,
-    but *empirical validation is incomplete*:
+    but *quirk-specific validation is incomplete*:
 
-    1. *OpenCode*: Quirks confirmed through live E2E testing
-    2. *Codex*: Assumed compliant - needs live testing to confirm or discover quirks
-    3. *ClaudeCode*: Assumed compliant - needs live testing to confirm or discover quirks
+    1. *OpenCode*: Quirks confirmed through live E2E testing (cancellation, mode updates)
+    2. *Codex*: Passes basic matrix tests; quirk-specific behaviors NOT YET tested
+    3. *ClaudeCode*: Passes basic matrix tests; quirk-specific behaviors NOT YET tested
     4. *Goose*: Not yet testable - mock proxy integration issues block testing
 
-    *Key Gap*: Running the full matrix test suite with live agents would reveal
-    additional quirks. The current "assumed compliant" status for Codex and ClaudeCode
-    should be validated through comprehensive E2E testing.
+    *Current Test Coverage Gap*:
+
+    The matrix tests (matrix_simple.rs, matrix_tools.rs) successfully run Codex and
+    ClaudeCode through basic prompt/response scenarios. However, the *advanced tests*
+    that would reveal quirks (cancellation stop reason, mode updates, permission timing)
+    are currently hardcoded to use OpenCode only:
+
+    #+begin_src rust
+    // In live_advanced.rs:
+    let agent_type = AgentType::default(); // Using default OpenCode agent
+    #+end_src
+
+    *Action Required*: Extend the advanced tests to run as matrix tests across all
+    agents to validate whether Codex and ClaudeCode truly match spec behavior.
 
 *** Behavior-Aware Assertions
 
