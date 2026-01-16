@@ -483,8 +483,9 @@
                   pkgs.ffmpeg # Video recording/streaming from X11
                   pkgs.mpv # Video player for live streaming
                   pkgs.weston # Wayland compositor for headless testing
+                  pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
                   pkgs.wayland-utils # wayland-info for verifying Wayland is working
-                  pkgs.wf-recorder # Wayland video recording
+                  pkgs.wf-recorder # Wayland video recording (requires wlr-screencopy protocol)
                 ];
 
                 # Linux-specific packages

@@ -81,13 +81,33 @@ if [[ $# -eq 0 ]]; then
   exit 1
 fi
 
+# Determine which compositor to use
+# Cage supports wlr-screencopy (required for wf-recorder), Weston does not
+# Use Cage when recording is enabled, Weston otherwise
+USE_CAGE=0
+if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
+  USE_CAGE=1
+  COMPOSITOR="cage"
+else
+  COMPOSITOR="weston"
+fi
+
 # Verify required tools are available
-for tool in weston wayland-info; do
-  if ! command -v "$tool" &>/dev/null; then
-    echo "Error: $tool not found. Ensure weston and wayland-utils are in your nix dev shell." >&2
-    exit 1
-  fi
-done
+if [[ "$USE_CAGE" == "1" ]]; then
+  for tool in cage wayland-info; do
+    if ! command -v "$tool" &>/dev/null; then
+      echo "Error: $tool not found. Ensure cage and wayland-utils are in your nix dev shell." >&2
+      exit 1
+    fi
+  done
+else
+  for tool in weston wayland-info; do
+    if ! command -v "$tool" &>/dev/null; then
+      echo "Error: $tool not found. Ensure weston and wayland-utils are in your nix dev shell." >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
   if ! command -v wf-recorder &>/dev/null; then
@@ -112,15 +132,30 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]] || [[ ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
 fi
 
 # Create unique socket name to avoid conflicts in parallel test runs
-SOCKET="wayland-test-$$"
+if [[ "$USE_CAGE" == "1" ]]; then
+  # Cage/wlroots always uses wayland-0 by default, so we need unique XDG_RUNTIME_DIR
+  # to support parallel test runs
+  SOCKET="wayland-0"
+else
+  SOCKET="wayland-test-$$"
+fi
 
-echo "Starting Weston headless compositor on socket $SOCKET..."
+if [[ "$USE_CAGE" == "1" ]]; then
+  echo "Starting Cage compositor (with wlr-screencopy support) on socket $SOCKET in $XDG_RUNTIME_DIR..."
 
-# Start Weston with headless backend
-# Note: Different Weston versions may use different backend names
-# Try --backend=headless-backend.so first, fall back to --backend=headless if needed
-weston --backend=headless-backend.so --socket="$SOCKET" &>/dev/null &
-WESTON_PID=$!
+  # Cage needs to run a command. We'll run a dummy sleep that we'll kill later.
+  # Set WLR_BACKENDS=headless to run without physical display
+  WLR_BACKENDS=headless cage -d -- sh -c 'sleep 3600' &>/dev/null &
+  COMPOSITOR_PID=$!
+else
+  echo "Starting Weston headless compositor on socket $SOCKET..."
+
+  # Start Weston with headless backend
+  # Note: Different Weston versions may use different backend names
+  # Try --backend=headless-backend.so first, fall back to --backend=headless if needed
+  weston --backend=headless-backend.so --socket="$SOCKET" &>/dev/null &
+  COMPOSITOR_PID=$!
+fi
 
 # Set the Wayland display for child processes
 export WAYLAND_DISPLAY="$SOCKET"
@@ -142,11 +177,11 @@ cleanup() {
     wait "$STREAM_PID" 2>/dev/null || true
   fi
 
-  # Stop Weston
-  if [[ -n "${WESTON_PID:-}" ]]; then
-    echo "Stopping Weston (PID $WESTON_PID)..."
-    kill "$WESTON_PID" 2>/dev/null || true
-    wait "$WESTON_PID" 2>/dev/null || true
+  # Stop compositor (Weston or Cage)
+  if [[ -n "${COMPOSITOR_PID:-}" ]]; then
+    echo "Stopping $COMPOSITOR (PID $COMPOSITOR_PID)..."
+    kill "$COMPOSITOR_PID" 2>/dev/null || true
+    wait "$COMPOSITOR_PID" 2>/dev/null || true
   fi
 
   # Clean up XDG_RUNTIME_DIR if we created it
@@ -169,20 +204,20 @@ cleanup() {
 
 trap cleanup EXIT
 
-# Wait for Weston to be ready (up to 5 seconds)
-echo "Waiting for Weston to be ready..."
+# Wait for compositor to be ready (up to 5 seconds)
+echo "Waiting for $COMPOSITOR to be ready..."
 for i in {1..50}; do
   if wayland-info &>/dev/null 2>&1; then
-    echo "Weston is ready on socket $SOCKET"
+    echo "$COMPOSITOR is ready on socket $SOCKET"
     break
   fi
   sleep 0.1
 done
 
-# Final check to ensure Weston is actually ready - fail early with clear error message
+# Final check to ensure compositor is actually ready - fail early with clear error message
 # rather than letting tests fail cryptically with "can't connect to Wayland display" errors
 if ! wayland-info &>/dev/null 2>&1; then
-  echo "ERROR: Weston did not become ready on $WAYLAND_DISPLAY" >&2
+  echo "ERROR: $COMPOSITOR did not become ready on $WAYLAND_DISPLAY" >&2
   exit 1
 fi
 
