@@ -1,0 +1,118 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: GUI Tests
+
+on:
+  # Enable option to manually run the action:
+  workflow_dispatch:
+
+  # Run on PRs that target `main`:
+  pull_request:
+    branches:
+      - main
+
+  # Run on pushes to main and headless-gui-tests branch
+  push:
+    branches:
+      - main
+      - headless-gui-tests
+
+  # Run the pipeline for each PR part of merge queues as well
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gui-tests-x11:
+    name: X11 GUI Tests (Xvfb)
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Run X11 GUI tests (Xvfb)
+        run: just test-mux-gui-all --record
+
+      - name: Upload X11 test recordings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x11-test-recordings
+          path: target/test-recordings/
+          retention-days: 7
+
+  gui-tests-wayland:
+    name: Wayland GUI Tests (Weston)
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Run Wayland GUI tests (Weston)
+        run: just test-mux-wayland-all --record
+
+      - name: Upload Wayland test recordings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayland-test-recordings
+          path: target/test-recordings/
+          retention-days: 7
+
+  pty-tests:
+    name: PTY Tests (terminal-only multiplexers)
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Install Nix
+        uses: metacraft-labs/nixos-modules/.github/install-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Run PTY tests (tmux, screen, zellij)
+        run: just test-mux-pty-all
