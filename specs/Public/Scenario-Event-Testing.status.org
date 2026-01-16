@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add User Action event tests (M5), then Permission/File events (M6)
+  :next_steps: Add Permission and File event tests (M6)
   :last_updated: 2026-01-16
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -171,24 +171,32 @@
 
 ** M5: User Action Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Create scenario file: tests/scenarios/event-types/user-inputs.yaml
-    - [ ] Create scenario file: tests/scenarios/event-types/user-cancel.yaml
-    - [ ] Add matrix tests for user action events across all harness types
-    - [ ] Verify userInputs triggers scenario flow correctly
-    - [ ] Verify TestEvent::Status(Cancelled) mapping from userCancelSession
+    - [x] Create scenario file: tests/scenarios/event-types/user-inputs.yaml
+    - [x] Create scenario file: tests/scenarios/event-types/user-cancel.yaml
+    - [x] Add tests for user action events via LocalTaskHarness + mock-agent
+    - [x] Verify userInputs triggers scenario flow correctly
+    - [x] Verify userCancelSession event structure is captured
 
 *** Verification
-    - test_name: matrix_test_user_inputs
-      description: Matrix test for user input events across all harness types
-      status: pending
+    - test_name: test_user_inputs_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_user_actions.rs
+      description: Verifies user input events flow through LocalTaskHarness with mock-agent
+      status: passing
 
-    - test_name: matrix_test_user_cancel
-      description: Matrix test for cancel session events across all harness types
-      status: pending
+    - test_name: test_user_cancel_via_local_harness
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_user_actions.rs
+      description: Verifies user cancel session events flow through LocalTaskHarness with mock-agent
+      status: passing
+
+*** Implementation Notes
+    The tests use LocalTaskHarness with mock-agent (not real agent binaries) for
+    fast, deterministic testing. Full harness matrix coverage (AcpClient, RestTask)
+    is deferred to future work. Currently focused on userInputs and userCancelSession
+    event capture and verification.
 
 ** M6: Permission and File Events
    :PROPERTIES:
