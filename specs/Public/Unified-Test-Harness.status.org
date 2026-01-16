@@ -203,30 +203,43 @@
     - ClaudeCode: No quirks documented yet; marked as spec-compliant by default
     - Goose: Excluded from tests; quirks unknown
 
-*** Quirk Validation Status
+*** Adapter Pattern and Quirk Handling
 
-    The current matrix test infrastructure provides the framework for quirk handling,
-    but *quirk-specific validation is incomplete*:
-
-    1. *OpenCode*: Quirks confirmed through live E2E testing (cancellation, mode updates)
-    2. *Codex*: Passes basic matrix tests; quirk-specific behaviors NOT YET tested
-    3. *ClaudeCode*: Passes basic matrix tests; quirk-specific behaviors NOT YET tested
-    4. *Goose*: Not yet testable - mock proxy integration issues block testing
-
-    *Current Test Coverage Gap*:
-
-    The matrix tests (matrix_simple.rs, matrix_tools.rs) successfully run Codex and
-    ClaudeCode through basic prompt/response scenarios. However, the *advanced tests*
-    that would reveal quirks (cancellation stop reason, mode updates, permission timing)
-    are currently hardcoded to use OpenCode only:
+    The =AgentBehavior= trait serves as an adapter that allows all agents to pass all
+    scenarios by adjusting expectations based on known quirks. For example:
 
     #+begin_src rust
-    // In live_advanced.rs:
-    let agent_type = AgentType::default(); // Using default OpenCode agent
+    // In assertions_matrix.rs:
+    pub fn assert_stop_reason_for_agent(actual: StopReason, expected: StopReason, agent: AgentType) {
+        if expected == StopReason::Cancelled {
+            let behavior = get_agent_behavior(agent);
+            let agent_expected = behavior.expected_cancellation_stop_reason();
+            // Compare against agent-specific expected value
+        }
+    }
     #+end_src
 
-    *Action Required*: Extend the advanced tests to run as matrix tests across all
-    agents to validate whether Codex and ClaudeCode truly match spec behavior.
+    This means:
+    - If Codex returns =StopReason::Cancelled= → passes (matches spec-compliant assumption)
+    - If Codex returns =StopReason::EndTurn= → fails, revealing a quirk to document
+    - Once documented, the adapter ensures future tests pass with adjusted expectations
+
+*** Current Test Coverage Gap
+
+    The adapter infrastructure is ready, but the *advanced scenarios* are not yet
+    running through the matrix:
+
+    | Scenario Type | Matrix Coverage | Notes |
+    |---------------+-----------------+-------|
+    | Simple prompt | ✅ All agents | matrix_simple.rs |
+    | Tool calls    | ✅ All agents | matrix_tools.rs |
+    | Cancellation  | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+    | Mode updates  | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+    | Permissions   | ❌ OpenCode only | live_advanced.rs hardcodes AgentType::default() |
+
+    *Action Required*: Convert the advanced tests in =live_advanced.rs= to use the
+    matrix runner. This will either confirm the "spec-compliant" assumptions for
+    Codex/ClaudeCode or reveal quirks that need documenting in =AgentBehavior=.
 
 *** Behavior-Aware Assertions
 
