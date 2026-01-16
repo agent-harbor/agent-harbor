@@ -142,6 +142,11 @@ name = "acp_harness_tests"
 path = "tests/acp_harness_tests.rs"
 harness = true
 
+[[test]]
+name = "local_task_harness_tests"
+path = "tests/local_task_harness_tests.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -149,6 +154,11 @@ agent-client-protocol-schema = { workspace = true }
 
 # Scenario format support
 ah-scenario-format = { workspace = true }
+
+# Agent Harbor core (for LocalTaskManager)
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-mux-core = { workspace = true }
 
 # LLM API proxy support (for M15-M17 API style tests)
 anthropic-ai-sdk = "0.2"
