@@ -1,0 +1,23 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Session Lifecycle Events
+tags: [event-types, session, m4]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Start a session'
+        expectedResponse:
+          sessionId: 'session-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'session-test'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Session started successfully.'
+expect:
+  stopReason: end_turn
