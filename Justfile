@@ -810,6 +810,14 @@ test-mux-gui-all-local:
 test-mux-pty-all:
     env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 test_tmux_comprehensive test_screen_comprehensive test_zellij_comprehensive
 
+# Run ALL Wayland multiplexer tests in a SINGLE headless Wayland session
+# Currently only WezTerm supports Wayland (Kitty and Tilix are X11-only)
+# Runs WezTerm test in one Weston compositor instance
+# Usage: just test-mux-wayland-all           # Run tests in headless Wayland
+#        just test-mux-wayland-all --record  # Run tests with video recording
+test-mux-wayland-all *args:
+    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 test_wezterm_comprehensive
+
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite
 # GUI tests run in a single Xvfb session, PTY tests run without display
