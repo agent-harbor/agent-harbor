@@ -104,11 +104,19 @@ if [[ "$STREAM" == "1" ]]; then
   fi
 fi
 
-# Find a free display number starting from :99
-DISPLAY_NUM=99
-while [ -e "/tmp/.X${DISPLAY_NUM}-lock" ]; do
+# Find a free display number starting from a random offset in 99-150 range
+# This reduces collision probability in multi-job environments on the same host.
+# We check both the lock file and the Unix socket to handle cases where X crashed
+# and left behind orphaned sockets.
+DISPLAY_START=$((99 + RANDOM % 52))
+DISPLAY_NUM=$DISPLAY_START
+while [ -e "/tmp/.X${DISPLAY_NUM}-lock" ] || [ -e "/tmp/.X11-unix/X${DISPLAY_NUM}" ]; do
   DISPLAY_NUM=$((DISPLAY_NUM + 1))
   if [[ $DISPLAY_NUM -gt 200 ]]; then
+    # Wrap around and try from 99 up to our starting point
+    DISPLAY_NUM=99
+  fi
+  if [[ $DISPLAY_NUM -eq $DISPLAY_START ]]; then
     echo "Error: Could not find a free display number (tried :99-:200)" >&2
     exit 1
   fi
@@ -116,8 +124,8 @@ done
 
 echo "Starting Xvfb on display :$DISPLAY_NUM with resolution ${RESOLUTION}x${DEPTH}..."
 
-# Start Xvfb
-Xvfb ":$DISPLAY_NUM" -screen 0 "${RESOLUTION}x${DEPTH}" &
+# Start Xvfb with -nolisten tcp to avoid exposing a TCP X server (security best practice)
+Xvfb ":$DISPLAY_NUM" -screen 0 "${RESOLUTION}x${DEPTH}" -nolisten tcp &
 XVFB_PID=$!
 
 # Set the display for child processes
@@ -162,19 +170,29 @@ cleanup() {
 
 trap cleanup EXIT
 
-# Wait for Xvfb to be ready
+# Wait for Xvfb to be ready (up to 5 seconds)
 echo "Waiting for Xvfb to be ready..."
 for i in {1..50}; do
   if xdpyinfo &>/dev/null 2>&1; then
     echo "Xvfb is ready on display :$DISPLAY_NUM"
     break
   fi
-  if [[ $i -eq 50 ]]; then
-    echo "Error: Xvfb failed to start within 5 seconds" >&2
-    exit 1
-  fi
   sleep 0.1
 done
+
+# Final check to ensure Xvfb is actually ready - fail early with clear error message
+# rather than letting tests fail cryptically with "can't open display" errors
+if ! xdpyinfo &>/dev/null 2>&1; then
+  echo "ERROR: Xvfb did not become ready on $DISPLAY" >&2
+  exit 1
+fi
+
+# Build player command line arguments
+# For mpv: use --no-config for deterministic behavior (no user config surprises in CI)
+PLAYER_ARGS="--no-terminal"
+if [[ "$PLAYER" == "mpv" ]]; then
+  PLAYER_ARGS="--no-config --no-terminal"
+fi
 
 # Start video capture if requested
 if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
@@ -187,7 +205,7 @@ if [[ "$RECORD" == "1" ]] && [[ "$STREAM" == "1" ]]; then
   ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
     -c:v libx264 -preset ultrafast -tune zerolatency \
     -f tee "[f=mp4]$VIDEO_FILE|[f=mpegts]pipe:1" 2>/dev/null |
-    "$PLAYER" --no-terminal - &
+    $PLAYER $PLAYER_ARGS - &
   FFMPEG_PID=$!
   STREAM_PID=$FFMPEG_PID
 
@@ -209,7 +227,7 @@ elif [[ "$STREAM" == "1" ]]; then
   ffmpeg -f x11grab -video_size "$RESOLUTION" -framerate "$FRAMERATE" -i "$DISPLAY" \
     -c:v libx264 -preset ultrafast -tune zerolatency \
     -f mpegts pipe:1 2>/dev/null |
-    "$PLAYER" --no-terminal - &
+    $PLAYER $PLAYER_ARGS - &
   STREAM_PID=$!
 fi
 
