@@ -187,6 +187,12 @@ if ! xdpyinfo &>/dev/null 2>&1; then
   exit 1
 fi
 
+# Force X11 mode for applications that support multiple display backends
+# This ensures GUI applications use X11 instead of attempting Wayland
+export XDG_SESSION_TYPE=x11
+export KITTY_DISABLE_WAYLAND=1
+unset WAYLAND_DISPLAY
+
 # Build player command line arguments
 # For mpv: use --no-config for deterministic behavior (no user config surprises in CI)
 PLAYER_ARGS="--no-terminal"
