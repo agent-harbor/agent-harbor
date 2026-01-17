@@ -1,15 +1,25 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Loop Driver Proof-of-Concept (M0)
+//! Loop Driver Proof-of-Concept
 //!
-//! A standalone Rust binary that launches an AI coding agent via ACP and monitors
-//! for completion. This is the first milestone (M0) of the Long-Horizon Loop Driver.
+//! A standalone Rust binary that launches AI coding agents via ACP and monitors
+//! for completion. Supports multiple agent types for long-horizon task execution.
 //!
-//! # What This PoC Does
+//! # Supported ACP Agents
 //!
-//! 1. Launches `opencode-local acp` (or other ACP agent) via `AcpAgentSession`
-//! 2. Sends a simple coding task prompt
+//! | Type        | Command              | Description                           |
+//! |-------------|----------------------|---------------------------------------|
+//! | opencode    | opencode-local acp   | OpenCode agent (default)              |
+//! | codex       | codex-acp            | OpenAI Codex via nix-ai-tools wrapper |
+//! | claude      | claude-code-acp      | Claude Code via nix-ai-tools wrapper  |
+//! | goose       | goose acp            | Block's Goose agent                   |
+//! | mock-agent  | mock-agent --mode acp| Test agent for development            |
+//!
+//! # What This Tool Does
+//!
+//! 1. Launches an ACP-compatible agent via `AcpAgentSession`
+//! 2. Sends a coding task prompt (from CLI or status file)
 //! 3. Monitors for completion (session end or idle timeout)
 //! 4. Runs automatic verification (tests, file checks)
 //! 5. Captures all evidence to timestamped output directory
@@ -20,6 +30,7 @@
 //! is in an allowed test filesystem location (e.g., /AH_test_zfs/, /tmp/, test-runs/).
 
 mod acp_extensions;
+mod agent_type;
 mod coordinator;
 mod evidence;
 mod loop_driver;
@@ -31,6 +42,8 @@ mod session;
 mod status_file;
 mod supervisor;
 mod verification;
+
+pub use agent_type::{AcpAgentType, AgentConfig};
 
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_core::task_manager::TaskEvent;
@@ -49,6 +62,32 @@ use verification::Verifier;
 /// Loop Driver PoC - Launch and monitor ACP agents
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
+#[command(after_help = "\
+AGENT TYPES:
+  opencode     OpenCode agent with native ACP support (default)
+  codex        OpenAI Codex CLI via codex-acp wrapper
+  claude       Anthropic Claude Code via claude-code-acp wrapper
+  goose        Block's Goose agent with native ACP support
+  mock-agent   Mock agent for testing (no real LLM calls)
+
+EXAMPLES:
+  # M0: Simple task with default agent (opencode)
+  loop-driver-poc -w /tmp/project -t \"Create hello.py\"
+
+  # M0: Simple task with Claude Code
+  loop-driver-poc -w /tmp/project -t \"Create hello.py\" --agent-type claude
+
+  # M1: Execute milestone from status file with Codex
+  loop-driver-poc -w /tmp/project -s project.status.org --agent-type codex
+
+  # M2: Full loop with different agents for implementation and coordinator
+  loop-driver-poc -w /tmp/project -s project.status.org --run-loop \\
+    --agent-type claude --coordinator-agent-type opencode
+
+  # Custom agent command
+  loop-driver-poc -w /tmp/project -t \"Create hello.py\" \\
+    --agent-cmd \"my-custom-agent --acp-mode\"
+")]
 struct Args {
     /// Workspace directory for the agent
     #[arg(short, long)]
@@ -70,13 +109,69 @@ struct Args {
     #[arg(long, default_value = "600")]
     timeout: u64,
 
-    /// Agent command (default: "opencode-local acp")
-    #[arg(short, long, default_value = "opencode-local acp")]
-    agent: String,
+    // ===== Agent Selection =====
+    /// Agent type for implementation tasks
+    ///
+    /// Predefined agent types: opencode, codex, claude, goose, mock-agent.
+    /// Use --agent-cmd for custom agent commands.
+    #[arg(long, value_enum, default_value = "opencode")]
+    agent_type: AcpAgentType,
+
+    /// Custom agent command (overrides --agent-type)
+    ///
+    /// Shell-style command string for launching a custom ACP agent.
+    /// Examples: "my-agent --acp", "/path/to/agent acp"
+    #[arg(long, value_name = "CMD")]
+    agent_cmd: Option<String>,
+
+    /// Agent type for coordinator (M2 mode only)
+    ///
+    /// If not specified, uses the same agent as --agent-type.
+    #[arg(long, value_enum)]
+    coordinator_agent_type: Option<AcpAgentType>,
+
+    /// Custom coordinator agent command (M2 mode only)
+    ///
+    /// If not specified, uses the same agent as implementation.
+    #[arg(long, value_name = "CMD")]
+    coordinator_agent_cmd: Option<String>,
+
+    // ===== Legacy Compatibility =====
+    /// [DEPRECATED] Use --agent-type or --agent-cmd instead
+    #[arg(short, long, hide = true)]
+    agent: Option<String>,
 
     /// Skip safety validation (DANGEROUS - only for testing)
     #[arg(long)]
     skip_safety: bool,
+}
+
+impl Args {
+    /// Resolve the implementation agent configuration.
+    ///
+    /// Priority: --agent (legacy) > --agent-cmd > --agent-type
+    fn resolve_implementation_agent(&self) -> AgentConfig {
+        // Legacy --agent flag takes precedence for backward compatibility
+        if let Some(cmd) = &self.agent {
+            return AgentConfig::from_command(cmd.clone());
+        }
+        AgentConfig::resolve(Some(self.agent_type), self.agent_cmd.clone())
+    }
+
+    /// Resolve the coordinator agent configuration (for M2 mode).
+    ///
+    /// Falls back to implementation agent if not specified.
+    fn resolve_coordinator_agent(&self) -> AgentConfig {
+        // Check if coordinator-specific options are set
+        if self.coordinator_agent_cmd.is_some() || self.coordinator_agent_type.is_some() {
+            return AgentConfig::resolve(
+                self.coordinator_agent_type,
+                self.coordinator_agent_cmd.clone(),
+            );
+        }
+        // Fall back to implementation agent
+        self.resolve_implementation_agent()
+    }
 }
 
 #[tokio::main]
@@ -91,13 +186,23 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // Resolve agent configurations
+    let implementation_agent = args.resolve_implementation_agent();
+    let coordinator_agent = args.resolve_coordinator_agent();
+
     info!("Loop Driver PoC starting");
     info!(
         workspace = %args.workspace.display(),
-        agent = %args.agent,
+        implementation_agent = %implementation_agent.display_name(),
+        coordinator_agent = %coordinator_agent.display_name(),
         timeout = args.timeout,
         "Configuration"
     );
+
+    // Warn about deprecated --agent flag
+    if args.agent.is_some() {
+        warn!("--agent flag is deprecated. Use --agent-type or --agent-cmd instead.");
+    }
 
     // Safety validation
     if !args.skip_safety {
@@ -116,14 +221,20 @@ async fn main() -> Result<()> {
     if let Some(status_file_path) = &args.status_file {
         if args.run_loop {
             // M2 mode: Run full loop (Implementation + Coordinator)
-            run_full_loop(&args, status_file_path).await
+            run_full_loop(
+                &args,
+                status_file_path,
+                &implementation_agent,
+                &coordinator_agent,
+            )
+            .await
         } else {
             // M1 mode: Run from status file (implementation only)
-            run_from_status_file(&args, status_file_path).await
+            run_from_status_file(&args, status_file_path, &implementation_agent).await
         }
     } else if let Some(task) = &args.task {
         // M0 mode: Run with task prompt
-        run_from_task_prompt(&args, task).await
+        run_from_task_prompt(&args, task, &implementation_agent).await
     } else {
         // This shouldn't happen due to clap validation
         anyhow::bail!("Either --task or --status-file must be provided");
@@ -131,13 +242,14 @@ async fn main() -> Result<()> {
 }
 
 /// Run in M0 mode: execute a single task with a prompt.
-async fn run_from_task_prompt(args: &Args, task: &str) -> Result<()> {
+async fn run_from_task_prompt(args: &Args, task: &str, agent: &AgentConfig) -> Result<()> {
     // Create evidence collector
     let mut evidence = EvidenceCollector::new(&args.workspace, task)
         .context("Failed to create evidence collector")?;
 
     info!(
         evidence_dir = %evidence.output_dir().display(),
+        agent = %agent.display_name(),
         "Evidence collection initialized"
     );
 
@@ -145,7 +257,7 @@ async fn run_from_task_prompt(args: &Args, task: &str) -> Result<()> {
     evidence.write_task_prompt(task).context("Failed to write task prompt")?;
 
     // Run the agent session
-    let (exit_status, verification_results) = run_agent_session(args, &mut evidence).await?;
+    let (exit_status, verification_results) = run_agent_session(args, agent, &mut evidence).await?;
 
     // Finalize evidence collection
     evidence
@@ -174,9 +286,16 @@ async fn run_from_task_prompt(args: &Args, task: &str) -> Result<()> {
 }
 
 /// Run in M2 mode: execute full loop (Implementation + Coordinator).
-async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
+async fn run_full_loop(
+    args: &Args,
+    status_file_path: &Path,
+    implementation_agent: &AgentConfig,
+    coordinator_agent: &AgentConfig,
+) -> Result<()> {
     info!(
         status_file = %status_file_path.display(),
+        implementation_agent = %implementation_agent.display_name(),
+        coordinator_agent = %coordinator_agent.display_name(),
         "Running in M2 mode - full loop (Implementation + Coordinator)"
     );
 
@@ -189,8 +308,8 @@ async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
     let loop_config = loop_driver::LoopConfig {
         workspace_dir: args.workspace.clone(),
         status_file_path: status_file_path.to_path_buf(),
-        implementation_agent_command: args.agent.clone(),
-        coordinator_agent_command: args.agent.clone(),
+        implementation_agent_command: implementation_agent.command.clone(),
+        coordinator_agent_command: coordinator_agent.command.clone(),
         implementation_timeout_secs: args.timeout,
         coordinator_timeout_secs: args.timeout,
     };
@@ -294,9 +413,14 @@ async fn run_full_loop(args: &Args, status_file_path: &Path) -> Result<()> {
 }
 
 /// Run in M1 mode: execute from a status file.
-async fn run_from_status_file(args: &Args, status_file_path: &Path) -> Result<()> {
+async fn run_from_status_file(
+    args: &Args,
+    status_file_path: &Path,
+    agent: &AgentConfig,
+) -> Result<()> {
     info!(
         status_file = %status_file_path.display(),
+        agent = %agent.display_name(),
         "Running in M1 mode - executing from status file"
     );
 
@@ -330,7 +454,7 @@ async fn run_from_status_file(args: &Args, status_file_path: &Path) -> Result<()
     // Create session configuration
     let session_config = session::SessionConfig {
         workspace_dir: args.workspace.clone(),
-        agent_command: args.agent.clone(),
+        agent_command: agent.command.clone(),
         timeout_secs: args.timeout,
         session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
     };
@@ -377,11 +501,12 @@ async fn run_from_status_file(args: &Args, status_file_path: &Path) -> Result<()
 /// Run the agent session and monitor for completion.
 async fn run_agent_session(
     args: &Args,
+    agent: &AgentConfig,
     evidence: &mut EvidenceCollector,
 ) -> Result<(ExitStatus, Option<verification::VerificationResults>)> {
     // Parse agent command
-    let agent_command = AcpLaunchCommand::from_command_string(&args.agent)
-        .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))?;
+    let agent_command = AcpLaunchCommand::from_command_string(&agent.command)
+        .map_err(|e| anyhow::anyhow!("Failed to parse agent command '{}': {}", agent.command, e))?;
 
     // Create session configuration
     // Canonicalize workspace path to avoid relative path issues with agent
