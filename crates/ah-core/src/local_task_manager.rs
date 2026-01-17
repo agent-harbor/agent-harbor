@@ -323,6 +323,9 @@ where
                         ah_rest_api_contract::types::SessionEvent::FileEdit(_) => {
                             "FileEdit".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::FileRead(_) => {
+                            "FileRead".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::ToolUse(_) => {
                             "ToolUse".to_string()
                         }
@@ -827,6 +830,13 @@ fn session_event_to_task_event(
                 lines_added: event.lines_added,
                 lines_removed: event.lines_removed,
                 description,
+                ts: datetime_ts,
+            })
+        }
+        SessionEvent::FileRead(event) => {
+            let file_path = String::from_utf8_lossy(&event.file_path).to_string();
+            Some(TaskEvent::FileRead {
+                file_path,
                 ts: datetime_ts,
             })
         }

@@ -551,6 +551,18 @@ pub struct SessionFileEditEvent {
     pub timestamp: u64,
 }
 
+/// File read event
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionFileReadEvent {
+    /// File path
+    pub file_path: Vec<u8>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
 /// Diff event emitted after automatic snapshotting
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -611,6 +623,8 @@ pub enum SessionEvent {
     ToolResult(SessionToolResultEvent),
     /// File modification event
     FileEdit(SessionFileEditEvent),
+    /// File read event
+    FileRead(SessionFileReadEvent),
     /// Diff content event (auto snapshot)
     Diff(SessionDiffEvent),
 }
@@ -640,6 +654,7 @@ impl SessionEvent {
             SessionEvent::ToolUse(event) => event.timestamp,
             SessionEvent::ToolResult(event) => event.timestamp,
             SessionEvent::FileEdit(event) => event.timestamp,
+            SessionEvent::FileRead(event) => event.timestamp,
             SessionEvent::Diff(event) => event.timestamp,
         }
     }
@@ -728,6 +743,14 @@ impl SessionEvent {
             lines_added,
             lines_removed,
             description: description.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a file read event
+    pub fn file_read(file_path: String, timestamp: u64) -> Self {
+        Self::FileRead(SessionFileReadEvent {
+            file_path: file_path.into_bytes(),
             timestamp,
         })
     }

@@ -310,6 +310,7 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
                 file_path, lines_added, lines_removed, desc
             ))
         }
+        TaskEvent::FileRead { file_path, .. } => Some(format!("[read] {}", file_path)),
         TaskEvent::UserInput {
             author, content, ..
         } => Some(format!("[{}] {}", author, content)),
@@ -616,8 +617,11 @@ fn task_event_to_activity_row(
             })
         }
 
-        // Status, Log, and RawAcpMessage events don't map to activity rows
-        TaskEvent::Status { .. } | TaskEvent::Log { .. } | TaskEvent::RawAcpMessage { .. } => None,
+        // Status, Log, FileRead, and RawAcpMessage events don't map to activity rows
+        TaskEvent::Status { .. }
+        | TaskEvent::Log { .. }
+        | TaskEvent::FileRead { .. }
+        | TaskEvent::RawAcpMessage { .. } => None,
     }
 }
 
@@ -684,6 +688,10 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             *lines_added,
             *lines_removed,
             description.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        TaskEvent::FileRead { file_path, ts } => Some(SessionEvent::file_read(
+            file_path.clone(),
             ts.timestamp_millis() as u64,
         )),
         TaskEvent::UserInput { .. } => None,

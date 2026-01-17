@@ -897,6 +897,11 @@ pub enum TaskEvent {
         description: Option<String>,
         ts: DateTime<Utc>,
     },
+    /// File read operation performed by agent
+    FileRead {
+        file_path: String,
+        ts: DateTime<Utc>,
+    },
     /// User input event
     UserInput {
         author: String,

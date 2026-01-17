@@ -22,7 +22,10 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
             status: TaskState::Paused,
             ts: Utc::now(),
         }],
-        AcpMessage::ReadTextFile { .. } => vec![],
+        AcpMessage::ReadTextFile { request, .. } => vec![TaskEvent::FileRead {
+            file_path: request.path.to_string_lossy().to_string(),
+            ts: Utc::now(),
+        }],
         AcpMessage::WriteTextFile { request, .. } => {
             // Check if this is a file edit (mock-agent marks edits with _meta.is_file_edit)
             if let Some(meta) = &request.meta {
@@ -103,6 +106,19 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
                             lines_added,
                             lines_removed,
                             description: None,
+                            ts: Utc::now(),
+                        }];
+                    }
+                    // Check if this is a file read (mock-agent marks reads with meta.is_file_read)
+                    if meta.get("is_file_read").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let file_path = meta
+                            .get("file_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+
+                        return vec![TaskEvent::FileRead {
+                            file_path,
                             ts: Utc::now(),
                         }];
                     }

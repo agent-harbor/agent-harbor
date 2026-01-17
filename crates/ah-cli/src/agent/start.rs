@@ -976,6 +976,10 @@ fn task_event_to_session_event(
             description.clone(),
             ts.timestamp_millis() as u64,
         )),
+        TaskEvent::FileRead { file_path, ts } => Some(SessionEvent::file_read(
+            file_path.clone(),
+            ts.timestamp_millis() as u64,
+        )),
         TaskEvent::UserInput { .. } => None,
         TaskEvent::SandboxCommandStarted {
             execution_id,

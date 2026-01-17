@@ -483,6 +483,10 @@ pub fn process_activity_event(
                 modified = true;
             }
         }
+        TaskEvent::FileRead { .. } => {
+            // File read events are logged but don't produce activity rows
+            // They are tracked for monitoring and debugging purposes
+        }
         TaskEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are infrastructure events not displayed in the activity log
             // They are used for passthrough in access point mode

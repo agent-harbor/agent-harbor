@@ -233,6 +233,13 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::FileRead(event) => {
+                let file_path = String::from_utf8_lossy(&event.file_path).to_string();
+                TaskEvent::FileRead {
+                    file_path,
+                    ts: datetime_ts,
+                }
+            }
             ah_rest_api_contract::SessionEvent::Diff(event) => {
                 let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
                 let tool_execution_id = event

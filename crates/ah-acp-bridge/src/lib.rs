@@ -50,6 +50,7 @@ pub fn session_event_to_notification(
         SessionEvent::ToolUse(evt) => tool_use_update(evt),
         SessionEvent::ToolResult(evt) => tool_result_update(evt),
         SessionEvent::FileEdit(evt) => file_edit_update(evt),
+        SessionEvent::FileRead(evt) => file_read_update(evt),
         SessionEvent::Diff(evt) => diff_update(evt),
     };
 
@@ -182,6 +183,14 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "added": lines_added,
                 "removed": lines_removed,
                 "description": description,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        TaskEvent::FileRead { file_path, ts } => (
+            agent_chunk(&format!("[file_read] {}", file_path)),
+            json!({
+                "type": "file_read",
+                "path": file_path,
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
@@ -498,6 +507,12 @@ fn file_edit_update(evt: &SessionFileEditEvent) -> SessionUpdate {
     agent_chunk(&text)
 }
 
+fn file_read_update(evt: &ah_rest_api_contract::SessionFileReadEvent) -> SessionUpdate {
+    let path = bytes_to_string(&evt.file_path);
+    let text = format!("[file_read] {}", path);
+    agent_chunk(&text)
+}
+
 fn diff_update(evt: &SessionDiffEvent) -> SessionUpdate {
     let path = bytes_to_string(&evt.path);
     let text = if evt.truncated {
@@ -564,6 +579,11 @@ fn session_event_meta(event: &SessionEvent) -> Value {
             "added": evt.lines_added,
             "removed": evt.lines_removed,
             "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
+            "timestamp": evt.timestamp,
+        }),
+        SessionEvent::FileRead(evt) => json!({
+            "type": "file_read",
+            "path": bytes_to_string(&evt.file_path),
             "timestamp": evt.timestamp,
         }),
         SessionEvent::Diff(evt) => json!({

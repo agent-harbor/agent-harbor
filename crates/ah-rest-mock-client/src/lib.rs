@@ -471,6 +471,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::TaskEvent::ToolUse { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::ToolResult { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::FileEdit { ts, .. } => ts.timestamp() as u64,
+                        ah_core::TaskEvent::FileRead { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::UserInput { ts, .. } => ts.timestamp() as u64,
                         ah_core::TaskEvent::SandboxCommandStarted { ts, .. } => {
                             ts.timestamp() as u64
@@ -621,6 +622,15 @@ impl ah_core::RestApiClient for MockRestClient {
                                 timestamp,
                             },
                         ),
+
+                        ah_core::TaskEvent::FileRead { file_path, .. } => {
+                            ah_rest_api_contract::SessionEvent::FileRead(
+                                ah_rest_api_contract::SessionFileReadEvent {
+                                    file_path: file_path.into_bytes(),
+                                    timestamp,
+                                },
+                            )
+                        }
 
                         ah_core::TaskEvent::UserInput {
                             author,
