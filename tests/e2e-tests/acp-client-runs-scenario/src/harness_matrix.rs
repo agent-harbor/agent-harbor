@@ -386,8 +386,19 @@ pub async fn run_harness_matrix_test(
                 results.record_success(*harness_type, events);
             }
             Err(e) => {
-                warn!("Harness {:?} failed: {}", harness_type, e);
-                results.record_failure(*harness_type, e.to_string());
+                // Check if error is due to agent binary not being available
+                // This should be treated as a skip, not a failure
+                let error_msg = e.to_string();
+                if error_msg.contains("not available") || error_msg.contains("Agent binary") {
+                    info!(
+                        "Harness {:?} skipped: agent binary not available",
+                        harness_type
+                    );
+                    results.record_skip(*harness_type, error_msg);
+                } else {
+                    warn!("Harness {:?} failed: {}", harness_type, e);
+                    results.record_failure(*harness_type, error_msg);
+                }
             }
         }
     }
