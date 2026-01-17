@@ -19,7 +19,9 @@
 //! demonstrates Text events flowing through the system successfully.
 
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
+use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::TestHarness;
+use ah_scenario_format::Scenario;
 use anyhow::Result;
 use serial_test::serial;
 use std::path::PathBuf;
@@ -102,6 +104,29 @@ async fn test_llm_response_text_via_local_harness() -> Result<()> {
 
     info!("SUCCESS: Found at least one Text event");
 
+    // M7: Content validation with TestEventMatcher
+    info!("Starting content validation with TestEventMatcher");
+    let scenario = Scenario::from_file(&scenario_path)?;
+    let mut matcher = TestEventMatcher::new(scenario);
+
+    // Process scenario to build expected events
+    matcher.process_all_events()?;
+
+    // Match each received event against expectations
+    for event in &events {
+        matcher.match_test_event(event)?;
+    }
+
+    // Validate final state (all expectations met, content matches)
+    matcher.validate_final_state()?;
+    matcher.validate_final_text()?;
+
+    info!(
+        "Content validation passed: matched {} events, accumulated {} chars of text",
+        matcher.matched_count(),
+        matcher.accumulated_text().len()
+    );
+
     harness.cleanup().await?;
 
     info!("Test completed");
@@ -170,6 +195,31 @@ async fn test_llm_response_thinking_via_local_harness() -> Result<()> {
     if has_text_event {
         info!("Found Text event (assistant response after thinking)");
     }
+
+    // M7: Content validation with TestEventMatcher
+    info!("Starting content validation with TestEventMatcher");
+    let scenario = Scenario::from_file(&scenario_path)?;
+    let mut matcher = TestEventMatcher::new(scenario);
+
+    // Process scenario to build expected events
+    matcher.process_all_events()?;
+
+    // Match each received event against expectations
+    for event in &events {
+        matcher.match_test_event(event)?;
+    }
+
+    // Validate final state (all expectations met, content matches)
+    matcher.validate_final_state()?;
+    matcher.validate_final_text()?;
+    matcher.validate_final_thinking()?;
+
+    info!(
+        "Content validation passed: matched {} events, accumulated {} chars of thinking, {} chars of text",
+        matcher.matched_count(),
+        matcher.accumulated_thinking().len(),
+        matcher.accumulated_text().len()
+    );
 
     harness.cleanup().await?;
 
@@ -248,6 +298,31 @@ async fn test_llm_response_combined_events() -> Result<()> {
     );
 
     info!("SUCCESS: Found both Thinking and Text events");
+
+    // M7: Content validation with TestEventMatcher
+    info!("Starting content validation with TestEventMatcher");
+    let scenario = Scenario::from_file(&scenario_path)?;
+    let mut matcher = TestEventMatcher::new(scenario);
+
+    // Process scenario to build expected events
+    matcher.process_all_events()?;
+
+    // Match each received event against expectations
+    for event in &events {
+        matcher.match_test_event(event)?;
+    }
+
+    // Validate final state (all expectations met, content matches)
+    matcher.validate_final_state()?;
+    matcher.validate_final_text()?;
+    matcher.validate_final_thinking()?;
+
+    info!(
+        "Content validation passed: matched {} events, accumulated {} chars of thinking, {} chars of text",
+        matcher.matched_count(),
+        matcher.accumulated_thinking().len(),
+        matcher.accumulated_text().len()
+    );
 
     harness.cleanup().await?;
 

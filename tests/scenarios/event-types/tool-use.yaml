@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Agent Tool Use Event
+tags: [event-types, tool-use, m3]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run echo hello command'
+        expectedResponse:
+          sessionId: 'tool-use-test'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'tool-use-test'
+  - agentToolUse:
+      toolName: 'bash'
+      toolCallId: 'bash-1'
+      args:
+        command: 'echo hello'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I ran the echo command successfully.'
+expect:
+  stopReason: end_turn
