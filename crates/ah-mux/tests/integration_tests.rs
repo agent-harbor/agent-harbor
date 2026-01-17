@@ -1114,101 +1114,119 @@ mod tests {
     use super::*;
 
     // ------------------------------------------------------------------------
-    // Comprehensive per-multiplexer tests
+    // GUI tests - require X11/Wayland display environment
+    // Run with: just test-mux-gui-all (or filter with `test(/::gui::/)`)
     // ------------------------------------------------------------------------
 
-    /// Comprehensive tmux test - requires TTY/terminal environment
-    /// Run with: just test-mux-pty-all (or inside Xvfb for GUI tests)
-    #[test]
-    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
-    #[cfg(feature = "tmux")]
-    #[serial_test::file_serial]
-    fn test_tmux_comprehensive() {
-        let log_file =
-            init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
-        let result = run_tmux_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_tmux_comprehensive", &log_file, result);
-        assert!(is_ok, "tmux comprehensive test failed");
-    }
+    /// GUI multiplexer tests that require X11/Wayland display
+    ///
+    /// These tests are placed in a `gui` module so they can be easily filtered:
+    /// - Run GUI tests: `cargo test -p ah-mux --test integration_tests gui::`
+    /// - Exclude GUI tests: `cargo test -p ah-mux --test integration_tests -- --skip gui::`
+    mod gui {
+        use super::*;
 
-    /// Comprehensive kitty test - requires GUI/X11 environment
-    /// Run with: just test-mux-kitty (inside Xvfb)
-    #[test]
-    #[ignore = "Requires GUI - run via just test-mux-kitty"]
-    #[cfg(feature = "kitty")]
-    #[serial_test::file_serial]
-    fn test_kitty_comprehensive() {
-        let log_file =
-            init_tracing_with_file("kitty_comprehensive").expect("Failed to initialize tracing");
-        let result = run_kitty_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_kitty_comprehensive", &log_file, result);
-        assert!(is_ok, "kitty comprehensive test failed");
-    }
+        /// Comprehensive kitty test - requires GUI/X11 environment
+        /// Run with: just test-mux-kitty (inside Xvfb)
+        #[test]
+        #[cfg(feature = "kitty")]
+        #[serial_test::file_serial]
+        fn test_kitty_comprehensive() {
+            let log_file = init_tracing_with_file("kitty_comprehensive")
+                .expect("Failed to initialize tracing");
+            let result = run_kitty_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_kitty_comprehensive", &log_file, result);
+            assert!(is_ok, "kitty comprehensive test failed");
+        }
 
-    /// Comprehensive wezterm test - requires GUI/X11 environment
-    /// Run with: just test-mux-wezterm (inside Xvfb)
-    #[test]
-    #[ignore = "Requires GUI - run via just test-mux-wezterm"]
-    #[cfg(feature = "wezterm")]
-    #[serial_test::file_serial]
-    fn test_wezterm_comprehensive() {
-        let log_file =
-            init_tracing_with_file("wezterm_comprehensive").expect("Failed to initialize tracing");
-        let result = run_wezterm_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_wezterm_comprehensive", &log_file, result);
-        assert!(is_ok, "wezterm comprehensive test failed");
-    }
+        /// Comprehensive wezterm test - requires GUI/X11 environment
+        /// Run with: just test-mux-wezterm (inside Xvfb)
+        #[test]
+        #[cfg(feature = "wezterm")]
+        #[serial_test::file_serial]
+        fn test_wezterm_comprehensive() {
+            let log_file = init_tracing_with_file("wezterm_comprehensive")
+                .expect("Failed to initialize tracing");
+            let result = run_wezterm_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_wezterm_comprehensive", &log_file, result);
+            assert!(is_ok, "wezterm comprehensive test failed");
+        }
 
-    /// Comprehensive zellij test - requires TTY/terminal environment
-    /// Run with: just test-mux-pty-all
-    #[test]
-    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
-    #[cfg(feature = "zellij")]
-    #[serial_test::file_serial]
-    fn test_zellij_comprehensive() {
-        let log_file =
-            init_tracing_with_file("zellij_comprehensive").expect("Failed to initialize tracing");
-        let result = run_zellij_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_zellij_comprehensive", &log_file, result);
-        assert!(is_ok, "zellij comprehensive test failed");
-    }
-
-    /// Comprehensive screen test - requires TTY/terminal environment
-    /// Run with: just test-mux-pty-all
-    #[test]
-    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
-    #[cfg(feature = "screen")]
-    #[serial_test::file_serial]
-    fn test_screen_comprehensive() {
-        let log_file =
-            init_tracing_with_file("screen_comprehensive").expect("Failed to initialize tracing");
-        let result = run_screen_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_screen_comprehensive", &log_file, result);
-        assert!(is_ok, "screen comprehensive test failed");
-    }
-
-    /// Comprehensive tilix test - requires GUI/X11 environment
-    /// Run with: just test-mux-tilix (inside Xvfb)
-    #[test]
-    #[ignore = "Requires GUI - run via just test-mux-tilix"]
-    #[cfg(all(target_os = "linux", feature = "tilix"))]
-    #[serial_test::file_serial]
-    fn test_tilix_comprehensive() {
-        let log_file =
-            init_tracing_with_file("tilix_comprehensive").expect("Failed to initialize tracing");
-        let result = run_tilix_comprehensive_test();
-        let is_ok = result.is_ok();
-        print_test_result("test_tilix_comprehensive", &log_file, result);
-        assert!(is_ok, "tilix comprehensive test failed");
+        /// Comprehensive tilix test - requires GUI/X11 environment
+        /// Run with: just test-mux-tilix (inside Xvfb)
+        #[test]
+        #[cfg(all(target_os = "linux", feature = "tilix"))]
+        #[serial_test::file_serial]
+        fn test_tilix_comprehensive() {
+            let log_file = init_tracing_with_file("tilix_comprehensive")
+                .expect("Failed to initialize tracing");
+            let result = run_tilix_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_tilix_comprehensive", &log_file, result);
+            assert!(is_ok, "tilix comprehensive test failed");
+        }
     }
 
     // ------------------------------------------------------------------------
-    // Legacy/utility tests (keep these as they test pure logic)
+    // PTY tests - require TTY/terminal environment (no display needed)
+    // Run with: just test-mux-pty-all (or filter with `test(/::pty::/)`)
+    // ------------------------------------------------------------------------
+
+    /// PTY-based multiplexer tests that require TTY but no display
+    ///
+    /// These tests are placed in a `pty` module so they can be easily filtered:
+    /// - Run PTY tests: `cargo test -p ah-mux --test integration_tests pty::`
+    /// - Exclude PTY tests: `cargo test -p ah-mux --test integration_tests -- --skip pty::`
+    mod pty {
+        use super::*;
+
+        /// Comprehensive tmux test - requires TTY/terminal environment
+        /// Run with: just test-mux-tmux
+        #[test]
+        #[cfg(feature = "tmux")]
+        #[serial_test::file_serial]
+        fn test_tmux_comprehensive() {
+            let log_file =
+                init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
+            let result = run_tmux_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_tmux_comprehensive", &log_file, result);
+            assert!(is_ok, "tmux comprehensive test failed");
+        }
+
+        /// Comprehensive screen test - requires TTY/terminal environment
+        /// Run with: just test-mux-screen
+        #[test]
+        #[cfg(feature = "screen")]
+        #[serial_test::file_serial]
+        fn test_screen_comprehensive() {
+            let log_file = init_tracing_with_file("screen_comprehensive")
+                .expect("Failed to initialize tracing");
+            let result = run_screen_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_screen_comprehensive", &log_file, result);
+            assert!(is_ok, "screen comprehensive test failed");
+        }
+
+        /// Comprehensive zellij test - requires TTY/terminal environment
+        /// Run with: just test-mux-zellij
+        #[test]
+        #[cfg(feature = "zellij")]
+        #[serial_test::file_serial]
+        fn test_zellij_comprehensive() {
+            let log_file = init_tracing_with_file("zellij_comprehensive")
+                .expect("Failed to initialize tracing");
+            let result = run_zellij_comprehensive_test();
+            let is_ok = result.is_ok();
+            print_test_result("test_zellij_comprehensive", &log_file, result);
+            assert!(is_ok, "zellij comprehensive test failed");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Unit tests - pure logic tests that run without special environment
     // ------------------------------------------------------------------------
 
     #[test]

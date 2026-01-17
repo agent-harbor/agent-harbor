@@ -792,35 +792,35 @@ wayland-run-stream *args:
 # This is the RECOMMENDED way to run GUI tests in CI and for full test runs
 # Runs kitty, WezTerm, and Tilix tests sequentially in one Xvfb instance
 # The wrapper script handles X11 environment setup automatically
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
+# Tests are in the `gui` module and selected via regex filter
 # Usage: just test-mux-gui-all           # Run tests in Xvfb
 #        just test-mux-gui-all --record  # Run tests with video recording
 test-mux-gui-all *args:
-    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --ignored --nocapture --test-threads=1 test_kitty_comprehensive test_wezterm_comprehensive test_tilix_comprehensive
+    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
 
 # Run ALL GUI multiplexer tests in LOCAL desktop session (for debugging)
 # This will spawn windows on your current display - useful for observing test behavior
 # Does NOT use Xvfb - runs tests directly on your X11/Wayland display
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
+# Tests are in the `gui` module and selected via regex filter
 # WARNING: Test windows will be visible and may interfere with other desktop activities
 test-mux-gui-all-local:
-    cargo test -p ah-mux --features testing --test integration_tests -- --ignored --nocapture --test-threads=1 test_kitty_comprehensive test_wezterm_comprehensive test_tilix_comprehensive
+    cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
 
 # Run ALL terminal multiplexer tests (PTY-based, no display needed)
 # Tests tmux, GNU Screen, and Zellij sequentially without any X11/Wayland
 # These are pure PTY-based multiplexers that work in headless environments
-# Uses --ignored because these tests require TTY and are marked #[ignore] in code
+# Tests are in the `pty` module and selected via regex filter
 test-mux-pty-all:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --ignored --nocapture --test-threads=1 test_tmux_comprehensive test_screen_comprehensive test_zellij_comprehensive
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 pty::
 
 # Run ALL Wayland multiplexer tests in a SINGLE headless Wayland session
 # Currently only WezTerm supports Wayland (Kitty and Tilix are X11-only)
 # Runs WezTerm test in one Weston compositor instance
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
+# Tests are in the `gui` module and selected via regex filter
 # Usage: just test-mux-wayland-all           # Run tests in headless Wayland
 #        just test-mux-wayland-all --record  # Run tests with video recording
 test-mux-wayland-all *args:
-    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --ignored --nocapture --test-threads=1 test_wezterm_comprehensive
+    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite
@@ -845,53 +845,46 @@ test-mux-all *args:
 # Run kitty comprehensive test inside Xvfb (M1: Kitty in Xvfb)
 # Tests all kitty multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
-# This runs both the integration test AND the unit tests from kitty::tests::gui module
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
+# This runs both the integration test (gui::) AND the unit tests from kitty::tests::gui module
 test-mux-kitty:
-    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests test_kitty_comprehensive -- --ignored --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"'
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests gui::test_kitty -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"'
 
 # Run WezTerm comprehensive test inside Xvfb (M2: WezTerm in Xvfb)
 # Tests all WezTerm multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
-# This runs both the integration test AND the unit tests from wezterm::tests::gui module
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
+# This runs both the integration test (gui::) AND the unit tests from wezterm::tests::gui module
 test-mux-wezterm:
-    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --ignored --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/wezterm::tests::gui/)"'
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests gui::test_wezterm -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/wezterm::tests::gui/)"'
 
 # Run Tilix comprehensive test inside Xvfb (M3: Tilix in Xvfb)
 # Tests all Tilix multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
 test-mux-tilix:
-    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_tilix_comprehensive -- --ignored --nocapture
+    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests gui::test_tilix -- --nocapture
 
 # Run tmux comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # tmux is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
-# Uses --ignored because these tests require TTY and are marked #[ignore] in code
 test-mux-tmux:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_tmux_comprehensive -- --ignored --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_tmux -- --nocapture
 
 # Run GNU Screen comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # screen is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
-# Uses --ignored because these tests require TTY and are marked #[ignore] in code
 test-mux-screen:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_screen_comprehensive -- --ignored --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_screen -- --nocapture
 
 # Run Zellij comprehensive test WITHOUT X11/Xvfb (M5: Terminal multiplexers - Zellij)
 # zellij is a PTY-based terminal multiplexer that does NOT need any display server
 # Explicitly unset DISPLAY to prove it works without X11
-# Uses --ignored because these tests require TTY and are marked #[ignore] in code
 test-mux-zellij:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests test_zellij_comprehensive -- --ignored --nocapture
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests pty::test_zellij -- --nocapture
 
 # Run WezTerm comprehensive test inside headless Wayland (M9: WezTerm in Wayland)
 # Tests all WezTerm multiplexer operations in headless Wayland environment
 # The wrapper script handles Wayland environment setup automatically
-# Uses --ignored because these tests require GUI and are marked #[ignore] in code
 test-mux-wezterm-wayland:
-    ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --ignored --nocapture
+    ./scripts/wayland-run-test.sh cargo test -p ah-mux --features testing --test integration_tests gui::test_wezterm -- --nocapture
 
 # Run cgroup tests with E2E enforcement verification
 test-cgroups:
