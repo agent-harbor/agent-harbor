@@ -1,0 +1,82 @@
+#+TITLE: Task Tracker CLI Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Core Data Model
+  :last_updated: 2026-01-16
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a simple task tracking CLI application
+  :related_specs: See AGENTS.md for testing instructions
+  :END:
+
+  A command-line task manager used for testing the Long-Horizon Loop Driver.
+  Simple enough for free-tier models, but naturally breaks into multiple milestones.
+
+* Milestones
+
+** M1: Core Data Model
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement the core Task data model and in-memory storage.
+
+*** Deliverables
+    - [ ] Task class with id, title, status fields in src/task.py
+    - [ ] TaskStore class for in-memory storage in src/task_store.py
+    - [ ] Save/load tasks to JSON file
+
+*** Verification
+    pytest tests/test_add_task.py
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: CLI Interface
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add command-line interface for task management.
+
+*** Deliverables
+    - [ ] ~task add "title"~ command
+    - [ ] ~task list~ command
+    - [ ] ~task complete <id>~ command
+
+*** Verification
+    pytest tests/
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Polish and Edge Cases
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Handle edge cases and improve usability.
+
+*** Deliverables
+    - [ ] Handle empty task list gracefully
+    - [ ] Error messages for invalid task IDs
+    - [ ] ~--help~ for all commands
+
+*** Verification
+    pytest tests/
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
