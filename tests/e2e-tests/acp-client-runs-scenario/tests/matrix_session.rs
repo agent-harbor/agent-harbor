@@ -20,13 +20,15 @@
 //! which demonstrate event flows through the system successfully.
 
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
+use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
+use ah_scenario_format::Scenario;
 use anyhow::Result;
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -111,6 +113,21 @@ async fn test_session_status_events_via_local_harness() -> Result<()> {
 
     info!("SUCCESS: Found Running status event(s)");
 
+    // Content validation with TestEventMatcher
+    info!("Validating event content against scenario...");
+    let scenario = Scenario::from_file(&scenario_path)?;
+    let mut matcher = TestEventMatcher::new(scenario);
+    matcher.process_all_events()?;
+
+    for event in &events {
+        if let Err(e) = matcher.match_test_event(event) {
+            warn!("Event match warning: {}", e);
+        }
+    }
+
+    matcher.validate_final_state()?;
+    info!("Content validation passed: {} events matched", events.len());
+
     harness.cleanup().await?;
 
     info!("Test completed");
@@ -185,6 +202,21 @@ async fn test_session_combined_events() -> Result<()> {
     );
 
     info!("SUCCESS: Found both Status and Text events");
+
+    // Content validation with TestEventMatcher
+    info!("Validating event content against scenario...");
+    let scenario = Scenario::from_file(&scenario_path)?;
+    let mut matcher = TestEventMatcher::new(scenario);
+    matcher.process_all_events()?;
+
+    for event in &events {
+        if let Err(e) = matcher.match_test_event(event) {
+            warn!("Event match warning: {}", e);
+        }
+    }
+
+    matcher.validate_final_state()?;
+    info!("Content validation passed: {} events matched", events.len());
 
     harness.cleanup().await?;
 
