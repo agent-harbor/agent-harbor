@@ -1231,630 +1231,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::file_serial]
-    fn test_start_wezterm_instance() {
-        tracing::debug!("Testing start_test_wezterm function");
-        if !ensure_wezterm_ready() {
-            return;
-        }
-        tracing::debug!("start_test_wezterm succeeded");
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_open_tab_with_title_and_cwd() {
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let opts = WindowOptions {
-            title: Some("wezterm-test-001"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&opts).expect("Should create window");
-        // Verify the window ID is numeric
-        assert!(window_id.parse::<u32>().is_ok());
-        tracing::debug!(window_id, "Window created successfully");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_open_tab_with_focus() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_open_tab_with_focus in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let opts = WindowOptions {
-            title: Some("wezterm-focus-test-002"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: true,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&opts).expect("Should create focused window");
-        assert!(window_id.parse::<u32>().is_ok());
-
-        // Give focus operation time to complete
-        thread::sleep(Duration::from_millis(200));
-
-        // Verify the window was created and can be focused
-        // Check that WEZTERM_PANE env var was set correctly
-        if let Ok(pane_env) = std::env::var("WEZTERM_PANE") {
-            assert_eq!(
-                pane_env, window_id,
-                "WEZTERM_PANE should match focused window"
-            );
-        }
-        tracing::debug!(window_id, "Focused window created successfully");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_split_pane_horizontal_vertical() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_horizontal_vertical in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        // Create a window first
-        let window_opts = WindowOptions {
-            title: Some("split-test-003"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&window_opts).expect("Should create window");
-
-        // Test horizontal split
-        let h_pane_id = mux
-            .split_pane(
-                Some(&window_id),
-                Some(&window_id),
-                SplitDirection::Horizontal,
-                Some(60),
-                &CommandOptions::default(),
-                None,
-            )
-            .expect("Should create horizontal split");
-
-        assert!(h_pane_id.parse::<u32>().is_ok());
-        assert_ne!(h_pane_id, window_id);
-        tracing::debug!(h_pane_id, "Horizontal split created");
-
-        // Test vertical split
-        let v_pane_id = mux
-            .split_pane(
-                Some(&window_id),
-                Some(&h_pane_id),
-                SplitDirection::Vertical,
-                Some(50),
-                &CommandOptions::default(),
-                None,
-            )
-            .expect("Should create vertical split");
-
-        assert!(v_pane_id.parse::<u32>().is_ok());
-        assert_ne!(v_pane_id, h_pane_id);
-        tracing::debug!(v_pane_id, "Vertical split created");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id, h_pane_id, v_pane_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_split_pane_with_initial_command() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_split_pane_with_initial_command in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let window_opts = WindowOptions {
-            title: Some("split-cmd-test-004"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&window_opts).expect("Should create window");
-
-        // Split with initial command
-        let pane_id = mux
-            .split_pane(
-                Some(&window_id),
-                Some(&window_id),
-                SplitDirection::Horizontal,
-                None,
-                &CommandOptions::default(),
-                Some("echo 'test command' && sleep 1"),
-            )
-            .expect("Should create split with command");
-
-        assert!(pane_id.parse::<u32>().is_ok(), "Pane ID should be numeric");
-        assert_ne!(pane_id, window_id, "Split pane should have different ID");
-        // Wait for command to complete
-        thread::sleep(Duration::from_millis(1200));
-        // Command executed successfully if pane was created - we can't directly
-        // capture output, but the split_pane call would have failed if command failed immediately
-        tracing::debug!(pane_id, "Split with command created and executed");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id, pane_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_run_command_and_send_text() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_run_command_and_send_text in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let window_opts = WindowOptions {
-            title: Some("cmd-text-test-005"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&window_opts).expect("Should create window");
-
-        // Test run_command
-        mux.run_command(
-            &window_id,
-            "echo 'hello from wezterm'",
-            &CommandOptions::default(),
-        )
-        .expect("run_command should succeed");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!("Command executed successfully");
-
-        // Test send_text
-        mux.send_text(&window_id, "test input").expect("send_text should succeed");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!("Text sent successfully");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_focus_window_and_pane() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_focus_window_and_pane in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        // Create two windows
-        let window1_opts = WindowOptions {
-            title: Some("focus-window1-006"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window2_opts = WindowOptions {
-            title: Some("focus-window2-006"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let (window1, window2) = (
-            mux.open_window(&window1_opts).expect("Should create window1"),
-            mux.open_window(&window2_opts).expect("Should create window2"),
-        );
-
-        // Test focusing window1
-        mux.focus_window(&window1).expect("Should focus window1");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!(window1, "Window 1 focused");
-
-        // Test focusing window2
-        mux.focus_window(&window2).expect("Should focus window2");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!(window2, "Window 2 focused");
-
-        // Test focusing pane
-        mux.focus_pane(&window1).expect("Should focus pane");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!(window1, "Pane focused");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window1, window2]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_list_windows_and_filtering() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_list_windows_and_filtering in CI (headless wezterm)");
-            return;
-        }
-
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        // Create test windows with different titles
-        let window_opts = vec![
-            WindowOptions {
-                title: Some("alpha-wezterm-007"),
-                cwd: Some(Path::new("/tmp")),
-                profile: None,
-                focus: false,
-                init_command: None,
-            },
-            WindowOptions {
-                title: Some("beta-wezterm-007"),
-                cwd: Some(Path::new("/tmp")),
-                profile: None,
-                focus: false,
-                init_command: None,
-            },
-            WindowOptions {
-                title: Some("alpha-other-007"),
-                cwd: Some(Path::new("/tmp")),
-                profile: None,
-                focus: false,
-                init_command: None,
-            },
-        ];
-
-        let mut created_panes = Vec::new();
-        for opts in window_opts {
-            let pane_id = mux.open_window(&opts).expect("Should create window");
-            created_panes.push(pane_id);
-        }
-
-        thread::sleep(Duration::from_millis(500));
-
-        // Test listing all windows - should have at least one window
-        let all_windows = mux.list_windows(None).expect("Should list windows");
-        assert!(!all_windows.is_empty(), "Should list at least one window");
-        tracing::debug!(count = all_windows.len(), "Listed all windows");
-
-        // Test filtering by title substring
-        // Note: list_windows returns window IDs, not pane IDs
-        // So we test the filtering mechanism by verifying it returns results
-        let alpha_windows = mux.list_windows(Some("alpha")).expect("Should list alpha windows");
-        tracing::debug!(count = alpha_windows.len(), "Listed alpha windows");
-
-        let beta_windows = mux.list_windows(Some("beta")).expect("Should list beta windows");
-        tracing::debug!(count = beta_windows.len(), "Listed beta windows");
-
-        tracing::debug!("Successfully created {} panes", created_panes.len());
-
-        // Cleanup
-        cleanup_test_panes(&mux, &created_panes);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_list_panes() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_list_panes in CI (headless wezterm)");
-            return;
-        }
-
-        setup_test_wezterm().expect("Should start test wezterm");
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let window_opts = WindowOptions {
-            title: Some("panes-test-008"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let new_pane_id = mux.open_window(&window_opts).expect("Should create window");
-        // Find the actual window ID ( tab in the context of wezterm) for the new pane
-        let actual_window_id = match mux.find_tab_for_pane_id(&new_pane_id) {
-            Ok(id) => id,
-            Err(_) => {
-                panic!("Failed to find window ID for pane ID: {}", new_pane_id);
-            }
-        };
-
-        // Create a split to have multiple panes
-        mux.split_pane(
-            Some(&new_pane_id),
-            Some(&new_pane_id),
-            SplitDirection::Horizontal,
-            None,
-            &CommandOptions::default(),
-            None,
-        )
-        .expect("Should create split pane");
-
-        thread::sleep(Duration::from_millis(200));
-
-        // List panes in the window
-        let panes = mux.list_panes(&actual_window_id).expect("Should list panes");
-        assert!(!panes.is_empty(), "Should have at least one pane");
-        // We created one split, so should have at least 2 panes
-        assert!(panes.len() >= 2, "Should have at least 2 panes after split");
-        tracing::debug!(count = panes.len(), "Listed panes");
-
-        // Cleanup - clean up all panes from this tab
-        cleanup_test_panes(&mux, &panes);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_complex_layout_creation() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_complex_layout_creation in CI (headless wezterm)");
-            return;
-        }
-
-        setup_test_wezterm().expect("Should start test wezterm");
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        // Create a main window
-        let window_opts = WindowOptions {
-            title: Some("complex-layout-009"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let main_window = mux.open_window(&window_opts).expect("Should create main window");
-        //
-        let actual_main_window_id = match mux.find_tab_for_pane_id(&main_window) {
-            Ok(id) => id,
-            Err(_) => {
-                panic!("Failed to find window ID for pane ID: {}", main_window);
-            }
-        };
-
-        // Create a complex 3-pane layout
-        // Pane 1: editor (left, 70%)
-        // Pane 2: agent (top-right, 60% of right side)
-        // Pane 3: logs (bottom-right, 40% of right side)
-
-        // Create agent pane (right side)
-        let agent_pane = mux
-            .split_pane(
-                Some(&main_window),
-                Some(&main_window),
-                SplitDirection::Vertical,
-                Some(70),
-                &CommandOptions::default(),
-                None,
-            )
-            .expect("Should create agent pane");
-
-        tracing::debug!(agent_pane, "Agent pane created");
-
-        // Create logs pane (bottom of agent pane)
-        let logs_pane = mux
-            .split_pane(
-                Some(&main_window),
-                Some(&agent_pane),
-                SplitDirection::Horizontal,
-                Some(60),
-                &CommandOptions::default(),
-                None,
-            )
-            .expect("Should create logs pane");
-
-        tracing::debug!(logs_pane, "Logs pane created");
-
-        thread::sleep(Duration::from_millis(200));
-
-        // Verify all panes exist
-        let panes = mux.list_panes(&actual_main_window_id).expect("Should list panes");
-        assert!(panes.len() >= 3);
-        assert!(panes.contains(&main_window));
-        assert!(panes.contains(&agent_pane));
-        assert!(panes.contains(&logs_pane));
-        tracing::debug!(count = panes.len(), "Complex layout verified");
-
-        // Test focusing different panes
-        mux.focus_pane(&main_window).expect("Should focus main window");
-        thread::sleep(Duration::from_millis(50));
-        mux.focus_pane(&agent_pane).expect("Should focus agent pane");
-        thread::sleep(Duration::from_millis(50));
-        mux.focus_pane(&logs_pane).expect("Should focus logs pane");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[main_window, agent_pane, logs_pane]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_error_handling_invalid_pane() {
-        if !ensure_wezterm_ready() {
-            return;
-        }
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        // Try to focus a non-existent pane
-        let invalid_pane = "99999".to_string();
-        let result = mux.focus_pane(&invalid_pane);
-
-        match result {
-            Ok(()) => {
-                tracing::debug!("Pane might exist or command accepted");
-            }
-            Err(MuxError::CommandFailed(_)) => {
-                tracing::debug!("Expected error for invalid pane");
-            }
-            Err(e) => {
-                panic!("Unexpected error type: {:?}", e);
-            }
-        }
-
-        // Try to send text to non-existent pane
-        let result = mux.send_text(&invalid_pane, "test");
-        assert!(result.is_ok() || matches!(result, Err(MuxError::CommandFailed(_))));
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_set_tab_title() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_set_tab_title in CI (headless wezterm)");
-            return;
-        }
-
-        setup_test_wezterm().expect("Should start test wezterm");
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let window_opts = WindowOptions {
-            title: Some("original-title-010"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let window_id = mux.open_window(&window_opts).expect("Should create window");
-        thread::sleep(Duration::from_millis(100));
-
-        // Change the tab title
-        mux.set_tab_title(&window_id, "new-title-010")
-            .expect("set_tab_title should succeed");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!("Tab title updated successfully");
-
-        // Verify the title change by listing windows
-        // Note: We can't directly read the title back, but we can verify the operation didn't fail
-        let windows = mux.list_windows(Some("new-title-010")).expect("Should list windows");
-        assert!(!windows.is_empty(), "Should find window with new title");
-
-        // Cleanup
-        cleanup_test_panes(&mux, &[window_id]);
-    }
-
-    #[test]
-    #[serial_test::file_serial]
-    fn test_kill_pane() {
-        // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
-        if std::env::var("CI").is_ok() {
-            eprintln!("Skipping test_kill_pane in CI (headless wezterm)");
-            return;
-        }
-
-        setup_test_wezterm().expect("Should start test wezterm");
-
-        let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
-        let window_opts = WindowOptions {
-            title: Some("kill-pane-test-011"),
-            cwd: Some(Path::new("/tmp")),
-            profile: None,
-            focus: false,
-            init_command: None,
-        };
-
-        let new_pane_id = mux.open_window(&window_opts).expect("Should create window");
-        // Find the actual window ID ( tab in the context of wezterm) for the new pane
-        let actual_window_id = match mux.find_tab_for_pane_id(&new_pane_id) {
-            Ok(id) => id,
-            Err(_) => {
-                panic!("Failed to find window ID for pane ID: {}", new_pane_id);
-            }
-        };
-
-        // Create a split pane
-        let pane_id = mux
-            .split_pane(
-                Some(&new_pane_id),
-                Some(&new_pane_id),
-                SplitDirection::Horizontal,
-                None,
-                &CommandOptions::default(),
-                None,
-            )
-            .expect("Should create split pane");
-
-        assert!(pane_id.parse::<u32>().is_ok(), "Pane ID should be numeric");
-        thread::sleep(Duration::from_millis(100));
-
-        // Count panes before kill
-        let panes_before =
-            mux.list_panes(&actual_window_id).expect("Should list panes before kill");
-        let count_before = panes_before.len();
-
-        // Kill the pane
-        mux.kill_pane(&pane_id).expect("kill_pane should succeed");
-        thread::sleep(Duration::from_millis(100));
-        tracing::debug!(pane_id, "Pane killed successfully");
-
-        // Verify pane count decreased by one
-        let panes_after = mux.list_panes(&actual_window_id).expect("Should list panes after kill");
-        assert!(
-            !panes_after.contains(&pane_id),
-            "Killed pane should not be in list"
-        );
-        assert_eq!(
-            panes_after.len(),
-            count_before - 1,
-            "Pane count should decrease by one after kill"
-        );
-        // Cleanup remaining panes
-        cleanup_test_panes(&mux, &panes_after);
-    }
-
-    #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when wezterm is available
         // This is a simple sanity check that the function works
@@ -1876,6 +1252,595 @@ mod tests {
                 v.chars().any(|c| c.is_numeric() || c == '-'),
                 "version should contain numbers or dashes"
             );
+        }
+    }
+
+    /// GUI tests that require a running WezTerm instance with a display server.
+    ///
+    /// These tests are marked `#[ignore]` so they don't run during normal CI (`just test-rust`).
+    /// Run them with: `just test-mux-wezterm` (inside Xvfb) or:
+    /// ```sh
+    /// cargo nextest run -p ah-mux --run-ignored=only -E 'test(/::gui::/)'
+    /// ```
+    mod gui {
+        use super::*;
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_start_wezterm_instance() {
+            tracing::debug!("Testing start_test_wezterm function");
+            if !ensure_wezterm_ready() {
+                return;
+            }
+            tracing::debug!("start_test_wezterm succeeded");
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_open_tab_with_title_and_cwd() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let opts = WindowOptions {
+                title: Some("wezterm-test-001"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&opts).expect("Should create window");
+            // Verify the window ID is numeric
+            assert!(window_id.parse::<u32>().is_ok());
+            tracing::debug!(window_id, "Window created successfully");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_open_tab_with_focus() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let opts = WindowOptions {
+                title: Some("wezterm-focus-test-002"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: true,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&opts).expect("Should create focused window");
+            assert!(window_id.parse::<u32>().is_ok());
+
+            // Give focus operation time to complete
+            thread::sleep(Duration::from_millis(200));
+
+            // Verify the window was created and can be focused
+            // Check that WEZTERM_PANE env var was set correctly
+            if let Ok(pane_env) = std::env::var("WEZTERM_PANE") {
+                assert_eq!(
+                    pane_env, window_id,
+                    "WEZTERM_PANE should match focused window"
+                );
+            }
+            tracing::debug!(window_id, "Focused window created successfully");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_split_pane_horizontal_vertical() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            // Create a window first
+            let window_opts = WindowOptions {
+                title: Some("split-test-003"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&window_opts).expect("Should create window");
+
+            // Test horizontal split
+            let h_pane_id = mux
+                .split_pane(
+                    Some(&window_id),
+                    Some(&window_id),
+                    SplitDirection::Horizontal,
+                    Some(60),
+                    &CommandOptions::default(),
+                    None,
+                )
+                .expect("Should create horizontal split");
+
+            assert!(h_pane_id.parse::<u32>().is_ok());
+            assert_ne!(h_pane_id, window_id);
+            tracing::debug!(h_pane_id, "Horizontal split created");
+
+            // Test vertical split
+            let v_pane_id = mux
+                .split_pane(
+                    Some(&window_id),
+                    Some(&h_pane_id),
+                    SplitDirection::Vertical,
+                    Some(50),
+                    &CommandOptions::default(),
+                    None,
+                )
+                .expect("Should create vertical split");
+
+            assert!(v_pane_id.parse::<u32>().is_ok());
+            assert_ne!(v_pane_id, h_pane_id);
+            tracing::debug!(v_pane_id, "Vertical split created");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id, h_pane_id, v_pane_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_split_pane_with_initial_command() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let window_opts = WindowOptions {
+                title: Some("split-cmd-test-004"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&window_opts).expect("Should create window");
+
+            // Split with initial command
+            let pane_id = mux
+                .split_pane(
+                    Some(&window_id),
+                    Some(&window_id),
+                    SplitDirection::Horizontal,
+                    None,
+                    &CommandOptions::default(),
+                    Some("echo 'test command' && sleep 1"),
+                )
+                .expect("Should create split with command");
+
+            assert!(pane_id.parse::<u32>().is_ok(), "Pane ID should be numeric");
+            assert_ne!(pane_id, window_id, "Split pane should have different ID");
+            // Wait for command to complete
+            thread::sleep(Duration::from_millis(1200));
+            // Command executed successfully if pane was created - we can't directly
+            // capture output, but the split_pane call would have failed if command failed immediately
+            tracing::debug!(pane_id, "Split with command created and executed");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id, pane_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_run_command_and_send_text() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let window_opts = WindowOptions {
+                title: Some("cmd-text-test-005"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&window_opts).expect("Should create window");
+
+            // Test run_command
+            mux.run_command(
+                &window_id,
+                "echo 'hello from wezterm'",
+                &CommandOptions::default(),
+            )
+            .expect("run_command should succeed");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!("Command executed successfully");
+
+            // Test send_text
+            mux.send_text(&window_id, "test input").expect("send_text should succeed");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!("Text sent successfully");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_focus_window_and_pane() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            // Create two windows
+            let window1_opts = WindowOptions {
+                title: Some("focus-window1-006"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window2_opts = WindowOptions {
+                title: Some("focus-window2-006"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let (window1, window2) = (
+                mux.open_window(&window1_opts).expect("Should create window1"),
+                mux.open_window(&window2_opts).expect("Should create window2"),
+            );
+
+            // Test focusing window1
+            mux.focus_window(&window1).expect("Should focus window1");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!(window1, "Window 1 focused");
+
+            // Test focusing window2
+            mux.focus_window(&window2).expect("Should focus window2");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!(window2, "Window 2 focused");
+
+            // Test focusing pane
+            mux.focus_pane(&window1).expect("Should focus pane");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!(window1, "Pane focused");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window1, window2]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_list_windows_and_filtering() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            // Create test windows with different titles
+            let window_opts = vec![
+                WindowOptions {
+                    title: Some("alpha-wezterm-007"),
+                    cwd: Some(Path::new("/tmp")),
+                    profile: None,
+                    focus: false,
+                    init_command: None,
+                },
+                WindowOptions {
+                    title: Some("beta-wezterm-007"),
+                    cwd: Some(Path::new("/tmp")),
+                    profile: None,
+                    focus: false,
+                    init_command: None,
+                },
+                WindowOptions {
+                    title: Some("alpha-other-007"),
+                    cwd: Some(Path::new("/tmp")),
+                    profile: None,
+                    focus: false,
+                    init_command: None,
+                },
+            ];
+
+            let mut created_panes = Vec::new();
+            for opts in window_opts {
+                let pane_id = mux.open_window(&opts).expect("Should create window");
+                created_panes.push(pane_id);
+            }
+
+            thread::sleep(Duration::from_millis(500));
+
+            // Test listing all windows - should have at least one window
+            let all_windows = mux.list_windows(None).expect("Should list windows");
+            assert!(!all_windows.is_empty(), "Should list at least one window");
+            tracing::debug!(count = all_windows.len(), "Listed all windows");
+
+            // Test filtering by title substring
+            // Note: list_windows returns window IDs, not pane IDs
+            // So we test the filtering mechanism by verifying it returns results
+            let alpha_windows = mux.list_windows(Some("alpha")).expect("Should list alpha windows");
+            tracing::debug!(count = alpha_windows.len(), "Listed alpha windows");
+
+            let beta_windows = mux.list_windows(Some("beta")).expect("Should list beta windows");
+            tracing::debug!(count = beta_windows.len(), "Listed beta windows");
+
+            tracing::debug!("Successfully created {} panes", created_panes.len());
+
+            // Cleanup
+            cleanup_test_panes(&mux, &created_panes);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_list_panes() {
+            setup_test_wezterm().expect("Should start test wezterm");
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let window_opts = WindowOptions {
+                title: Some("panes-test-008"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let new_pane_id = mux.open_window(&window_opts).expect("Should create window");
+            // Find the actual window ID ( tab in the context of wezterm) for the new pane
+            let actual_window_id = match mux.find_tab_for_pane_id(&new_pane_id) {
+                Ok(id) => id,
+                Err(_) => {
+                    panic!("Failed to find window ID for pane ID: {}", new_pane_id);
+                }
+            };
+
+            // Create a split to have multiple panes
+            mux.split_pane(
+                Some(&new_pane_id),
+                Some(&new_pane_id),
+                SplitDirection::Horizontal,
+                None,
+                &CommandOptions::default(),
+                None,
+            )
+            .expect("Should create split pane");
+
+            thread::sleep(Duration::from_millis(200));
+
+            // List panes in the window
+            let panes = mux.list_panes(&actual_window_id).expect("Should list panes");
+            assert!(!panes.is_empty(), "Should have at least one pane");
+            // We created one split, so should have at least 2 panes
+            assert!(panes.len() >= 2, "Should have at least 2 panes after split");
+            tracing::debug!(count = panes.len(), "Listed panes");
+
+            // Cleanup - clean up all panes from this tab
+            cleanup_test_panes(&mux, &panes);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_complex_layout_creation() {
+            setup_test_wezterm().expect("Should start test wezterm");
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            // Create a main window
+            let window_opts = WindowOptions {
+                title: Some("complex-layout-009"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let main_window = mux.open_window(&window_opts).expect("Should create main window");
+            //
+            let actual_main_window_id = match mux.find_tab_for_pane_id(&main_window) {
+                Ok(id) => id,
+                Err(_) => {
+                    panic!("Failed to find window ID for pane ID: {}", main_window);
+                }
+            };
+
+            // Create a complex 3-pane layout
+            // Pane 1: editor (left, 70%)
+            // Pane 2: agent (top-right, 60% of right side)
+            // Pane 3: logs (bottom-right, 40% of right side)
+
+            // Create agent pane (right side)
+            let agent_pane = mux
+                .split_pane(
+                    Some(&main_window),
+                    Some(&main_window),
+                    SplitDirection::Vertical,
+                    Some(70),
+                    &CommandOptions::default(),
+                    None,
+                )
+                .expect("Should create agent pane");
+
+            tracing::debug!(agent_pane, "Agent pane created");
+
+            // Create logs pane (bottom of agent pane)
+            let logs_pane = mux
+                .split_pane(
+                    Some(&main_window),
+                    Some(&agent_pane),
+                    SplitDirection::Horizontal,
+                    Some(60),
+                    &CommandOptions::default(),
+                    None,
+                )
+                .expect("Should create logs pane");
+
+            tracing::debug!(logs_pane, "Logs pane created");
+
+            thread::sleep(Duration::from_millis(200));
+
+            // Verify all panes exist
+            let panes = mux.list_panes(&actual_main_window_id).expect("Should list panes");
+            assert!(panes.len() >= 3);
+            assert!(panes.contains(&main_window));
+            assert!(panes.contains(&agent_pane));
+            assert!(panes.contains(&logs_pane));
+            tracing::debug!(count = panes.len(), "Complex layout verified");
+
+            // Test focusing different panes
+            mux.focus_pane(&main_window).expect("Should focus main window");
+            thread::sleep(Duration::from_millis(50));
+            mux.focus_pane(&agent_pane).expect("Should focus agent pane");
+            thread::sleep(Duration::from_millis(50));
+            mux.focus_pane(&logs_pane).expect("Should focus logs pane");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[main_window, agent_pane, logs_pane]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_error_handling_invalid_pane() {
+            if !ensure_wezterm_ready() {
+                return;
+            }
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            // Try to focus a non-existent pane
+            let invalid_pane = "99999".to_string();
+            let result = mux.focus_pane(&invalid_pane);
+
+            match result {
+                Ok(()) => {
+                    tracing::debug!("Pane might exist or command accepted");
+                }
+                Err(MuxError::CommandFailed(_)) => {
+                    tracing::debug!("Expected error for invalid pane");
+                }
+                Err(e) => {
+                    panic!("Unexpected error type: {:?}", e);
+                }
+            }
+
+            // Try to send text to non-existent pane
+            let result = mux.send_text(&invalid_pane, "test");
+            assert!(result.is_ok() || matches!(result, Err(MuxError::CommandFailed(_))));
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_set_tab_title() {
+            setup_test_wezterm().expect("Should start test wezterm");
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let window_opts = WindowOptions {
+                title: Some("original-title-010"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let window_id = mux.open_window(&window_opts).expect("Should create window");
+            thread::sleep(Duration::from_millis(100));
+
+            // Change the tab title
+            mux.set_tab_title(&window_id, "new-title-010")
+                .expect("set_tab_title should succeed");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!("Tab title updated successfully");
+
+            // Verify the title change by listing windows
+            // Note: We can't directly read the title back, but we can verify the operation didn't fail
+            let windows = mux.list_windows(Some("new-title-010")).expect("Should list windows");
+            assert!(!windows.is_empty(), "Should find window with new title");
+
+            // Cleanup
+            cleanup_test_panes(&mux, &[window_id]);
+        }
+
+        #[test]
+        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
+        #[serial_test::file_serial]
+        fn test_kill_pane() {
+            setup_test_wezterm().expect("Should start test wezterm");
+
+            let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
+            let window_opts = WindowOptions {
+                title: Some("kill-pane-test-011"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: None,
+            };
+
+            let new_pane_id = mux.open_window(&window_opts).expect("Should create window");
+            // Find the actual window ID ( tab in the context of wezterm) for the new pane
+            let actual_window_id = match mux.find_tab_for_pane_id(&new_pane_id) {
+                Ok(id) => id,
+                Err(_) => {
+                    panic!("Failed to find window ID for pane ID: {}", new_pane_id);
+                }
+            };
+
+            // Create a split pane
+            let pane_id = mux
+                .split_pane(
+                    Some(&new_pane_id),
+                    Some(&new_pane_id),
+                    SplitDirection::Horizontal,
+                    None,
+                    &CommandOptions::default(),
+                    None,
+                )
+                .expect("Should create split pane");
+
+            assert!(pane_id.parse::<u32>().is_ok(), "Pane ID should be numeric");
+            thread::sleep(Duration::from_millis(100));
+
+            // Count panes before kill
+            let panes_before =
+                mux.list_panes(&actual_window_id).expect("Should list panes before kill");
+            let count_before = panes_before.len();
+
+            // Kill the pane
+            mux.kill_pane(&pane_id).expect("kill_pane should succeed");
+            thread::sleep(Duration::from_millis(100));
+            tracing::debug!(pane_id, "Pane killed successfully");
+
+            // Verify pane count decreased by one
+            let panes_after =
+                mux.list_panes(&actual_window_id).expect("Should list panes after kill");
+            assert!(
+                !panes_after.contains(&pane_id),
+                "Killed pane should not be in list"
+            );
+            assert_eq!(
+                panes_after.len(),
+                count_before - 1,
+                "Pane count should decrease by one after kill"
+            );
+            // Cleanup remaining panes
+            cleanup_test_panes(&mux, &panes_after);
         }
     }
 }

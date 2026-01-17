@@ -841,14 +841,16 @@ test-mux-all *args:
 # Run kitty comprehensive test inside Xvfb (M1: Kitty in Xvfb)
 # Tests all kitty multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
+# This runs both the integration test AND the unit tests from kitty::tests::gui module
 test-mux-kitty:
-    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_kitty_comprehensive -- --nocapture
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests test_kitty_comprehensive -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/kitty::tests::gui/)"'
 
 # Run WezTerm comprehensive test inside Xvfb (M2: WezTerm in Xvfb)
 # Tests all WezTerm multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
+# This runs both the integration test AND the unit tests from wezterm::tests::gui module
 test-mux-wezterm:
-    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --nocapture
+    ./scripts/xvfb-run-test.sh bash -c 'cargo test -p ah-mux --features testing --test integration_tests test_wezterm_comprehensive -- --nocapture && cargo nextest run -p ah-mux --run-ignored=only -E "test(/wezterm::tests::gui/)"'
 
 # Run Tilix comprehensive test inside Xvfb (M3: Tilix in Xvfb)
 # Tests all Tilix multiplexer operations in headless X11 environment
