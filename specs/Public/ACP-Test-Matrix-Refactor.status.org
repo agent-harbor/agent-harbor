@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Refactoring complete - all legacy tests removed, matrix tests provide full coverage
-  :last_updated: 2026-01-16
-  :current_milestone: M7
+  :next_steps: M8 (LocalTaskHarness matrix), M9 (AcpClientHarness matrix), M10 (RestTaskHarness matrix), M11 (Harness parity tests)
+  :last_updated: 2026-01-17
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -388,6 +388,255 @@
     - [ ] Create migration guide for contributors
     - [ ] Update README with matrix test documentation
     - [ ] Add "How to add a new agent" guide
+
+** M8: LocalTaskHarness Integration in Matrix Runner
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
+
+   Enable LocalTaskHarness in the harness matrix runner. This is the simplest harness
+   to integrate because it uses mock-agent (no real agent binaries needed) and already
+   has working tests via =*_via_local_harness= test functions.
+
+   The LocalTaskHarness:
+   - Uses mock-agent binary with scenario files
+   - Communicates via LocalTaskManager + Unix domain socket
+   - Events flow: mock-agent → LocalTaskManager → TaskEvent → TestEvent
+   - Already validated via =test_file_reads_via_local_harness=, =test_agent_file_edit_via_local_harness=
+
+*** Current State
+
+    The =run_scenario_with_harness()= function in =harness_matrix.rs= currently returns
+    =bail!("LocalTask harness execution not yet implemented")=. The LocalTaskHarness
+    implementation exists and works - it just needs to be wired into the matrix runner.
+
+*** Deliverables
+    - [ ] Implement =run_scenario_with_harness()= for =HarnessType::LocalTask=
+    - [ ] Create wrapper that builds LocalTaskHarness from HarnessConfig
+    - [ ] Collect TestEvents via =send_prompt()= and =inject_tool_result()=
+    - [ ] Handle cleanup properly on success and failure paths
+    - [ ] Pass existing LocalTaskHarness unit tests
+    - [ ] Remove =bail!= and run actual harness execution
+
+*** Verification
+    - test_name: matrix_harness_local_simple_text
+      description: LocalTaskHarness runs simple_text scenario through matrix runner
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_local_tool_call
+      description: LocalTaskHarness runs tool_call scenario through matrix runner
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: all_local_harness_tests_pass
+      description: All existing =*_via_local_harness= tests continue to pass
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs - Matrix runner (modify)
+    - tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs - Existing implementation
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs - Parity tests
+
+*** Potential Issues to Address
+    - [ ] Scenario path handling: LocalTaskHarness expects scenario path, matrix provides it
+    - [ ] Working directory: Need temp dir creation and cleanup
+    - [ ] Timeout configuration: Propagate from matrix config to harness
+    - [ ] Event collection: Ensure all events are captured before cleanup
+    - [ ] Mock-agent availability: Skip gracefully if mock-agent not in PATH
+
+** M9: AcpClientHarness Integration in Matrix Runner
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+   Enable AcpClientHarness in the harness matrix runner. This harness requires real
+   agent binaries (OpenCode, Codex, ClaudeCode) and the LLM API Proxy, making it more
+   complex than LocalTaskHarness.
+
+   The AcpClientHarness:
+   - Spawns LLM API Proxy with scenario file
+   - Spawns real agent (OpenCode/Codex/ClaudeCode) pointing to proxy
+   - Connects via ACP JSON-RPC over stdio
+   - Events flow: Agent → ACP stdio → TestEvent conversion
+   - Requires agent binaries in PATH (graceful skip if unavailable)
+
+*** Current State
+
+    The =run_scenario_with_harness()= function returns =bail!("AcpClient harness execution
+    not yet implemented")=. The AcpClientHarness exists with full implementation but needs
+    matrix runner integration.
+
+*** Deliverables
+    - [ ] Implement =run_scenario_with_harness()= for =HarnessType::AcpClient=
+    - [ ] Add AgentType parameter support (matrix needs to specify agent)
+    - [ ] Handle proxy spawning and cleanup
+    - [ ] Handle agent spawning and cleanup
+    - [ ] Graceful skip when agent binary not available
+    - [ ] Timeout handling for slow agent startup
+
+*** Verification
+    - test_name: matrix_harness_acp_simple_text_opencode
+      description: AcpClientHarness runs simple_text with OpenCode through matrix
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_acp_tool_call_codex
+      description: AcpClientHarness runs tool_call with Codex through matrix
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: acp_harness_graceful_skip
+      description: Matrix gracefully skips when agent binary not available
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs - Matrix runner (modify)
+    - tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs - Existing implementation
+    - tests/e2e-tests/acp-client-runs-scenario/tests/acp_harness_tests.rs - Existing tests
+
+*** Potential Issues to Address
+    - [ ] AgentType propagation: Matrix currently doesn't specify agent type for ACP harness
+    - [ ] Proxy lifecycle: Ensure proxy is started before agent and cleaned up after
+    - [ ] Thread safety: AcpClientHarness is !Send due to ACP protocol limitations
+    - [ ] Port allocation: Prevent conflicts when running matrix tests in parallel
+    - [ ] Binary availability check: Fast fail if agent binary not in PATH
+    - [ ] OpenCode/Codex/ClaudeCode may have different ACP message formats
+
+** M10: RestTaskHarness Integration in Matrix Runner
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :END:
+
+   Enable RestTaskHarness in the harness matrix runner. This harness uses the REST API
+   infrastructure with SSE event streaming, providing a third delivery mechanism for
+   comprehensive parity testing.
+
+   The RestTaskHarness:
+   - Spawns local REST server with ACP support
+   - Uses mock-agent via =acp_stdio_launch_command=
+   - Events flow: mock-agent → REST Server → SSE → RestTaskManager → TestEvent
+   - Network-based (localhost HTTP) vs Unix socket
+
+*** Current State
+
+    The =run_scenario_with_harness()= function returns =bail!("RestTask harness execution
+    not yet implemented")=. RestTaskHarness exists with partial implementation.
+
+*** Deliverables
+    - [ ] Implement =run_scenario_with_harness()= for =HarnessType::RestTask=
+    - [ ] Ensure REST server spawning works in test context
+    - [ ] Handle SSE stream subscription for event collection
+    - [ ] Convert SSE events to TestEvent format
+    - [ ] Proper cleanup of server and connections
+    - [ ] Port allocation to avoid conflicts
+
+*** Verification
+    - test_name: matrix_harness_rest_simple_text
+      description: RestTaskHarness runs simple_text through matrix runner
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_rest_tool_call
+      description: RestTaskHarness runs tool_call through matrix runner
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: rest_server_cleanup
+      description: REST server is properly cleaned up after test
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_harness_tests.rs
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs - Matrix runner (modify)
+    - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - Existing implementation
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_harness_tests.rs - Existing tests
+
+*** Potential Issues to Address
+    - [ ] Server startup time: REST server may be slow to start
+    - [ ] Port binding: Need dynamic port allocation for parallel tests
+    - [ ] SSE event ordering: Ensure events arrive in correct order
+    - [ ] Connection cleanup: Properly close SSE connections on test end
+    - [ ] Authentication: May need to handle REST API auth in test mode
+    - [ ] Event format differences: REST SSE events may have different structure
+
+** M11: Harness Parity Tests and Validation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :END:
+
+   Enable the parity tests that verify event equivalence across all three harnesses.
+   Remove =#[ignore]= attributes from =matrix_harness_parity.rs= tests and validate
+   that LocalTask, AcpClient, and RestTask produce equivalent events for the same
+   scenarios.
+
+   Parity testing validates:
+   - Same number of events (within acceptable threshold)
+   - Same event types in similar order
+   - Same tool calls and execution IDs
+   - Same final stop reason
+
+*** Deliverables
+    - [ ] Remove =#[ignore]= from =matrix_harness_parity_simple_text=
+    - [ ] Remove =#[ignore]= from =matrix_harness_parity_tool_call=
+    - [ ] Add parity test for file operations (file reads, file edits)
+    - [ ] Add parity test for permission requests
+    - [ ] Tune parity thresholds based on observed differences
+    - [ ] Document acceptable event count variation (currently 20%)
+    - [ ] Generate parity reports for debugging
+
+*** Verification
+    - test_name: matrix_harness_parity_simple_text
+      description: All harnesses produce equivalent events for simple_text
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_parity_tool_call
+      description: All harnesses produce equivalent events for tool_call
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: matrix_harness_parity_file_operations
+      description: All harnesses produce equivalent events for file operations
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs
+
+    - test_name: just_test_rust_parity
+      description: All parity tests pass in CI
+      status: pending
+      file: Justfile
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs - Parity tests
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs - Parity checking logic
+
+*** Expected Parity Differences
+
+    Some differences between harnesses are expected and acceptable:
+    - *Event timing*: Different harnesses may timestamp differently
+    - *Text chunking*: ACP may stream more granularly than TaskManager
+    - *Status events*: Some harnesses emit additional status updates
+    - *Ordering variations*: Concurrent events may arrive in different order
+
+    The parity checker allows:
+    - Up to 20% variation in total event count
+    - Different content in Text events (text chunking varies)
+    - Same presence/absence of event types (ToolUse, Thinking, etc.)
+
+*** Success Criteria
+
+    The harness matrix is considered complete when:
+    1. All three harnesses run through =run_harness_matrix_test()=
+    2. Parity tests pass for simple_text and tool_call scenarios
+    3. Parity reports show acceptable event distribution
+    4. No =#[ignore]= attributes remain on parity tests
+    5. CI runs parity tests on every PR
 
 * References
 
