@@ -486,6 +486,11 @@
                   pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
                   pkgs.wayland-utils # wayland-info for verifying Wayland is working
                   pkgs.wf-recorder # Wayland video recording (requires wlr-screencopy protocol)
+                  pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)
+                  # VAAPI support for hardware-accelerated video encoding (required for wl-screenrec)
+                  pkgs.libva # VA-API library
+                  pkgs.libva-utils # vainfo and other VA-API utilities
+                  pkgs.intel-media-driver # Intel VAAPI driver for newer Intel GPUs (Broadwell+)
                 ];
 
                 # Linux-specific packages
@@ -556,6 +561,8 @@
                       export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
                       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
                       export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
+                      # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
+                      export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
                     ''
                   else
                     "";
