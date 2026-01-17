@@ -288,6 +288,17 @@ pub enum TestEvent {
         #[serde(with = "chrono::serde::ts_seconds")]
         ts: DateTime<Utc>,
     },
+
+    /// File read operation.
+    ///
+    /// This represents a file read operation performed by the agent.
+    FileRead {
+        /// Path to the file that was read
+        path: String,
+        /// Timestamp when this event occurred
+        #[serde(with = "chrono::serde::ts_seconds")]
+        ts: DateTime<Utc>,
+    },
 }
 
 impl TestEvent {
@@ -301,7 +312,8 @@ impl TestEvent {
             | TestEvent::ToolResult { ts, .. }
             | TestEvent::Thinking { ts, .. }
             | TestEvent::Status { ts, .. }
-            | TestEvent::FileEdit { ts, .. } => *ts,
+            | TestEvent::FileEdit { ts, .. }
+            | TestEvent::FileRead { ts, .. } => *ts,
         }
     }
 
@@ -314,6 +326,7 @@ impl TestEvent {
             TestEvent::Thinking { .. } => "thinking",
             TestEvent::Status { .. } => "status",
             TestEvent::FileEdit { .. } => "file_edit",
+            TestEvent::FileRead { .. } => "file_read",
         }
     }
 }

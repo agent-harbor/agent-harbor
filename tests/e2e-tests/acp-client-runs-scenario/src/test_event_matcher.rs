@@ -82,6 +82,9 @@ pub enum ExpectedTestEvent {
         lines_removed: u32,
     },
 
+    /// Expected file read
+    FileRead { path: String },
+
     /// Expected status transition
     Status { state: TestState },
 
@@ -259,6 +262,17 @@ impl TestEventMatcher {
                 });
             }
 
+            TimelineEvent::AgentFileReads {
+                agent_file_reads, ..
+            } => {
+                for file_read in &agent_file_reads.files {
+                    debug!("Expecting file read: {}", file_read.path);
+                    expected.push(ExpectedTestEvent::FileRead {
+                        path: file_read.path.clone(),
+                    });
+                }
+            }
+
             TimelineEvent::Complete { .. } => {
                 debug!("Expecting scenario completion");
                 expected.push(ExpectedTestEvent::Status {
@@ -281,8 +295,7 @@ impl TestEventMatcher {
             | TimelineEvent::AgentPlan { .. }
             | TimelineEvent::SetMode { .. }
             | TimelineEvent::SetModel { .. }
-            | TimelineEvent::AgentPermissionRequest { .. }
-            | TimelineEvent::AgentFileReads { .. } => {
+            | TimelineEvent::AgentPermissionRequest { .. } => {
                 debug!(
                     "Skipping timeline event (no TestEvent mapping): {:?}",
                     event
@@ -318,6 +331,7 @@ impl TestEventMatcher {
                 name, execution_id, ..
             } => self.match_tool_result(name, execution_id),
             TestEvent::FileEdit { path, .. } => self.match_file_edit(path),
+            TestEvent::FileRead { path, .. } => self.match_file_read(path),
             TestEvent::Status { state, .. } => self.match_status(state),
         }
     }
@@ -468,6 +482,33 @@ impl TestEventMatcher {
         }
     }
 
+    /// Match a file read event
+    fn match_file_read(&mut self, path: &str) -> Result<(), TestError> {
+        debug!("Received FileRead: {}", path);
+
+        let pos = self.expected_queue.iter().position(|e| {
+            if let ExpectedTestEvent::FileRead {
+                path: expected_path,
+            } = e
+            {
+                // Match by path (could be absolute or relative)
+                path.ends_with(expected_path) || expected_path.ends_with(path)
+            } else {
+                false
+            }
+        });
+
+        if let Some(pos) = pos {
+            self.expected_queue.remove(pos);
+            self.matched_count += 1;
+            debug!("Matched file read: {}", path);
+            Ok(())
+        } else {
+            warn!("Received file read '{}' but no expectation found", path);
+            Ok(())
+        }
+    }
+
     /// Match a status event
     fn match_status(&mut self, state: &TestState) -> Result<(), TestError> {
         debug!("Received Status: {:?}", state);
@@ -551,7 +592,9 @@ impl TestEventMatcher {
                 // Some events are critical (must be matched), others are optional
                 matches!(
                     e,
-                    ExpectedTestEvent::ToolUse { .. } | ExpectedTestEvent::FileEdit { .. }
+                    ExpectedTestEvent::ToolUse { .. }
+                        | ExpectedTestEvent::FileEdit { .. }
+                        | ExpectedTestEvent::FileRead { .. }
                 )
             })
             .collect();

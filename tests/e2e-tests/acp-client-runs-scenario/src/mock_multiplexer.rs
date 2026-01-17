@@ -101,7 +101,7 @@ impl MockMultiplexer {
             .arg(cmd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit()) // Temporarily inherit stderr for debugging
             .spawn()
     }
 }

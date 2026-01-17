@@ -1190,6 +1190,47 @@ impl AcpAgentSession {
                 }
             }
 
+            // Handle fs/read_text_file requests - auto-respond to unblock agent
+            if method == "fs/read_text_file" {
+                if let Some(request_id) = &original_request_id {
+                    // Read the file content if possible
+                    let content = if let Some(params) = val.get("params") {
+                        if let Some(path) = params.get("path").and_then(|p| p.as_str()) {
+                            match std::fs::read_to_string(path) {
+                                Ok(content) => {
+                                    debug!(session_id = %session_id, path = %path, "Read file");
+                                    content
+                                }
+                                Err(e) => {
+                                    debug!(session_id = %session_id, path = %path, err = %e, "Failed to read file");
+                                    String::new()
+                                }
+                            }
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+
+                    // Send response with file content
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "content": content
+                        }
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                    }
+                    drop(process_guard);
+                }
+            }
+
             if method == "session/request_permission" {
                 *state.lock().await = SessionState::WaitingForInput;
 

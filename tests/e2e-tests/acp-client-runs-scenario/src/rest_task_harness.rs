@@ -417,6 +417,11 @@ impl RestTaskHarness {
                 ts,
             }),
 
+            TaskEvent::FileRead { file_path, ts } => Some(TestEvent::FileRead {
+                path: file_path,
+                ts,
+            }),
+
             // Additional TaskEvent variants that we don't map to TestEvent
             TaskEvent::UserInput { .. } => None,
             TaskEvent::SandboxCommandStarted { .. } => None,

@@ -485,6 +485,9 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
         TaskEvent::FileEdit { file_path, .. } => vec![AgentEvent::Output {
             content: format!("edited {}", file_path),
         }],
+        TaskEvent::FileRead { file_path, .. } => vec![AgentEvent::Output {
+            content: format!("read {}", file_path),
+        }],
         TaskEvent::UserInput {
             author, content, ..
         } => vec![AgentEvent::Output {

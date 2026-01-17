@@ -281,6 +281,11 @@ impl ScenarioAgent {
         updates: Vec<SessionNotification>,
         session_id: &str,
     ) -> bool {
+        tracing::debug!(
+            "stream_notifications: streaming {} notifications for session {}",
+            updates.len(),
+            session_id
+        );
         if let Some(tx) = &*self.notifier.lock().await {
             for (idx, note) in updates.into_iter().enumerate() {
                 // Add delay before each notification to simulate realistic streaming
@@ -1068,6 +1073,37 @@ fn timed_notifications_from_actions(
                     mode.mode_id.clone(),
                 )),
             }),
+            AcpAction::FileReads(reads) => {
+                // Emit notifications for each file read with metadata for translation to TaskEvent::FileRead
+                tracing::debug!(
+                    "timed_notifications: Processing FileReads with {} files",
+                    reads.files.len()
+                );
+                for file in &reads.files {
+                    tracing::debug!(
+                        "timed_notifications: Creating notification for file: {}",
+                        file.path
+                    );
+                    out.push(TimedNotification {
+                        at_ms: action.at_ms,
+                        notification: SessionNotification {
+                            session_id: session_id.clone(),
+                            update: SessionUpdate::AgentMessageChunk {
+                                content: ContentBlock::Text(TextContent {
+                                    annotations: None,
+                                    text: format!("Reading file: {}", file.path),
+                                    meta: Some(serde_json::json!({
+                                        "is_file_read": true,
+                                        "file_path": file.path,
+                                    })),
+                                }),
+                            },
+                            meta: action.meta.as_ref().map(yaml_to_json),
+                        },
+                    });
+                }
+                None
+            }
             _ => None,
         };
 
@@ -1590,6 +1626,28 @@ fn actions_to_notifications(
             }
             AcpAction::FileReads(reads) => {
                 file_reads.push(reads.clone());
+                // Emit SessionUpdate notifications for each file read so they can be translated to TaskEvent::FileRead
+                tracing::debug!(
+                    "Processing AcpAction::FileReads with {} files",
+                    reads.files.len()
+                );
+                for file in &reads.files {
+                    tracing::debug!("Creating notification for file read: {}", file.path);
+                    notifications.push(SessionNotification {
+                        session_id: session_id.clone(),
+                        update: SessionUpdate::AgentMessageChunk {
+                            content: ContentBlock::Text(TextContent {
+                                annotations: None,
+                                text: format!("Reading file: {}", file.path),
+                                meta: Some(serde_json::json!({
+                                    "is_file_read": true,
+                                    "file_path": file.path,
+                                })),
+                            }),
+                        },
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    });
+                }
                 None
             }
             AcpAction::UpdateFileEdit { edit } => {
