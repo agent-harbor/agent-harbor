@@ -273,6 +273,38 @@ mpv target/test-recordings/test-20260116-143052.mp4
 ffprobe target/test-recordings/test-20260116-143052.mp4
 ```
 
+## Test Organization
+
+### GUI Unit Tests vs Integration Tests
+
+For multiplexers like Kitty and WezTerm, tests that require a running GUI instance are organized into a dedicated `mod gui` submodule and marked with `#[ignore]`. This keeps them separate from pure unit tests that can run without a display.
+
+**Structure in code:**
+
+```
+kitty::tests::test_parse_window_id       # Unit test - runs in normal CI
+kitty::tests::gui::test_split_pane       # GUI test - ignored by default
+wezterm::tests::test_parse_json_response # Unit test - runs in normal CI
+wezterm::tests::gui::test_split_pane     # GUI test - ignored by default
+```
+
+> **Note:** Tilix tests in `tilix.rs` are all pure unit tests - the GUI integration tests are in `tests/integration_tests.rs`.
+
+**Why this matters:**
+
+- `just test-rust` (CI) runs only non-GUI unit tests - fast and reliable
+- `just test-mux-kitty` (Xvfb) runs both integration tests AND the `gui::` unit tests
+
+**Running GUI unit tests manually:**
+
+```bash
+# Inside Xvfb wrapper
+./scripts/xvfb-run-test.sh cargo nextest run -p ah-mux --run-ignored=only -E 'test(/::gui::/)'
+
+# Or with just
+just test-mux-kitty   # Runs both integration + gui unit tests
+```
+
 ## Troubleshooting
 
 ### "Xvfb not found"
