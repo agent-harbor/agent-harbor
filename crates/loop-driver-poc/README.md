@@ -167,6 +167,20 @@ test-runs/loop-driver-runs/{timestamp}_{milestone}/
 └── REVIEW_THIS.md              # Human-readable summary
 ```
 
+## Supported ACP Agents
+
+The loop driver supports multiple ACP-compatible agents:
+
+| Type         | Command               | Description                           |
+| ------------ | --------------------- | ------------------------------------- |
+| `opencode`   | opencode-local acp    | OpenCode agent (default)              |
+| `codex`      | codex-acp             | OpenAI Codex via nix-ai-tools wrapper |
+| `claude`     | claude-code-acp       | Claude Code via nix-ai-tools wrapper  |
+| `goose`      | goose acp             | Block's Goose agent                   |
+| `mock-agent` | mock-agent --mode acp | Mock agent for testing                |
+
+Use `--agent-type` to select a predefined agent, or `--agent-cmd` for custom agents.
+
 ## CLI Reference
 
 ```
@@ -178,7 +192,17 @@ Options:
   -s, --status-file <STATUS_FILE>  Status file to execute (M1/M2 mode)
       --run-loop                   Run full loop with coordinator (M2 mode)
       --timeout <TIMEOUT>          Timeout in seconds [default: 600]
-  -a, --agent <AGENT>              Agent command [default: "opencode-local acp"]
+
+Agent Selection:
+      --agent-type <TYPE>          Agent type: opencode, codex, claude, goose, mock-agent
+                                   [default: opencode]
+      --agent-cmd <CMD>            Custom agent command (overrides --agent-type)
+      --coordinator-agent-type <TYPE>
+                                   Coordinator agent type (M2 mode, defaults to --agent-type)
+      --coordinator-agent-cmd <CMD>
+                                   Custom coordinator command (M2 mode)
+
+Safety:
       --skip-safety                Skip safety validation (DANGEROUS)
   -h, --help                       Print help
   -V, --version                    Print version
@@ -190,13 +214,13 @@ Options:
 
 ## Examples
 
-### Example 1: Quick Task
+### Example 1: Quick Task with Default Agent (OpenCode)
 
 ```bash
 # Create workspace
 mkdir -p /tmp/calculator && cd /tmp/calculator && git init
 
-# Run simple task
+# Run simple task with default agent
 RUST_LOG=info loop-driver-poc \
   --workspace /tmp/calculator \
   --task "Create a Python calculator with add, subtract, multiply, divide functions"
@@ -205,36 +229,56 @@ RUST_LOG=info loop-driver-poc \
 cat test-runs/loop-driver-runs/*/REVIEW_THIS.md
 ```
 
-### Example 2: Milestone Development
+### Example 2: Task with Claude Code
+
+```bash
+# Run task with Claude Code agent
+RUST_LOG=info loop-driver-poc \
+  --workspace /tmp/project \
+  --task "Create a REST API with Flask" \
+  --agent-type claude
+```
+
+### Example 3: Milestone Development with Codex
 
 ```bash
 # Copy test fixture
 cp -r test-fixtures/task-tracker /tmp/task-tracker
 
-# Execute current milestone
+# Execute current milestone with Codex
 RUST_LOG=info loop-driver-poc \
   --workspace /tmp/task-tracker \
-  --status-file /tmp/task-tracker/task-tracker.status.org
+  --status-file /tmp/task-tracker/task-tracker.status.org \
+  --agent-type codex
 
 # Check verification results
 cat test-runs/loop-driver-runs/*/07_auto_verification.json
 ```
 
-### Example 3: Full Autonomous Loop
+### Example 4: Full Loop with Different Agents
 
 ```bash
-# Copy test fixture
-cp -r test-fixtures/task-tracker /tmp/task-tracker
-
-# Run full loop (implementation + coordinator)
+# Use Claude for implementation, OpenCode for coordination
 RUST_LOG=info loop-driver-poc \
   --workspace /tmp/task-tracker \
   --status-file /tmp/task-tracker/task-tracker.status.org \
   --run-loop \
-  --timeout 900  # 15 minutes for complex tasks
+  --agent-type claude \
+  --coordinator-agent-type opencode \
+  --timeout 900
 
 # Review coordinator analysis
 cat test-runs/loop-driver-runs/*/13_coordinator_output.txt
+```
+
+### Example 5: Custom Agent Command
+
+```bash
+# Use a custom ACP-compatible agent
+RUST_LOG=info loop-driver-poc \
+  --workspace /tmp/project \
+  --task "Implement feature X" \
+  --agent-cmd "my-custom-agent --acp-mode --model gpt-5"
 ```
 
 ## Automatic Verification
@@ -251,19 +295,20 @@ Results are captured in `07_auto_verification.json`.
 
 ```
 src/
-├── main.rs           # CLI interface, M0 orchestration
-├── session.rs        # M1 mode: status file execution
-├── loop_driver.rs    # M2 mode: full loop orchestration
-├── coordinator.rs    # Coordinator agent for M2
-├── supervisor.rs     # Supervisor for multi-iteration loops
-├── review_runner.rs  # Sequential review execution
-├── parallel_reviews.rs  # Parallel review fallback
-├── acp_extensions.rs # Harbor ACP extensions (snapshots, branches)
-├── status_file.rs    # Status file parser
-├── prompt.rs         # Prompt generation
-├── evidence.rs       # Evidence capture and artifacts
-├── verification.rs   # Automatic verification
-└── safety.rs         # Test filesystem validation
+├── main.rs             # CLI interface, M0 orchestration
+├── agent_type.rs       # ACP agent type definitions (opencode, codex, claude, etc.)
+├── session.rs          # M1 mode: status file execution
+├── loop_driver.rs      # M2 mode: full loop orchestration
+├── coordinator.rs      # Coordinator agent for M2
+├── supervisor.rs       # Supervisor for multi-iteration loops
+├── review_runner.rs    # Sequential review execution
+├── parallel_reviews.rs # Parallel review fallback
+├── acp_extensions.rs   # Harbor ACP extensions (snapshots, branches)
+├── status_file.rs      # Status file parser
+├── prompt.rs           # Prompt generation
+├── evidence.rs         # Evidence capture and artifacts
+├── verification.rs     # Automatic verification
+└── safety.rs           # Test filesystem validation
 ```
 
 ## Development
