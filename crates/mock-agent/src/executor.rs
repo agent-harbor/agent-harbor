@@ -1594,7 +1594,22 @@ fn actions_to_notifications(
             }
             AcpAction::UpdateFileEdit { edit } => {
                 file_writes.push(edit.clone());
-                None
+                // Emit an AgentMessageChunk with file edit metadata so it can be translated to TaskEvent::FileEdit
+                Some(SessionUpdate::AgentMessageChunk {
+                    content: ContentBlock::Text(TextContent {
+                        annotations: None,
+                        text: format!(
+                            "Edited {} (+{} -{} lines)",
+                            edit.path, edit.lines_added, edit.lines_removed
+                        ),
+                        meta: Some(serde_json::json!({
+                            "is_file_edit": true,
+                            "file_path": edit.path,
+                            "lines_added": edit.lines_added,
+                            "lines_removed": edit.lines_removed
+                        })),
+                    }),
+                })
             }
             AcpAction::Cancel => {
                 cancel = true;
@@ -2144,12 +2159,18 @@ impl ScenarioAgent {
                 "// mock-agent wrote {} lines (+{}) (-{})\n",
                 edit.path, edit.lines_added, edit.lines_removed
             );
+            // Include file edit metadata so ah-acp-bridge can emit TaskEvent::FileEdit
+            let meta = serde_json::json!({
+                "is_file_edit": true,
+                "lines_added": edit.lines_added,
+                "lines_removed": edit.lines_removed
+            });
             if let Err(err) = conn
                 .write_text_file(WriteTextFileRequest {
                     session_id: session_id_arc.clone(),
                     path: std::path::PathBuf::from(edit.path.clone()),
                     content: content.clone(),
-                    meta: None,
+                    meta: Some(meta),
                 })
                 .await
             {

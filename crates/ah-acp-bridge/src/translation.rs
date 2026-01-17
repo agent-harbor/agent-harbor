@@ -22,7 +22,28 @@ pub fn acp_message_to_task_events(msg: &AcpMessage) -> Vec<TaskEvent> {
             status: TaskState::Paused,
             ts: Utc::now(),
         }],
-        AcpMessage::ReadTextFile { .. } | AcpMessage::WriteTextFile { .. } => vec![],
+        AcpMessage::ReadTextFile { .. } => vec![],
+        AcpMessage::WriteTextFile { request, .. } => {
+            // Check if this is a file edit (mock-agent marks edits with _meta.is_file_edit)
+            if let Some(meta) = &request.meta {
+                if meta.get("is_file_edit").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let file_path = request.path.to_string_lossy().to_string();
+                    let lines_added =
+                        meta.get("lines_added").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let lines_removed =
+                        meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+
+                    return vec![TaskEvent::FileEdit {
+                        file_path,
+                        lines_added,
+                        lines_removed,
+                        description: None,
+                        ts: Utc::now(),
+                    }];
+                }
+            }
+            vec![]
+        }
         AcpMessage::InitializeResponse { .. }
         | AcpMessage::NewSessionResponse { .. }
         | AcpMessage::PromptResponse { .. }
@@ -63,6 +84,30 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<TaskEvent> {
         }
         SessionUpdate::AgentMessageChunk { content } => {
             if let ContentBlock::Text(text_content) = content {
+                // Check if this is a file edit (mock-agent marks edits with meta.is_file_edit)
+                if let Some(meta) = &text_content.meta {
+                    if meta.get("is_file_edit").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let file_path = meta
+                            .get("file_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let lines_added =
+                            meta.get("lines_added").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let lines_removed =
+                            meta.get("lines_removed").and_then(|v| v.as_u64()).unwrap_or(0)
+                                as usize;
+
+                        return vec![TaskEvent::FileEdit {
+                            file_path,
+                            lines_added,
+                            lines_removed,
+                            description: None,
+                            ts: Utc::now(),
+                        }];
+                    }
+                }
+
                 vec![TaskEvent::Log {
                     level: LogLevel::Info,
                     message: text_content.text.clone(),

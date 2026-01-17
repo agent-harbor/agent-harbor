@@ -194,14 +194,7 @@ async fn test_agent_file_edit_via_local_harness() -> Result<()> {
         }
     }
 
-    // NOTE: Skipping strict final state validation because agentEdits timeline events
-    // don't produce discrete TaskEvent::FileEdit events through the mock-agent pipeline.
-    // The mock-agent generates content blocks based on the scenario but doesn't emit
-    // FileEdit events. See test comments for details about this known limitation.
-    if let Err(e) = matcher.validate_final_state() {
-        warn!("Final state validation skipped (known limitation): {}", e);
-    }
-
+    matcher.validate_final_state()?;
     info!("Content validation passed: {} events matched", events.len());
 
     harness.cleanup().await?;
@@ -299,14 +292,7 @@ async fn test_agent_combined_actions() -> Result<()> {
         }
     }
 
-    // NOTE: Skipping strict final state validation because agentEdits timeline events
-    // don't produce discrete TaskEvent::FileEdit events through the mock-agent pipeline.
-    // The mock-agent generates content blocks based on the scenario but doesn't emit
-    // FileEdit events. See test comments for details about this known limitation.
-    if let Err(e) = matcher.validate_final_state() {
-        warn!("Final state validation skipped (known limitation): {}", e);
-    }
-
+    matcher.validate_final_state()?;
     info!("Content validation passed: {} events matched", events.len());
 
     harness.cleanup().await?;
