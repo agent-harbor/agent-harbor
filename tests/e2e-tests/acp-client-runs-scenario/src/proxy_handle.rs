@@ -34,6 +34,9 @@ pub struct ProxyHandle {
     /// Shared state for the proxy process
     inner: Arc<Mutex<ProxyHandleInner>>,
 
+    /// Process ID (cached for logging, stored outside Mutex for LocalSet compatibility)
+    pid: Option<u32>,
+
     /// Port the proxy is listening on
     port: u16,
 
@@ -44,9 +47,6 @@ pub struct ProxyHandle {
 struct ProxyHandleInner {
     /// The child process
     child: Option<Child>,
-
-    /// Process ID (cached for logging)
-    pid: Option<u32>,
 
     /// Whether the proxy has been verified as ready
     ready: bool,
@@ -77,12 +77,12 @@ impl ProxyHandle {
 
         let inner = Arc::new(Mutex::new(ProxyHandleInner {
             child: Some(child),
-            pid,
             ready: false,
         }));
 
         Ok(Self {
             inner,
+            pid,
             port,
             scenario_file,
         })
@@ -90,12 +90,9 @@ impl ProxyHandle {
 
     /// Get the process ID of the proxy
     pub fn pid(&self) -> u32 {
-        // This is safe because we cache the PID at spawn time
-        // Even if the process exits, the PID remains valid for logging
-        tokio::task::block_in_place(|| {
-            let rt = tokio::runtime::Handle::current();
-            rt.block_on(async { self.inner.lock().await.pid.unwrap_or(0) })
-        })
+        // PID is cached at spawn time and stored outside the Mutex
+        // This allows access from LocalSet contexts without block_in_place
+        self.pid.unwrap_or(0)
     }
 
     /// Get the port the proxy is listening on
