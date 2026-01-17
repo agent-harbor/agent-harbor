@@ -1,0 +1,196 @@
+#+TITLE: ACP-Sandbox Integration Gaps Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review gaps with team; decide on M0 implementation approach (agent-wrapping vs terminal-wrapping)
+  :last_updated: 2025-01-17
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate sandbox isolation and filesystem snapshots into ACP agent sessions, enabling loop-driver-poc and other ACP-based tools to benefit from Agent Harbor's safety and time-travel features
+  :related_specs: [[file:Agent-Time-Travel.md][Agent-Time-Travel.md]], [[file:Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]
+  :END:
+
+  This status file documents integration gaps discovered during code analysis of
+  the ACP agent session infrastructure. The analysis revealed that while sandbox
+  and snapshot types are plumbed through the codebase, the actual enforcement
+  and creation logic is not integrated into the terminal execution path.
+
+  The loop-driver-poc tool, which orchestrates AI coding agents for long-horizon
+  tasks, currently executes all agent commands directly on the host filesystem
+  without sandbox isolation or snapshot creation. This poses safety risks and
+  prevents time-travel/branching capabilities.
+
+* Milestones
+
+** M0: Gap Documentation and Architecture Decision
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Trace ACP module code paths for tool execution
+    - [x] Document current sandbox_config plumbing
+    - [x] Identify where sandbox enforcement should occur
+    - [x] Document snapshot integration gaps
+    - [ ] Architecture decision: agent-wrapping vs terminal-wrapping
+
+*** Verification
+    - test_name: verify_gap_documentation_complete
+      description: Manual review confirms all gaps are documented with code references
+      status: pending
+
+*** Implementation Details
+    Analysis completed on 2025-01-17. Key findings:
+
+    1. *sandbox_config Plumbing (exists but unused)*:
+       - AcpSessionConfig.sandbox_config: Option<SandboxConfig> (acp_session.rs:89)
+       - Passed to UnifiedSessionEntry builder (acp_session.rs:204)
+       - Stored in TerminalExecConfig (session_entry.rs:467)
+       - BUT: TerminalCommandExecutor.create_terminal() ignores it (terminal_executor.rs:210-423)
+       - Commands execute directly via PassthroughRecorder without sandbox wrapping
+
+    2. *Snapshot Integration (stub code exists)*:
+       - acp_extensions.rs has snapshot_create(), branch_create() methods
+       - These are client stubs for ACP server extensions
+       - NOT integrated into terminal/create interception flow
+       - No automatic snapshot creation at tool boundaries
+
+    3. *Two Architectural Approaches*:
+       a) Agent-wrapping: Wrap entire agent process in sandbox (like ah agent start --sandbox)
+          - Pros: Simple, all agent actions isolated
+          - Cons: Agent cannot escape sandbox for legitimate reasons
+
+       b) Terminal-wrapping: Wrap individual terminal/create commands
+          - Pros: Fine-grained control, agent can have different permissions
+          - Cons: More complex, requires TerminalCommandExecutor changes
+
+    4. *loop-driver-poc Specific Gaps*:
+       - main.rs:405 sets sandbox_config: None
+       - All session modules (session.rs, coordinator.rs, supervisor.rs, review_runner.rs)
+         create AcpSessionConfig with sandbox_config: None
+       - No CLI parameters for sandbox/snapshot control
+       - Safety validation only checks workspace path, not execution isolation
+
+*** Key Source Files
+    - crates/loop-driver-poc/src/main.rs:394-406 - AcpSessionConfig creation (sandbox_config: None)
+    - crates/ah-agents/src/acp_session.rs:89 - sandbox_config field definition
+    - crates/ah-agents/src/terminal_executor.rs:210-423 - create_terminal() ignores sandbox
+    - crates/ah-agents/src/session_entry.rs:461-467 - sandbox_config passed to TerminalExecConfig
+    - crates/loop-driver-poc/src/acp_extensions.rs - Snapshot client stubs (not integrated)
+    - crates/ah-cli/src/agent/start.rs:249-378 - Reference: how ah agent start uses sandbox
+    - crates/sandbox-core/src/lib.rs - Sandbox implementation
+
+*** Outstanding Tasks
+    - [ ] Decide on architecture approach (agent-wrapping vs terminal-wrapping)
+    - [ ] Review with team before proceeding to implementation
+
+** M1: Sandbox Integration for TerminalCommandExecutor
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Modify TerminalCommandExecutor to honor sandbox_config
+    - [ ] Integrate sandbox-core process wrapping into terminal execution
+    - [ ] Add integration tests for sandboxed terminal execution
+    - [ ] Update ah-agents crate documentation
+
+*** Verification
+    - test_name: test_terminal_executor_sandbox_enforcement
+      description: Verifies that commands execute inside sandbox when sandbox_config is provided
+      status: pending
+
+    - test_name: test_terminal_executor_no_sandbox_when_none
+      description: Verifies backward compatibility when sandbox_config is None
+      status: pending
+
+    - test_name: e2e_sandboxed_terminal_network_isolation
+      description: Verifies network isolation when allow_network is false
+      status: pending
+
+** M2: loop-driver-poc Sandbox CLI Parameters
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Add --sandbox flag to loop-driver-poc
+    - [ ] Add --allow-network flag
+    - [ ] Add --sandbox-mode (dynamic|static) flag
+    - [ ] Add --mount-rw and --overlay flags for path configuration
+    - [ ] Populate sandbox_config in AcpSessionConfig based on CLI flags
+    - [ ] Update loop-driver-poc README with sandbox documentation
+
+*** Verification
+    - test_name: test_loop_driver_sandbox_cli_parsing
+      description: Verifies CLI flags are correctly parsed and applied to config
+      status: pending
+
+    - test_name: e2e_loop_driver_sandboxed_execution
+      description: End-to-end test of loop-driver-poc with sandbox enabled
+      status: pending
+
+** M3: Snapshot Integration at Tool Boundaries
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Add --fs-snapshots flag to loop-driver-poc (auto|zfs|btrfs|agentfs|git|disable)
+    - [ ] Integrate snapshot creation into terminal/create interception
+    - [ ] Create snapshot before each terminal command execution
+    - [ ] Store snapshot IDs in evidence collection
+    - [ ] Add snapshot restore capability for debugging
+
+*** Verification
+    - test_name: test_snapshot_creation_at_terminal_boundary
+      description: Verifies snapshot is created before each terminal/create command
+      status: pending
+
+    - test_name: e2e_snapshot_restore_after_failure
+      description: Verifies workspace can be restored from snapshot after failed command
+      status: pending
+
+    - test_name: test_snapshot_provider_selection
+      description: Verifies correct provider is selected based on filesystem type
+      status: pending
+
+*** Implementation Details
+    The Agent-Time-Travel spec defines FsSnapshot creation policy:
+    - Default: Create snapshot at each shell command boundary
+    - Max frequency controls to avoid thrashing
+    - Provider preference: ZFS → Btrfs → AgentFS → Git
+
+** M4: Agent Process Sandbox Wrapping (Alternative Path)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Option to wrap entire agent process in sandbox
+    - [ ] Integrate with sandbox-core Sandbox struct
+    - [ ] Handle agent process lifecycle within sandbox
+    - [ ] Coordinate with terminal execution (avoid double-sandboxing)
+
+*** Verification
+    - test_name: e2e_agent_process_sandboxed
+      description: Verifies agent process runs inside sandbox namespace
+      status: pending
+
+    - test_name: test_agent_sandbox_filesystem_isolation
+      description: Verifies agent cannot access paths outside allowed set
+      status: pending
+
+*** Implementation Details
+    This milestone provides an alternative to M1 (terminal-wrapping).
+    May be preferred for simpler deployment or when agent needs full isolation.
+    Reference implementation: ah-cli/src/agent/start.rs:249-378
+
+* References
+  - [[file:../../../crates/ah-config-types/src/sandbox.rs][SandboxConfig type definition]]
+  - [[file:../../../crates/sandbox-core/src/lib.rs][Sandbox implementation]]
+  - [[file:../../../crates/ah-agents/src/terminal_executor.rs][TerminalCommandExecutor]]
+  - [[file:../../../crates/loop-driver-poc/README.md][loop-driver-poc documentation]]
