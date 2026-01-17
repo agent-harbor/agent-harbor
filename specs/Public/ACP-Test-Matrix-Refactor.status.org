@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8 (LocalTaskHarness matrix), M9 (AcpClientHarness matrix), M10 (RestTaskHarness matrix), M11 (Harness parity tests)
+  :next_steps: All milestones complete. RestTaskHarness needs debugging for full parity.
   :last_updated: 2026-01-17
-  :current_milestone: M8
+  :current_milestone: M11
   :END:
 
 * Introduction
@@ -391,7 +391,8 @@
 
 ** M8: LocalTaskHarness Integration in Matrix Runner
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-17
    :depends_on: M7
    :END:
 
@@ -449,7 +450,8 @@
 
 ** M9: AcpClientHarness Integration in Matrix Runner
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-17
    :depends_on: M8
    :END:
 
@@ -509,7 +511,8 @@
 
 ** M10: RestTaskHarness Integration in Matrix Runner
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-17
    :depends_on: M9
    :END:
 
@@ -567,7 +570,8 @@
 
 ** M11: Harness Parity Tests and Validation
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed_on: 2026-01-17
    :depends_on: M10
    :END:
 
