@@ -47,10 +47,13 @@
 
 use anyhow::Result;
 use std::path::Path;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::agent_types::AgentType;
-use crate::test_harness::TestEvent;
+use crate::local_task_harness::LocalTaskHarnessBuilder;
+use crate::test_harness::{TestEvent, TestHarness};
+use ah_scenario_format::Scenario;
 
 /// Enumeration of harness types for matrix testing.
 ///
@@ -412,7 +415,7 @@ pub async fn run_harness_matrix_test(
 async fn run_scenario_with_harness(
     _agent_type: AgentType,
     harness_type: HarnessType,
-    _scenario_path: &Path,
+    scenario_path: &Path,
 ) -> Result<Vec<TestEvent>> {
     match harness_type {
         HarnessType::AcpClient => {
@@ -421,9 +424,58 @@ async fn run_scenario_with_harness(
             anyhow::bail!("AcpClient harness execution not yet implemented in harness_matrix");
         }
         HarnessType::LocalTask => {
-            // TODO: Create LocalTaskHarness and run scenario
-            // For now, return placeholder indicating implementation needed
-            anyhow::bail!("LocalTask harness execution not yet implemented in harness_matrix");
+            // Implementation of M8: LocalTaskHarness Integration
+            info!(
+                "Running scenario through LocalTaskHarness: {}",
+                scenario_path.display()
+            );
+
+            // Load scenario to extract first user message
+            let scenario = Scenario::from_file(scenario_path)?;
+
+            // Extract the first user input from the scenario timeline
+            let first_prompt = scenario
+                .timeline
+                .iter()
+                .find_map(|event| {
+                    if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+                        user_inputs.first().and_then(|input| {
+                            ah_scenario_format::extract_prompt_from_input_content(&input.input)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "Execute scenario".to_string());
+
+            info!("Using prompt from scenario: {}", first_prompt);
+
+            // Create a temporary working directory for this test
+            let temp_dir = tempfile::TempDir::new()?;
+            info!("Created temp directory: {}", temp_dir.path().display());
+
+            // Build the LocalTaskHarness
+            let mut harness = LocalTaskHarnessBuilder::new(scenario_path.to_path_buf())
+                .working_dir(temp_dir.path().to_path_buf())
+                .timeout(Duration::from_secs(30))
+                .build()
+                .await?;
+
+            info!("LocalTaskHarness created successfully");
+
+            // Send the prompt and collect events
+            let events = harness.send_prompt(&first_prompt).await?;
+
+            info!("Collected {} events from LocalTaskHarness", events.len());
+
+            // Cleanup the harness
+            harness.cleanup().await?;
+
+            info!("LocalTaskHarness cleanup complete");
+
+            // Note: temp_dir will be automatically cleaned up when dropped
+
+            Ok(events)
         }
         HarnessType::RestTask => {
             // TODO: Create RestTaskHarness and run scenario
