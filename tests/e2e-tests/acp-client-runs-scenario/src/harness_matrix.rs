@@ -413,15 +413,93 @@ pub async fn run_harness_matrix_test(
 /// For M4, we focus on the matrix infrastructure rather than complete harness
 /// integration, which will be refined in later milestones.
 async fn run_scenario_with_harness(
-    _agent_type: AgentType,
+    agent_type: AgentType,
     harness_type: HarnessType,
     scenario_path: &Path,
 ) -> Result<Vec<TestEvent>> {
     match harness_type {
         HarnessType::AcpClient => {
-            // TODO: Create AcpClientHarness and run scenario
-            // For now, return placeholder indicating implementation needed
-            anyhow::bail!("AcpClient harness execution not yet implemented in harness_matrix");
+            // Implementation of M9: AcpClientHarness Integration
+            info!(
+                "Running scenario through AcpClientHarness for agent {:?}: {}",
+                agent_type,
+                scenario_path.display()
+            );
+
+            // Check if agent binary is available before attempting to spawn
+            // This provides a graceful error message rather than failing during spawn
+            use crate::agent_launcher::AgentLauncher;
+            let temp_check_dir = tempfile::TempDir::new()?;
+            let launcher = AgentLauncher::new(temp_check_dir.path());
+
+            if !launcher.is_agent_available(agent_type) {
+                anyhow::bail!(
+                    "Agent binary '{}' not available for {:?}",
+                    agent_type.binary_name(),
+                    agent_type
+                );
+            }
+
+            // Load scenario to extract first user message
+            let scenario = Scenario::from_file(scenario_path)?;
+
+            // Extract the first user input from the scenario timeline
+            let first_prompt = scenario
+                .timeline
+                .iter()
+                .find_map(|event| {
+                    if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+                        user_inputs.first().and_then(|input| {
+                            ah_scenario_format::extract_prompt_from_input_content(&input.input)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "Execute scenario".to_string());
+
+            info!("Using prompt from scenario: {}", first_prompt);
+
+            // Create a temporary working directory for this test
+            let temp_dir = tempfile::TempDir::new()?;
+            info!("Created temp directory: {}", temp_dir.path().display());
+
+            // AcpClientHarness requires LocalSet due to !Send futures in ACP protocol
+            // We must run the harness inside a LocalSet context
+            let local = tokio::task::LocalSet::new();
+
+            let events = local
+                .run_until(async {
+                    // Build the AcpClientHarness
+                    use crate::acp_harness::AcpHarnessBuilder;
+
+                    let mut harness = AcpHarnessBuilder::new()
+                        .agent_type(agent_type)
+                        .scenario_path(scenario_path.to_path_buf())
+                        .working_dir(temp_dir.path().to_path_buf())
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .await?;
+
+                    info!("AcpClientHarness created successfully");
+
+                    // Send the prompt and collect events
+                    let events = harness.send_prompt(&first_prompt).await?;
+
+                    info!("Collected {} events from AcpClientHarness", events.len());
+
+                    // Cleanup the harness
+                    harness.cleanup().await?;
+
+                    info!("AcpClientHarness cleanup complete");
+
+                    Ok::<Vec<TestEvent>, anyhow::Error>(events)
+                })
+                .await?;
+
+            // Note: temp_dir will be automatically cleaned up when dropped
+
+            Ok(events)
         }
         HarnessType::LocalTask => {
             // Implementation of M8: LocalTaskHarness Integration
