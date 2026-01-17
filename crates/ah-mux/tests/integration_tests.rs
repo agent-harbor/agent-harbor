@@ -1117,7 +1117,10 @@ mod tests {
     // Comprehensive per-multiplexer tests
     // ------------------------------------------------------------------------
 
+    /// Comprehensive tmux test - requires TTY/terminal environment
+    /// Run with: just test-mux-pty-all (or inside Xvfb for GUI tests)
     #[test]
+    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
     #[cfg(feature = "tmux")]
     #[serial_test::file_serial]
     fn test_tmux_comprehensive() {
@@ -1129,7 +1132,10 @@ mod tests {
         assert!(is_ok, "tmux comprehensive test failed");
     }
 
+    /// Comprehensive kitty test - requires GUI/X11 environment
+    /// Run with: just test-mux-kitty (inside Xvfb)
     #[test]
+    #[ignore = "Requires GUI - run via just test-mux-kitty"]
     #[cfg(feature = "kitty")]
     #[serial_test::file_serial]
     fn test_kitty_comprehensive() {
@@ -1141,7 +1147,10 @@ mod tests {
         assert!(is_ok, "kitty comprehensive test failed");
     }
 
+    /// Comprehensive wezterm test - requires GUI/X11 environment
+    /// Run with: just test-mux-wezterm (inside Xvfb)
     #[test]
+    #[ignore = "Requires GUI - run via just test-mux-wezterm"]
     #[cfg(feature = "wezterm")]
     #[serial_test::file_serial]
     fn test_wezterm_comprehensive() {
@@ -1153,7 +1162,10 @@ mod tests {
         assert!(is_ok, "wezterm comprehensive test failed");
     }
 
+    /// Comprehensive zellij test - requires TTY/terminal environment
+    /// Run with: just test-mux-pty-all
     #[test]
+    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
     #[cfg(feature = "zellij")]
     #[serial_test::file_serial]
     fn test_zellij_comprehensive() {
@@ -1165,7 +1177,10 @@ mod tests {
         assert!(is_ok, "zellij comprehensive test failed");
     }
 
+    /// Comprehensive screen test - requires TTY/terminal environment
+    /// Run with: just test-mux-pty-all
     #[test]
+    #[ignore = "Requires TTY - run via just test-mux-pty-all"]
     #[cfg(feature = "screen")]
     #[serial_test::file_serial]
     fn test_screen_comprehensive() {
@@ -1177,7 +1192,10 @@ mod tests {
         assert!(is_ok, "screen comprehensive test failed");
     }
 
+    /// Comprehensive tilix test - requires GUI/X11 environment
+    /// Run with: just test-mux-tilix (inside Xvfb)
     #[test]
+    #[ignore = "Requires GUI - run via just test-mux-tilix"]
     #[cfg(all(target_os = "linux", feature = "tilix"))]
     #[serial_test::file_serial]
     fn test_tilix_comprehensive() {
