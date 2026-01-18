@@ -2,7 +2,9 @@
 
 ## Summary
 
-We are unable to record video from a **headless Wayland compositor** (Cage with `WLR_BACKENDS=headless`) using `wf-recorder`. The recorder captures only a single frame before exiting due to a colorspace metadata mismatch between consecutive frames.
+~~We are unable to record video from a **headless Wayland compositor** (Cage with `WLR_BACKENDS=headless`) using `wf-recorder`. The recorder captures only a single frame before exiting due to a colorspace metadata mismatch between consecutive frames.~~
+
+**UPDATE (January 2026)**: This issue has been **fixed** via a local patch to wf-recorder in our Nix flake. See the [Solution](#solution-implemented) section below.
 
 ## Environment
 
@@ -28,12 +30,12 @@ We are unable to record video from a **headless Wayland compositor** (Cage with 
 
 ### Video Recording Tools
 
-| Tool         | Version  | Status                                  |
-| ------------ | -------- | --------------------------------------- |
-| wf-recorder  | 0.6.0    | Broken - colorspace mismatch bug        |
-| wl-screenrec | 0.2.0    | Broken - VAAPI initialization fails     |
-| FFmpeg       | 8.0      | Full build with VAAPI, x264, x265, etc. |
-| mpv          | (system) | Video playback for streaming            |
+| Tool         | Version  | Status                                       |
+| ------------ | -------- | -------------------------------------------- |
+| wf-recorder  | 0.6.0    | **FIXED** - patched in flake.nix (see below) |
+| wl-screenrec | 0.2.0    | Broken - VAAPI initialization fails          |
+| FFmpeg       | 8.0      | Full build with VAAPI, x264, x265, etc.      |
+| mpv          | (system) | Video playback for streaming                 |
 
 ### VAAPI Stack
 
@@ -140,13 +142,81 @@ frame->color_trc = AVCOL_TRC_UNSPECIFIED;
 
 Related FFmpeg issue: [#10823](https://trac.ffmpeg.org/ticket/10823) - "Changing video frame properties on the fly is not supported by all filters"
 
+## Solution Implemented
+
+We implemented the fix described above as a local patch in our Nix flake. The patch is applied to wf-recorder 0.6.0 during build.
+
+### Patch Location
+
+- **Patch file**: `nix/patches/wf-recorder-headless-colorspace.patch`
+- **Applied in**: `flake.nix` via `overrideAttrs`
+
+### How It Works
+
+The patch modifies `src/frame-writer.cpp` to set consistent colorspace metadata on every frame before passing it to FFmpeg's `av_buffersrc_add_frame_flags()`:
+
+```cpp
+// In FrameWriter::push_frame(), before av_buffersrc_add_frame_flags()
+frame->colorspace = AVCOL_SPC_RGB;
+frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
+frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+```
+
+### flake.nix Configuration
+
+```nix
+# Patched wf-recorder for headless Wayland recording
+wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
+  patches = (old.patches or [ ]) ++ [
+    ./nix/patches/wf-recorder-headless-colorspace.patch
+  ];
+});
+
+# Used in gui-test-tools list
+gui-test-tools = [
+  # ...
+  wf-recorder-patched  # Patched Wayland video recording
+  # ...
+];
+```
+
+### Testing the Fix
+
+```bash
+# Start headless Wayland compositor
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+WLR_BACKENDS=headless cage -d -- sh -c "sleep 3600" &
+sleep 2
+export WAYLAND_DISPLAY=wayland-0
+
+# Record video (now works!)
+wf-recorder -f /tmp/test-recording.mp4 &
+sleep 5
+kill %1
+
+# Verify recording
+ffprobe /tmp/test-recording.mp4
+```
+
+### Known Limitation
+
+The FFmpeg warning message still appears on the first frame:
+
+```
+[Source] Changing video frame properties on the fly is not supported by all filters.
+[Source] filter context - w: 1280 h: 720 fmt: 119 csp: gbr range: unknown, incoming frame - w: 1280 h: 720 fmt: 119 csp: unknown range: unknown pts_time: 0
+```
+
+This warning is benign - it's logged before our patch normalizes the frame properties, but subsequent frames are processed correctly and the recording completes successfully.
+
 ## Alternative Tools Researched
 
-| Tool                                                      | Hardware Encoding | Headless Support        | Protocol                      | Status                                                                     |
-| --------------------------------------------------------- | ----------------- | ----------------------- | ----------------------------- | -------------------------------------------------------------------------- |
-| [wf-recorder](https://github.com/ammen99/wf-recorder)     | Optional          | Broken (colorspace bug) | wlr-screencopy                | **Current tool - has the bug**                                             |
-| [wl-screenrec](https://github.com/russelltg/wl-screenrec) | Required (VAAPI)  | Not working             | wlr-screencopy + linux-dmabuf | Tested - VAAPI initialization fails                                        |
-| FFmpeg native                                             | N/A               | N/A                     | None                          | [Ticket #10742](https://trac.ffmpeg.org/ticket/10742) - no Wayland support |
+| Tool                                                      | Hardware Encoding | Headless Support         | Protocol                      | Status                                                                     |
+| --------------------------------------------------------- | ----------------- | ------------------------ | ----------------------------- | -------------------------------------------------------------------------- |
+| [wf-recorder](https://github.com/ammen99/wf-recorder)     | Optional          | **Working (with patch)** | wlr-screencopy                | **Fixed via local patch in flake.nix**                                     |
+| [wl-screenrec](https://github.com/russelltg/wl-screenrec) | Required (VAAPI)  | Not working              | wlr-screencopy + linux-dmabuf | Tested - VAAPI initialization fails                                        |
+| FFmpeg native                                             | N/A               | N/A                      | None                          | [Ticket #10742](https://trac.ffmpeg.org/ticket/10742) - no Wayland support |
 
 ### wl-screenrec Testing (January 2026)
 

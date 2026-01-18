@@ -476,6 +476,18 @@
                   pkgs.iterm2
                 ];
 
+                # Patched wf-recorder for headless Wayland recording
+                # The upstream wf-recorder has a bug where headless wlroots compositors produce
+                # frames with inconsistent colorspace metadata, causing FFmpeg's buffersrc filter
+                # to reject frames after the first one. This patch normalizes colorspace metadata
+                # on every frame before passing to FFmpeg.
+                # See: nix/patches/wf-recorder-headless-colorspace.patch
+                wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
+                  patches = (old.patches or [ ]) ++ [
+                    ./nix/patches/wf-recorder-headless-colorspace.patch
+                  ];
+                });
+
                 # GUI testing tools for headless environments
                 gui-test-tools = [
                   pkgs.xorg.xorgserver # Xvfb for virtual display
@@ -485,7 +497,7 @@
                   pkgs.weston # Wayland compositor for headless testing
                   pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
                   pkgs.wayland-utils # wayland-info for verifying Wayland is working
-                  pkgs.wf-recorder # Wayland video recording (requires wlr-screencopy protocol)
+                  wf-recorder-patched # Patched Wayland video recording (fixes headless colorspace bug)
                   pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)
                   # VAAPI support for hardware-accelerated video encoding (required for wl-screenrec)
                   pkgs.libva # VA-API library

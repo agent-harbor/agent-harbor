@@ -1,0 +1,37 @@
+Fix for wf-recorder headless colorspace metadata inconsistency
+
+When recording from a headless wlroots compositor (e.g., Cage with WLR_BACKENDS=headless),
+the wlr-screencopy protocol produces frames with inconsistent colorspace metadata.
+The first frame arrives with colorspace set (e.g., AVCOL_SPC_RGB), but subsequent
+frames arrive with AVCOL_SPC_UNSPECIFIED (unknown). This causes FFmpeg's buffersrc
+filter to reject the frames because its filter graph invariant requires constant
+properties after initialization.
+
+This patch explicitly sets consistent colorspace metadata on every frame before
+passing it to av_buffersrc_add_frame_flags(), ensuring the filter graph accepts
+all frames regardless of what metadata the compositor provides.
+
+See: https://trac.ffmpeg.org/ticket/10823
+Related: FFmpeg "Changing video frame properties on the fly is not supported by all filters"
+
+--- a/src/frame-writer.cpp
++++ b/src/frame-writer.cpp
+@@ -702,6 +702,18 @@
+ {
+     frame->pts = usec; // We use time_base = 1/US_RATE
+
++    // FIX: Force consistent colorspace metadata for headless compositors
++    // Headless wlroots backends (WLR_BACKENDS=headless) produce frames with
++    // inconsistent colorspace metadata - the first frame has colorspace set,
++    // but subsequent frames have AVCOL_SPC_UNSPECIFIED. FFmpeg's buffersrc
++    // filter requires constant properties, so we normalize metadata here.
++    // Using AVCOL_SPC_RGB as it matches the typical GBR planar format (fmt: 119)
++    // that headless backends produce.
++    frame->colorspace = AVCOL_SPC_RGB;
++    frame->color_range = AVCOL_RANGE_UNSPECIFIED;
++    frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
++    frame->color_trc = AVCOL_TRC_UNSPECIFIED;
++
+     // Push the RGB frame into the filtergraph */
+     int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, 0);
+     if (err < 0) {
