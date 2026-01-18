@@ -31,6 +31,7 @@
 //!                                                        → TestEvent conversion
 //! ```
 
+use crate::port_allocator::allocate_port;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_core::rest_task_manager::GenericRestTaskManager;
@@ -40,7 +41,11 @@ use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
-use ah_rest_server::{Server, config::ServerConfig, mock_dependencies::MockServerDependencies};
+use ah_rest_server::{
+    Server,
+    config::ServerConfig,
+    mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions},
+};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -61,6 +66,9 @@ pub struct RestTaskHarness {
     /// Note: Currently unused but reserved for future scenario-based validation
     #[allow(dead_code)]
     scenario: Scenario,
+
+    /// Path to the scenario file (needed for mock-agent command)
+    scenario_path: PathBuf,
 
     /// Working directory for the test
     working_dir: PathBuf,
@@ -96,15 +104,22 @@ impl RestTaskHarness {
     /// # Arguments
     ///
     /// * `scenario` - Loaded scenario to execute
+    /// * `scenario_path` - Path to the scenario file (used for mock-agent command)
     /// * `working_dir` - Working directory for the test session
     /// * `timeout` - Timeout for operations
     ///
     /// # Returns
     ///
     /// A new RestTaskHarness instance ready to execute scenarios.
-    pub fn new(scenario: Scenario, working_dir: PathBuf, timeout: Duration) -> Self {
+    pub fn new(
+        scenario: Scenario,
+        scenario_path: PathBuf,
+        working_dir: PathBuf,
+        timeout: Duration,
+    ) -> Self {
         Self {
             scenario,
+            scenario_path,
             working_dir,
             timeout,
             server: None,
@@ -126,26 +141,33 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Create server config with auto-allocated port (bind to 127.0.0.1:0)
+        // Allocate a real port so we know the address before the server starts
+        // (Server::addr() only returns the config address, not the actual bound address)
+        let port = allocate_port().await.context("Failed to allocate port for REST server")?;
+        let bind_addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
+
+        // Create server config with allocated port
         let config = ServerConfig {
-            bind_addr: "127.0.0.1:0".parse()?,
+            bind_addr,
             enable_cors: true, // Enable CORS for testing
             ..Default::default()
         };
 
-        // Create mock dependencies (doesn't require actual infrastructure)
-        let deps = MockServerDependencies::new(config.clone())
+        // Create mock dependencies with scenario playback
+        // The ScenarioSessionStore will play back events from the scenario file,
+        // eliminating the need to actually spawn mock-agent
+        let scenario_options =
+            ScenarioPlaybackOptions::with_files(vec![self.scenario_path.clone()]);
+        let deps = MockServerDependencies::with_options(config.clone(), scenario_options)
             .await
-            .context("Failed to create mock dependencies")?;
+            .context("Failed to create mock dependencies with scenario")?;
 
         // Create and start the server
         let server = Server::with_state(config, deps.into_state())
             .await
             .context("Failed to create server")?;
 
-        // Get the actual bound address before moving the server
-        let addr = server.addr();
-        info!("REST server started on {}", addr);
+        info!("REST server starting on {}", bind_addr);
 
         // Spawn server in background
         let _server_handle = tokio::spawn(async move {
@@ -154,8 +176,8 @@ impl RestTaskHarness {
             }
         });
 
-        // Store server address (we can't store the handle since Server is moved to the task)
-        self.server_addr = Some(addr);
+        // Store server address
+        self.server_addr = Some(bind_addr);
 
         // Give server a moment to fully start
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -203,10 +225,8 @@ impl RestTaskHarness {
         info!("Launching task via REST API");
 
         // Build the agent launch command for mock-agent
-        // Note: In a real scenario, this would point to an actual ACP agent binary
-        // For testing, we use a simple echo command since mock-agent may not be available
-        // In a full implementation, this would use an actual scenario-aware agent
-        let mock_agent_cmd = "echo 'mock-agent placeholder'".to_string();
+        // mock-agent is a test agent that replays scenario files deterministically
+        let mock_agent_cmd = format!("mock-agent --scenario {}", self.scenario_path.display());
 
         info!("Mock agent command: {}", mock_agent_cmd);
 
@@ -542,7 +562,12 @@ impl RestTaskHarnessBuilder {
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        Ok(RestTaskHarness::new(scenario, working_dir, self.timeout))
+        Ok(RestTaskHarness::new(
+            scenario,
+            self.scenario_path,
+            working_dir,
+            self.timeout,
+        ))
     }
 }
 

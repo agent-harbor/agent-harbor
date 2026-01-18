@@ -54,6 +54,8 @@ test-group = 'agentfs'
 #   - e2e_acp_client_* (ah acp client tests - M32)
 #   - e2e_full_stack_* (full Agent Harbor + LLM Proxy integration tests - M33)
 #   - matrix_* (matrix tests that run across multiple agents - M1, M2, etc.)
+#   - *via_local_harness, *local_task_harness*, *_combined_* (LocalTaskHarness tests
+#     that share the same task-manager socket path and must run serially)
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
@@ -68,6 +70,9 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
 | package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
 | package(acp-client-runs-scenario) & test(/^matrix_/)
+| package(acp-client-runs-scenario) & test(/via_local_harness/)
+| package(acp-client-runs-scenario) & test(/local_task_harness/)
+| package(acp-client-runs-scenario) & test(/_combined_/)
 '''
 test-group = 'access-point-daemons'
 
@@ -104,6 +109,9 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
 | package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
 | package(acp-client-runs-scenario) & test(/^matrix_/)
+| package(acp-client-runs-scenario) & test(/via_local_harness/)
+| package(acp-client-runs-scenario) & test(/local_task_harness/)
+| package(acp-client-runs-scenario) & test(/_combined_/)
 '''
 test-group = 'access-point-daemons'
 
