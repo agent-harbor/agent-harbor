@@ -313,6 +313,7 @@ async fn run_single_reviewer(
         backlog_size: 0,
         event_cache_size: 0,
         sandbox_config: None,
+        task_manager_socket: None,
     };
 
     info!(session_id = %session_id, "Creating reviewer ACP session");
