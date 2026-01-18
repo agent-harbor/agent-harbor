@@ -528,6 +528,7 @@ async fn run_agent_session(
         backlog_size: 0,
         event_cache_size: 0,
         sandbox_config: None,
+        task_manager_socket: None,
     };
 
     info!(session_id = %session_id, "Creating ACP agent session");
