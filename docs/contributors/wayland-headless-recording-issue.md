@@ -276,6 +276,26 @@ We tested wl-screenrec with VAAPI properly configured in the Nix development env
 
 5. **Use wf-recorder with upstream fix** - The real solution is to fix wf-recorder's colorspace handling (see "Required Fix" section above). This would be the cleanest solution.
 
+### Weston Screenshooter (January 2026)
+
+We also tested Weston's built-in headless backend and screenshooter tools:
+
+```bash
+weston --backend=headless --renderer=pixman --shell=desktop --no-config -S wayland-test &
+export WAYLAND_DISPLAY=wayland-test
+weston-screenshooter /tmp/screenshot.png
+```
+
+**Result**: `Output capture error: unauthorized`
+
+The screenshooter requires authorization that isn't granted by default in headless mode. This would require either:
+
+- Enabling the `--debug` flag (security implications)
+- Configuring weston.ini with appropriate permissions
+- Using a different capture mechanism
+
+Since this adds complexity and doesn't solve the video recording issue (only screenshots), we didn't pursue it further.
+
 ## Questions for Wayland Experts
 
 1. **Is there a way to configure wlroots/Cage headless backend to produce consistent colorspace metadata?**
