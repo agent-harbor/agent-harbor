@@ -26,6 +26,7 @@
 
 use agent_client_protocol::{self as acp, Agent};
 use anyhow::{Context, Result};
+use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
@@ -84,6 +85,7 @@ async fn check_binaries_available() -> Result<()> {
 /// inside a LocalSet (it uses block_in_place). Instead, we manually construct
 /// the components following the established pattern.
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_acp_harness_simple_text() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_simple_text");
@@ -266,6 +268,7 @@ async fn test_acp_harness_simple_text() -> Result<()> {
 /// This test validates that tool call events are properly collected
 /// through the TestAcpClient in the context.
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_acp_harness_tool_call() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_tool_call");
