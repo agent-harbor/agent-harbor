@@ -520,6 +520,11 @@ fn task_event_to_agent_events(task_event: TaskEvent) -> Vec<AgentEvent> {
             level: "debug".into(),
             message: format!("[raw_acp] {}", method.as_deref().unwrap_or("unknown")),
         }],
+        TaskEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for TUI tracking, not an agent event.
+            // Return an empty vec as this doesn't need to be sent to the agent.
+            vec![]
+        }
     }
 }
 

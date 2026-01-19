@@ -549,6 +549,26 @@ where
             starting_dir.clone()
         };
 
+        // Store the working directory for later use (e.g., copy button in TUI)
+        let working_dir_for_task = working_dir.clone();
+
+        // Determine the working copy mode and provider strings for the event
+        let (working_copy_str, provider_str) =
+            if *params.working_copy_mode() != crate::WorkingCopyMode::InPlace {
+                // Values captured during workspace preparation
+                let wc = match params.working_copy_mode() {
+                    crate::WorkingCopyMode::Auto => "auto",
+                    crate::WorkingCopyMode::CowOverlay => "cow_overlay",
+                    crate::WorkingCopyMode::Worktree => "worktree",
+                    crate::WorkingCopyMode::InPlace => "in_place",
+                };
+                // Provider depends on what was actually used - for simplicity, use "auto" for now
+                // In a real scenario, this would come from the WorkspacePrepareOutput
+                (wc.to_string(), "auto".to_string())
+            } else {
+                ("in_place".to_string(), "none".to_string())
+            };
+
         // Extract working copy mode and snapshot from starting point
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
             crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
@@ -571,6 +591,7 @@ where
 
         // Launch a task for each model instance (respecting count)
         let mut launched_task_ids = Vec::new();
+        let mut launched_working_dirs = Vec::new();
         let mut errors = Vec::new();
         let mut global_instance_index = 0;
 
@@ -683,7 +704,30 @@ where
                     Ok(_layout_handle) => {
                         // Task layout created successfully in multiplexer
                         tracing::info!("Task launched successfully with ID: {}", session_id);
+
+                        // Now emit WorkspacePrepared event after task is created
+                        // This ensures subscribers have a chance to connect before the event is sent
+                        if params.record() {
+                            let event_senders = self.event_senders.lock().unwrap();
+                            if let Some(tx) = event_senders.get(&session_id) {
+                                let workspace_event = TaskEvent::WorkspacePrepared {
+                                    working_dir: working_dir_for_task.clone(),
+                                    working_copy: working_copy_str.clone(),
+                                    provider: provider_str.clone(),
+                                    ts: chrono::Utc::now(),
+                                };
+                                // Send the event - if no subscribers yet, it will be buffered
+                                let _ = tx.send(workspace_event);
+                                tracing::debug!(
+                                    "Emitted WorkspacePrepared event for session {}: {:?}",
+                                    session_id,
+                                    working_dir_for_task
+                                );
+                            }
+                        }
+
                         launched_task_ids.push(session_id);
+                        launched_working_dirs.push(working_dir_for_task.clone());
                     }
                     Err(e) => {
                         // Clean up broadcast channel if it was created
@@ -712,6 +756,7 @@ where
             }
             TaskLaunchResult::Success {
                 session_ids: launched_task_ids,
+                working_dirs: launched_working_dirs,
             }
         }
     }

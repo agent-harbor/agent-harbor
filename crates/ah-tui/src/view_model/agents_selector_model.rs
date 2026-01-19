@@ -1656,6 +1656,7 @@ impl ViewModel {
                         timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                         activity: vec![],
                         delivery_status: vec![],
+                        working_dir: None, // Will be set when workspace is prepared
                     };
 
                     // Create and add a task card for this agent instance
@@ -1775,10 +1776,20 @@ impl ViewModel {
 
                         // Launch synchronously (await) to ensure each task gets its own tab
                         match task_manager_clone.launch_task(agent_params).await {
-                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                working_dirs,
+                            } => {
                                 debug!("Agent task launched successfully: {:?}", session_ids);
                                 // Each launch should return exactly one session_id since we're launching one agent
                                 if let Some(session_id) = session_ids.first() {
+                                    // Set the working directory on the task card immediately
+                                    if let Some(working_dir) = working_dirs.first() {
+                                        if let Ok(mut task_card) = task_card_arc.lock() {
+                                            task_card.task.working_dir = Some(working_dir.clone());
+                                        }
+                                    }
+
                                     let task_manager_for_session = Arc::clone(&task_manager_clone);
                                     let task_card_for_session = Arc::clone(&task_card_arc);
                                     let settings_for_session = settings_clone.clone();
@@ -6659,18 +6670,40 @@ impl ViewModel {
                 );
 
                 // The index is directly into task_cards (view only generates CopyTaskInfo for task cards)
-                let task_id = self
-                    .task_cards
-                    .get(index)
-                    .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
+                // Try to get working directory first, fall back to task ID
+                let card_data = self.task_cards.get(index).and_then(|card_arc| {
+                    card_arc
+                        .lock()
+                        .ok()
+                        .map(|card| (card.task.working_dir.clone(), card.task.id.clone()))
+                });
 
-                if let Some(id) = task_id {
-                    match self.copy_to_clipboard(&id) {
-                        Ok(()) => {
-                            debug!("Successfully copied task ID to clipboard: {}", id);
+                if let Some((working_dir, task_id)) = card_data {
+                    if let Some(dir) = working_dir {
+                        let dir_str = dir.to_string_lossy().to_string();
+                        match self.copy_to_clipboard(&dir_str) {
+                            Ok(()) => {
+                                debug!(
+                                    "Successfully copied working directory to clipboard: {}",
+                                    dir_str
+                                );
+                            }
+                            Err(e) => {
+                                debug!("Failed to copy working directory to clipboard: {}", e);
+                            }
                         }
-                        Err(e) => {
-                            debug!("Failed to copy to clipboard: {}", e);
+                    } else {
+                        // Fallback to task ID if working_dir not available
+                        match self.copy_to_clipboard(&task_id) {
+                            Ok(()) => {
+                                debug!(
+                                    "Working directory not available, copied task ID instead: {}",
+                                    task_id
+                                );
+                            }
+                            Err(e) => {
+                                debug!("Failed to copy to clipboard: {}", e);
+                            }
                         }
                     }
                 } else {
@@ -8310,6 +8343,52 @@ fn create_footer_view_model(
     }
 
     FooterViewModel { shortcuts }
+}
+
+impl ViewModel {
+    /// Test helper method to add a task card for testing purposes
+    ///
+    /// This method is only available in test builds and allows tests to directly
+    /// add task execution view models to the task_cards collection.
+    #[cfg(test)]
+    pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
+        let metadata = TaskMetadataViewModel {
+            repository: task.repository.clone(),
+            branch: task.branch.clone(),
+            models: task.agents.clone(),
+            state: task.state,
+            timestamp: task.timestamp.clone(),
+            delivery_indicators: String::new(),
+        };
+
+        let card_type = match task.state {
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {
+                TaskCardType::Completed {
+                    delivery_indicators: String::new(),
+                }
+            }
+            TaskState::Merged => TaskCardType::Merged {
+                delivery_indicators: String::new(),
+            },
+            _ => TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: String::new(),
+            },
+        };
+
+        let card = TaskExecutionViewModel {
+            id: task.id.clone(),
+            task,
+            title: String::new(),
+            metadata,
+            height: 10,
+            card_type,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+        };
+
+        self.task_cards.push(Arc::new(Mutex::new(card)));
+    }
 }
 
 fn create_status_bar_view_model(

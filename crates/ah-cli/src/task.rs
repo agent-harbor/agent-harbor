@@ -736,7 +736,7 @@ impl TaskCreateArgs {
             }
 
             let session_ids = match launch_result {
-                TaskLaunchResult::Success { ref session_ids } if !session_ids.is_empty() => {
+                TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
                     session_ids.clone()
                 }
                 TaskLaunchResult::Success { .. } => vec![session_id.clone()],

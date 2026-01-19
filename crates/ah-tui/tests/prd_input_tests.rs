@@ -253,6 +253,7 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -322,6 +323,7 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -868,6 +870,7 @@ mod keyboard {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1061,6 +1064,7 @@ mod keyboard {
             timestamp: "2025-01-02".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1912,6 +1916,7 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2352,6 +2357,7 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -3506,6 +3512,7 @@ mod mouse {
             timestamp: "2025-01-01".to_string(),
             activity: vec![],
             delivery_status: vec![DeliveryStatus::BranchCreated],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {

@@ -331,6 +331,7 @@ where
         match self.client.create_task(&request).await {
             Ok(response) => TaskLaunchResult::Success {
                 session_ids: response.session_ids,
+                working_dirs: vec![], // REST API doesn't provide working dirs yet
             },
             Err(e) => TaskLaunchResult::Failure {
                 error: format!("Request failed: {}", e),
@@ -413,6 +414,7 @@ where
                         timestamp: session.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
                         activity: vec![session.task.prompt.clone()],
                         delivery_status: vec![], // TODO: populate from session data if available
+                        working_dir: None,       // Not available from REST API yet
                     })
                     .collect();
 

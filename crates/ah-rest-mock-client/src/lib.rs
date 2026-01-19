@@ -140,6 +140,7 @@ impl MockRestClient {
             timestamp: task_info.created_at,
             activity: vec![],        // Would be populated from events
             delivery_status: vec![], // Would be populated based on status
+            working_dir: None,
         }
     }
 
@@ -219,6 +220,7 @@ impl TaskManager for MockRestClient {
 
         TaskLaunchResult::Success {
             session_ids: vec![task_id],
+            working_dirs: vec![], // Mock client doesn't track working dirs
         }
     }
 
@@ -270,6 +272,7 @@ impl TaskManager for MockRestClient {
                     "Examining codebase structure".to_string(),
                 ],
                 delivery_status: vec![],
+                working_dir: None,
             });
 
             tasks.push(TaskExecution {
@@ -284,6 +287,7 @@ impl TaskManager for MockRestClient {
                     .to_rfc3339(),
                 activity: vec!["Reviewing current database schema".to_string()],
                 delivery_status: vec![],
+                working_dir: None,
             });
 
             // Add 1 completed task
@@ -310,6 +314,7 @@ impl TaskManager for MockRestClient {
                         title: "Add error handling to API endpoints".to_string(),
                     },
                 ],
+                working_dir: None,
             });
 
             // Add 1 merged task
@@ -338,6 +343,7 @@ impl TaskManager for MockRestClient {
                     },
                     DeliveryStatus::PullRequestMerged { pr_number: 456 },
                 ],
+                working_dir: None,
             });
         }
 
@@ -415,7 +421,7 @@ impl ah_core::RestApiClient for MockRestClient {
             .map_err(|e| Box::new(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
 
         match self.launch_task(params).await {
-            ah_core::TaskLaunchResult::Success { session_ids } => {
+            ah_core::TaskLaunchResult::Success { session_ids, .. } => {
                 Ok(ah_rest_api_contract::CreateTaskResponse {
                     session_ids: session_ids.clone(),
                     status: ah_rest_api_contract::SessionStatus::Queued,
@@ -480,6 +486,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             ts.timestamp() as u64
                         }
                         ah_core::TaskEvent::RawAcpMessage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::TaskEvent::WorkspacePrepared { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -685,6 +692,18 @@ impl ah_core::RestApiClient for MockRestClient {
                                         method.as_deref().unwrap_or("unknown")
                                     )
                                     .into_bytes(),
+                                    level: ah_rest_api_contract::SessionLogLevel::Debug,
+                                    tool_execution_id: None,
+                                    timestamp,
+                                },
+                            )
+                        }
+                        ah_core::TaskEvent::WorkspacePrepared { .. } => {
+                            // WorkspacePrepared is an internal event for TUI tracking.
+                            // Convert it to a debug log for REST clients.
+                            ah_rest_api_contract::SessionEvent::Log(
+                                ah_rest_api_contract::SessionLogEvent {
+                                    message: "[workspace] Workspace prepared".into(),
                                     level: ah_rest_api_contract::SessionLogLevel::Debug,
                                     tool_execution_id: None,
                                     timestamp,

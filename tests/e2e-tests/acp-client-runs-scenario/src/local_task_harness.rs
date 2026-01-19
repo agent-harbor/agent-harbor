@@ -196,7 +196,10 @@ impl LocalTaskHarness {
         let result = task_manager.launch_task(params).await;
 
         match result {
-            TaskLaunchResult::Success { session_ids } => {
+            TaskLaunchResult::Success {
+                session_ids,
+                working_dirs: _,
+            } => {
                 if session_ids.is_empty() {
                     anyhow::bail!("Task launch succeeded but no session IDs returned");
                 }
@@ -367,6 +370,7 @@ impl LocalTaskHarness {
             TaskEvent::SandboxCommandStarted { .. } => None,
             TaskEvent::SandboxCommandCompleted { .. } => None,
             TaskEvent::RawAcpMessage { .. } => None,
+            TaskEvent::WorkspacePrepared { .. } => None,
         }
     }
 }

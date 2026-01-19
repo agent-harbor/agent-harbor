@@ -447,6 +447,7 @@ impl RestTaskHarness {
             TaskEvent::SandboxCommandStarted { .. } => None,
             TaskEvent::SandboxCommandCompleted { .. } => None,
             TaskEvent::RawAcpMessage { .. } => None,
+            TaskEvent::WorkspacePrepared { .. } => None,
         }
     }
 }

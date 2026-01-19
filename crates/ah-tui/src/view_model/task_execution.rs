@@ -149,6 +149,16 @@ impl TaskExecutionViewModel {
             self.id, event
         );
 
+        // Handle workspace preparation event to store working directory
+        if let TaskEvent::WorkspacePrepared { working_dir, .. } = &event {
+            debug!(
+                "Updating working directory for task {}: {:?}",
+                self.id, working_dir
+            );
+            self.task.working_dir = Some(working_dir.clone());
+            self.needs_redraw = true;
+        }
+
         // Handle status changes that affect the entire task
         if let TaskEvent::Status { status, .. } = &event {
             // Update the task's state based on the status
@@ -492,6 +502,10 @@ pub fn process_activity_event(
         TaskEvent::RawAcpMessage { .. } => {
             // Raw ACP messages are infrastructure events not displayed in the activity log
             // They are used for passthrough in access point mode
+        }
+        TaskEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for tracking working directory
+            // It doesn't need to be shown in the activity log
         }
     };
 

@@ -342,6 +342,10 @@ fn format_task_event_as_text(event: &TaskEvent) -> Option<String> {
             // Skip in basic-text mode
             None
         }
+        TaskEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for TUI tracking, not shown to user
+            None
+        }
     }
 }
 
@@ -621,7 +625,8 @@ fn task_event_to_activity_row(
         TaskEvent::Status { .. }
         | TaskEvent::Log { .. }
         | TaskEvent::FileRead { .. }
-        | TaskEvent::RawAcpMessage { .. } => None,
+        | TaskEvent::RawAcpMessage { .. }
+        | TaskEvent::WorkspacePrepared { .. } => None,
     }
 }
 
@@ -721,6 +726,7 @@ fn task_event_to_session_event(_session_id: &str, event: &TaskEvent) -> Option<S
             ts.timestamp_millis() as u64,
         )),
         TaskEvent::RawAcpMessage { .. } => None,
+        TaskEvent::WorkspacePrepared { .. } => None,
     }
 }
 

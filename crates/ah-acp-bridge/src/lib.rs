@@ -275,6 +275,18 @@ pub fn task_event_to_notification(session_id: &str, event: &TaskEvent) -> Sessio
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        TaskEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event that doesn't need to be sent via ACP.
+            // It's used only by the TUI to track the working directory.
+            // Return a minimal notification that will be filtered out downstream.
+            (
+                agent_chunk(""),
+                json!({
+                    "type": "workspace_prepared",
+                    "internal": true,
+                }),
+            )
+        }
     };
 
     SessionNotification {
