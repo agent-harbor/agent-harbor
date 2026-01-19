@@ -33,12 +33,14 @@
 //! use std::path::PathBuf;
 //! use cargo_test_catalog::export::{ExportConfig, execute_export};
 //! use cargo_test_catalog::catalog::ToolchainInfo;
+//! use cargo_test_catalog::filter::FilterConfig;
 //!
 //! let config = ExportConfig {
 //!     workspace_path: Some(PathBuf::from("/path/to/workspace")),
 //!     output_path: Some(PathBuf::from("catalog.json")),
 //!     format: "json".to_string(),
 //!     toolchain: None,
+//!     filter_config: FilterConfig::default(),
 //! };
 //!
 //! let result = execute_export(&config)?;
@@ -53,6 +55,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 
 use crate::catalog::{Catalog, CatalogEntry, ToolchainInfo};
+use crate::filter::{FilterConfig, apply_filters};
 use crate::parse::{ParsedCrate, parse_all_workspace_json};
 use crate::test_discovery::find_all_tests;
 
@@ -85,6 +88,12 @@ pub struct ExportConfig {
     /// If provided, this information is included in the catalog
     /// for reproducibility and debugging purposes.
     pub toolchain: Option<ToolchainInfo>,
+
+    /// Filter configuration for filtering catalog entries.
+    ///
+    /// When filters are specified, only entries matching all filter criteria
+    /// will be included in the exported catalog. Filters use AND semantics.
+    pub filter_config: FilterConfig,
 }
 
 impl Default for ExportConfig {
@@ -94,6 +103,7 @@ impl Default for ExportConfig {
             output_path: None,
             format: "json".to_string(),
             toolchain: None,
+            filter_config: FilterConfig::default(),
         }
     }
 }
@@ -111,6 +121,32 @@ impl ExportConfig {
             output_path,
             format,
             toolchain,
+            filter_config: FilterConfig::default(),
+        }
+    }
+
+    /// Create a new ExportConfig with the specified parameters and filter configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace_path` - Optional path to the workspace root.
+    /// * `output_path` - Optional path for the output file (None = stdout).
+    /// * `format` - Output format (currently only "json" is supported).
+    /// * `toolchain` - Optional toolchain information.
+    /// * `filter_config` - Filter configuration for filtering catalog entries.
+    pub fn new_with_filters(
+        workspace_path: Option<PathBuf>,
+        output_path: Option<PathBuf>,
+        format: String,
+        toolchain: Option<ToolchainInfo>,
+        filter_config: FilterConfig,
+    ) -> Self {
+        Self {
+            workspace_path,
+            output_path,
+            format,
+            toolchain,
+            filter_config,
         }
     }
 
@@ -219,15 +255,18 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     }
 
     // Step 4: Extract tests and convert to catalog entries
-    let entries = extract_catalog_entries(&parsed_crates)?;
+    let all_entries = extract_catalog_entries(&parsed_crates)?;
 
-    // Step 5: Create the catalog
+    // Step 5: Apply filters to entries
+    let entries = apply_filters(&all_entries, &config.filter_config);
+
+    // Step 6: Create the catalog
     let catalog = Catalog::new_with_entries(entries, config.toolchain.clone());
 
-    // Step 6: Serialize to JSON with pretty printing (2-space indentation)
+    // Step 7: Serialize to JSON with pretty printing (2-space indentation)
     let json = serialize_catalog(&catalog)?;
 
-    // Step 7: Write to output
+    // Step 8: Write to output
     let output_path = write_output(&json, &config.output_path)?;
 
     Ok(ExportResult {
@@ -543,6 +582,7 @@ mod tests {
             output_path: Some(output_path.clone()),
             format: "json".to_string(),
             toolchain: None,
+            filter_config: FilterConfig::default(),
         };
 
         let result = execute_export(&config);

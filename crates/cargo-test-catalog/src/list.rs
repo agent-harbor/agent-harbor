@@ -40,11 +40,13 @@
 //! ```no_run
 //! use std::path::PathBuf;
 //! use cargo_test_catalog::list::{ListConfig, execute_list, OutputFormat};
+//! use cargo_test_catalog::filter::FilterConfig;
 //!
 //! let config = ListConfig {
 //!     workspace_path: Some(PathBuf::from("/path/to/workspace")),
 //!     format: OutputFormat::Table,
 //!     long: false,
+//!     filter_config: FilterConfig::default(),
 //! };
 //!
 //! let result = execute_list(&config)?;
@@ -59,6 +61,7 @@ use anyhow::{Context, Result};
 
 use crate::catalog::CatalogEntry;
 use crate::export::extract_catalog_entries;
+use crate::filter::{FilterConfig, apply_filters};
 use crate::parse::parse_all_workspace_json;
 
 /// Default maximum width for the summary column in table format.
@@ -154,6 +157,12 @@ pub struct ListConfig {
     /// When `true`, the JSON and markdown formats include the complete
     /// documentation. For table format, this adds an additional details column.
     pub long: bool,
+
+    /// Filter configuration for filtering catalog entries.
+    ///
+    /// When filters are specified, only entries matching all filter criteria
+    /// will be included in the output. Filters use AND semantics.
+    pub filter_config: FilterConfig,
 }
 
 impl Default for ListConfig {
@@ -162,6 +171,7 @@ impl Default for ListConfig {
             workspace_path: None,
             format: OutputFormat::Table,
             long: false,
+            filter_config: FilterConfig::default(),
         }
     }
 }
@@ -179,6 +189,29 @@ impl ListConfig {
             workspace_path,
             format,
             long,
+            filter_config: FilterConfig::default(),
+        }
+    }
+
+    /// Create a new ListConfig with the specified parameters and filter configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace_path` - Optional path to the workspace root.
+    /// * `format` - Output format for displaying the catalog.
+    /// * `long` - Whether to include full details_markdown.
+    /// * `filter_config` - Filter configuration for filtering catalog entries.
+    pub fn new_with_filters(
+        workspace_path: Option<PathBuf>,
+        format: OutputFormat,
+        long: bool,
+        filter_config: FilterConfig,
+    ) -> Self {
+        Self {
+            workspace_path,
+            format,
+            long,
+            filter_config,
         }
     }
 
@@ -272,11 +305,14 @@ pub fn execute_list(config: &ListConfig) -> Result<ListResult> {
     }
 
     // Step 3: Extract catalog entries
-    let entries = extract_catalog_entries(&parsed_crates)?;
+    let all_entries = extract_catalog_entries(&parsed_crates)?;
     let crates_processed = parsed_crates.len();
+
+    // Step 4: Apply filters to entries
+    let entries = apply_filters(&all_entries, &config.filter_config);
     let entry_count = entries.len();
 
-    // Step 4: Format and write output
+    // Step 5: Format and write output
     let output = format_output(&entries, config)?;
     write_output(&output)?;
 
