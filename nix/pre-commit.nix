@@ -217,6 +217,23 @@
               stages = [ "commit-msg" ];
             };
 
+            # Test catalog documentation linting
+            # NOTE: Disabled by default because it requires:
+            #   1. A nightly Rust toolchain for rustdoc JSON generation
+            #   2. A pre-built test catalog (run `just build-test-catalog` first)
+            # Enable this hook if you want to enforce test documentation on every commit.
+            # For CI, use `just ci-lint-test-catalog` in a workflow with nightly Rust.
+            test-catalog-lint = {
+              enable = false;
+              name = "cargo test-catalog lint";
+              entry = "cargo run --bin cargo-test-catalog -- lint";
+              language = "system";
+              pass_filenames = false;
+              files = "\\.(rs)$";
+              # Only run when Rust test files change (optimization)
+              # The lint requires the catalog to be pre-built for speed
+            };
+
             # Enforce order of dependencies in `Cargo.toml`
             cargo-sort = {
               enable = true;
