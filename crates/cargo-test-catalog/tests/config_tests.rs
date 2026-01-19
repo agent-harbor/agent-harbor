@@ -10,7 +10,7 @@ use std::fs;
 
 use cargo_test_catalog::config::{
     self, CONFIG_FILE_NAME, DEFAULT_YAML_PATTERNS, DEFAULT_YAML_TESTS_DIR, DefaultsConfig,
-    PathsConfig, TestCatalogConfig, ToolchainConfig,
+    PathsConfig, TaxonomyConfig, TestCatalogConfig, ToolchainConfig,
 };
 use tempfile::TempDir;
 
@@ -291,7 +291,10 @@ fn test_config_to_toml() {
         defaults: DefaultsConfig {
             warnings_as_errors: Some(true),
             output_format: Some("json".to_string()),
+            require_known_tags: None,
+            require_tags: None,
         },
+        taxonomy: TaxonomyConfig::default(),
     };
 
     let toml = config.to_toml().unwrap();
@@ -317,7 +320,10 @@ fn test_config_toml_roundtrip() {
         defaults: DefaultsConfig {
             warnings_as_errors: Some(true),
             output_format: Some("json".to_string()),
+            require_known_tags: None,
+            require_tags: None,
         },
+        taxonomy: TaxonomyConfig::default(),
     };
 
     let toml = original.to_toml().unwrap();

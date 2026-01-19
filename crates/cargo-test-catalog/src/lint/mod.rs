@@ -110,7 +110,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::CatalogEntry;
-use rules::{DuplicateTagsRule, InvalidSlugRule, MissingDocsRule, MissingSummaryRule};
+use crate::config::TestCatalogConfig;
+use rules::{
+    DuplicateTagsRule, InvalidSlugRule, MissingDocsRule, MissingSummaryRule, MissingTagsRule,
+    UnknownTagRule,
+};
 
 // =============================================================================
 // Exit Codes
@@ -913,6 +917,11 @@ impl fmt::Debug for Linter {
 /// | R002 | Doc comment exists but missing summary line      | Warning  |
 /// | R003 | Invalid tag slug format                          | Error    |
 /// | R004 | Duplicate tag in test                            | Warning  |
+/// | R005 | Unknown tag - not in configured taxonomy         | Error    |
+/// | R006 | Missing tags - no tags present                   | Warning  |
+///
+/// Note: R005 and R006 are conditionally included based on configuration.
+/// Use [`rules_from_config`] to get rules that include R005 and R006 when enabled.
 ///
 /// # Example
 ///
@@ -966,6 +975,83 @@ pub fn default_rules() -> Vec<Box<dyn LintRule>> {
         Box::new(InvalidSlugRule::new()),
         Box::new(DuplicateTagsRule::new()),
     ]
+}
+
+/// Returns lint rules based on configuration, including conditional rules.
+///
+/// This function returns all default rules plus additional rules that are
+/// enabled based on configuration:
+///
+/// | ID   | Description                                      | Severity | Condition                                         |
+/// |------|--------------------------------------------------|----------|---------------------------------------------------|
+/// | R001 | Test function has no doc comment                 | Error    | Always enabled                                    |
+/// | R002 | Doc comment exists but missing summary line      | Warning  | Always enabled                                    |
+/// | R003 | Invalid tag slug format                          | Error    | Always enabled                                    |
+/// | R004 | Duplicate tag in test                            | Warning  | Always enabled                                    |
+/// | R005 | Unknown tag - not in configured taxonomy         | Error    | `require_known_tags = true` and taxonomy defined  |
+/// | R006 | Missing tags - no tags present                   | Warning  | `require_tags = true`                             |
+///
+/// # Arguments
+///
+/// * `config` - The test catalog configuration.
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::{Linter, rules_from_config};
+/// use cargo_test_catalog::config::TestCatalogConfig;
+///
+/// // Create config with taxonomy validation enabled
+/// let toml = r#"
+/// [taxonomy]
+/// tags = ["unit", "integration"]
+///
+/// [defaults]
+/// require_known_tags = true
+/// require_tags = true
+/// "#;
+/// let config = TestCatalogConfig::from_toml(toml).unwrap();
+///
+/// // Get rules based on config
+/// let rules = rules_from_config(&config);
+///
+/// // Should have 6 rules: R001, R002, R003, R004, R005, R006
+/// assert_eq!(rules.len(), 6);
+///
+/// // Create linter with config-based rules
+/// let mut linter = Linter::new();
+/// linter.add_rules(rules);
+/// ```
+///
+/// # Example Without Taxonomy
+///
+/// ```rust
+/// use cargo_test_catalog::lint::{Linter, rules_from_config};
+/// use cargo_test_catalog::config::TestCatalogConfig;
+///
+/// // Default config has no taxonomy
+/// let config = TestCatalogConfig::default();
+///
+/// // Get rules based on config
+/// let rules = rules_from_config(&config);
+///
+/// // Should have 4 rules: R001, R002, R003, R004 (no R005, R006)
+/// assert_eq!(rules.len(), 4);
+/// ```
+pub fn rules_from_config(config: &TestCatalogConfig) -> Vec<Box<dyn LintRule>> {
+    let mut rules = default_rules();
+
+    // Add R005 if taxonomy is configured and require_known_tags is true
+    if let Some(rule) = UnknownTagRule::from_config(config) {
+        rules.push(Box::new(rule));
+    }
+
+    // Add R006 if require_tags is true
+    if let Some(rule) = MissingTagsRule::from_config(config) {
+        rules.push(Box::new(rule));
+    }
+
+    rules
 }
 
 // =============================================================================
@@ -1832,5 +1918,128 @@ mod tests {
         assert!(debug_str.contains("Linter"));
         assert!(debug_str.contains("rule_count"));
         assert!(debug_str.contains("mock-require-owner"));
+    }
+
+    // =========================================================================
+    // rules_from_config Tests
+    // =========================================================================
+
+    #[test]
+    fn test_rules_from_config_default() {
+        use crate::config::TestCatalogConfig;
+
+        let config = TestCatalogConfig::default();
+        let rules = super::rules_from_config(&config);
+
+        // Should only have the 4 default rules (no R005, R006)
+        assert_eq!(rules.len(), 4);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(ids.contains(&"R001"));
+        assert!(ids.contains(&"R002"));
+        assert!(ids.contains(&"R003"));
+        assert!(ids.contains(&"R004"));
+        assert!(!ids.contains(&"R005"));
+        assert!(!ids.contains(&"R006"));
+    }
+
+    #[test]
+    fn test_rules_from_config_with_taxonomy_and_require_known_tags() {
+        use crate::config::TestCatalogConfig;
+
+        let toml = r#"
+[taxonomy]
+tags = ["unit", "integration"]
+
+[defaults]
+require_known_tags = true
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let rules = super::rules_from_config(&config);
+
+        // Should have 5 rules: default 4 + R005
+        assert_eq!(rules.len(), 5);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(ids.contains(&"R005"));
+        assert!(!ids.contains(&"R006"));
+    }
+
+    #[test]
+    fn test_rules_from_config_with_require_tags() {
+        use crate::config::TestCatalogConfig;
+
+        let toml = r#"
+[defaults]
+require_tags = true
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let rules = super::rules_from_config(&config);
+
+        // Should have 5 rules: default 4 + R006
+        assert_eq!(rules.len(), 5);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(!ids.contains(&"R005"));
+        assert!(ids.contains(&"R006"));
+    }
+
+    #[test]
+    fn test_rules_from_config_full() {
+        use crate::config::TestCatalogConfig;
+
+        let toml = r#"
+[taxonomy]
+tags = ["unit", "integration", "smoke"]
+
+[defaults]
+require_known_tags = true
+require_tags = true
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let rules = super::rules_from_config(&config);
+
+        // Should have 6 rules: default 4 + R005 + R006
+        assert_eq!(rules.len(), 6);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(ids.contains(&"R001"));
+        assert!(ids.contains(&"R002"));
+        assert!(ids.contains(&"R003"));
+        assert!(ids.contains(&"R004"));
+        assert!(ids.contains(&"R005"));
+        assert!(ids.contains(&"R006"));
+    }
+
+    #[test]
+    fn test_rules_from_config_taxonomy_without_require_known_tags() {
+        use crate::config::TestCatalogConfig;
+
+        // Taxonomy defined but require_known_tags not set
+        let toml = r#"
+[taxonomy]
+tags = ["unit", "integration"]
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let rules = super::rules_from_config(&config);
+
+        // R005 should not be added since require_known_tags is false
+        assert_eq!(rules.len(), 4);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(!ids.contains(&"R005"));
+    }
+
+    #[test]
+    fn test_rules_from_config_require_known_tags_without_taxonomy() {
+        use crate::config::TestCatalogConfig;
+
+        // require_known_tags set but no taxonomy
+        let toml = r#"
+[defaults]
+require_known_tags = true
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let rules = super::rules_from_config(&config);
+
+        // R005 should not be added since taxonomy is empty
+        assert_eq!(rules.len(), 4);
+        let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+        assert!(!ids.contains(&"R005"));
     }
 }
