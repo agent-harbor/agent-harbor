@@ -170,12 +170,34 @@ The fundamental issue is more complex than initially thought:
 2. **Metadata vs pixel format**: Our patch sets the `colorspace` field on AVFrame, but FFmpeg has already initialized its internal filter context from the pixel format inference
 3. **Immutable filter context**: Once the filter graph is configured, FFmpeg requires frame properties to remain constant. The mismatch between inferred colorspace (`gbr`) and frame metadata (`unknown`) causes frames to be discarded
 
+### Latest Patch Attempt (January 2026)
+
+Based on comprehensive web research, we discovered that FFmpeg's `av_buffersrc_add_frame_flags()` function accepts a flag `AV_BUFFERSRC_FLAG_NO_CHECK_FORMAT` that disables the `CHECK_VIDEO_PARAM_CHANGE` validation. We updated the patch to use this approach:
+
+**Updated patch file**: `nix/patches/wf-recorder-headless-colorspace.patch`
+
+```cpp
+// In FrameWriter::push_frame(), before av_buffersrc_add_frame_flags()
+// Set consistent colorspace metadata
+frame->colorspace = AVCOL_SPC_UNSPECIFIED;
+frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+frame->color_primaries = AVCOL_PRI_UNSPECIFIED;
+frame->color_trc = AVCOL_TRC_UNSPECIFIED;
+
+// Use NO_CHECK_FORMAT flag to bypass colorspace validation
+int err = av_buffersrc_add_frame_flags(videoFilterSourceCtx, frame, AV_BUFFERSRC_FLAG_NO_CHECK_FORMAT);
+```
+
+**Result**: The patch builds and wf-recorder successfully encodes frames without the "Discarding first frame" error. However, recording still only produces **1 frame** (~2KB file). The issue appears to be that the headless wlroots backend only produces a single frame via wlr-screencopy, not continuous frames.
+
+**Key insight**: The colorspace mismatch is a symptom, not the root cause. The wlroots headless backend implementation (`wlroots/backend/headless/output.c`) is a **mock implementation** that doesn't produce actual continuous frame data - it simply simulates frame timing without real pixel buffers.
+
 ### Remaining Options to Explore
 
 1. **Initialize filter with explicit colorspace**: Modify wf-recorder to explicitly set colorspace in the buffer source filter configuration (not just on frames)
 2. **Use `format` video filter**: Add a video filter like `-F "format=pix_fmts=yuv420p"` to force colorspace conversion early in the pipeline
 3. **Patch FFmpeg**: Make FFmpeg's buffersrc filter more tolerant of colorspace metadata changes
-4. **Fix wlroots/Cage**: Fix the headless backend to produce consistent colorspace metadata
+4. **Fix wlroots/Cage**: Fix the headless backend to produce consistent colorspace metadata AND continuous frames
 
 ### Current Recommendation
 
@@ -276,25 +298,106 @@ We tested wl-screenrec with VAAPI properly configured in the Nix development env
 
 5. **Use wf-recorder with upstream fix** - The real solution is to fix wf-recorder's colorspace handling (see "Required Fix" section above). This would be the cleanest solution.
 
-### Weston Screenshooter (January 2026)
+### Weston Headless Backend Investigation (January 2026)
 
-We also tested Weston's built-in headless backend and screenshooter tools:
+We conducted comprehensive research into using Weston's headless backend as an alternative to Cage/wlroots for headless video recording in CI environments.
+
+#### Weston's Recording Capabilities
+
+Weston offers several potential recording mechanisms:
+
+| Mechanism                | Description                                          | Headless Support            |
+| ------------------------ | ---------------------------------------------------- | --------------------------- |
+| **WCAP Recording**       | Built-in lossless screencast (Super+R to start/stop) | Requires keyboard input     |
+| **PipeWire Backend**     | Exports output as PipeWire video stream              | **DRM only** (not headless) |
+| **Remoting Plugin**      | GStreamer-based RTP streaming                        | Requires network setup      |
+| **weston-screenshooter** | Single-frame screenshot capture                      | Crashes on headless         |
+| **VKMS + DRM**           | Virtual kernel mode setting                          | Requires kernel module      |
+
+#### WCAP Recording (Super+R)
+
+Weston has built-in screencast recording that saves to WCAP format (lossless, can be converted via `wcap-decode`). However, this is triggered by the Super+R keyboard shortcut, which requires simulating keyboard input in headless mode.
+
+**Approach 1: wtype (Wayland keyboard simulator)**
 
 ```bash
-weston --backend=headless --renderer=pixman --shell=desktop --no-config -S wayland-test &
+weston --backend=headless --shell=desktop --debug -S wayland-test &
+export WAYLAND_DISPLAY=wayland-test
+wtype -M logo -k r -m logo  # Simulate Super+R
+```
+
+**Result**: `Compositor does not support the virtual keyboard protocol`
+
+wtype requires the `zwp_virtual_keyboard_v1` Wayland protocol, which Weston's headless backend does not implement. This protocol is typically used by on-screen keyboards and accessibility tools, and Weston doesn't expose it even with `--debug`.
+
+**Approach 2: ydotool (uinput-based input simulator)**
+
+```bash
+# Start ydotool daemon (requires root/sudo)
+sudo ydotoold &
+ydotool key 125:1 19:1 19:0 125:0  # Super+R sequence
+```
+
+**Result**: `failed to connect socket: /tmp/.ydotool_socket`
+
+ydotool requires the `ydotoold` daemon running with root privileges to access `/dev/uinput`. This makes it unsuitable for non-root CI environments. Even with sudo access, it adds complexity and security considerations.
+
+#### PipeWire Backend
+
+Based on web research, Weston has experimental PipeWire backend support for exporting compositor output as a PipeWire video stream. This would allow using standard PipeWire tools for recording.
+
+**Result**: **Not available for headless mode**
+
+Per [Weston GitLab Issue #458](https://gitlab.freedesktop.org/wayland/weston/-/issues/458), the PipeWire backend only works with the DRM backend (real GPU), not with headless:
+
+> "The pipewire backend is only used with the DRM backend for screen sharing. It doesn't work with the headless backend."
+
+This is a fundamental limitation - PipeWire backend requires actual GPU rendering to capture frames.
+
+#### weston-screenshooter with --debug
+
+We tested Weston's built-in screenshooter tool with the `--debug` flag enabled:
+
+```bash
+weston --backend=headless --renderer=pixman --shell=desktop --no-config --debug -S wayland-test &
 export WAYLAND_DISPLAY=wayland-test
 weston-screenshooter /tmp/screenshot.png
 ```
 
-**Result**: `Output capture error: unauthorized`
+**Result**: Crash with assertion failure
 
-The screenshooter requires authorization that isn't granted by default in headless mode. This would require either:
+```
+weston-screenshooter: ../subprojects/weston/clients/screenshot.c:123: create_screenshot_frame_handler: Assertion `width > 0' failed.
+```
 
-- Enabling the `--debug` flag (security implications)
-- Configuring weston.ini with appropriate permissions
-- Using a different capture mechanism
+The headless backend doesn't properly expose output dimensions to the screenshot protocol, causing the tool to crash when it receives `width = 0` from the compositor.
 
-Since this adds complexity and doesn't solve the video recording issue (only screenshots), we didn't pursue it further.
+#### VKMS (Virtual KMS) + DRM Backend
+
+VKMS is a kernel driver that simulates a DRM (Direct Rendering Manager) display device without real hardware. This could theoretically allow Weston's DRM backend (with full PipeWire support) to run in headless environments.
+
+**Challenges**:
+
+- Requires loading the `vkms` kernel module (may not be available in all CI environments)
+- Needs KMS/DRM permissions (`/dev/dri/card*`)
+- Complex setup involving `virtme` or QEMU for testing
+- Not tested - adds significant infrastructure complexity
+
+#### Conclusion on Weston for Headless Recording
+
+**Weston does NOT support headless video recording for CI purposes.**
+
+| Approach             | Status           | Blocker                                 |
+| -------------------- | ---------------- | --------------------------------------- |
+| WCAP + wtype         | ❌ Failed        | `zwp_virtual_keyboard_v1` not supported |
+| WCAP + ydotool       | ❌ Failed        | Requires root/sudo for uinput           |
+| PipeWire backend     | ❌ Not available | DRM-only, not headless (GitLab #458)    |
+| weston-screenshooter | ❌ Crashed       | `width > 0` assertion on headless       |
+| VKMS + DRM           | ⚠️ Not tested    | Complex infrastructure requirements     |
+
+The fundamental issue is that Weston's headless backend is designed for protocol testing and development, not for actual rendering or capture. All recording mechanisms either require real GPU rendering (PipeWire), keyboard input that can't be simulated (WCAP), or crash on headless (screenshooter).
+
+**Recommendation**: Continue using X11/Xvfb with `ffmpeg -f x11grab` for CI GUI test recording. This approach works reliably and is well-supported.
 
 ## Questions for Wayland Experts
 
