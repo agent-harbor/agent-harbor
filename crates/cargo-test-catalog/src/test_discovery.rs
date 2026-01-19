@@ -223,6 +223,55 @@ pub struct TestAttrs {
     pub test_macro: String,
 }
 
+/// Extracted documentation from a test function.
+///
+/// This struct contains the parsed documentation comment from a test function,
+/// split into a summary line and the full markdown content. This is useful for
+/// generating test catalogs and reports that display test descriptions.
+///
+/// # Fields
+///
+/// - `summary`: The first non-empty, non-directive line of the doc comment
+/// - `details_markdown`: The full doc comment content as markdown
+/// - `raw`: The original unprocessed documentation string from rustdoc
+///
+/// # Example
+///
+/// For a doc comment like:
+/// ```text
+/// /// This is the summary line.
+/// ///
+/// /// This is additional detail about the test.
+/// /// It can span multiple lines.
+/// ```
+///
+/// The resulting `DocComment` would have:
+/// - `summary`: `Some("This is the summary line.")`
+/// - `details_markdown`: `Some("This is the summary line.\n\nThis is additional detail...")`
+/// - `raw`: The same as `details_markdown` (raw docs are processed the same for now)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocComment {
+    /// The first non-empty line of the doc comment (the "summary").
+    ///
+    /// This is typically used as a brief description of the test in catalogs
+    /// and reports. Returns `None` if the doc comment is empty or missing.
+    pub summary: Option<String>,
+
+    /// The full doc comment content as markdown.
+    ///
+    /// This includes the summary line and all subsequent content, preserving
+    /// the original markdown formatting. Returns `None` if the doc comment
+    /// is empty or missing.
+    pub details_markdown: Option<String>,
+
+    /// The raw documentation string from rustdoc.
+    ///
+    /// This is the unprocessed string as provided by rustdoc. For most cases,
+    /// this will be the same as `details_markdown`, but having access to the
+    /// raw form can be useful for debugging or alternative processing.
+    pub raw: Option<String>,
+}
+
 /// A discovered test function with its metadata.
 ///
 /// This struct contains all the information needed to identify, filter,
@@ -258,6 +307,12 @@ pub struct TestFunction {
 
     /// Test-related attributes.
     pub attrs: TestAttrs,
+
+    /// Documentation comment extracted from the test function.
+    ///
+    /// Contains the parsed doc comment with summary and full markdown content.
+    /// The `DocComment::default()` value is used if no documentation is present.
+    pub docs: DocComment,
 }
 
 /// Check if an item is a test function.
@@ -467,6 +522,219 @@ fn is_should_panic_attribute(attr_str: &str) -> bool {
             || content[12..].starts_with('('))
 }
 
+// =============================================================================
+// Documentation Extraction Functions
+// =============================================================================
+
+/// Extract documentation from a rustdoc Item.
+///
+/// This function extracts the documentation comment from an item and parses it
+/// into a `DocComment` structure with a summary line and full markdown content.
+///
+/// # Arguments
+///
+/// * `item` - The rustdoc item to extract documentation from.
+///
+/// # Returns
+///
+/// A `DocComment` struct containing:
+/// - `summary`: The first non-empty line of the doc comment
+/// - `details_markdown`: The full doc comment as markdown
+/// - `raw`: The raw documentation string
+///
+/// All fields will be `None` if the item has no documentation or only whitespace.
+///
+/// # Example
+///
+/// ```no_run
+/// use cargo_test_catalog::parse::{parse_rustdoc_json, iter_all_items};
+/// use cargo_test_catalog::test_discovery::extract_docs;
+/// use std::path::Path;
+///
+/// let krate = parse_rustdoc_json(Path::new("target/doc/my_crate.json"))?;
+///
+/// for (_, item) in iter_all_items(&krate) {
+///     let docs = extract_docs(item);
+///     if let Some(summary) = &docs.summary {
+///         println!("Summary: {}", summary);
+///     }
+/// }
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn extract_docs(item: &Item) -> DocComment {
+    // The docs field in rustdoc Item is Option<String>
+    match &item.docs {
+        Some(docs_str) => {
+            // Check if the docs are effectively empty (only whitespace)
+            let trimmed = docs_str.trim();
+            if trimmed.is_empty() {
+                return DocComment::default();
+            }
+
+            // Parse the summary (first non-empty line)
+            let summary = parse_summary(docs_str);
+
+            // The details_markdown is the full content with leading/trailing whitespace trimmed
+            let details_markdown = Some(trimmed.to_string());
+
+            // Raw is the original string as-is
+            let raw = Some(docs_str.clone());
+
+            DocComment {
+                summary,
+                details_markdown,
+                raw,
+            }
+        }
+        None => DocComment::default(),
+    }
+}
+
+/// Extract the first non-empty line as a summary.
+///
+/// This function parses the documentation string and returns the first line
+/// that contains meaningful content. Blank lines and lines containing only
+/// whitespace are skipped.
+///
+/// # Arguments
+///
+/// * `docs` - The documentation string to parse.
+///
+/// # Returns
+///
+/// The first non-empty line with leading and trailing whitespace trimmed,
+/// or `None` if the documentation is empty or contains only whitespace lines.
+///
+/// # Example
+///
+/// ```
+/// use cargo_test_catalog::test_discovery::parse_summary;
+///
+/// // Simple case
+/// assert_eq!(parse_summary("This is a summary."), Some("This is a summary.".to_string()));
+///
+/// // Multi-line case - returns first non-empty line
+/// let docs = "This is the summary.\n\nMore details here.";
+/// assert_eq!(parse_summary(docs), Some("This is the summary.".to_string()));
+///
+/// // Empty case
+/// assert_eq!(parse_summary(""), None);
+/// assert_eq!(parse_summary("   \n   "), None);
+/// ```
+pub fn parse_summary(docs: &str) -> Option<String> {
+    // Iterate through lines and find the first non-empty one
+    for line in docs.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Strip common markdown formatting from a line for cleaner display.
+///
+/// This is an optional helper function that removes common markdown inline
+/// formatting like bold (`**text**`), italic (`*text*` or `_text_`), and
+/// inline code (`` `code` ``). This can be useful when displaying summaries
+/// in contexts where markdown rendering is not available.
+///
+/// # Arguments
+///
+/// * `line` - The line to strip markdown formatting from.
+///
+/// # Returns
+///
+/// The line with basic markdown formatting removed.
+///
+/// # Note
+///
+/// This function performs basic stripping and may not handle all markdown
+/// edge cases. For full markdown processing, consider using a proper
+/// markdown parsing library.
+///
+/// # Example
+///
+/// ```
+/// use cargo_test_catalog::test_discovery::strip_markdown_formatting;
+///
+/// assert_eq!(strip_markdown_formatting("**bold** text"), "bold text");
+/// assert_eq!(strip_markdown_formatting("`code` example"), "code example");
+/// assert_eq!(strip_markdown_formatting("*italic* word"), "italic word");
+/// ```
+pub fn strip_markdown_formatting(line: &str) -> String {
+    let mut result = line.to_string();
+
+    // Remove inline code (backticks) - handle single backticks
+    // We need to be careful not to mangle code blocks
+    result = strip_inline_markers(&result, '`');
+
+    // Remove bold (**text**)
+    result = strip_double_markers(&result, '*');
+
+    // Remove bold with underscores (__text__)
+    result = strip_double_markers(&result, '_');
+
+    // Remove italic (*text* or _text_) - single markers
+    // Do this after double markers to avoid issues
+    result = strip_single_markers(&result, '*');
+    result = strip_single_markers(&result, '_');
+
+    result
+}
+
+/// Helper to strip paired inline markers like backticks for code.
+fn strip_inline_markers(text: &str, marker: char) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut inside_marker = false;
+
+    for c in text.chars() {
+        if c == marker {
+            // Toggle state - we're either entering or leaving marked section
+            inside_marker = !inside_marker;
+            // Don't add the marker to result
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
+/// Helper to strip double character markers like ** for bold.
+fn strip_double_markers(text: &str, marker: char) -> String {
+    let double = format!("{}{}", marker, marker);
+    text.replace(&double, "")
+}
+
+/// Helper to strip single character markers like * for italic.
+///
+/// Uses a simple toggle approach: when we see a marker, we toggle
+/// "inside emphasis" state and skip the marker character. This works
+/// for properly paired markers. Unpaired markers are preserved.
+fn strip_single_markers(text: &str, marker: char) -> String {
+    // Count markers - if odd number, don't strip (malformed)
+    let marker_count = text.chars().filter(|&c| c == marker).count();
+    if marker_count % 2 != 0 {
+        return text.to_string();
+    }
+
+    // Use the same toggle approach as backticks
+    let mut result = String::with_capacity(text.len());
+    let mut inside_marker = false;
+
+    for c in text.chars() {
+        if c == marker {
+            // Toggle state and skip the marker
+            inside_marker = !inside_marker;
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
 /// Build the full module path for an item in a crate.
 ///
 /// This function constructs the fully qualified path for an item by looking
@@ -603,12 +871,16 @@ pub fn find_all_tests_with_config(krate: &Crate, config: &TestMacroConfig) -> Ve
             line: span.begin.0 as u32,
         });
 
+        // Extract documentation comment
+        let docs = extract_docs(item);
+
         tests.push(TestFunction {
             id: *id,
             name,
             path,
             source,
             attrs,
+            docs,
         });
     }
 
@@ -723,5 +995,86 @@ mod tests {
         assert!(!attrs.is_ignored);
         assert!(!attrs.should_panic);
         assert!(attrs.test_macro.is_empty());
+    }
+
+    // =========================================================================
+    // DocComment and doc extraction tests
+    // =========================================================================
+
+    #[test]
+    fn test_doc_comment_default() {
+        let doc = DocComment::default();
+        assert!(doc.summary.is_none());
+        assert!(doc.details_markdown.is_none());
+        assert!(doc.raw.is_none());
+    }
+
+    #[test]
+    fn test_parse_summary_single_line() {
+        let result = parse_summary("This is a simple test.");
+        assert_eq!(result, Some("This is a simple test.".to_string()));
+    }
+
+    #[test]
+    fn test_parse_summary_multiline() {
+        let docs = "This is the summary line.\n\nThis is additional detail.";
+        let result = parse_summary(docs);
+        assert_eq!(result, Some("This is the summary line.".to_string()));
+    }
+
+    #[test]
+    fn test_parse_summary_empty() {
+        assert_eq!(parse_summary(""), None);
+        assert_eq!(parse_summary("   "), None);
+        assert_eq!(parse_summary("\n\n"), None);
+        assert_eq!(parse_summary("   \n   \n   "), None);
+    }
+
+    #[test]
+    fn test_parse_summary_leading_blank_lines() {
+        let docs = "\n\n  This should be the summary.";
+        let result = parse_summary(docs);
+        assert_eq!(result, Some("This should be the summary.".to_string()));
+    }
+
+    #[test]
+    fn test_parse_summary_trims_whitespace() {
+        let docs = "   Whitespace around summary   ";
+        let result = parse_summary(docs);
+        assert_eq!(result, Some("Whitespace around summary".to_string()));
+    }
+
+    #[test]
+    fn test_strip_markdown_formatting_backticks() {
+        assert_eq!(strip_markdown_formatting("`code` example"), "code example");
+        assert_eq!(
+            strip_markdown_formatting("Use `foo()` and `bar()`"),
+            "Use foo() and bar()"
+        );
+    }
+
+    #[test]
+    fn test_strip_markdown_formatting_bold() {
+        assert_eq!(strip_markdown_formatting("**bold** text"), "bold text");
+        assert_eq!(strip_markdown_formatting("__also bold__"), "also bold");
+    }
+
+    #[test]
+    fn test_strip_markdown_formatting_italic() {
+        assert_eq!(strip_markdown_formatting("*italic* word"), "italic word");
+        assert_eq!(strip_markdown_formatting("_also italic_"), "also italic");
+    }
+
+    #[test]
+    fn test_strip_markdown_formatting_mixed() {
+        let input = "**Bold** and `code` and *italic*";
+        let result = strip_markdown_formatting(input);
+        assert_eq!(result, "Bold and code and italic");
+    }
+
+    #[test]
+    fn test_strip_markdown_formatting_no_formatting() {
+        let input = "Plain text without formatting";
+        assert_eq!(strip_markdown_formatting(input), input);
     }
 }
