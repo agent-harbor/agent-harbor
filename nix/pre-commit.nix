@@ -94,16 +94,6 @@
               files = "\\.(md)$";
             };
 
-            # Ruby formatting/linting (safe auto-correct)
-            rubocop-autocorrect = {
-              enable = false;
-              name = "rubocop --safe-auto-correct";
-              entry = "rubocop -A --force-exclusion";
-              language = "system";
-              pass_filenames = true;
-              files = "\\.(rb|rake)$";
-            };
-
             # Shell formatting
             shfmt = {
               enable = true;
@@ -248,7 +238,6 @@
 
           tools = {
             # Commands invoked by hooks or scripts they call
-            rubocop = pkgs.rubocop;
             markdownlint-cli2 = pkgs.nodePackages.markdownlint-cli2;
             just = pkgs.just; # for the lint-specs hook
             rg = pkgs.ripgrep; # used by check-merge-conflict

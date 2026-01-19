@@ -726,52 +726,6 @@ mod tests {
         assert_eq!(result.environment.get("BAZ"), Some(&"1".to_string()));
     }
 
-    /// Verifies that Ruby-based workflow scripts execute and emit setup directives.
-    #[tokio::test]
-    async fn test_ruby_workflow_command() {
-        let temp_dir = TempDir::new().unwrap();
-        let repo_dir = temp_dir.path().join("repo");
-        std::fs::create_dir(&repo_dir).unwrap();
-
-        // Initialize git repo
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap();
-
-        // Create workflows directory
-        let wf_dir = repo_dir.join(".agents").join("workflows");
-        std::fs::create_dir_all(&wf_dir).unwrap();
-
-        let ruby_script = wf_dir.join("ruby_wf");
-        std::fs::write(
-            &ruby_script,
-            "#!/usr/bin/env ruby\nputs 'ruby works'\nputs '@agents-setup RUBY_FLAG=1'",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&ruby_script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&ruby_script, perms).unwrap();
-        }
-
-        let config = WorkflowConfig {
-            extra_workflow_executables: vec!["ruby_wf".to_string()],
-            repo_workflows_dir: Some(wf_dir),
-        };
-        let processor = WorkflowProcessor::for_repo(config, &repo_dir).unwrap();
-
-        let input = "This task demonstrates a ruby workflow.\n/ruby_wf";
-        let result = processor.process_workflows(input).await.unwrap();
-
-        assert!(result.processed_text.contains("ruby works"));
-        assert!(result.processed_text.contains("This task demonstrates a ruby workflow."));
-        assert_eq!(result.environment.get("RUBY_FLAG"), Some(&"1".to_string()));
-    }
-
     /// Verifies that text workflow files are inlined into the processed output.
     #[tokio::test]
     async fn test_text_workflow_command() {
