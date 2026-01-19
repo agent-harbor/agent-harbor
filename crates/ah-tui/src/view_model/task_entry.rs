@@ -216,6 +216,19 @@ impl TaskEntryViewModel {
         TASK_ENTRY_TOP_BORDER_HEIGHT + input_height + TASK_ENTRY_BOTTOM_STACK_HEIGHT
     }
 
+    /// Parse the working copy mode from advanced options
+    fn parse_working_copy_mode(&self) -> Option<ah_core::WorkingCopyMode> {
+        self.advanced_options.as_ref().and_then(|opts| {
+            match opts.working_copy_mode.as_str() {
+                "auto" => Some(ah_core::WorkingCopyMode::Auto),
+                "cow-overlay" => Some(ah_core::WorkingCopyMode::CowOverlay),
+                "worktree" => Some(ah_core::WorkingCopyMode::Worktree),
+                "in-place" => Some(ah_core::WorkingCopyMode::InPlace),
+                _ => None, // Default to None if unrecognized
+            }
+        })
+    }
+
     /// Handle a keyboard operation on the task entry's description textarea
     pub fn handle_keyboard_operation(
         &mut self,
@@ -1238,7 +1251,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::None,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchAndFocus => {
@@ -1247,7 +1260,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::None,
                     focus: true,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInSplitView => {
@@ -1256,7 +1269,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Auto,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInSplitViewAndFocus => {
@@ -1265,7 +1278,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Auto,
                     focus: true,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInHorizontalSplit => {
@@ -1274,7 +1287,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Horizontal,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             KeyboardOperation::LaunchInVerticalSplit => {
@@ -1283,7 +1296,7 @@ impl TaskEntryViewModel {
                     split_mode: SplitMode::Vertical,
                     focus: false,
                     starting_point: None,
-                    working_copy_mode: None,
+                    working_copy_mode: self.parse_working_copy_mode(),
                 }
             }
             // Operations that don't apply to text editing

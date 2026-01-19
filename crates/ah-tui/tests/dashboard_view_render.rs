@@ -115,6 +115,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-15T14:22:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -185,6 +186,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         timestamp: "2025-01-15T12:15:00Z".to_string(),
         activity: vec!["edit1".to_string(), "edit2".to_string()],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {

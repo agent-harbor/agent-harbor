@@ -157,6 +157,9 @@ pub struct TaskExecution {
     pub timestamp: String,
     pub activity: Vec<String>,                // For active tasks
     pub delivery_status: Vec<DeliveryStatus>, // For completed/merged tasks
+    /// The working directory where the agent executes (after workspace preparation)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<std::path::PathBuf>,
 }
 
 /// Delivery status for completed tasks

@@ -278,6 +278,18 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        CoreSessionEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event that doesn't need to be sent via ACP.
+            // It's used only by the TUI to track the working directory.
+            // Return a minimal notification that will be filtered out downstream.
+            (
+                agent_chunk(""),
+                json!({
+                    "type": "workspace_prepared",
+                    "internal": true,
+                }),
+            )
+        }
         // Fine-grained command trace events from the shim
         CoreSessionEvent::CommandStart {
             execution_id,
