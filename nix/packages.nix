@@ -4,110 +4,19 @@
 # Flake-parts module for all Agent Harbor packages.
 #
 # This module defines all packages using perSystem, following flake-parts conventions.
-# It also exposes helper values via legacyPackages for use by other modules (e.g., devshell.nix).
+# Package lists (like aiCodingAgents) are imported from package-sets.nix via legacyPackages.
 
 { inputs, lib, ... }:
 {
   perSystem =
     {
       pkgs,
-      self',
       inputs',
-      system,
+      self',
       ...
     }:
     let
-      hostIsLinux = pkgs.stdenv.hostPlatform.isLinux;
-
-      # CodeTracer Python recorder package
-      codetracerPythonRecorder = inputs'.codetracer-python-recorder.packages.codetracer-python-recorder;
-
-      # AI coding agent packages (shared between packages and devShells)
-      # Wrapper for opencode from flake input (provides `opencode-local` binary)
-      opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
-        exec ${lib.getExe inputs'.opencode.packages.default} "$@"
-      '';
-
-      # Wrapper for goose from flake input (provides `goose-local` binary)
-      # Note: goose uses legacy `defaultPackage` output instead of `packages`,
-      # so we need to access it via raw inputs with system, not inputs'
-      goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
-        exec ${inputs.goose.defaultPackage.${system}}/bin/goose "$@"
-      '';
-
-      # Claude Code with Playwright MCP pre-configured for browser automation
-      # This wrapper sets up the Playwright MCP with nix-provided chromium browser
-      # Usage: claude-with-playwright [claude-args...]
-      # Example: claude-with-playwright -p "Navigate to example.com and take a snapshot"
-      claude-with-playwright = pkgs.writeShellScriptBin "claude-with-playwright" ''
-        # Determine platform-specific chromium executable path
-        ${
-          if pkgs.stdenv.hostPlatform.isLinux then
-            ''CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"''
-          else
-            ''CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"''
-        }
-
-        # Default profile directory for browser automation
-        PROFILE_DIR="''${PLAYWRIGHT_USER_DATA_DIR:-$HOME/.local/share/agent-browser-profiles/default/browsers/chromium}"
-
-        # Ensure profile directory exists
-        mkdir -p "$PROFILE_DIR"
-
-        # Set Playwright browsers path for the MCP server
-        export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
-
-        # Create MCP configuration JSON
-        MCP_CONFIG=$(cat <<EOF
-        {
-          "mcpServers": {
-            "playwright": {
-              "command": "${pkgs.nodejs}/bin/npx",
-              "args": [
-                "@playwright/mcp@latest",
-                "--browser", "chromium",
-                "--executable-path", "$CHROMIUM_EXECUTABLE",
-                "--user-data-dir", "$PROFILE_DIR"
-              ],
-              "env": {
-                "PLAYWRIGHT_BROWSERS_PATH": "${pkgs.playwright-driver.browsers}"
-              }
-            }
-          }
-        }
-        EOF
-        )
-
-        # Write config to a temporary file
-        CONFIG_FILE=$(mktemp --suffix=.json)
-        echo "$MCP_CONFIG" > "$CONFIG_FILE"
-        trap "rm -f $CONFIG_FILE" EXIT
-
-        # Run Claude Code with the MCP configuration
-        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
-      '';
-
-      aiCodingAgents = [
-        pkgs.goose-cli
-        pkgs.claude-code
-        pkgs.gemini-cli
-        pkgs.opencode
-        pkgs.qwen-code
-        pkgs.cursor-cli
-        pkgs.windsurf
-        inputs'.codex.packages.codex-rs
-        opencode-local-wrapper
-        goose-local-wrapper
-        claude-with-playwright
-        inputs'.nix-ai-tools.packages.copilot-cli
-        inputs'.nix-ai-tools.packages.crush
-        # inputs'.nix-ai-tools.packages.groq-code-cli
-        inputs'.nix-ai-tools.packages.amp
-        inputs'.nix-ai-tools.packages.claude-code-acp
-        inputs'.nix-ai-tools.packages.codex-acp
-        inputs'.nix-ai-tools.packages.ccusage
-        inputs'.nix-ai-tools.packages.ccusage-codex
-      ];
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
 
       # Rust workspace source files
       fs = lib.fileset;
@@ -175,7 +84,7 @@
           pkgs.openssl
           pkgs.zlib
         ]
-        ++ pkgs.lib.optionals hostIsLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--bin"
           "ah"
@@ -214,7 +123,7 @@
           pkgs.openssl
           pkgs.zlib
         ]
-        ++ pkgs.lib.optionals hostIsLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--bin"
           "ah-fs-snapshots-daemon"
@@ -277,7 +186,7 @@
           pkgs.openssl
           pkgs.zlib
         ]
-        ++ pkgs.lib.optionals hostIsLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
           "--bin"
           "ah-followerd"
@@ -336,15 +245,14 @@
       };
 
       # Linux VM builders for multi-OS testing (Linux only)
-      linuxVMBuilder =
-        if hostIsLinux then import ./vm-recipes/builders/linux { inherit pkgs lib; } else null;
+      linuxVMBuilder = if isLinux then import ./vm-recipes/builders/linux { inherit pkgs lib; } else null;
 
       # Ubuntu 24.04 VM with cloud-init for testing
       # This VM boots Ubuntu 24.04 with SSH access on port 2224
       # User: agent (key-based auth only)
       # Boot time: <60 seconds
       ubuntu-2404-vm =
-        if hostIsLinux then
+        if isLinux then
           linuxVMBuilder.makeLinuxVM {
             name = "ubuntu-2404-vm";
             cloudImage = ubuntu-cloud-image-2404;
@@ -365,7 +273,7 @@
       # User: agent (key-based auth only)
       # Boot time: <90 seconds (includes Nix installation)
       ubuntu-2404-vm-with-nix =
-        if hostIsLinux then
+        if isLinux then
           linuxVMBuilder.makeLinuxVM {
             name = "ubuntu-2404-vm-with-nix";
             cloudImage = ubuntu-cloud-image-2404;
@@ -387,7 +295,7 @@
       # User: agent (key-based auth only)
       # Boot time: <90 seconds (includes Nix installation + binary deployment)
       ubuntu-2404-vm-with-followerd =
-        if hostIsLinux then
+        if isLinux then
           linuxVMBuilder.makeLinuxVM {
             name = "ubuntu-2404-vm-with-followerd";
             cloudImage = ubuntu-cloud-image-2404;
@@ -405,39 +313,31 @@
 
     in
     {
-      # Expose AI coding agents list for devshell.nix
-      legacyPackages = {
-        inherit aiCodingAgents;
-        inherit codetracerPythonRecorder;
-      };
-
-      packages =
-        {
-          ah = ah-binary;
-          ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
-          ah-followerd = ah-followerd-binary;
-          agent-harbor = agent-harbor;
-          sandbox-tools = sandbox-tools;
-          pjdfstest = pjdfstest;
-          sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
-          codetracer-python-recorder = codetracerPythonRecorder;
-          claude-with-playwright = claude-with-playwright;
-          ubuntu-cloud-image-2404 = ubuntu-cloud-image-2404;
-          ubuntu-cloud-image-2204 = ubuntu-cloud-image-2204;
-          default = ah-binary;
-        }
-        // (if hostIsLinux && ubuntu-2404-vm != null then { ubuntu-2404-vm = ubuntu-2404-vm; } else { })
-        // (
-          if hostIsLinux && ubuntu-2404-vm-with-nix != null then
-            { ubuntu-2404-vm-with-nix = ubuntu-2404-vm-with-nix; }
-          else
-            { }
-        )
-        // (
-          if hostIsLinux && ubuntu-2404-vm-with-followerd != null then
-            { ubuntu-2404-vm-with-followerd = ubuntu-2404-vm-with-followerd; }
-          else
-            { }
-        );
+      packages = {
+        ah = ah-binary;
+        ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
+        ah-followerd = ah-followerd-binary;
+        agent-harbor = agent-harbor;
+        sandbox-tools = sandbox-tools;
+        pjdfstest = pjdfstest;
+        sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
+        claude-with-playwright = self'.legacyPackages.claude-with-playwright;
+        ubuntu-cloud-image-2404 = ubuntu-cloud-image-2404;
+        ubuntu-cloud-image-2204 = ubuntu-cloud-image-2204;
+        default = ah-binary;
+      }
+      // (if isLinux && ubuntu-2404-vm != null then { ubuntu-2404-vm = ubuntu-2404-vm; } else { })
+      // (
+        if isLinux && ubuntu-2404-vm-with-nix != null then
+          { ubuntu-2404-vm-with-nix = ubuntu-2404-vm-with-nix; }
+        else
+          { }
+      )
+      // (
+        if isLinux && ubuntu-2404-vm-with-followerd != null then
+          { ubuntu-2404-vm-with-followerd = ubuntu-2404-vm-with-followerd; }
+        else
+          { }
+      );
     };
 }

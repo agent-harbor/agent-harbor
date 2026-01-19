@@ -239,7 +239,7 @@
           tools = {
             # Commands invoked by hooks or scripts they call
             markdownlint-cli2 = pkgs.nodePackages.markdownlint-cli2;
-            just = pkgs.just; # for the lint-specs hook
+            inherit (pkgs) just; # for the lint-specs hook
             rg = pkgs.ripgrep; # used by check-merge-conflict
             mmdc = pkgs.nodePackages."@mermaid-js/mermaid-cli"; # used by md-mermaid-check via just lint-specs
           };

@@ -1,0 +1,289 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Flake-parts module for package sets (lists of related packages).
+#
+# This module defines reusable package lists via legacyPackages, following flake-parts
+# conventions. These sets can be consumed by other modules (packages.nix, devshell.nix)
+# to avoid duplication and provide a single source of truth for package groupings.
+#
+# Package sets defined here:
+# - aiCodingAgents: AI-powered coding assistants and related tools
+# - terminalMultiplexers: Terminal multiplexer applications (tmux, screen, zellij)
+# - terminalEmulators: Terminal emulator applications (kitty, wezterm, etc.)
+# - textEditorsWithTerminal: Text editors with integrated terminal/multiplexing support
+# - videoTools: Cross-platform video recording and playback tools
+# - guiTestTools: GUI testing tools for headless environments (Linux-only)
+# - containerRuntimes: Container runtime and orchestration tools (Linux-only)
+# - vaapiSupport: VA-API hardware video encoding support (Linux-only)
+
+{ inputs, lib, ... }:
+{
+  perSystem =
+    {
+      pkgs,
+      inputs',
+      system,
+      ...
+    }:
+    let
+      inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
+
+      # Wrapper for opencode from flake input (provides `opencode-local` binary)
+      opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
+        exec ${lib.getExe inputs'.opencode.packages.default} "$@"
+      '';
+
+      # Wrapper for goose from flake input (provides `goose-local` binary)
+      # Note: goose uses legacy `defaultPackage` output instead of `packages`,
+      # so we need to access it via raw inputs with system, not inputs'
+      goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
+        exec ${inputs.goose.defaultPackage.${system}}/bin/goose "$@"
+      '';
+
+      # Claude Code with Playwright MCP pre-configured for browser automation
+      # This wrapper sets up the Playwright MCP with nix-provided chromium browser
+      # Usage: claude-with-playwright [claude-args...]
+      # Example: claude-with-playwright -p "Navigate to example.com and take a snapshot"
+      claude-with-playwright = pkgs.writeShellScriptBin "claude-with-playwright" ''
+        # Determine platform-specific chromium executable path
+        ${
+          if isLinux then
+            ''CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"''
+          else
+            ''CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"''
+        }
+
+        # Default profile directory for browser automation
+        PROFILE_DIR="''${PLAYWRIGHT_USER_DATA_DIR:-$HOME/.local/share/agent-browser-profiles/default/browsers/chromium}"
+
+        # Ensure profile directory exists
+        mkdir -p "$PROFILE_DIR"
+
+        # Set Playwright browsers path for the MCP server
+        export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+
+        # Create MCP configuration JSON
+        MCP_CONFIG=$(cat <<EOF
+        {
+          "mcpServers": {
+            "playwright": {
+              "command": "${pkgs.nodejs}/bin/npx",
+              "args": [
+                "@playwright/mcp@latest",
+                "--browser", "chromium",
+                "--executable-path", "$CHROMIUM_EXECUTABLE",
+                "--user-data-dir", "$PROFILE_DIR"
+              ],
+              "env": {
+                "PLAYWRIGHT_BROWSERS_PATH": "${pkgs.playwright-driver.browsers}"
+              }
+            }
+          }
+        }
+        EOF
+        )
+
+        # Write config to a temporary file
+        CONFIG_FILE=$(mktemp --suffix=.json)
+        echo "$MCP_CONFIG" > "$CONFIG_FILE"
+        trap "rm -f $CONFIG_FILE" EXIT
+
+        # Run Claude Code with the MCP configuration
+        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
+      '';
+
+      # Patched wf-recorder for headless Wayland recording
+      # The upstream wf-recorder has a bug where headless wlroots compositors produce
+      # frames with inconsistent colorspace metadata, causing FFmpeg's buffersrc filter
+      # to reject frames after the first one. This patch normalizes colorspace metadata
+      # on every frame before passing to FFmpeg.
+      # See: nix/patches/wf-recorder-headless-colorspace.patch
+      wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          ./patches/wf-recorder-headless-colorspace.patch
+        ];
+      });
+
+    in
+    {
+      legacyPackages = {
+        # AI-powered coding assistants and related tools
+        # Includes both nixpkgs packages and external flake inputs
+        aiCodingAgents = [
+          pkgs.goose-cli
+          pkgs.claude-code
+          pkgs.gemini-cli
+          pkgs.opencode
+          pkgs.qwen-code
+          pkgs.cursor-cli
+          pkgs.windsurf
+          inputs'.codex.packages.codex-rs
+          opencode-local-wrapper
+          goose-local-wrapper
+          claude-with-playwright
+          inputs'.nix-ai-tools.packages.copilot-cli
+          inputs'.nix-ai-tools.packages.crush
+          # inputs'.nix-ai-tools.packages.groq-code-cli
+          inputs'.nix-ai-tools.packages.amp
+          inputs'.nix-ai-tools.packages.claude-code-acp
+          inputs'.nix-ai-tools.packages.codex-acp
+          inputs'.nix-ai-tools.packages.ccusage
+          inputs'.nix-ai-tools.packages.ccusage-codex
+        ];
+
+        # Claude with Playwright wrapper (also in aiCodingAgents, but exposed separately for packages.nix)
+        inherit claude-with-playwright;
+
+        # Terminal multiplexer applications
+        # Tools for managing multiple terminal sessions within a single window
+        terminalMultiplexers = [
+          pkgs.tmux
+          pkgs.screen
+          pkgs.zellij
+        ];
+
+        # Terminal emulator applications
+        # GUI applications that provide terminal access
+        terminalEmulators = [
+          pkgs.kitty
+          pkgs.wezterm
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.tilix
+          pkgs.ghostty
+        ]
+        ++ pkgs.lib.optionals isDarwin [
+          pkgs.iterm2
+        ];
+
+        # Text editors with integrated terminal or multiplexing support
+        # Editors commonly used for terminal-based development workflows
+        textEditorsWithTerminal = [
+          pkgs.neovim
+          pkgs.vim
+          pkgs.emacs
+        ];
+
+        # All terminal/multiplexer testing tools combined
+        # Convenience set for devshell that includes all of the above plus ncurses
+        terminalTestTools = [
+          pkgs.ncurses # Terminal capability library, useful for testing
+        ]
+        ++ [
+          pkgs.tmux
+          pkgs.screen
+          pkgs.zellij
+        ]
+        ++ [
+          pkgs.kitty
+          pkgs.wezterm
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.tilix
+          pkgs.ghostty
+        ]
+        ++ pkgs.lib.optionals isDarwin [
+          pkgs.iterm2
+        ]
+        ++ [
+          pkgs.neovim
+          pkgs.vim
+          pkgs.emacs
+        ];
+
+        # Cross-platform video tools for testing and recording
+        videoTools = [
+          pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
+          pkgs.mpv # Video player for live streaming
+        ];
+
+        # VA-API support for hardware-accelerated video encoding (Linux-only)
+        # Required for wl-screenrec and other hardware-accelerated video tools
+        vaapiSupport = pkgs.lib.optionals isLinux [
+          pkgs.libva # VA-API library
+          pkgs.libva-utils # vainfo and other VA-API utilities
+          pkgs.intel-media-driver # Intel VAAPI driver for newer Intel GPUs (Broadwell+)
+        ];
+
+        # GUI testing tools for headless environments (Linux-only)
+        # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
+        guiTestTools = pkgs.lib.optionals isLinux [
+          pkgs.xorg.xorgserver # Xvfb for virtual display
+          pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+          pkgs.weston # Wayland compositor for headless testing
+          # Sway: full-featured wlroots compositor with proper headless output management
+          # (has an active render loop, unlike cage which sleeps when no window is mapped)
+          pkgs.sway
+          pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
+          # (Note: cage sleeps when no window is mapped, making video recording timing-sensitive)
+          pkgs.wayland-utils # wayland-info for verifying Wayland is working
+          wf-recorder-patched # Patched Wayland video recording (fixes headless colorspace bug)
+          pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)
+        ];
+
+        # Container runtimes for testing container workloads in sandbox (Linux-only)
+        containerRuntimes = pkgs.lib.optionals isLinux [
+          pkgs.docker
+          pkgs.podman
+          pkgs.docker-compose
+          pkgs.incus
+        ];
+
+        # Version control systems
+        versionControlSystems = [
+          pkgs.git
+          pkgs.lazygit
+          pkgs.fossil
+          pkgs.mercurial
+          pkgs.jujutsu
+        ];
+
+        # Markdown and documentation tools
+        markdownTools = [
+          pkgs.nodePackages.markdownlint-cli2
+          pkgs.lychee
+          pkgs.vale
+          pkgs.nodePackages.cspell
+          pkgs.nodePackages.prettier
+          (pkgs.nodePackages."@mermaid-js/mermaid-cli")
+        ];
+
+        # Code formatting and linting tools
+        formattingTools = [
+          pkgs.shfmt
+          pkgs.taplo
+          pkgs.addlicense
+          pkgs.nodePackages."@commitlint/cli"
+        ];
+
+        # Cargo/Rust development tools
+        cargoTools = [
+          pkgs.cargo-outdated
+          pkgs.cargo-nextest
+          pkgs.cargo-insta
+        ];
+
+        # Autotools for building C projects
+        autotoolsBuildDeps = [
+          pkgs.autoconf
+          pkgs.automake
+          pkgs.libtool
+        ];
+
+        # Playwright and browser testing tools
+        playwrightTools = [
+          pkgs.playwright-driver
+          pkgs.playwright-driver.browsers
+        ];
+
+        # Native build tooling for Rust crates needing system libs
+        nativeBuildTools = [
+          pkgs.pkg-config
+          pkgs.openssl
+          pkgs.openssl.dev
+          pkgs.zlib.dev
+        ];
+      };
+    };
+}
