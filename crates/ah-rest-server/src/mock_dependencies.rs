@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
-    auto_snapshot,
+    AcpAgentSpawnConfig, AcpBridge, auto_snapshot,
     config::ServerConfig,
     dependencies::TaskController,
     models::{InMemorySessionStore, InternalSession, SessionStore},
@@ -863,4 +863,259 @@ impl ScenarioSessionStore {
 
 fn current_timestamp() -> u64 {
     Utc::now().timestamp_millis() as u64
+}
+
+/// Session store that spawns real ACP agents via AcpBridge.
+///
+/// This store wraps InMemorySessionStore and spawns actual agent processes
+/// when sessions are created with `acp_stdio_launch_command`. This is used
+/// for E2E testing where we want to exercise the real ACP communication path
+/// (RestTaskHarness M3) rather than scenario playback.
+///
+/// # Architecture
+///
+/// When `create_session` is called with an agent that has `acp_stdio_launch_command`:
+/// 1. Session is created in the underlying InMemorySessionStore
+/// 2. AcpBridge spawns the agent process (e.g., mock-agent)
+/// 3. Agent sends ACP messages → AcpBridge handles them → events flow to session store
+/// 4. SSE subscribers receive events as they're generated
+///
+/// # Usage
+///
+/// ```rust,ignore
+/// let store = AcpBridgeSessionStore::new(working_dir);
+/// let deps = RealAgentDependencies::new(config, store).await?;
+/// let server = Server::with_state(config, deps.into_state()).await?;
+/// ```
+#[derive(Clone)]
+pub struct AcpBridgeSessionStore {
+    inner: Arc<AcpBridgeSessionStoreInner>,
+}
+
+struct AcpBridgeSessionStoreInner {
+    /// Underlying session store for persistence (wrapped in Arc for sharing with bridge)
+    store: Arc<InMemorySessionStore>,
+
+    /// ACP bridge for spawning and managing agents
+    bridge: AcpBridge,
+
+    /// Working directory for agent sessions (where files are created)
+    working_dir: PathBuf,
+}
+
+impl AcpBridgeSessionStore {
+    /// Create a new AcpBridgeSessionStore with the given working directory.
+    ///
+    /// The working directory is where agent sessions will operate - file reads/writes
+    /// will be scoped to this directory for security.
+    pub fn new(working_dir: PathBuf) -> Self {
+        // Create the store in an Arc so we can share it with the bridge
+        let store = Arc::new(InMemorySessionStore::new());
+        // The bridge needs a reference to the session store to emit events
+        let bridge = AcpBridge::new(Arc::clone(&store) as Arc<dyn SessionStore>);
+
+        Self {
+            inner: Arc::new(AcpBridgeSessionStoreInner {
+                store,
+                bridge,
+                working_dir,
+            }),
+        }
+    }
+
+    /// Get a reference to the underlying AcpBridge.
+    ///
+    /// This allows external code to interact with spawned agents directly.
+    pub fn bridge(&self) -> &AcpBridge {
+        &self.inner.bridge
+    }
+
+    /// Spawn an agent for the given session.
+    ///
+    /// This is called internally when a session is created with `acp_stdio_launch_command`,
+    /// but can also be called externally if needed for testing.
+    pub async fn spawn_agent_for_session(
+        &self,
+        session_id: &str,
+        launch_command: &ah_domain_types::AcpLaunchCommand,
+        prompt: &str,
+    ) -> Result<()> {
+        let config = AcpAgentSpawnConfig {
+            launch_command: launch_command.clone(),
+            working_dir: self.inner.working_dir.clone(),
+            session_id: session_id.to_string(),
+            prompt: prompt.to_string(),
+            protocol_version: 1,
+        };
+
+        self.inner.bridge.spawn_agent(config).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionStore for AcpBridgeSessionStore {
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        // Create sessions in the underlying store
+        let session_ids = self.inner.store.create_session(request).await?;
+
+        // Spawn agents for sessions that have acp_stdio_launch_command
+        for (agent_idx, agent_config) in request.agents.iter().enumerate() {
+            if let Some(ref launch_cmd) = agent_config.acp_stdio_launch_command {
+                // Calculate which session IDs belong to this agent config
+                let start_idx: usize = request.agents.iter().take(agent_idx).map(|a| a.count).sum();
+
+                for instance_idx in 0..agent_config.count {
+                    let session_idx = start_idx + instance_idx;
+                    if session_idx < session_ids.len() {
+                        let session_id = &session_ids[session_idx];
+
+                        tracing::info!(
+                            session_id = %session_id,
+                            command = %launch_cmd.to_command_string(),
+                            "Spawning ACP agent for session"
+                        );
+
+                        // Spawn the agent
+                        if let Err(e) = self
+                            .spawn_agent_for_session(session_id, launch_cmd, &request.prompt)
+                            .await
+                        {
+                            tracing::error!(
+                                session_id = %session_id,
+                                error = %e,
+                                "Failed to spawn ACP agent for session"
+                            );
+                            // Update session status to failed
+                            let _ = self
+                                .inner
+                                .store
+                                .add_session_event(
+                                    session_id,
+                                    SessionEvent::status(
+                                        SessionStatus::Failed,
+                                        current_timestamp(),
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(session_ids)
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.store.get_session(session_id).await
+    }
+
+    async fn update_session(
+        &self,
+        session_id: &str,
+        session: &InternalSession,
+    ) -> anyhow::Result<()> {
+        self.inner.store.update_session(session_id, session).await
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        // Stop the agent if running
+        let _ = self.inner.bridge.stop_agent(session_id).await;
+        self.inner.store.delete_session(session_id).await
+    }
+
+    async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
+        self.inner.store.list_sessions(filters).await
+    }
+
+    async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        self.inner.store.add_session_event(session_id, event).await
+    }
+
+    async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()> {
+        self.inner.store.add_session_log(session_id, log).await
+    }
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        query: &LogQuery,
+    ) -> anyhow::Result<Vec<LogEntry>> {
+        self.inner.store.get_session_logs(session_id, query).await
+    }
+
+    async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        self.inner.store.get_session_events(session_id).await
+    }
+
+    fn subscribe_session_events(
+        &self,
+        session_id: &str,
+    ) -> Option<broadcast::Receiver<SessionEvent>> {
+        self.inner.store.subscribe_session_events(session_id)
+    }
+}
+
+/// Dependency wiring for the REST server with real ACP agent spawning.
+///
+/// This is the counterpart to MockServerDependencies for E2E testing scenarios
+/// where we want to spawn actual agents (like mock-agent) and exercise the
+/// full ACP communication pipeline.
+///
+/// # Key Differences from MockServerDependencies
+///
+/// - Uses `AcpBridgeSessionStore` instead of `ScenarioSessionStore`
+/// - Spawns real agent processes via `AcpBridge`
+/// - Agents communicate via ACP over stdio
+/// - Events flow from agent → AcpBridge → SessionStore → SSE subscribers
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let deps = RealAgentDependencies::new(config, working_dir).await?;
+/// let server = Server::with_state(config, deps.into_state()).await?;
+/// ```
+pub struct RealAgentDependencies {
+    state: AppState,
+    /// Exposed for tests that need to access the session store directly
+    session_store: AcpBridgeSessionStore,
+}
+
+impl RealAgentDependencies {
+    /// Create new dependencies that spawn real ACP agents.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Server configuration
+    /// * `working_dir` - Working directory for agent sessions
+    pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
+        let db = Arc::new(Database::open_in_memory()?);
+        let session_store = AcpBridgeSessionStore::new(working_dir);
+
+        let state = AppState {
+            db,
+            config,
+            session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
+            task_controller: Some(Arc::new(MockTaskController::default())),
+            agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        };
+
+        Ok(Self {
+            state,
+            session_store,
+        })
+    }
+
+    /// Get a reference to the session store.
+    ///
+    /// This is useful for tests that need to access the AcpBridge directly.
+    pub fn session_store(&self) -> &AcpBridgeSessionStore {
+        &self.session_store
+    }
+
+    /// Consume the dependency builder and return the resulting app state.
+    pub fn into_state(self) -> AppState {
+        self.state
+    }
 }

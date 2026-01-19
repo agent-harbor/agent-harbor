@@ -41,11 +41,7 @@ use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
-use ah_rest_server::{
-    Server,
-    config::ServerConfig,
-    mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions},
-};
+use ah_rest_server::{Server, config::ServerConfig, mock_dependencies::RealAgentDependencies};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -153,14 +149,14 @@ impl RestTaskHarness {
             ..Default::default()
         };
 
-        // Create mock dependencies with scenario playback
-        // The ScenarioSessionStore will play back events from the scenario file,
-        // eliminating the need to actually spawn mock-agent
-        let scenario_options =
-            ScenarioPlaybackOptions::with_files(vec![self.scenario_path.clone()]);
-        let deps = MockServerDependencies::with_options(config.clone(), scenario_options)
+        // Create dependencies with real agent spawning via AcpBridge.
+        // When sessions are created with acp_stdio_launch_command, the AcpBridge
+        // will spawn the actual mock-agent process and handle ACP communication.
+        // This enables the full M3 event flow:
+        //   mock-agent → AcpBridge → SessionStore → SSE → RestTaskManager
+        let deps = RealAgentDependencies::new(config.clone(), self.working_dir.clone())
             .await
-            .context("Failed to create mock dependencies with scenario")?;
+            .context("Failed to create real agent dependencies")?;
 
         // Create and start the server
         let server = Server::with_state(config, deps.into_state())
