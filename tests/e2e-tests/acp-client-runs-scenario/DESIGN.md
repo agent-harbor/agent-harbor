@@ -1,0 +1,857 @@
+# ACP Client Runs Scenario - Technical Design
+
+This document describes the technical architecture of the E2E test infrastructure
+for validating Agent Client Protocol (ACP) compliance across multiple AI coding agents.
+
+## Table of Contents
+
+- [Architecture Overview](#architecture-overview)
+- [Test Harness Abstraction](#test-harness-abstraction)
+- [Three Delivery Mechanisms](#three-delivery-mechanisms)
+- [Matrix Testing Infrastructure](#matrix-testing-infrastructure)
+- [Agent Types and Capabilities](#agent-types-and-capabilities)
+- [Event Flow and Conversion](#event-flow-and-conversion)
+- [Key Components](#key-components)
+- [Source File Organization](#source-file-organization)
+
+## Architecture Overview
+
+The test infrastructure validates ACP protocol compliance through a unified abstraction
+that supports multiple delivery mechanisms:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         UNIFIED TEST HARNESS                                │
+│                                                                             │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │                      TestHarness Trait                               │   │
+│  │  • send_prompt(prompt) → Vec<TestEvent>                             │   │
+│  │  • inject_tool_result(tool_id, result)                              │   │
+│  │  • last_stop_reason() → Option<StopReason>                          │   │
+│  │  • cleanup()                                                         │   │
+│  └──────────────────────┬──────────────────────────────────────────────┘   │
+│                         │                                                   │
+│         ┌───────────────┼───────────────┬───────────────┐                  │
+│         ▼               ▼               ▼               │                  │
+│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐       │                  │
+│  │ AcpClient   │ │ LocalTask   │ │ RestTask    │       │                  │
+│  │ Harness     │ │ Harness     │ │ Harness     │       │                  │
+│  └──────┬──────┘ └──────┬──────┘ └──────┬──────┘       │                  │
+│         │               │               │               │                  │
+│         ▼               ▼               ▼               │                  │
+│  ┌─────────────────────────────────────────────────────┴────────────────┐ │
+│  │                    Shared Test Infrastructure                         │ │
+│  │  • Scenario files (tests/scenarios/*.yaml)                           │ │
+│  │  • Mock-agent for deterministic responses                            │ │
+│  │  • LLM API Proxy for API translation testing                         │ │
+│  │  • TestEvent abstraction for unified assertions                      │ │
+│  └──────────────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Design Goals
+
+1. **Protocol-Independent Testing**: Write tests once, run across all delivery mechanisms
+2. **Agent-Aware Assertions**: Handle known quirks and behavioral differences per agent
+3. **Event Parity Validation**: Verify same scenario produces equivalent events everywhere
+4. **Graceful Degradation**: Skip unavailable agents/harnesses instead of failing
+5. **Process Lifecycle Management**: Clean startup and shutdown with timeout handling
+
+### Test Architecture Philosophy: Mock Only the LLM
+
+These integration tests mock **only the LLM Provider** - everything else executes for real:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         TEST EXECUTION FLOW                                  │
+│                                                                             │
+│  ┌──────────────┐     ┌──────────────┐     ┌──────────────┐                │
+│  │ LLM API      │     │ Real Agent   │     │ TestAcpClient │               │
+│  │ Proxy        │     │ (OpenCode,   │     │ (implements   │               │
+│  │ (MOCKED)     │◀───▶│ Codex, etc.) │◀───▶│ ACP Client)   │               │
+│  │              │     │              │     │               │               │
+│  │ Returns      │     │ Processes    │     │ ACTUALLY      │               │
+│  │ scripted LLM │     │ prompts,     │     │ EXECUTES      │               │
+│  │ responses    │     │ invokes      │     │ tools on test │               │
+│  └──────────────┘     │ tools        │     │ filesystem    │               │
+│                       └──────────────┘     └───────┬───────┘               │
+│                                                    │                        │
+│                                                    ▼                        │
+│                                            ┌──────────────┐                │
+│                                            │ Test         │                │
+│                                            │ Filesystem   │                │
+│                                            │ (real files, │                │
+│                                            │ real effects)│                │
+│                                            └──────────────┘                │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**What is mocked:**
+
+- LLM API responses (via scenario YAML files loaded by LLM API Proxy)
+
+**What runs for real:**
+
+- Agent binary (OpenCode, Codex, Claude Code, Goose)
+- ACP protocol communication
+- Tool execution (file reads, writes, terminal commands)
+- Filesystem side-effects
+
+**Why this architecture:**
+
+- Tests the complete agent → ACP → tool execution → result pipeline
+- Catches real integration issues between components
+- Only the non-deterministic part (LLM) is scripted
+- Assertions can verify actual filesystem state
+
+### Understanding ACP Protocol Roles
+
+The ACP (Agent Client Protocol) has a **counterintuitive naming convention** that frequently
+causes confusion. The roles are:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        ACP PROTOCOL ROLES                                   │
+│                                                                             │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │ AGENT (ACP Server Role)                                              │   │
+│  │                                                                       │   │
+│  │ • The AI coding agent (OpenCode, Codex, Claude Code, mock-agent)     │   │
+│  │ • DECIDES what tools to invoke based on LLM responses                │   │
+│  │ • REQUESTS tool execution by calling ACP Client methods:             │   │
+│  │   - terminal/create, terminal/output, terminal/waitForExit           │   │
+│  │   - readTextFile, writeTextFile                                      │   │
+│  │   - requestPermission                                                │   │
+│  │ • SENDS notifications about its state (AgentMessageChunk, ToolCall)  │   │
+│  └─────────────────────────────────────────────────────────────────────┘   │
+│                              │                                              │
+│                              │ ACP JSON-RPC (bidirectional)                 │
+│                              ▼                                              │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │ ACP CLIENT (ACP Client Role)                                         │   │
+│  │                                                                       │   │
+│  │ • The host application (TestAcpClient, REST Server, ah-tui)          │   │
+│  │ • EXECUTES tools when the agent requests them                        │   │
+│  │ • PROVIDES filesystem access, terminal execution, permissions        │   │
+│  │ • RECEIVES notifications and forwards them to the user/test          │   │
+│  └─────────────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Key insight:** When mock-agent requests `terminal/create` with a command, the **ACP Client**
+(not the agent) actually executes that command. The agent just decides WHAT to run; the
+client decides HOW to run it and provides the results back.
+
+**In different contexts:**
+
+| Context          | Agent (ACP Server)           | ACP Client (executes tools)                 |
+| ---------------- | ---------------------------- | ------------------------------------------- |
+| AcpClientHarness | Real agent (OpenCode, Codex) | TestAcpClient in test code                  |
+| LocalTaskHarness | mock-agent                   | `ah agent start --agent acp` infrastructure |
+| RestTaskHarness  | mock-agent (ideally)         | REST Server's ACP client                    |
+| Production       | Real agent                   | `ah-tui` or REST Server                     |
+
+**Common confusion:** The REST server is simultaneously:
+
+- An **HTTP server** for RestTaskManager (serves REST API)
+- An **ACP Client** for mock-agent (executes tools the agent requests)
+
+## Test Harness Abstraction
+
+### TestHarness Trait
+
+The core abstraction enabling interchangeable harness implementations:
+
+```rust
+// src/test_harness.rs
+
+#[async_trait(?Send)]
+pub trait TestHarness: Send + Sync {
+    /// Send a prompt and collect all resulting events
+    async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>>;
+
+    /// Inject a tool result for a pending tool call
+    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()>;
+
+    /// Get the stop reason from the last prompt response
+    fn last_stop_reason(&self) -> Option<StopReason>;
+
+    /// Clean up resources (processes, connections, temp files)
+    async fn cleanup(&mut self) -> Result<()>;
+}
+```
+
+The `?Send` bound allows harnesses that use `!Send` futures (required for AcpClientHarness
+which uses `LocalSet` for its async runtime).
+
+### TestEvent Enum
+
+Protocol-agnostic event representation for unified assertions:
+
+```rust
+pub enum TestEvent {
+    /// Agent's text response (from AgentMessageChunk or TaskEvent)
+    Text { content: String, ts: DateTime<Utc> },
+
+    /// Tool invocation (from ToolCall or TaskEvent::ToolUse)
+    ToolUse {
+        name: String,
+        args: serde_json::Value,
+        execution_id: String,
+        ts: DateTime<Utc>,
+    },
+
+    /// Tool execution result
+    ToolResult {
+        name: String,
+        output: String,
+        execution_id: String,
+        ts: DateTime<Utc>,
+    },
+
+    /// Internal reasoning (Anthropic thinking blocks)
+    Thinking { content: String, ts: DateTime<Utc> },
+
+    /// State transition
+    Status { state: TestState, ts: DateTime<Utc> },
+
+    /// File modification
+    FileEdit { path: String, description: String, ts: DateTime<Utc> },
+
+    /// File read operation
+    FileRead { path: String, ts: DateTime<Utc> },
+
+    /// Log message
+    Log { level: String, message: String, ts: DateTime<Utc> },
+}
+```
+
+### HarnessConfig
+
+Common configuration for all harness types:
+
+```rust
+pub struct HarnessConfig {
+    /// Path to the scenario YAML file
+    pub scenario_path: PathBuf,
+
+    /// Maximum time to wait for operations
+    pub timeout: Duration,
+
+    /// Working directory for agent operations
+    pub working_dir: PathBuf,
+}
+```
+
+## Three Delivery Mechanisms
+
+### 1. AcpClientHarness (Direct ACP)
+
+**File**: `src/acp_harness.rs`
+
+Direct JSON-RPC communication with agents over stdio. This is the most direct
+path for testing ACP protocol compliance.
+
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│ Test Runner  │────▶│ LLM API      │◀────│ Real Agent   │
+│              │     │ Proxy        │     │ (OpenCode,   │
+│ ACP Client   │────▶│ (mock LLM)   │     │  Codex, etc) │
+│ (JSON-RPC)   │     └──────────────┘     └──────────────┘
+└──────────────┘
+```
+
+**Event Flow**:
+
+1. Test spawns LLM API Proxy with scenario file
+2. Test spawns agent (OpenCode, Codex, etc.) pointing to proxy
+3. Test connects via ACP JSON-RPC over agent's stdio
+4. Sends `prompt` request, receives `SessionNotification` events
+5. Converts ACP protocol messages to `TestEvent`
+
+**Key Components**:
+
+- `TestOrchestrator`: Manages proxy and agent lifecycle
+- `TestAcpClient`: Implements ACP `Client` trait for agent requests
+- `ProxyHandle`: LLM API Proxy process management
+- `AgentHandle`: Agent process management
+
+**Implementation Notes**:
+
+- Uses `tokio::task::LocalSet` because ACP futures are `!Send`
+- Requires real agent binaries (OpenCode, Codex, ClaudeCode)
+- Tests actual LLM API translation through the proxy
+
+**Known Limitations**:
+
+- **Cannot use MockAgent**: AcpClientHarness requires real agents that connect to
+  the LLM API Proxy. MockAgent reads scenarios directly and doesn't use the proxy.
+- **Builder LocalSet constraints**: `AcpHarnessBuilder.build()` has issues with
+  `block_in_place` inside LocalSet. Tests typically manually orchestrate instead
+  of using the builder directly.
+
+**Tool Execution**: When the agent invokes tools (e.g., read_text_file, create_terminal),
+`TestAcpClient` handles these requests automatically by actually executing them on the
+test filesystem. The `inject_tool_result()` method is a placeholder for optional
+simulation mode and is NOT used in normal integration tests.
+
+### 2. LocalTaskHarness (Task Manager Socket)
+
+**File**: `src/local_task_harness.rs`
+
+Events flow through the LocalTaskManager via Unix domain socket. Tests the
+recording and event forwarding infrastructure.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Test Runner                                                  │
+│                                                              │
+│  LocalTaskManager.launch_task(params)                        │
+│    params.acp_stdio_launch_command = "mock-agent --scenario" │
+│                                                              │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ spawns
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│ ah agent start --agent acp                                   │
+│   └─▶ mock-agent --scenario scenario.yaml                    │
+│         │ ACP JSON-RPC (stdout)                              │
+│         ▼                                                    │
+│   AcpAgentSession (direct semantic parsing)                  │
+│     └─▶ TaskEvent → SessionEvent → socket                    │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ Unix socket
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│ LocalTaskManager.task_events_receiver()                      │
+│   └─▶ TaskEvent stream → TestEvent conversion                │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Event Flow**:
+
+1. Test creates `LocalTaskManager` with mock multiplexer
+2. Launches task with `mock-agent` via `acp_stdio_launch_command`
+3. Agent events flow through recording socket to LocalTaskManager
+4. Test subscribes via `task_events_receiver()`
+5. Converts `TaskEvent` to `TestEvent`
+
+**Key Components**:
+
+- `LocalTaskManager`: Generic task manager from `ah-core`
+- `MockMultiplexer`: Mock terminal multiplexer (no X11/tmux needed)
+- Recording socket for event forwarding
+
+**Implementation Notes**:
+
+- Uses `mock-agent` for deterministic behavior
+- Does not require LLM API Proxy (mock-agent reads scenarios directly)
+- Tests the event recording and forwarding infrastructure
+
+**Known Limitations**:
+
+- **Multi-turn conversations limited**: Prompt injection beyond initial launch
+  requires further implementation work.
+
+Note: `inject_tool_result()` is not implemented because it's not needed - mock-agent
+handles tool execution internally when used with this harness.
+
+### 3. RestTaskHarness (REST API + SSE)
+
+**File**: `src/rest_task_harness.rs`
+
+Events flow through the REST server via Server-Sent Events (SSE).
+
+#### Current Implementation (Simulation Mode)
+
+**IMPORTANT:** The current RestTaskHarness implementation uses `ScenarioPlaybackOptions`
+which **bypasses the entire ACP flow**. No agent is spawned, no tools are executed.
+Events are replayed directly from the scenario file at the REST server level.
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ CURRENT IMPLEMENTATION (Simulation Mode - NO real tool execution)           │
+│                                                                             │
+│  Test Runner                                                                │
+│      │                                                                      │
+│      └─▶ RestTaskManager.launch_task(params)                                │
+│              │ POST /api/v1/tasks                                           │
+│              ▼                                                              │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ REST Server with MockServerDependencies                       │          │
+│  │   └─▶ ScenarioPlaybackOptions.with_files([scenario.yaml])    │          │
+│  │         └─▶ ScenarioSessionStore (replays events directly)   │          │
+│  │               └─▶ SessionStore.broadcast(SessionEvent)       │          │
+│  │                                                               │          │
+│  │   ❌ NO mock-agent spawned                                    │          │
+│  │   ❌ NO ACP protocol communication                            │          │
+│  │   ❌ NO tool execution (terminal/create, readTextFile, etc.) │          │
+│  └──────────────────────────┬───────────────────────────────────┘          │
+│                             │ SSE events (pre-scripted)                     │
+│                             ▼                                               │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ RestTaskManager.task_events_receiver()                       │          │
+│  │   └─▶ SSE stream → TaskEvent → TestEvent                     │          │
+│  └──────────────────────────────────────────────────────────────┘          │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### Intended Implementation (Real Integration)
+
+The intended architecture would spawn mock-agent and execute real tools:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ INTENDED IMPLEMENTATION (Real tool execution via ACP)                       │
+│                                                                             │
+│  Test Runner                                                                │
+│      │                                                                      │
+│      └─▶ RestTaskManager.launch_task(params)                                │
+│              │ POST /api/v1/tasks                                           │
+│              ▼                                                              │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ REST Server (ah-rest-server)                                  │          │
+│  │   └─▶ SessionService.create_session()                        │          │
+│  │         └─▶ spawns: ah agent start --agent acp               │          │
+│  │               └─▶ mock-agent --scenario scenario.yaml        │          │
+│  │                       │                                       │          │
+│  │                       │ ACP requests (terminal/create, etc.) │          │
+│  │                       ▼                                       │          │
+│  │               REST Server as ACP Client ◀────────────────────┼──────┐   │
+│  │               (EXECUTES tools on test filesystem)            │      │   │
+│  │                       │                                       │      │   │
+│  │                       ▼                                       │      │   │
+│  │               SessionStore.broadcast(SessionEvent)           │      │   │
+│  └──────────────────────────┬───────────────────────────────────┘      │   │
+│                             │ SSE events (from real execution)         │   │
+│                             ▼                                          │   │
+│  ┌──────────────────────────────────────────────────────────────┐     │   │
+│  │ RestTaskManager.task_events_receiver()                       │     │   │
+│  │   └─▶ SSE stream → TaskEvent → TestEvent                     │     │   │
+│  └──────────────────────────────────────────────────────────────┘     │   │
+│                                                                        │   │
+│  ┌──────────────────────────────────────────────────────────────┐     │   │
+│  │ Test Filesystem (real side-effects)                          │◀────┘   │
+│  └──────────────────────────────────────────────────────────────┘         │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**What Current Implementation Tests:**
+
+- HTTP/SSE network path
+- REST API contract compliance
+- Event serialization/deserialization
+
+**What Current Implementation Does NOT Test:**
+
+- ACP protocol communication
+- Tool execution (terminal commands, file operations)
+- Real side-effects on the filesystem
+- The REST server's ACP client implementation
+
+**Known Limitations**:
+
+- **Uses ScenarioPlayback (Simulation Mode)**: The current implementation does NOT spawn
+  mock-agent or execute any tools. It replays pre-scripted events directly from the
+  scenario file. This means RestTaskHarness does NOT validate the end-to-end pipeline.
+
+Note: `inject_tool_result()` is not implemented because it's not needed - scenario
+playback handles event generation internally when used with this harness.
+
+## Matrix Testing Infrastructure
+
+### Agent Matrix (`matrix_runner.rs`)
+
+Runs the same scenario across multiple agent types:
+
+```rust
+pub struct MatrixTestResults {
+    /// Agents that passed the test
+    pub passed: Vec<AgentType>,
+
+    /// Agents that failed with error messages
+    pub failed: Vec<(AgentType, String)>,
+
+    /// Agents that were skipped (unavailable or incompatible)
+    pub skipped: Vec<(AgentType, SkipReason)>,
+}
+
+pub enum SkipReason {
+    /// Agent binary not found in PATH
+    AgentNotAvailable,
+
+    /// Scenario requires capabilities agent doesn't have
+    ScenarioIncompatible(String),
+}
+```
+
+**Usage**:
+
+```rust
+let results = run_matrix_test(&agents, &scenario_path, |agent, path| async move {
+    run_agent_scenario_test(agent, path).await
+}).await;
+
+assert!(results.has_passes() || results.all_skipped());
+```
+
+### Harness Matrix (`harness_matrix.rs`)
+
+Runs the same scenario through multiple delivery mechanisms for parity testing:
+
+```rust
+pub enum HarnessType {
+    AcpClient,
+    LocalTask,
+    RestTask,
+}
+
+pub struct HarnessMatrixResults {
+    pub agent_type: AgentType,
+    pub harness_types: Vec<HarnessType>,
+    pub harness_events: Vec<(HarnessType, Vec<TestEvent>)>,
+    pub skipped: Vec<(HarnessType, String)>,
+    pub failed: Vec<(HarnessType, String)>,
+}
+```
+
+**Parity Checking**:
+
+- Same number of events (within acceptable threshold, ~20%)
+- Same event types in similar order
+- Same tool calls and execution IDs
+- Same final stop reason
+
+**Usage**:
+
+```rust
+let results = run_harness_matrix_test(
+    AgentType::MockAgent,
+    &harnesses,
+    &scenario_path
+).await?;
+
+assert!(results.has_parity());
+```
+
+**Current State**:
+
+- Parity tests pass for **LocalTask** and **RestTask** harnesses with MockAgent
+- **AcpClient is skipped** when using MockAgent (requires real agents)
+- Event count threshold is 50% to accommodate architectural differences between harnesses
+
+## Agent Types and Capabilities
+
+### Supported Agents
+
+| Agent       | Binary            | API Style | Auth? | Thinking?          |
+| ----------- | ----------------- | --------- | ----- | ------------------ |
+| OpenCode    | `opencode-local`  | OpenAI    | No    | No                 |
+| Codex       | `codex-acp`       | OpenAI    | Yes   | No                 |
+| Claude Code | `claude-code-acp` | Anthropic | No    | Yes                |
+| Goose       | `goose-local`     | OpenAI    | No    | No                 |
+| MockAgent   | `mock-agent`      | OpenAI    | No    | Yes (configurable) |
+
+### AgentType Enum (`agent_types.rs`)
+
+```rust
+pub enum AgentType {
+    OpenCode,
+    Codex,
+    ClaudeCode,
+    Goose,
+    MockAgent,
+}
+
+impl AgentType {
+    /// Binary name to execute
+    pub fn binary_name(&self) -> &'static str;
+
+    /// Arguments for ACP mode
+    pub fn acp_args(&self) -> Vec<&'static str>;
+
+    /// Whether this agent needs LLM API Proxy
+    pub fn requires_proxy(&self) -> bool;
+
+    /// Whether this agent reads scenario files directly
+    pub fn requires_scenario_arg(&self) -> bool;
+
+    /// Preferred API style (OpenAI or Anthropic)
+    pub fn preferred_api_style(&self) -> ApiStyle;
+
+    /// Agent capabilities
+    pub fn capabilities(&self) -> AgentCapabilities;
+}
+```
+
+### AgentCapabilities
+
+```rust
+pub struct AgentCapabilities {
+    /// Supports thinking blocks (Anthropic extended thinking)
+    pub supports_thinking: bool,
+
+    /// Requires authentication before use
+    pub requires_auth: bool,
+
+    /// Preferred API format
+    pub preferred_api_style: ApiStyle,
+
+    /// Supports multimodal content (images, audio)
+    pub supports_multimodal: bool,
+}
+```
+
+### AgentBehavior Trait
+
+Documents agent-specific quirks and deviations from ACP spec:
+
+```rust
+pub trait AgentBehavior: Send + Sync {
+    /// What stop reason does this agent return on cancellation?
+    /// Spec: StopReason::Cancelled
+    /// OpenCode quirk: Returns StopReason::EndTurn
+    fn expected_cancellation_stop_reason(&self) -> StopReason;
+
+    /// Does this agent emit CurrentModeUpdate notifications?
+    /// Spec: Yes
+    /// OpenCode quirk: No
+    fn emits_mode_updates(&self) -> bool;
+
+    /// Does this agent request permissions proactively?
+    /// Spec: Yes (before any action that needs permission)
+    /// OpenCode quirk: Only on-demand when about to execute
+    fn emits_permission_requests_proactively(&self) -> bool;
+
+    /// Known quirks for documentation
+    fn known_quirks(&self) -> Vec<&'static str>;
+}
+```
+
+**Current Known Quirks**:
+
+| Agent    | Quirk                     | Expected    | Actual        |
+| -------- | ------------------------- | ----------- | ------------- |
+| OpenCode | Cancellation stop reason  | `Cancelled` | `EndTurn`     |
+| OpenCode | Mode update notifications | Emits       | Does NOT emit |
+| OpenCode | Permission request timing | Proactive   | On-demand     |
+
+## Event Flow and Conversion
+
+### ACP → TestEvent
+
+```
+SessionNotification::AgentMessageChunk { content }
+    → TestEvent::Text { content, ts }
+
+SessionNotification::AgentThoughtChunk { content }
+    → TestEvent::Thinking { content, ts }
+
+SessionNotification::ToolCall { tool_call_id, title, kind, ... }
+    → TestEvent::ToolUse { name: title, execution_id: tool_call_id, ... }
+
+SessionNotification::ToolCallUpdate { status: Completed, raw_output, ... }
+    → TestEvent::ToolResult { output: raw_output, ... }
+
+PromptResponse { stop_reason }
+    → TestEvent::Status { state: from_stop_reason(stop_reason), ts }
+```
+
+### TaskEvent → TestEvent
+
+```
+TaskEvent::Status { status }
+    → TestEvent::Status { state: from_task_status(status), ts }
+
+TaskEvent::Log { level, message }
+    → TestEvent::Log { level, message, ts }
+
+TaskEvent::ToolUse { name, input, execution_id }
+    → TestEvent::ToolUse { name, args: input, execution_id, ts }
+
+TaskEvent::ToolResult { name, output, execution_id }
+    → TestEvent::ToolResult { name, output, execution_id, ts }
+
+TaskEvent::Thought { content }
+    → TestEvent::Thinking { content, ts }
+
+TaskEvent::FileEdit { path, description }
+    → TestEvent::FileEdit { path, description, ts }
+```
+
+## Key Components
+
+### TestOrchestrator (`orchestrator.rs`)
+
+Manages full test lifecycle for AcpClientHarness:
+
+```rust
+impl TestOrchestrator {
+    /// Spawn LLM API Proxy with scenario file
+    pub async fn spawn_proxy_for_agent(&mut self, ...) -> Result<ProxyHandle>;
+
+    /// Spawn agent pointing to proxy
+    pub async fn spawn_agent_by_type(&mut self, ...) -> Result<AgentHandle>;
+
+    /// Perform health check on proxy
+    pub async fn health_check(&self) -> Result<()>;
+
+    /// Clean up all processes
+    pub async fn cleanup(&mut self) -> Result<()>;
+}
+```
+
+### AgentLauncher (`agent_launcher.rs`)
+
+Detects and spawns agents:
+
+```rust
+impl AgentLauncher {
+    /// Check if agent binary is available
+    pub fn is_agent_available(agent: AgentType) -> bool;
+
+    /// Detect all available agents
+    pub fn detect_available_agents() -> Vec<AgentType>;
+
+    /// Spawn agent with configuration
+    pub async fn spawn_agent(
+        agent: AgentType,
+        config: &AgentConfig,
+    ) -> Result<AgentHandle>;
+}
+```
+
+### ConfigGen (`config_gen.rs`)
+
+Generates agent configuration files:
+
+```rust
+impl ConfigGen {
+    /// Generate OpenCode configuration pointing to test proxy
+    pub fn generate_opencode_config(
+        proxy_url: &str,
+        api_key: &str,
+        api_style: ApiStyle,
+    ) -> String;
+}
+```
+
+### PortAllocator (`port_allocator.rs`)
+
+Dynamic port allocation to avoid conflicts in parallel tests:
+
+```rust
+impl PortAllocator {
+    /// Allocate an available port
+    pub fn allocate() -> Result<u16>;
+
+    /// Release a port back to the pool
+    pub fn release(port: u16);
+}
+```
+
+### TestAcpClient (`client.rs`)
+
+Implements ACP `Client` trait for testing:
+
+```rust
+impl Client for TestAcpClient {
+    // File system operations
+    async fn read_text_file(&self, params: ReadTextFileParams) -> Result<String>;
+    async fn write_text_file(&self, params: WriteTextFileParams) -> Result<()>;
+
+    // Terminal operations
+    async fn terminal_create(&self, params: TerminalCreateParams) -> Result<TerminalId>;
+    async fn terminal_output(&self, params: TerminalOutputParams) -> Result<TerminalOutput>;
+    async fn terminal_wait_for_exit(&self, params: ...) -> Result<TerminalExitStatus>;
+
+    // Permission handling
+    async fn request_permission(&self, params: ...) -> Result<PermissionResponse>;
+
+    // Session notifications
+    async fn on_session_notification(&mut self, notification: SessionNotification);
+}
+```
+
+## Source File Organization
+
+```
+src/
+├── lib.rs                      # Crate root, TestContext, TestConfig
+├── test_harness.rs            # TestHarness trait, TestEvent, HarnessConfig
+│
+├── # Harness Implementations
+├── acp_harness.rs             # AcpClientHarness (direct ACP)
+├── local_task_harness.rs      # LocalTaskHarness (task manager socket)
+├── rest_task_harness.rs       # RestTaskHarness (REST API + SSE)
+│
+├── # Matrix Testing
+├── matrix_runner.rs           # Agent matrix runner
+├── harness_matrix.rs          # Harness parity testing
+│
+├── # Agent Support
+├── agent_types.rs             # AgentType enum, capabilities, behaviors
+├── agent_launcher.rs          # Agent detection and spawning
+├── agent_handle.rs            # Agent process handle
+│
+├── # Infrastructure
+├── orchestrator.rs            # Test lifecycle orchestration
+├── proxy_handle.rs            # LLM API Proxy process handle
+├── config_gen.rs              # Configuration generation
+├── port_allocator.rs          # Dynamic port allocation
+├── mock_multiplexer.rs        # Mock terminal multiplexer
+├── full_stack_orchestrator.rs # Full stack orchestration
+│
+├── # ACP Client Implementation
+├── client.rs                  # TestAcpClient
+├── terminal.rs                # Terminal operation handling
+├── filesystem.rs              # Filesystem operation handling
+│
+├── # Scenario Matching
+├── matcher.rs                 # ScenarioAcpMatcher
+├── test_event_matcher.rs      # TestEvent validation
+│
+├── # Assertions
+├── assertions.rs              # Common test assertions
+├── assertions_matrix.rs       # Matrix-specific assertions
+│
+└── # Support
+    ├── test_template.rs       # Generic test template
+    ├── access_point_handle.rs # Access point process management
+    └── acp_client_handle.rs   # ACP client process management
+
+tests/
+├── # Matrix Tests
+├── matrix_simple.rs           # Basic prompt/response
+├── matrix_tools.rs            # Tool invocation
+├── matrix_multi_turn.rs       # Multi-turn conversations
+├── matrix_thinking.rs         # Thinking blocks
+├── matrix_advanced.rs         # Cancellation, modes, permissions
+├── matrix_harness_parity.rs   # Event parity across harnesses
+│
+├── # Harness Tests
+├── acp_harness_tests.rs       # ACP client harness validation
+├── local_task_harness_tests.rs
+├── rest_task_harness_tests.rs
+│
+├── # Live E2E Tests
+├── live_simple.rs             # Basic integration
+├── live_tools.rs              # Tool execution
+├── live_multi_turn.rs         # Conversation continuity
+├── live_advanced.rs           # Cancellation, modes
+├── live_api_styles.rs         # OpenAI vs Anthropic API
+│
+└── # Feature Tests
+    ├── simple_text.rs
+    ├── thinking.rs
+    ├── tool_call.rs
+    ├── terminal.rs
+    ├── filesystem.rs
+    ├── permissions.rs
+    └── modes.rs
+```
+
+## License
+
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
