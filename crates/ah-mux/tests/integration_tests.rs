@@ -1185,6 +1185,7 @@ mod tests {
         /// Comprehensive tmux test - requires TTY/terminal environment
         /// Run with: just test-mux-tmux
         #[test]
+        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "tmux")]
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
@@ -1199,6 +1200,7 @@ mod tests {
         /// Comprehensive screen test - requires TTY/terminal environment
         /// Run with: just test-mux-screen
         #[test]
+        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "screen")]
         #[serial_test::file_serial]
         fn test_screen_comprehensive() {
@@ -1213,6 +1215,7 @@ mod tests {
         /// Comprehensive zellij test - requires TTY/terminal environment
         /// Run with: just test-mux-zellij
         #[test]
+        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "zellij")]
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
