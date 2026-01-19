@@ -51,8 +51,13 @@
 //!
 //! # Implementation Notes
 //!
-//! This file implements M21 (External Test Harness Scaffold) of the Testing Reforms initiative.
-//! Actual test execution is stubbed out; M22 will implement the execution logic.
+//! This file implements M21 (External Test Harness Scaffold) and M22 (External Test Execution)
+//! of the Testing Reforms initiative. Test execution uses the `execution` module which provides:
+//! - Process spawning with command and arguments
+//! - Working directory and environment variable configuration
+//! - Timeout enforcement with process termination
+//! - Exit code mapping to pass/fail
+//! - stdout/stderr capture for failure reporting
 //!
 //! See also:
 //! - [libtest-mimic documentation](https://docs.rs/libtest-mimic)
@@ -60,8 +65,9 @@
 
 use std::path::PathBuf;
 
-use libtest_mimic::{Arguments, Trial};
+use libtest_mimic::{Arguments, Failed, Trial};
 
+use cargo_test_catalog::execution::{ExecutionConfig, execute_test};
 use cargo_test_catalog::yaml::ExternalTestDefinition;
 use cargo_test_catalog::yaml::discovery::{DiscoveryConfig, discover_yaml_tests};
 
@@ -91,32 +97,33 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
     let test_clone = test;
 
     Trial::test(test_name, move || {
-        // Stub implementation for M21 - actual execution will be implemented in M22
+        // Execute the test command using the execution module (M22 implementation)
         //
-        // In M22, this will:
-        // 1. Execute the command with the specified args, env, and cwd
-        // 2. Compare the exit code with expected_exit_code
-        // 3. Handle timeouts and capture output
-        // 4. Return Ok(()) for success or Err(Failed::from(...)) for failure
-        eprintln!(
-            "Would execute: {} {}",
-            test_clone.command,
-            test_clone.args.join(" ")
-        );
-        eprintln!("  Description: {}", test_clone.description);
-        if let Some(timeout) = &test_clone.timeout {
-            eprintln!("  Timeout: {}", timeout);
-        }
-        if let Some(cwd) = &test_clone.cwd {
-            eprintln!("  Working directory: {}", cwd);
-        }
-        if !test_clone.env.is_empty() {
-            eprintln!("  Environment variables: {:?}", test_clone.env);
-        }
-        eprintln!("  Expected exit code: {}", test_clone.expected_exit_code());
+        // This:
+        // 1. Executes the command with the specified args, env, and cwd
+        // 2. Compares the exit code with expected_exit_code
+        // 3. Handles timeouts with process termination
+        // 4. Returns Ok(()) for success or Err(Failed::from(...)) for failure
+        let config = ExecutionConfig {
+            test: test_clone,
+            cwd_override: None,
+        };
 
-        // Stub always succeeds - M22 will implement actual execution
-        Ok(())
+        match execute_test(&config) {
+            Ok(result) => {
+                if result.success {
+                    // Test passed - return success
+                    Ok(())
+                } else {
+                    // Test failed - format the failure for reporting
+                    Err(Failed::from(result.format_failure()))
+                }
+            }
+            Err(e) => {
+                // Infrastructure error (command not found, invalid cwd, etc.)
+                Err(Failed::from(e.to_string()))
+            }
+        }
     })
 }
 
