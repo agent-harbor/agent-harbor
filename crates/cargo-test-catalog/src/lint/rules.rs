@@ -12,6 +12,8 @@
 //! |------|--------------------------------------------------|----------|
 //! | R001 | Test function has no doc comment                 | Error    |
 //! | R002 | Doc comment exists but missing summary line      | Warning  |
+//! | R003 | Invalid tag slug format                          | Error    |
+//! | R004 | Duplicate tag in test                            | Warning  |
 //!
 //! # Usage
 //!
@@ -51,6 +53,8 @@
 //!
 //! The rule fires when `details_markdown` is present but `summary` is None
 //! or empty.
+
+use std::collections::HashSet;
 
 use crate::catalog::CatalogEntry;
 use crate::lint::{LintDiagnostic, LintRule, LintSeverity};
@@ -270,6 +274,286 @@ impl LintRule for MissingSummaryRule {
 }
 
 // =============================================================================
+// R003: Invalid Slug Rule
+// =============================================================================
+
+/// Maximum length allowed for a tag slug.
+///
+/// Tag slugs must be between 1 and 32 characters long.
+pub const MAX_SLUG_LENGTH: usize = 32;
+
+/// Rule R003: Invalid tag slug format.
+///
+/// This rule ensures that all tag slugs follow a valid format. Valid slugs:
+/// - Must start with a lowercase letter or digit `[a-z0-9]`
+/// - Can contain lowercase letters, digits, underscores, or hyphens `[a-z0-9_-]`
+/// - Must be between 1 and 32 characters long
+///
+/// # Fires When
+///
+/// For each tag in `entry.tags` that does not match the pattern
+/// `^[a-z0-9][a-z0-9_-]{0,31}$`.
+///
+/// # Severity
+///
+/// Error - invalid slugs can cause issues with tag-based filtering and reporting.
+///
+/// # Valid Slugs
+///
+/// - `"integration"` - all lowercase letters
+/// - `"unit-test"` - lowercase with hyphens
+/// - `"db_migration"` - lowercase with underscores
+/// - `"a1"` - starts with letter, contains digit
+/// - `"slow"` - short valid slug
+/// - `"1-digit-start"` - starts with digit
+///
+/// # Invalid Slugs
+///
+/// - `"Integration"` - contains uppercase
+/// - `"unit test"` - contains space
+/// - `""` - empty string
+/// - `"this-is-way-too-long-for-a-tag-slug"` - exceeds 32 characters
+/// - `"-invalid-start"` - starts with hyphen
+/// - `"_invalid_start"` - starts with underscore
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::rules::InvalidSlugRule;
+/// use cargo_test_catalog::lint::{LintRule, LintSeverity};
+/// use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
+///
+/// let rule = InvalidSlugRule;
+///
+/// // Verify rule properties
+/// assert_eq!(rule.id(), "R003");
+/// assert_eq!(rule.severity(), LintSeverity::Error);
+///
+/// // Entry with invalid tag will trigger the rule
+/// let entry = CatalogEntry {
+///     id: "pkg/lib:pkg::test_invalid_tag".to_string(),
+///     package: "pkg".to_string(),
+///     target_kind: "lib".to_string(),
+///     target_name: "pkg".to_string(),
+///     path: "test_invalid_tag".to_string(),
+///     summary: Some("Test with invalid tag".to_string()),
+///     details_markdown: None,
+///     tags: vec!["Invalid-Tag".to_string()],  // uppercase
+///     owner: None,
+///     ticket: None,
+///     timeout: None,
+///     attrs: TestAttrs::default(),
+///     source: None,
+///     origin: Origin::Rustdoc,
+/// };
+///
+/// let diagnostics = rule.check(&entry);
+/// assert_eq!(diagnostics.len(), 1);
+/// assert_eq!(diagnostics[0].rule_id, "R003");
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InvalidSlugRule;
+
+impl InvalidSlugRule {
+    /// Create a new instance of the InvalidSlugRule.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Check if a tag slug is valid.
+    ///
+    /// A valid slug:
+    /// - Starts with `[a-z0-9]`
+    /// - Contains only `[a-z0-9_-]`
+    /// - Has length between 1 and 32 (inclusive)
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - The tag slug to validate.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the slug is valid, `false` otherwise.
+    pub fn is_valid_slug(slug: &str) -> bool {
+        // Check length constraints
+        if slug.is_empty() || slug.len() > MAX_SLUG_LENGTH {
+            return false;
+        }
+
+        let mut chars = slug.chars();
+
+        // First character must be [a-z0-9]
+        let first = match chars.next() {
+            Some(c) => c,
+            None => return false, // Empty string already handled above
+        };
+
+        if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+            return false;
+        }
+
+        // Remaining characters must be [a-z0-9_-]
+        for c in chars {
+            if !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '_' && c != '-' {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+impl LintRule for InvalidSlugRule {
+    fn id(&self) -> &'static str {
+        "R003"
+    }
+
+    fn description(&self) -> &'static str {
+        "Invalid tag slug format"
+    }
+
+    fn severity(&self) -> LintSeverity {
+        LintSeverity::Error
+    }
+
+    fn check(&self, entry: &CatalogEntry) -> Vec<LintDiagnostic> {
+        entry
+            .tags
+            .iter()
+            .filter(|tag| !Self::is_valid_slug(tag))
+            .map(|tag| {
+                LintDiagnostic::new(
+                    self.id(),
+                    &format!("Invalid tag slug: '{}'", tag),
+                    self.severity(),
+                    entry,
+                )
+            })
+            .collect()
+    }
+}
+
+// =============================================================================
+// R004: Duplicate Tags Rule
+// =============================================================================
+
+/// Rule R004: Duplicate tag in test.
+///
+/// This rule ensures that all tags in a test are unique. Duplicate tags are
+/// wasteful and may indicate copy-paste errors or confusion about tag usage.
+///
+/// # Fires When
+///
+/// The same tag appears more than once in `entry.tags`.
+///
+/// # Severity
+///
+/// Warning - duplicate tags don't prevent functionality but indicate potential
+/// issues with test metadata.
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::rules::DuplicateTagsRule;
+/// use cargo_test_catalog::lint::{LintRule, LintSeverity};
+/// use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
+///
+/// let rule = DuplicateTagsRule;
+///
+/// // Verify rule properties
+/// assert_eq!(rule.id(), "R004");
+/// assert_eq!(rule.severity(), LintSeverity::Warning);
+///
+/// // Entry with duplicate tags will trigger the rule
+/// let entry = CatalogEntry {
+///     id: "pkg/lib:pkg::test_dup_tags".to_string(),
+///     package: "pkg".to_string(),
+///     target_kind: "lib".to_string(),
+///     target_name: "pkg".to_string(),
+///     path: "test_dup_tags".to_string(),
+///     summary: Some("Test with duplicate tags".to_string()),
+///     details_markdown: None,
+///     tags: vec!["slow".to_string(), "integration".to_string(), "slow".to_string()],
+///     owner: None,
+///     ticket: None,
+///     timeout: None,
+///     attrs: TestAttrs::default(),
+///     source: None,
+///     origin: Origin::Rustdoc,
+/// };
+///
+/// let diagnostics = rule.check(&entry);
+/// assert_eq!(diagnostics.len(), 1);
+/// assert_eq!(diagnostics[0].rule_id, "R004");
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DuplicateTagsRule;
+
+impl DuplicateTagsRule {
+    /// Create a new instance of the DuplicateTagsRule.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Find duplicate tags in a list of tags.
+    ///
+    /// Returns a vector of tags that appear more than once.
+    /// Each duplicate is reported only once, regardless of how many times
+    /// it appears.
+    ///
+    /// # Arguments
+    ///
+    /// * `tags` - The list of tags to check for duplicates.
+    ///
+    /// # Returns
+    ///
+    /// A vector of duplicate tag strings.
+    pub fn find_duplicates(tags: &[String]) -> Vec<&str> {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+
+        for tag in tags {
+            if !seen.insert(tag.as_str()) {
+                duplicates.insert(tag.as_str());
+            }
+        }
+
+        // Return duplicates in a deterministic order (sorted)
+        let mut result: Vec<_> = duplicates.into_iter().collect();
+        result.sort();
+        result
+    }
+}
+
+impl LintRule for DuplicateTagsRule {
+    fn id(&self) -> &'static str {
+        "R004"
+    }
+
+    fn description(&self) -> &'static str {
+        "Duplicate tag in test"
+    }
+
+    fn severity(&self) -> LintSeverity {
+        LintSeverity::Warning
+    }
+
+    fn check(&self, entry: &CatalogEntry) -> Vec<LintDiagnostic> {
+        Self::find_duplicates(&entry.tags)
+            .into_iter()
+            .map(|tag| {
+                LintDiagnostic::new(
+                    self.id(),
+                    &format!("Duplicate tag: '{}'", tag),
+                    self.severity(),
+                    entry,
+                )
+            })
+            .collect()
+    }
+}
+
+// =============================================================================
 // Unit Tests
 // =============================================================================
 
@@ -290,6 +574,17 @@ mod tests {
         details: Option<&str>,
         source: Option<(&str, u32)>,
     ) -> CatalogEntry {
+        create_entry_with_tags(id, summary, details, source, vec![])
+    }
+
+    /// Create a test entry with specified documentation fields and tags.
+    fn create_entry_with_tags(
+        id: &str,
+        summary: Option<&str>,
+        details: Option<&str>,
+        source: Option<(&str, u32)>,
+        tags: Vec<&str>,
+    ) -> CatalogEntry {
         CatalogEntry {
             id: id.to_string(),
             package: "test_pkg".to_string(),
@@ -298,7 +593,7 @@ mod tests {
             path: id.to_string(),
             summary: summary.map(|s| s.to_string()),
             details_markdown: details.map(|d| d.to_string()),
-            tags: vec![],
+            tags: tags.into_iter().map(|t| t.to_string()).collect(),
             owner: None,
             ticket: None,
             timeout: None,
@@ -567,5 +862,394 @@ mod tests {
         );
         assert_eq!(r001.check(&entry).len(), 0);
         assert_eq!(r002.check(&entry).len(), 0);
+    }
+
+    // =========================================================================
+    // R003: InvalidSlugRule Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r003_rule_properties() {
+        let rule = InvalidSlugRule::new();
+
+        assert_eq!(rule.id(), "R003");
+        assert_eq!(rule.description(), "Invalid tag slug format");
+        assert_eq!(rule.severity(), LintSeverity::Error);
+    }
+
+    #[test]
+    fn test_r003_valid_slug_validation() {
+        // Valid slugs
+        assert!(InvalidSlugRule::is_valid_slug("integration"));
+        assert!(InvalidSlugRule::is_valid_slug("unit-test"));
+        assert!(InvalidSlugRule::is_valid_slug("db_migration"));
+        assert!(InvalidSlugRule::is_valid_slug("a1"));
+        assert!(InvalidSlugRule::is_valid_slug("slow"));
+        assert!(InvalidSlugRule::is_valid_slug("1-digit-start"));
+        assert!(InvalidSlugRule::is_valid_slug("a")); // Single char
+        assert!(InvalidSlugRule::is_valid_slug("0")); // Single digit
+        assert!(InvalidSlugRule::is_valid_slug("a_b-c")); // Mixed separators
+
+        // 32 characters exactly (max length)
+        let max_len = "a".repeat(MAX_SLUG_LENGTH);
+        assert!(InvalidSlugRule::is_valid_slug(&max_len));
+    }
+
+    #[test]
+    fn test_r003_invalid_slug_validation() {
+        // Uppercase letters
+        assert!(!InvalidSlugRule::is_valid_slug("Integration"));
+        assert!(!InvalidSlugRule::is_valid_slug("UPPER"));
+        assert!(!InvalidSlugRule::is_valid_slug("camelCase"));
+
+        // Spaces
+        assert!(!InvalidSlugRule::is_valid_slug("unit test"));
+        assert!(!InvalidSlugRule::is_valid_slug(" leading"));
+        assert!(!InvalidSlugRule::is_valid_slug("trailing "));
+
+        // Empty string
+        assert!(!InvalidSlugRule::is_valid_slug(""));
+
+        // Too long (33 characters, exceeds 32)
+        let too_long = "a".repeat(MAX_SLUG_LENGTH + 1);
+        assert!(!InvalidSlugRule::is_valid_slug(&too_long));
+
+        // Invalid start characters
+        assert!(!InvalidSlugRule::is_valid_slug("-hyphen-start"));
+        assert!(!InvalidSlugRule::is_valid_slug("_underscore_start"));
+
+        // Special characters
+        assert!(!InvalidSlugRule::is_valid_slug("test.dot"));
+        assert!(!InvalidSlugRule::is_valid_slug("test@sign"));
+        assert!(!InvalidSlugRule::is_valid_slug("test#hash"));
+        assert!(!InvalidSlugRule::is_valid_slug("test/slash"));
+    }
+
+    #[test]
+    fn test_r003_fires_for_uppercase_slug() {
+        let rule = InvalidSlugRule;
+        let entry =
+            create_entry_with_tags("test_uppercase", Some("Test"), None, None, vec!["Invalid"]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R003");
+        assert_eq!(diagnostics[0].severity, LintSeverity::Error);
+        assert!(diagnostics[0].message.contains("Invalid"));
+    }
+
+    #[test]
+    fn test_r003_fires_for_slug_with_spaces() {
+        let rule = InvalidSlugRule;
+        let entry =
+            create_entry_with_tags("test_spaces", Some("Test"), None, None, vec!["unit test"]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R003");
+        assert!(diagnostics[0].message.contains("unit test"));
+    }
+
+    #[test]
+    fn test_r003_fires_for_slug_too_long() {
+        let rule = InvalidSlugRule;
+        let too_long = "this-is-way-too-long-for-a-tag-slug"; // 35 chars
+        assert!(too_long.len() > MAX_SLUG_LENGTH);
+
+        let entry =
+            create_entry_with_tags("test_too_long", Some("Test"), None, None, vec![too_long]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R003");
+        assert!(diagnostics[0].message.contains(too_long));
+    }
+
+    #[test]
+    fn test_r003_fires_for_empty_slug() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry_with_tags("test_empty", Some("Test"), None, None, vec![""]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R003");
+    }
+
+    #[test]
+    fn test_r003_fires_for_invalid_start_char() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry_with_tags(
+            "test_invalid_start",
+            Some("Test"),
+            None,
+            None,
+            vec!["-hyphen-start", "_underscore_start"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 2);
+        for diag in &diagnostics {
+            assert_eq!(diag.rule_id, "R003");
+        }
+    }
+
+    #[test]
+    fn test_r003_does_not_fire_for_valid_slugs() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry_with_tags(
+            "test_valid",
+            Some("Test"),
+            None,
+            None,
+            vec!["integration", "unit-test", "db_migration", "slow", "1test"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r003_does_not_fire_for_no_tags() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry("test_no_tags", Some("Test"), None, None);
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r003_fires_for_multiple_invalid_slugs() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry_with_tags(
+            "test_multiple_invalid",
+            Some("Test"),
+            None,
+            None,
+            vec!["valid", "Invalid", "another valid", "Also-Invalid"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        // Should fire for "Invalid", "another valid", and "Also-Invalid"
+        assert_eq!(diagnostics.len(), 3);
+        for diag in &diagnostics {
+            assert_eq!(diag.rule_id, "R003");
+            assert_eq!(diag.severity, LintSeverity::Error);
+        }
+    }
+
+    #[test]
+    fn test_r003_includes_source_location() {
+        let rule = InvalidSlugRule;
+        let entry = create_entry_with_tags(
+            "test_source",
+            Some("Test"),
+            None,
+            Some(("src/test.rs", 50)),
+            vec!["Invalid"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file, Some("src/test.rs".to_string()));
+        assert_eq!(diagnostics[0].line, Some(50));
+    }
+
+    // =========================================================================
+    // R004: DuplicateTagsRule Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r004_rule_properties() {
+        let rule = DuplicateTagsRule::new();
+
+        assert_eq!(rule.id(), "R004");
+        assert_eq!(rule.description(), "Duplicate tag in test");
+        assert_eq!(rule.severity(), LintSeverity::Warning);
+    }
+
+    #[test]
+    fn test_r004_find_duplicates_helper() {
+        // No duplicates
+        let tags = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert!(DuplicateTagsRule::find_duplicates(&tags).is_empty());
+
+        // Single duplicate
+        let tags = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+        let dups = DuplicateTagsRule::find_duplicates(&tags);
+        assert_eq!(dups, vec!["a"]);
+
+        // Multiple duplicates
+        let tags = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+            "c".to_string(),
+            "b".to_string(),
+        ];
+        let dups = DuplicateTagsRule::find_duplicates(&tags);
+        assert_eq!(dups, vec!["a", "b"]); // Sorted order
+
+        // Triple occurrence (should only report once)
+        let tags = vec!["a".to_string(), "a".to_string(), "a".to_string()];
+        let dups = DuplicateTagsRule::find_duplicates(&tags);
+        assert_eq!(dups, vec!["a"]);
+
+        // Empty list
+        let tags: Vec<String> = vec![];
+        assert!(DuplicateTagsRule::find_duplicates(&tags).is_empty());
+    }
+
+    #[test]
+    fn test_r004_fires_for_duplicate_tags() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry_with_tags(
+            "test_duplicates",
+            Some("Test"),
+            None,
+            None,
+            vec!["slow", "integration", "slow"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R004");
+        assert_eq!(diagnostics[0].severity, LintSeverity::Warning);
+        assert!(diagnostics[0].message.contains("slow"));
+    }
+
+    #[test]
+    fn test_r004_fires_for_multiple_duplicate_tags() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry_with_tags(
+            "test_multiple_dups",
+            Some("Test"),
+            None,
+            None,
+            vec!["slow", "fast", "slow", "fast", "integration"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        // Should fire once for "slow" and once for "fast"
+        assert_eq!(diagnostics.len(), 2);
+        for diag in &diagnostics {
+            assert_eq!(diag.rule_id, "R004");
+            assert_eq!(diag.severity, LintSeverity::Warning);
+        }
+
+        // Check messages contain the duplicate tags
+        let messages: Vec<_> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("fast")));
+        assert!(messages.iter().any(|m| m.contains("slow")));
+    }
+
+    #[test]
+    fn test_r004_does_not_fire_for_unique_tags() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry_with_tags(
+            "test_unique",
+            Some("Test"),
+            None,
+            None,
+            vec!["slow", "integration", "unit", "smoke"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r004_does_not_fire_for_no_tags() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry("test_no_tags", Some("Test"), None, None);
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r004_does_not_fire_for_single_tag() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry_with_tags("test_single", Some("Test"), None, None, vec!["slow"]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r004_includes_source_location() {
+        let rule = DuplicateTagsRule;
+        let entry = create_entry_with_tags(
+            "test_source",
+            Some("Test"),
+            None,
+            Some(("tests/dup.rs", 75)),
+            vec!["slow", "slow"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file, Some("tests/dup.rs".to_string()));
+        assert_eq!(diagnostics[0].line, Some(75));
+    }
+
+    #[test]
+    fn test_r004_reports_duplicate_only_once() {
+        let rule = DuplicateTagsRule;
+        // Tag appears 3 times, but should only get one diagnostic
+        let entry = create_entry_with_tags(
+            "test_triple",
+            Some("Test"),
+            None,
+            None,
+            vec!["slow", "slow", "slow"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("slow"));
+    }
+
+    // =========================================================================
+    // R003 and R004 Interaction Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r003_and_r004_can_both_fire() {
+        // An entry can have both invalid slugs and duplicate tags
+        let r003 = InvalidSlugRule;
+        let r004 = DuplicateTagsRule;
+
+        // Invalid slug "Invalid" appears twice
+        let entry = create_entry_with_tags(
+            "test_both",
+            Some("Test"),
+            None,
+            None,
+            vec!["valid", "Invalid", "Invalid"],
+        );
+
+        let r003_diags = r003.check(&entry);
+        let r004_diags = r004.check(&entry);
+
+        // R003 should fire twice (once for each "Invalid")
+        assert_eq!(r003_diags.len(), 2);
+        // R004 should fire once for the duplicate "Invalid"
+        assert_eq!(r004_diags.len(), 1);
     }
 }

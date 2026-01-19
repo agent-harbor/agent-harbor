@@ -102,7 +102,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::CatalogEntry;
-use rules::{MissingDocsRule, MissingSummaryRule};
+use rules::{DuplicateTagsRule, InvalidSlugRule, MissingDocsRule, MissingSummaryRule};
 
 // =============================================================================
 // Exit Codes
@@ -900,6 +900,8 @@ impl fmt::Debug for Linter {
 /// |------|--------------------------------------------------|----------|
 /// | R001 | Test function has no doc comment                 | Error    |
 /// | R002 | Doc comment exists but missing summary line      | Warning  |
+/// | R003 | Invalid tag slug format                          | Error    |
+/// | R004 | Duplicate tag in test                            | Warning  |
 ///
 /// # Example
 ///
@@ -911,12 +913,14 @@ impl fmt::Debug for Linter {
 /// linter.add_rules(default_rules());
 ///
 /// // Verify the rules were added
-/// assert_eq!(linter.rule_count(), 2);
+/// assert_eq!(linter.rule_count(), 4);
 ///
 /// // Check rule IDs
 /// let ids: Vec<_> = linter.rule_ids().collect();
 /// assert!(ids.contains(&"R001"));
 /// assert!(ids.contains(&"R002"));
+/// assert!(ids.contains(&"R003"));
+/// assert!(ids.contains(&"R004"));
 /// ```
 ///
 /// # Usage with Custom Rules
@@ -942,12 +946,14 @@ impl fmt::Debug for Linter {
 /// linter.add_rules(default_rules());
 /// linter.add_rule(Box::new(CustomRule));
 ///
-/// assert_eq!(linter.rule_count(), 3);
+/// assert_eq!(linter.rule_count(), 5);
 /// ```
 pub fn default_rules() -> Vec<Box<dyn LintRule>> {
     vec![
         Box::new(MissingDocsRule::new()),
         Box::new(MissingSummaryRule::new()),
+        Box::new(InvalidSlugRule::new()),
+        Box::new(DuplicateTagsRule::new()),
     ]
 }
 
