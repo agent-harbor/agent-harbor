@@ -591,17 +591,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1768570037,
-        "narHash": "sha256-f3rjwnuU+GcbPBZKXbuuoTp34veU3uxXI+AfnBlcVps=",
+        "lastModified": 1768817808,
+        "narHash": "sha256-GAgPoYQ94nSPCtXKGrbuTDKtReVpt99gnuQD0E5zjSU=",
         "owner": "blocksense-network",
         "repo": "goose",
-        "rev": "e1753de240ca6a1eba3abe058afcc041bebc7d75",
+        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
         "type": "github"
       },
       "original": {
         "owner": "blocksense-network",
         "repo": "goose",
-        "rev": "e1753de240ca6a1eba3abe058afcc041bebc7d75",
+        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
         "type": "github"
       }
     },
