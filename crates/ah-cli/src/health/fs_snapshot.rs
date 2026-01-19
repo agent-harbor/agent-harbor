@@ -190,8 +190,8 @@ mod tests {
 
         // Should detect something on Linux (ext4, zfs, btrfs, etc.)
         // We can't assert a specific value as it depends on the system
-        if fs_type.is_some() {
-            assert!(!fs_type.as_ref().unwrap().is_empty());
+        if let Some(fs_type) = &fs_type {
+            assert!(!fs_type.is_empty());
         }
     }
 
@@ -202,8 +202,8 @@ mod tests {
         let mount_point = detect_mount_point(&path);
 
         // Should detect a mount point on Linux
-        if mount_point.is_some() {
-            assert!(!mount_point.as_ref().unwrap().is_empty());
+        if let Some(mount_point) = &mount_point {
+            assert!(!mount_point.is_empty());
         }
     }
 }

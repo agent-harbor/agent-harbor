@@ -150,16 +150,18 @@ async fn command_chunk_and_pty_broadcast_to_acp_and_rest() {
                 }
                 let data = value.pointer("/params/event/data").and_then(|v| v.as_str());
                 let stream = value.pointer("/params/event/stream").and_then(|v| v.as_str());
-                if data.is_some() && stream == Some("stderr") {
-                    let bytes = B64.decode(data.unwrap()).unwrap();
-                    if bytes == b"ERR" {
-                        seen_err = true;
+                if let Some(data) = data {
+                    if stream == Some("stderr") {
+                        let bytes = B64.decode(data).unwrap();
+                        if bytes == b"ERR" {
+                            seen_err = true;
+                        }
                     }
-                }
-                if data.is_some() && stream == Some("stdout") {
-                    let bytes = B64.decode(data.unwrap()).unwrap();
-                    if bytes == b"OUT" {
-                        seen_out = true;
+                    if stream == Some("stdout") {
+                        let bytes = B64.decode(data).unwrap();
+                        if bytes == b"OUT" {
+                            seen_out = true;
+                        }
                     }
                 }
                 if seen_err && seen_out {
