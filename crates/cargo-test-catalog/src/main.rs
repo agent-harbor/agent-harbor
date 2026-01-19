@@ -21,11 +21,10 @@
 //! cargo-test-catalog build
 //! ```
 
-mod build;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use cargo_test_catalog::build;
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
