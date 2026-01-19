@@ -863,3 +863,399 @@ tests:
         Some(&"value with = equals".to_string())
     );
 }
+
+// =============================================================================
+// Duplicate ID Validation Tests (M17)
+// =============================================================================
+
+/// Test that duplicate test IDs within a file are rejected.
+///
+/// Each test ID must be unique within a YAML file. This test verifies that
+/// when two tests have the same ID, parsing fails with an appropriate error.
+#[test]
+fn test_yaml_rejects_duplicate_ids() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_one
+    description: First test
+    command: echo 1
+  - id: test_one
+    description: Duplicate test with same ID
+    command: echo 2
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err(), "Should reject duplicate test IDs");
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("duplicate"),
+        "Error message should mention 'duplicate', got: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("test_one"),
+        "Error message should include the duplicate ID, got: {}",
+        err.message
+    );
+}
+
+/// Test that the duplicate ID error message is clear and actionable.
+///
+/// The error message should:
+/// - Clearly state that a duplicate ID was found
+/// - Include the ID that is duplicated
+/// - Indicate that each test must have a unique ID
+#[test]
+fn test_yaml_duplicate_id_error_message() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: api_smoke
+    description: First API smoke test
+    command: curl -f http://localhost/health
+  - id: db_test
+    description: Database test
+    command: ./test-db.sh
+  - id: api_smoke
+    description: Another API smoke test (duplicate!)
+    command: curl -f http://localhost/ready
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err());
+
+    let err = result.unwrap_err();
+
+    // Verify error message contains the duplicate ID
+    assert!(
+        err.message.contains("api_smoke"),
+        "Error message should contain the duplicate ID 'api_smoke', got: {}",
+        err.message
+    );
+
+    // Verify error message is actionable (explains what went wrong)
+    assert!(
+        err.message.contains("unique"),
+        "Error message should mention uniqueness requirement, got: {}",
+        err.message
+    );
+
+    // Verify context includes helpful location information
+    assert!(
+        err.context.is_some(),
+        "Error should include context for locating the issue"
+    );
+}
+
+/// Test that three tests with the same ID are rejected on the first duplicate.
+#[test]
+fn test_yaml_rejects_triple_duplicate_ids() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: repeated_test
+    description: First occurrence
+    command: echo 1
+  - id: repeated_test
+    description: Second occurrence (first duplicate)
+    command: echo 2
+  - id: repeated_test
+    description: Third occurrence (second duplicate)
+    command: echo 3
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err());
+
+    let err = result.unwrap_err();
+    assert!(err.message.contains("duplicate"));
+    assert!(err.message.contains("repeated_test"));
+}
+
+/// Test that unique IDs across multiple tests are accepted.
+#[test]
+fn test_yaml_accepts_unique_ids() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_alpha
+    description: First test
+    command: echo alpha
+  - id: test_beta
+    description: Second test
+    command: echo beta
+  - id: test_gamma
+    description: Third test
+    command: echo gamma
+  - id: test_delta
+    description: Fourth test
+    command: echo delta
+"#;
+
+    let result = parse_yaml_content(yaml).expect("Should accept unique IDs");
+    assert_eq!(result.file.tests.len(), 4);
+}
+
+/// Test that similar but different IDs are not confused as duplicates.
+#[test]
+fn test_yaml_distinguishes_similar_ids() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test
+    description: Base test
+    command: echo test
+  - id: test_1
+    description: Test with suffix 1
+    command: echo test_1
+  - id: test_2
+    description: Test with suffix 2
+    command: echo test_2
+  - id: test_long_name
+    description: Test with long name
+    command: echo test_long_name
+"#;
+
+    let result = parse_yaml_content(yaml).expect("Should distinguish similar IDs");
+    assert_eq!(result.file.tests.len(), 4);
+}
+
+/// Test that ID comparison is case-sensitive (test_a and Test_A are different).
+#[test]
+fn test_yaml_id_comparison_case_sensitive() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_case
+    description: Lowercase ID
+    command: echo lower
+  - id: TEST_CASE
+    description: Uppercase ID
+    command: echo upper
+  - id: Test_Case
+    description: Mixed case ID
+    command: echo mixed
+"#;
+
+    let result = parse_yaml_content(yaml).expect("Should treat IDs as case-sensitive");
+    assert_eq!(result.file.tests.len(), 3);
+}
+
+// =============================================================================
+// Timeout Validation Error Tests (M17)
+// =============================================================================
+
+/// Test that invalid timeout format produces an error (not a warning).
+///
+/// M17 requirement: Timeout validation should produce errors because invalid
+/// timeouts indicate a configuration mistake that would cause test execution
+/// to fail or behave unexpectedly.
+#[test]
+fn test_yaml_invalid_timeout_produces_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_bad_timeout
+    description: Test with invalid timeout format
+    command: echo test
+    timeout: invalid
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(
+        result.is_err(),
+        "Invalid timeout should produce an error, not a warning"
+    );
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("timeout") || err.message.contains("invalid"),
+        "Error message should reference the invalid timeout, got: {}",
+        err.message
+    );
+}
+
+/// Test that timeout without unit produces an error.
+#[test]
+fn test_yaml_timeout_missing_unit_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_no_unit
+    description: Test with timeout missing unit
+    command: echo test
+    timeout: "30"
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err(), "Timeout without unit should be an error");
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("missing") || err.message.contains("unit"),
+        "Error should mention missing unit, got: {}",
+        err.message
+    );
+}
+
+/// Test that timeout with unknown unit produces an error.
+#[test]
+fn test_yaml_timeout_unknown_unit_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_bad_unit
+    description: Test with unknown timeout unit
+    command: echo test
+    timeout: 30x
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(
+        result.is_err(),
+        "Timeout with unknown unit should be an error"
+    );
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("unknown") || err.message.contains("unit"),
+        "Error should mention unknown unit, got: {}",
+        err.message
+    );
+}
+
+/// Test that zero timeout produces an error.
+#[test]
+fn test_yaml_timeout_zero_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_zero_timeout
+    description: Test with zero timeout
+    command: echo test
+    timeout: 0s
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err(), "Zero timeout should be an error");
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("zero") || err.message.contains("greater than"),
+        "Error should mention zero timeout issue, got: {}",
+        err.message
+    );
+}
+
+/// Test that empty timeout string produces an error.
+#[test]
+fn test_yaml_timeout_empty_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_empty_timeout
+    description: Test with empty timeout
+    command: echo test
+    timeout: ""
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err(), "Empty timeout should be an error");
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("empty") || err.message.contains("invalid"),
+        "Error should mention empty timeout, got: {}",
+        err.message
+    );
+}
+
+/// Test that valid timeout formats still work.
+#[test]
+fn test_yaml_valid_timeout_formats_accepted() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: test_seconds
+    description: Test with seconds timeout
+    command: echo 1
+    timeout: 30s
+  - id: test_minutes
+    description: Test with minutes timeout
+    command: echo 2
+    timeout: 5m
+  - id: test_hours
+    description: Test with hours timeout
+    command: echo 3
+    timeout: 1h
+  - id: test_combined
+    description: Test with combined timeout
+    command: echo 4
+    timeout: 1h30m15s
+"#;
+
+    let result = parse_yaml_content(yaml).expect("Valid timeout formats should be accepted");
+    assert_eq!(result.file.tests.len(), 4);
+    assert!(
+        result.warnings.is_empty(),
+        "No warnings expected for valid timeouts"
+    );
+}
+
+/// Test that timeout error message includes the test ID for context.
+#[test]
+fn test_yaml_timeout_error_includes_context() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: good_test
+    description: Test with valid timeout
+    command: echo good
+    timeout: 30s
+  - id: problematic_test
+    description: Test with problematic timeout
+    command: echo bad
+    timeout: abc
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err());
+
+    let err = result.unwrap_err();
+
+    // Context should include the test ID so users can locate the error
+    let context = err.context.as_ref().expect("Error should have context");
+    assert!(
+        context.contains("problematic_test"),
+        "Context should reference the test ID, got: {}",
+        context
+    );
+}
+
+// =============================================================================
+// Whitespace ID Edge Cases (M17)
+// =============================================================================
+
+/// Test that whitespace-only ID is rejected.
+#[test]
+fn test_yaml_whitespace_only_id_error() {
+    let yaml = r#"
+schema_version: 1
+tests:
+  - id: "   "
+    description: Test with whitespace-only ID
+    command: echo test
+"#;
+
+    let result = parse_yaml_content(yaml);
+    assert!(result.is_err(), "Whitespace-only ID should be rejected");
+
+    let err = result.unwrap_err();
+    assert!(
+        err.message.contains("empty") || err.message.contains("whitespace"),
+        "Error should mention the whitespace issue, got: {}",
+        err.message
+    );
+}

@@ -91,7 +91,7 @@
 //! assert_eq!(file.tests[0].id, "smoke_test");
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -376,7 +376,9 @@ pub struct YamlParseResult {
 /// This function parses the YAML content and validates:
 /// - Schema version is 1
 /// - Required fields are present
-/// - Tag slugs follow the validation rules
+/// - Test IDs are unique within the file
+/// - Timeout formats are valid
+/// - Tag slugs follow the validation rules (warnings only)
 ///
 /// # Arguments
 ///
@@ -386,6 +388,15 @@ pub struct YamlParseResult {
 ///
 /// A `Result` containing the parsed file and any warnings, or an error
 /// if parsing or validation failed.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - YAML parsing fails (with line number information when available from serde_yaml)
+/// - Schema version is not 1
+/// - Required fields (id, description, command) are empty
+/// - Duplicate test IDs are found within the file
+/// - Timeout format is invalid (e.g., "30x", "invalid", missing unit)
 ///
 /// # Example
 ///
@@ -403,6 +414,28 @@ pub struct YamlParseResult {
 /// let result = parse_yaml_content(yaml).unwrap();
 /// assert_eq!(result.file.tests.len(), 1);
 /// assert!(result.warnings.is_empty());
+/// ```
+///
+/// # Example with Duplicate ID Error
+///
+/// ```rust
+/// use cargo_test_catalog::yaml::parse_yaml_content;
+///
+/// let yaml = r#"
+/// schema_version: 1
+/// tests:
+///   - id: test_one
+///     description: First test
+///     command: echo 1
+///   - id: test_one
+///     description: Duplicate test
+///     command: echo 2
+/// "#;
+///
+/// let result = parse_yaml_content(yaml);
+/// assert!(result.is_err());
+/// let err = result.unwrap_err();
+/// assert!(err.message.contains("duplicate"));
 /// ```
 pub fn parse_yaml_content(content: &str) -> Result<YamlParseResult, YamlValidationError> {
     // Parse the YAML content
@@ -425,13 +458,33 @@ pub fn parse_yaml_content(content: &str) -> Result<YamlParseResult, YamlValidati
 
     // Validate each test definition
     let mut warnings = Vec::new();
+    let mut seen_ids: HashSet<&str> = HashSet::new();
 
-    for test in &file.tests {
+    for (index, test) in file.tests.iter().enumerate() {
         // Validate test ID is not empty
         if test.id.is_empty() {
             return Err(YamlValidationError {
                 message: "test id cannot be empty".to_string(),
                 context: Some("id".to_string()),
+            });
+        }
+
+        // Validate test ID is not whitespace-only
+        if test.id.trim().is_empty() {
+            return Err(YamlValidationError {
+                message: "test id cannot be whitespace-only".to_string(),
+                context: Some(format!("tests[{}].id", index)),
+            });
+        }
+
+        // Check for duplicate IDs
+        if !seen_ids.insert(&test.id) {
+            return Err(YamlValidationError {
+                message: format!(
+                    "duplicate test id '{}' found; each test must have a unique id within the file",
+                    test.id
+                ),
+                context: Some(format!("tests[{}].id", index)),
             });
         }
 
@@ -461,10 +514,13 @@ pub fn parse_yaml_content(content: &str) -> Result<YamlParseResult, YamlValidati
             }
         }
 
-        // Validate timeout format (warnings, not errors)
+        // Validate timeout format (errors, not warnings - M17 requirement)
+        // Invalid timeout formats should produce errors because they indicate
+        // a configuration mistake that would cause test execution to fail or
+        // behave unexpectedly.
         if let Some(timeout) = &test.timeout {
             if let Err(e) = parse_timeout_duration(timeout) {
-                warnings.push(YamlValidationError {
+                return Err(YamlValidationError {
                     message: format!("invalid timeout '{}': {}", timeout, e),
                     context: Some(format!("tests[{}].timeout", test.id)),
                 });
