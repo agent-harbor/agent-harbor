@@ -56,9 +56,12 @@
       url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Local goose build from vendor submodule (supports local modifications)
-    goose-local = {
-      url = "git+file:./vendor/goose";
+    goose = {
+      # WARN: `rev` should be kept in sync with <./.git/modules/vendor/goose/HEAD>
+      # Using blocksense-network fork which has the crunchy outputHash fix
+      # For local development with the vendor submodule, use NIX_FLAKE_OVERRIDE_INPUTS
+      # in your .env file. See .env.example for details.
+      url = "github:blocksense-network/goose?rev=e1753de240ca6a1eba3abe058afcc041bebc7d75";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -75,7 +78,7 @@
       pjdfstest-src,
       codetracer-python-recorder,
       opencode,
-      goose-local,
+      goose,
       flake-parts,
       ...
     }:
@@ -116,9 +119,10 @@
                 opencode-local-wrapper = pkgs.writeShellScriptBin "opencode-local" ''
                   exec ${lib.getExe opencode.packages.${system}.default} "$@"
                 '';
-                # Wrapper for local goose build from vendor submodule
+                # Wrapper for goose from flake input (provides `goose-local` binary)
+                # Note: goose uses legacy `defaultPackage` output instead of `packages`
                 goose-local-wrapper = pkgs.writeShellScriptBin "goose-local" ''
-                  exec ${goose-local.defaultPackage.${system}}/bin/goose "$@"
+                  exec ${goose.defaultPackage.${system}}/bin/goose "$@"
                 '';
               in
               [
