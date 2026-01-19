@@ -607,7 +607,7 @@ impl SandboxRunArgs {
             // mount (exec_dir) is different from the original workspace (workspace_path),
             // we bind-mount the snapshot to the original workspace path inside the sandbox's
             // private mount namespace. This ensures path consistency - users see their original
-            // project paths, not temporary mount points like /tmp/ah_zfs_mount_*.
+            // project paths, not temporary mount points like /~/.cache/ah/zfs/ah_zfs_mount_*.
             //
             // The key insight: if workspace_path != exec_dir, the working directory is
             // outside the snapshot mount, and we need to bind-mount the snapshot view.
