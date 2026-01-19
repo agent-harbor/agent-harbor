@@ -2758,6 +2758,7 @@ dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
+ "glob",
  "predicates",
  "rustdoc-types",
  "serde",

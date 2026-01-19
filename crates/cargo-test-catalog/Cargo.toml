@@ -35,6 +35,9 @@ serde_yaml = { workspace = true }
 # Date/time handling for catalog timestamps
 chrono = { workspace = true }
 
+# File path pattern matching for YAML discovery
+glob = { workspace = true }
+
 [dev-dependencies]
 # CLI testing
 assert_cmd = { workspace = true }

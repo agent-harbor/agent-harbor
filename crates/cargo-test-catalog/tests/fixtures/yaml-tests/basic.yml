@@ -1,0 +1,18 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Basic test definitions for YAML discovery testing
+
+schema_version: 1
+tests:
+  - id: basic_smoke
+    description: A simple smoke test
+    command: echo
+    args: ['hello']
+
+  - id: basic_unit
+    description: Basic unit test example
+    command: ./run-tests.sh
+    tags:
+      - unit
+      - fast

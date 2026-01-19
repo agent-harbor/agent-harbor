@@ -1,0 +1,14 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# First file with a test ID that will be duplicated in file2.yml
+
+schema_version: 1
+tests:
+  - id: duplicate_id
+    description: First occurrence of duplicate_id
+    command: echo first
+
+  - id: unique_in_file1
+    description: Unique test in file1
+    command: echo unique1

@@ -1,0 +1,27 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Nested test definitions in a subdirectory
+
+schema_version: 1
+tests:
+  - id: nested_e2e
+    description: End-to-end test from nested directory
+    command: ./e2e-runner.sh
+    tags:
+      - e2e
+      - slow
+    timeout: 15m
+    exclusive: true
+
+  - id: nested_performance
+    description: Performance benchmark test
+    command: ./benchmark.sh
+    args:
+      - '--iterations=100'
+      - '--warmup=10'
+    tags:
+      - performance
+      - benchmark
+    timeout: 30m
+    max_parallel: 1

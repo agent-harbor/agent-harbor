@@ -91,6 +91,8 @@
 //! assert_eq!(file.tests[0].id, "smoke_test");
 //! ```
 
+pub mod discovery;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
@@ -98,6 +100,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::directives::validate_tag_slug;
+
+// Re-export key discovery types for convenience
+pub use discovery::{
+    DEFAULT_YAML_PATTERNS, DEFAULT_YAML_SUBDIR, DiscoveryConfig, DiscoveryResult,
+    discover_yaml_tests, discover_yaml_tests_from_file,
+};
 
 /// Current schema version for external test YAML files.
 ///
