@@ -44,7 +44,7 @@ use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationH
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
 use ah_domain_types::AcpLaunchCommand;
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus};
 use anyhow::{Context, Result};
 use futures::SinkExt;
 use serde_json::Value;
@@ -387,13 +387,20 @@ impl AcpBridge {
 
             info!(session_id = %session_id, "Agent initialized successfully");
 
-            // Send session/new notification to start the session
+            // Send session/new request to start the session.
+            // Note: session/new is a REQUEST (has id), not a notification.
+            // The agent will respond with session ID and configuration.
+            // Reference: crates/ah-agents/src/acp_session.rs lines 395-419
             let session_new = serde_json::json!({
                 "jsonrpc": "2.0",
+                "id": 2,  // Use id=2 (initialize was id=1)
                 "method": "session/new",
                 "params": {
-                    "sessionId": &session_id,
-                    "prompt": config.prompt
+                    "cwd": config.working_dir.display().to_string(),
+                    "mcpServers": [],
+                    "meta": {
+                        "sessionId": &session_id
+                    }
                 }
             });
 
@@ -403,7 +410,121 @@ impl AcpBridge {
                 return;
             }
 
-            debug!(session_id = %session_id, "Sent session/new notification");
+            debug!(session_id = %session_id, "Sent session/new request");
+
+            // Read session/new response - agent may send requests while we wait
+            // (like terminal/create, file reads, etc.)
+            let mut pending_messages: Vec<String> = Vec::new();
+
+            let session_new_response = loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        debug!(session_id = %session_id, line = %line, "Received message during session/new");
+
+                        // Check if this is our session/new response (id=2)
+                        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                            // Check for response with id=2
+                            if val.get("id") == Some(&serde_json::json!(2))
+                                && (val.get("result").is_some() || val.get("error").is_some())
+                            {
+                                break line;
+                            }
+
+                            // Check if it's a request we need to handle
+                            if let (Some(method), Some(id)) =
+                                (val.get("method").and_then(|m| m.as_str()), val.get("id"))
+                            {
+                                let params = val.get("params").cloned().unwrap_or(Value::Null);
+
+                                // Handle the request
+                                let response = Self::handle_agent_request(
+                                    &session_id,
+                                    method,
+                                    params,
+                                    &working_dir,
+                                )
+                                .await;
+
+                                // Send response
+                                let response_msg = match response {
+                                    Ok(result) => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result
+                                    }),
+                                    Err(e) => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32603,
+                                            "message": e.to_string()
+                                        }
+                                    }),
+                                };
+
+                                if let Err(e) = stdin_writer.send(response_msg.to_string()).await {
+                                    error!(session_id = %session_id, error = %e, "Failed to send response during session/new");
+                                }
+                                continue;
+                            }
+
+                            // Not a response or request we handle - it's likely a notification
+                            // Save it for processing after session/new completes
+                            pending_messages.push(line);
+                        }
+                    }
+                    Ok(None) => {
+                        error!(session_id = %session_id, "Agent closed before session/new response");
+                        let _ = exit_tx.send(-1);
+                        return;
+                    }
+                    Err(e) => {
+                        error!(session_id = %session_id, error = %e, "Error reading session/new response");
+                        let _ = exit_tx.send(-1);
+                        return;
+                    }
+                }
+            };
+
+            debug!(session_id = %session_id, response = %session_new_response, "Received session/new response");
+
+            // Parse session/new response to extract agent's session ID.
+            // The agent may use a different session ID internally, so we need to use that
+            // when sending subsequent requests like session/prompt.
+            // Reference: crates/ah-agents/src/acp_session.rs lines 481-504
+            let agent_session_id =
+                if let Ok(response_val) = serde_json::from_str::<Value>(&session_new_response) {
+                    // Check for error in response
+                    if response_val.get("error").is_some() {
+                        error!(
+                            session_id = %session_id,
+                            error = %response_val,
+                            "Agent returned error on session/new"
+                        );
+                        let _ = exit_tx.send(-1);
+                        return;
+                    }
+
+                    // Extract agent's session ID from result
+                    response_val
+                        .get("result")
+                        .and_then(|r| r.get("sessionId"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| session_id.clone())
+                } else {
+                    session_id.clone()
+                };
+
+            if agent_session_id != session_id {
+                debug!(
+                    session_id = %session_id,
+                    agent_session_id = %agent_session_id,
+                    "Agent returned different session ID, will use agent's session ID for prompt"
+                );
+            }
+
+            info!(session_id = %session_id, "Session started successfully");
 
             // Emit status event
             let _ = session_store
@@ -416,11 +537,59 @@ impl AcpBridge {
                 )
                 .await;
 
-            // Main IO loop
+            // Process any pending messages that arrived during session/new handshake
             let mut next_id: i64 = 100;
             let mut pending_requests: std::collections::HashMap<i64, String> =
                 std::collections::HashMap::new();
 
+            for msg in pending_messages {
+                if let Err(e) = Self::handle_agent_message(
+                    &msg,
+                    &session_id,
+                    &working_dir,
+                    &session_store,
+                    &mut stdin_writer,
+                    &mut next_id,
+                    &mut pending_requests,
+                )
+                .await
+                {
+                    warn!(session_id = %session_id, error = %e, "Error handling pending message");
+                }
+            }
+
+            // Send session/prompt to start the agent working on the task.
+            // For agents with loadSession=true, this is when they actually process the prompt.
+            // ACP protocol requires prompt to be Vec<ContentBlock>, not plain strings.
+            // ContentBlock::Text format: {"type": "text", "text": "..."}
+            // Use the agent's session ID, not our internal session ID.
+            // Reference: crates/ah-agents/src/acp_session.rs lines 605-620
+            let prompt_request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,  // Use id=3 (initialize=1, session/new=2, prompt=3)
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": &agent_session_id,
+                    "prompt": [{
+                        "type": "text",
+                        "text": config.prompt
+                    }]
+                }
+            });
+
+            if let Err(e) = stdin_writer.send(prompt_request.to_string()).await {
+                error!(session_id = %session_id, error = %e, "Failed to send session/prompt");
+                let _ = exit_tx.send(-1);
+                return;
+            }
+
+            debug!(session_id = %session_id, "Sent session/prompt request");
+
+            // We don't wait for the prompt response immediately - the agent will
+            // send notifications (session/update) as it processes the prompt,
+            // and eventually respond when done. We handle all of this in the main IO loop.
+
+            // Main IO loop
             loop {
                 tokio::select! {
                     // Handle outgoing requests from the handle
@@ -883,24 +1052,88 @@ impl AcpBridge {
                     }
                 }
 
-                "tool_call_start" | "tool_call_update" | "tool_call_end" => {
-                    // Extract tool call info
+                "tool_call" | "tool_call_start" => {
+                    // Extract tool call info from the update
+                    // Mock-agent sends: { "title": "Read", "toolCallId": "read-config-1", "rawInput": {...} }
                     let tool_name = update
-                        .get("toolCall")
-                        .and_then(|tc| tc.get("name"))
-                        .and_then(|n| n.as_str())
+                        .get("title")
+                        .and_then(|t| t.as_str())
+                        .or_else(|| {
+                            update
+                                .get("toolCall")
+                                .and_then(|tc| tc.get("name"))
+                                .and_then(|n| n.as_str())
+                        })
                         .unwrap_or("unknown");
 
                     let tool_call_id = update
-                        .get("toolCall")
-                        .and_then(|tc| tc.get("id"))
+                        .get("toolCallId")
                         .and_then(|id| id.as_str())
-                        .map(|s| s.to_string());
+                        .or_else(|| {
+                            update
+                                .get("toolCall")
+                                .and_then(|tc| tc.get("id"))
+                                .and_then(|id| id.as_str())
+                        })
+                        .unwrap_or("unknown");
 
-                    return Some(SessionEvent::log(
-                        SessionLogLevel::Info,
-                        format!("tool: {} ({})", tool_name, session_update),
-                        tool_call_id,
+                    // Tool arguments may be in "rawInput" or "toolCall.input"
+                    let tool_args = update
+                        .get("rawInput")
+                        .or_else(|| update.get("toolCall").and_then(|tc| tc.get("input")))
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
+
+                    let status = update
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .map(|s| match s {
+                            "completed" => SessionToolStatus::Completed,
+                            "error" | "failed" => SessionToolStatus::Failed,
+                            _ => SessionToolStatus::Started,
+                        })
+                        .unwrap_or(SessionToolStatus::Started);
+
+                    return Some(SessionEvent::tool_use(
+                        tool_name.to_string(),
+                        tool_args,
+                        tool_call_id.to_string(),
+                        status,
+                        ts,
+                    ));
+                }
+
+                "tool_call_update" | "tool_call_end" => {
+                    // tool_call_update with status=completed indicates tool result
+                    let tool_call_id = update
+                        .get("toolCallId")
+                        .and_then(|id| id.as_str())
+                        .or_else(|| {
+                            update
+                                .get("toolCall")
+                                .and_then(|tc| tc.get("id"))
+                                .and_then(|id| id.as_str())
+                        })
+                        .unwrap_or("unknown");
+
+                    let status = update
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .map(|s| match s {
+                            "completed" => SessionToolStatus::Completed,
+                            "error" | "failed" => SessionToolStatus::Failed,
+                            _ => SessionToolStatus::Completed,
+                        })
+                        .unwrap_or(SessionToolStatus::Completed);
+
+                    // Extract output if available
+                    let output = update.get("output").map(|v| v.to_string()).unwrap_or_default();
+
+                    return Some(SessionEvent::tool_result(
+                        String::new(), // tool_name not always available in update
+                        output,
+                        tool_call_id.to_string(),
+                        status,
                         ts,
                     ));
                 }
@@ -1113,12 +1346,15 @@ mod tests {
         let event = AcpBridge::session_update_to_event("test-session", &update);
         assert!(event.is_some());
 
-        if let Some(SessionEvent::Log(log)) = event {
-            let message = String::from_utf8_lossy(&log.message);
-            assert!(message.contains("readTextFile"));
-            assert!(message.contains("tool_call_start"));
+        // tool_call_start should emit a ToolUse event, not a Log event
+        if let Some(SessionEvent::ToolUse(tool_use)) = event {
+            let tool_name = String::from_utf8_lossy(&tool_use.tool_name);
+            let tool_execution_id = String::from_utf8_lossy(&tool_use.tool_execution_id);
+            assert_eq!(tool_name, "readTextFile");
+            assert_eq!(tool_execution_id, "tc-123");
+            assert_eq!(tool_use.status, SessionToolStatus::Started);
         } else {
-            panic!("Expected Log event");
+            panic!("Expected ToolUse event, got {:?}", event);
         }
     }
 
