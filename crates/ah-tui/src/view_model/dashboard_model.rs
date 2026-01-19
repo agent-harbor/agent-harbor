@@ -1276,6 +1276,7 @@ impl ViewModel {
                         timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                         activity: vec![],
                         delivery_status: vec![],
+                        working_dir: None, // Will be set when workspace is prepared
                     };
 
                     // Create and add a task card for this agent instance
@@ -1430,10 +1431,24 @@ impl ViewModel {
 
                         // Launch synchronously (await) to ensure each task gets its own tab
                         match task_manager_clone.launch_task(agent_params).await {
-                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                working_dirs,
+                            } => {
                                 debug!("Agent task launched successfully: {:?}", session_ids);
                                 // Each launch should return exactly one session_id since we're launching one agent
                                 if let Some(session_id) = session_ids.first() {
+                                    // Set the working directory on the task card immediately
+                                    if let Some(working_dir) = working_dirs.first() {
+                                        if let Ok(mut task_card) = task_card_arc.lock() {
+                                            task_card.task.working_dir = Some(working_dir.clone());
+                                            debug!(
+                                                "Set working directory for task {}: {:?}",
+                                                session_id, working_dir
+                                            );
+                                        }
+                                    }
+
                                     let task_manager_for_session = Arc::clone(&task_manager_clone);
                                     let task_card_for_session = Arc::clone(&task_card_arc);
                                     let settings_for_session = settings_clone.clone();

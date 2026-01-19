@@ -549,6 +549,11 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 execution_id, exit_code, signal
             ),
         }],
+        SessionEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for TUI tracking, not an agent event.
+            // Return an empty vec as this doesn't need to be sent to the agent.
+            vec![]
+        }
     }
 }
 

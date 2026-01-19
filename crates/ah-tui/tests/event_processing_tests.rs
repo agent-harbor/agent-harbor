@@ -90,6 +90,7 @@ mod event_processing_tests {
             timestamp: "2024-01-01T12:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         use ah_tui::view_model::{

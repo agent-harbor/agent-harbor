@@ -223,7 +223,7 @@ pub(crate) async fn launch_task_from_instruction(
         };
 
         match task_manager.launch_task(params).await {
-            ah_core::TaskLaunchResult::Success { session_ids } => {
+            ah_core::TaskLaunchResult::Success { session_ids, .. } => {
                 if session_ids.len() == 1 {
                     tracing::info!(
                         "Successfully launched session {} from instruction",
