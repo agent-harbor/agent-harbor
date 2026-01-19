@@ -63,6 +63,7 @@ members = [
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-repo",
+  "crates/ah-repo-providers",
   # REST API and TUI
   "crates/ah-rest-api-contract",
   "crates/ah-rest-client",

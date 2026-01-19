@@ -1152,6 +1152,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-repo-providers"
+version = "0.1.0"
+dependencies = [
+ "ah-core",
+ "ah-repo",
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-test",
+ "tracing",
+]
+
+[[package]]
 name = "ah-rest-api-contract"
 version = "0.1.0"
 dependencies = [
