@@ -75,28 +75,28 @@ Core data structure representing a repository:
 pub struct RepositoryInfo {
     /// Unique identifier (hash of canonical path or remote URL)
     pub id: String,
-    
+
     /// Display name (derived from path or explicitly set)
     pub name: String,
-    
+
     /// Local filesystem path (absolute, canonicalized)
     pub path: PathBuf,
-    
+
     /// Remote URL (if available)
     pub remote_url: Option<String>,
-    
+
     /// Current/default branch
     pub current_branch: Option<String>,
-    
+
     /// VCS type (Git, Hg, Bzr, Fossil)
     pub vcs_type: VcsType,
-    
+
     /// Last accessed timestamp (for sorting/cleanup)
     pub last_accessed: SystemTime,
-    
+
     /// Repository state (healthy, inaccessible, dirty)
     pub state: RepositoryState,
-    
+
     /// Additional metadata (tags, keywords, etc.)
     pub metadata: HashMap<String, String>,
 }
@@ -110,16 +110,16 @@ Central registry managing all known repositories:
 pub struct RepositoryRegistry {
     /// In-memory cache of repository info
     repos: HashMap<String, Arc<RepositoryInfo>>,
-    
+
     /// Repository providers (local, GitHub, GitLab, etc.)
     providers: Vec<Box<dyn RepositoryProvider>>,
-    
+
     /// Cache for VcsRepo instances
     vcs_cache: HashMap<PathBuf, Arc<VcsRepo>>,
-    
+
     /// Configuration (scan paths, TTL, etc.)
     config: RegistryConfig,
-    
+
     /// Persistence layer
     db: Arc<LocalDb>,
 }
@@ -134,16 +134,16 @@ pub struct RepositoryRegistry {
 pub trait RepositoryProvider: Send + Sync {
     /// List all repositories available from this provider
     async fn list_repositories(&self) -> Result<Vec<RepositoryInfo>>;
-    
+
     /// Get detailed information for a specific repository
     async fn get_repository(&self, id: &str) -> Result<RepositoryInfo>;
-    
+
     /// Search repositories by query
     async fn search_repositories(&self, query: &str) -> Result<Vec<RepositoryInfo>>;
-    
+
     /// Check if repository is accessible
     async fn check_access(&self, repo: &RepositoryInfo) -> Result<bool>;
-    
+
     /// Refresh repository metadata
     async fn refresh(&self, repo: &mut RepositoryInfo) -> Result<()>;
 }
@@ -157,16 +157,17 @@ Discovers repositories on the local filesystem:
 pub struct LocalProvider {
     /// Root paths to scan for repositories
     scan_paths: Vec<PathBuf>,
-    
+
     /// Maximum depth for recursive scanning
     max_depth: usize,
-    
+
     /// Exclusion patterns (.gitignore-style)
     exclude_patterns: Vec<String>,
 }
 ```
 
 **Discovery Strategy**:
+
 1. Walk filesystem from configured `scan_paths`
 2. Detect VCS roots using standard markers (`.git`, `.hg`, etc.)
 3. Extract metadata (remote URL, current branch, last commit)
@@ -181,16 +182,17 @@ Integrates with GitHub API:
 pub struct GitHubProvider {
     /// Authentication token
     token: Option<String>,
-    
+
     /// API client
     client: octocrab::Octocrab,
-    
+
     /// Organization/user filters
     filters: GitHubFilters,
 }
 ```
 
 **Features**:
+
 - List user's repositories (personal and organizational)
 - Search repositories by name/description
 - Fetch branch information
@@ -280,6 +282,7 @@ groups = []
 **Activation**: Press `Ctrl+P` (configurable) to open repository selector
 
 **Interface**:
+
 ```
 ┌─────────────────── Select Repository ────────────────────┐
 │ Search: agent-h▊                                         │
@@ -297,6 +300,7 @@ groups = []
 ```
 
 **Features**:
+
 - Fuzzy search by name, path, or remote URL
 - Visual indicators: 📁 (local), 🌐 (remote), ⚠️ (inaccessible)
 - Branch display for quick context
@@ -362,6 +366,7 @@ In the WebUI draft card, replace the current repository text input with a search
 ```
 
 **Features**:
+
 - Lazy loading (fetch repositories on demand)
 - Real-time search with debouncing
 - Visual indicators for local vs. remote repositories
