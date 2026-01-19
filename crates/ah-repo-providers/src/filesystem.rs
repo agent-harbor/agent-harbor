@@ -39,10 +39,10 @@ use tokio::sync::RwLock;
 pub struct FilesystemProvider {
     /// Directories to search for repositories
     search_paths: Vec<PathBuf>,
-    
+
     /// Cache of discovered repositories (path -> RepositoryInfo)
     cache: Arc<RwLock<HashMap<PathBuf, RepositoryInfo>>>,
-    
+
     /// Maximum depth to recurse when scanning directories
     max_depth: usize,
 }
@@ -102,7 +102,7 @@ impl RepositoryProvider for FilesystemProvider {
             "Scanning {} search paths for repositories",
             self.search_paths.len()
         );
-        
+
         Ok(vec![])
     }
 
@@ -140,12 +140,9 @@ impl RepositoryProvider for FilesystemProvider {
     async fn check_access(&self, repo: &RepositoryInfo) -> Result<bool> {
         // TODO: Implement access checking
         tracing::debug!("Checking access to: {}", repo.path.display());
-        
+
         // Basic check: does the path exist and is it a directory?
-        Ok(tokio::fs::metadata(&repo.path)
-            .await
-            .map(|m| m.is_dir())
-            .unwrap_or(false))
+        Ok(tokio::fs::metadata(&repo.path).await.map(|m| m.is_dir()).unwrap_or(false))
     }
 
     /// Refreshes cached metadata for a specific repository.
@@ -158,10 +155,10 @@ impl RepositoryProvider for FilesystemProvider {
     async fn refresh(&self, repo: &mut RepositoryInfo) -> Result<()> {
         // TODO: Implement metadata refresh
         tracing::debug!("Refreshing repository: {}", repo.id);
-        
+
         // Update the last_accessed timestamp
         repo.last_accessed = std::time::SystemTime::now();
-        
+
         Ok(())
     }
 
@@ -174,9 +171,7 @@ impl RepositoryProvider for FilesystemProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::RepositoryState;
     use ah_repo::VcsType;
-    use std::time::SystemTime;
 
     fn create_test_repo(id: &str, path: &str) -> RepositoryInfo {
         RepositoryInfo::new(
@@ -191,7 +186,7 @@ mod tests {
     async fn test_filesystem_provider_new() {
         let paths = vec![PathBuf::from("/test")];
         let provider = FilesystemProvider::new(paths.clone());
-        
+
         assert_eq!(provider.search_paths, paths);
         assert_eq!(provider.max_depth, 5);
         assert_eq!(provider.name(), "filesystem");
@@ -199,9 +194,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_filesystem_provider_with_max_depth() {
-        let provider = FilesystemProvider::new(vec![])
-            .with_max_depth(3);
-        
+        let provider = FilesystemProvider::new(vec![]).with_max_depth(3);
+
         assert_eq!(provider.max_depth, 3);
     }
 
@@ -209,7 +203,7 @@ mod tests {
     async fn test_list_repositories_empty() {
         let provider = FilesystemProvider::new(vec![]);
         let repos = provider.list_repositories().await.unwrap();
-        
+
         assert!(repos.is_empty());
     }
 
@@ -217,7 +211,7 @@ mod tests {
     async fn test_get_repository_not_found() {
         let provider = FilesystemProvider::new(vec![]);
         let result = provider.get_repository("nonexistent").await.unwrap();
-        
+
         assert!(result.is_none());
     }
 
@@ -225,7 +219,7 @@ mod tests {
     async fn test_search_repositories_empty() {
         let provider = FilesystemProvider::new(vec![]);
         let repos = provider.search_repositories("test").await.unwrap();
-        
+
         assert!(repos.is_empty());
     }
 
@@ -233,7 +227,7 @@ mod tests {
     async fn test_clear_cache() {
         let provider = FilesystemProvider::new(vec![]);
         provider.clear_cache().await;
-        
+
         // Cache should be empty after clearing
         assert!(provider.cache.read().await.is_empty());
     }
@@ -243,12 +237,12 @@ mod tests {
         let provider = FilesystemProvider::new(vec![]);
         let mut repo = create_test_repo("test", "/tmp/test");
         let old_accessed = repo.last_accessed;
-        
+
         // Sleep to ensure timestamp changes
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        
+
         provider.refresh(&mut repo).await.unwrap();
-        
+
         assert!(repo.last_accessed > old_accessed);
     }
 }
