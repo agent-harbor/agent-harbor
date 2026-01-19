@@ -338,7 +338,7 @@ where
                         }
                         ah_rest_api_contract::types::SessionEvent::Diff(_) => "Diff".to_string(),
                     };
-                    tracing::debug!(
+                    tracing::trace!(
                         "Received session event from recorder for session {}: {}",
                         session_id,
                         event_description
