@@ -250,7 +250,11 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
 /// # Returns
 ///
 /// A vector of `CatalogEntry` structs representing all discovered tests.
-fn extract_catalog_entries(parsed_crates: &[ParsedCrate]) -> Result<Vec<CatalogEntry>> {
+///
+/// # Note
+///
+/// This function is also used by the `list` module for consistency.
+pub fn extract_catalog_entries(parsed_crates: &[ParsedCrate]) -> Result<Vec<CatalogEntry>> {
     let mut entries = Vec::new();
 
     for parsed in parsed_crates {

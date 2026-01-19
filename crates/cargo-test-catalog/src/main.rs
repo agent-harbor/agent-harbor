@@ -26,6 +26,7 @@ use std::process::ExitCode;
 
 use cargo_test_catalog::build;
 use cargo_test_catalog::export;
+use cargo_test_catalog::list;
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
@@ -91,15 +92,27 @@ struct BuildArgs {
 /// Arguments for the `list` subcommand.
 #[derive(Parser)]
 struct ListArgs {
-    /// Filter tests by crate name.
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Output format: table (default), json, md
+    #[arg(long, short = 'f', default_value = "table")]
+    format: String,
+
+    /// Include full details_markdown in output.
+    #[arg(long, short = 'l')]
+    long: bool,
+
+    /// Filter tests by crate name (not yet implemented).
     #[arg(long, short = 'c')]
     crate_name: Option<String>,
 
-    /// Filter tests by module path pattern (supports glob patterns).
+    /// Filter tests by module path pattern (not yet implemented).
     #[arg(long, short = 'm')]
     module: Option<String>,
 
-    /// Filter tests by name pattern (supports glob patterns).
+    /// Filter tests by name pattern (not yet implemented).
     #[arg(long, short = 'n')]
     name: Option<String>,
 }
@@ -196,25 +209,31 @@ fn run_build(args: BuildArgs) -> anyhow::Result<()> {
 }
 
 /// List tests from the catalog with optional filtering.
+///
+/// This command reads rustdoc JSON files from the workspace's target/doc/ directory,
+/// discovers all test functions, and displays them in the specified format.
+///
+/// Before running this command, ensure you have run `cargo test-catalog build` to
+/// generate the rustdoc JSON files.
 fn run_list(args: ListArgs) -> anyhow::Result<()> {
-    let mut filters = Vec::new();
-    if let Some(c) = &args.crate_name {
-        filters.push(format!("crate={c}"));
-    }
-    if let Some(m) = &args.module {
-        filters.push(format!("module={m}"));
-    }
-    if let Some(n) = &args.name {
-        filters.push(format!("name={n}"));
+    // Parse the output format using the FromStr trait implementation
+    let format: list::OutputFormat = args.format.parse()?;
+
+    // Warn about unimplemented filters
+    if args.crate_name.is_some() || args.module.is_some() || args.name.is_some() {
+        eprintln!("Note: Filter options (--crate-name, --module, --name) are not yet implemented.");
     }
 
-    let filter_info = if filters.is_empty() {
-        String::new()
-    } else {
-        format!(" (filters: {})", filters.join(", "))
-    };
+    let config = list::ListConfig::new(args.path.map(PathBuf::from), format, args.long);
 
-    println!("cargo test-catalog list: not yet implemented{filter_info}");
+    let result = list::execute_list(&config)?;
+
+    // Print summary to stderr (so it doesn't interfere with formatted output)
+    eprintln!(
+        "Listed {} test entries from {} crate(s).",
+        result.entry_count, result.crates_processed
+    );
+
     Ok(())
 }
 

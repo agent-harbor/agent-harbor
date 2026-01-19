@@ -158,12 +158,13 @@ fn test_cli_unknown_command_exits_error() -> anyhow::Result<()> {
 ///
 /// Note: The `build` subcommand is implemented and tested in `build_tests.rs`.
 /// Note: The `export` subcommand is implemented and tested in `export_tests.rs`.
+/// Note: The `list` subcommand is implemented and tested in `list_tests.rs`.
 #[test]
 fn test_subcommands_print_not_implemented() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
 
-    // Test each stub subcommand (excluding `build` and `export` which are now implemented)
-    let subcommands = ["list", "lint"];
+    // Test each stub subcommand (excluding `build`, `export`, and `list` which are now implemented)
+    let subcommands = ["lint"];
 
     for subcmd in subcommands {
         let log = unique_log(&tmp, &format!("stub-{subcmd}"));
