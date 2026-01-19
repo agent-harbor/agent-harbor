@@ -26,6 +26,7 @@ use std::process::ExitCode;
 
 use cargo_test_catalog::build;
 use cargo_test_catalog::export;
+use cargo_test_catalog::filter::FilterConfig;
 use cargo_test_catalog::list;
 use clap::{Parser, Subcommand};
 
@@ -115,6 +116,25 @@ struct ListArgs {
     /// Filter tests by name pattern (not yet implemented).
     #[arg(long, short = 'n')]
     name: Option<String>,
+
+    /// Filter tests by tag. Can be specified multiple times.
+    /// When multiple tags are specified, tests must have ALL tags (AND semantics).
+    #[arg(long = "tag", value_name = "SLUG")]
+    tags: Vec<String>,
+
+    /// Filter tests by package name (exact match).
+    #[arg(long = "package", value_name = "NAME")]
+    filter_package: Option<String>,
+
+    /// Filter tests by target kind and optional name.
+    /// Format: kind or kind:name (e.g., "test" or "test:crypto_vectors").
+    #[arg(long = "target", value_name = "KIND[:NAME]")]
+    filter_target: Option<String>,
+
+    /// Filter tests by origin type.
+    /// Valid values: rustdoc, external_yaml.
+    #[arg(long = "origin", value_name = "TYPE")]
+    filter_origin: Option<String>,
 }
 
 /// Arguments for the `export` subcommand.
@@ -131,6 +151,25 @@ struct ExportArgs {
     /// Output file path. Defaults to stdout.
     #[arg(long, short = 'o')]
     out: Option<String>,
+
+    /// Filter tests by tag. Can be specified multiple times.
+    /// When multiple tags are specified, tests must have ALL tags (AND semantics).
+    #[arg(long = "tag", value_name = "SLUG")]
+    tags: Vec<String>,
+
+    /// Filter tests by package name (exact match).
+    #[arg(long = "package", value_name = "NAME")]
+    filter_package: Option<String>,
+
+    /// Filter tests by target kind and optional name.
+    /// Format: kind or kind:name (e.g., "test" or "test:crypto_vectors").
+    #[arg(long = "target", value_name = "KIND[:NAME]")]
+    filter_target: Option<String>,
+
+    /// Filter tests by origin type.
+    /// Valid values: rustdoc, external_yaml.
+    #[arg(long = "origin", value_name = "TYPE")]
+    filter_origin: Option<String>,
 }
 
 /// Arguments for the `lint` subcommand.
@@ -224,7 +263,20 @@ fn run_list(args: ListArgs) -> anyhow::Result<()> {
         eprintln!("Note: Filter options (--crate-name, --module, --name) are not yet implemented.");
     }
 
-    let config = list::ListConfig::new(args.path.map(PathBuf::from), format, args.long);
+    // Parse filter configuration from CLI arguments
+    let filter_config = FilterConfig::from_cli_args(
+        args.tags,
+        args.filter_package,
+        args.filter_target,
+        args.filter_origin,
+    )?;
+
+    let config = list::ListConfig::new_with_filters(
+        args.path.map(PathBuf::from),
+        format,
+        args.long,
+        filter_config,
+    );
 
     let result = list::execute_list(&config)?;
 
@@ -245,11 +297,20 @@ fn run_list(args: ListArgs) -> anyhow::Result<()> {
 /// Before running this command, ensure you have run `cargo test-catalog build` to
 /// generate the rustdoc JSON files.
 fn run_export(args: ExportArgs) -> anyhow::Result<()> {
-    let config = export::ExportConfig::new(
+    // Parse filter configuration from CLI arguments
+    let filter_config = FilterConfig::from_cli_args(
+        args.tags,
+        args.filter_package,
+        args.filter_target,
+        args.filter_origin,
+    )?;
+
+    let config = export::ExportConfig::new_with_filters(
         args.path.map(PathBuf::from),
         args.out.map(PathBuf::from),
         args.format,
         None, // Toolchain info could be added in the future
+        filter_config,
     );
 
     let result = export::execute_export(&config)?;

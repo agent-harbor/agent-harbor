@@ -24,6 +24,7 @@ use tempfile::TempDir;
 
 use cargo_test_catalog::catalog::{Catalog, ToolchainInfo};
 use cargo_test_catalog::export::{ExportConfig, execute_export};
+use cargo_test_catalog::filter::FilterConfig;
 
 // =============================================================================
 // Test Logging Utilities
@@ -280,6 +281,7 @@ fn test_export_produces_valid_json() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let result = match execute_export(&config) {
@@ -377,6 +379,7 @@ fn test_export_includes_all_tests() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let result = execute_export(&config)?;
@@ -503,6 +506,7 @@ fn test_export_includes_metadata() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: Some(toolchain.clone()),
+        filter_config: FilterConfig::default(),
     };
 
     execute_export(&config)?;
@@ -595,6 +599,7 @@ fn test_export_without_toolchain() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     execute_export(&config)?;
@@ -720,6 +725,7 @@ fn test_export_multiple_crates() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let result = execute_export(&config)?;
@@ -778,6 +784,7 @@ fn test_export_empty_workspace() -> Result<()> {
         output_path: Some(output_path.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let result = execute_export(&config)?;
@@ -821,6 +828,7 @@ fn test_export_output_determinism() -> Result<()> {
         output_path: Some(output_path_1.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let config_2 = ExportConfig {
@@ -828,6 +836,7 @@ fn test_export_output_determinism() -> Result<()> {
         output_path: Some(output_path_2.clone()),
         format: "json".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     execute_export(&config_1)?;
@@ -885,6 +894,7 @@ fn test_export_unsupported_format() -> Result<()> {
         output_path: Some(tmp.path().join("output.yaml")),
         format: "yaml".to_string(),
         toolchain: None,
+        filter_config: FilterConfig::default(),
     };
 
     let result = execute_export(&config);
