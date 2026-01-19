@@ -3791,6 +3791,35 @@ impl ViewModel {
 
         trace!("handle_key_event: received key event: {:?}", key);
 
+        // Autocomplete dropdown "standard" UI behavior:
+        // - Up/Down navigates the dropdown selection (does not wrap).
+        // - Esc dismisses the dropdown and keeps typed text intact.
+        //
+        // This must be handled before textarea cursor movement so the keys don't get consumed
+        // by the text editor when the dropdown is visible.
+        if self.autocomplete.is_open()
+            && key.modifiers.is_empty()
+            && self.focused_textarea_index().is_some()
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.autocomplete.select_previous();
+                    self.needs_redraw = true;
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.autocomplete.select_next();
+                    self.needs_redraw = true;
+                    return true;
+                }
+                KeyCode::Esc => {
+                    self.autocomplete.dismiss(&mut self.needs_redraw);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         if self.autocomplete.has_actionable_suggestion() {
             if let Some(idx) = self.focused_textarea_index() {
                 if let Some(operation) = minor_modes::AUTOCOMPLETE_ACTIVE_MODE
@@ -4298,6 +4327,10 @@ impl ViewModel {
                         self.needs_redraw = true;
                         return true;
                     }
+                }
+                KeyboardOperation::DismissOverlay => {
+                    self.autocomplete.dismiss(&mut self.needs_redraw);
+                    return true;
                 }
                 _ => {}
             }
