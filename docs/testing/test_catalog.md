@@ -1,0 +1,435 @@
+# Test Catalog Author Guide
+
+This guide explains how to write well-documented tests that integrate with the `cargo-test-catalog` tool. The test catalog enables structured test discovery, filtering, and reporting across the workspace.
+
+## Overview
+
+The test catalog extracts metadata from Rust test functions by parsing their documentation comments. This metadata includes:
+
+- **Summary**: A brief description of what the test verifies
+- **Tags**: Classification labels for filtering and organization
+- **Owner**: Team or individual responsible for the test
+- **Ticket**: Associated issue or ticket reference
+- **Timeout**: Expected execution duration
+
+By adding documentation to your tests, you enable:
+
+1. **Discovery**: Find tests by tags, owner, or other criteria
+2. **Reporting**: Generate test catalogs for CI/CD dashboards
+3. **Linting**: Catch missing documentation and metadata issues early
+4. **Organization**: Group related tests for selective execution
+
+## Writing Test Documentation
+
+### Required: Summary Line
+
+Every test **must** have a doc comment with a summary line. The summary is the first non-empty, non-directive line of the documentation comment.
+
+**Good example:**
+
+```rust
+/// Verifies that user authentication succeeds with valid credentials.
+#[test]
+fn test_auth_valid_credentials() {
+    // ...
+}
+```
+
+**Bad example (missing summary):**
+
+```rust
+/// @tag auth
+/// @owner security-team
+#[test]
+fn test_auth_valid_credentials() {
+    // Missing summary line - lint rule R002 will fire
+}
+```
+
+**Tips for writing good summaries:**
+
+- Start with an action verb (Verifies, Tests, Checks, Ensures)
+- Be specific about what the test validates
+- Keep it concise (one line, under 80 characters if possible)
+- Avoid redundant phrases like "This test tests..."
+
+### Tags (`@tag`)
+
+Tags classify tests for filtering and organization. Use the `@tag` directive to add one or more tags to a test.
+
+#### Format Requirements
+
+Tag slugs must follow this pattern: `^[a-z0-9][a-z0-9_-]{0,31}$`
+
+This means:
+
+- **Start** with a lowercase letter (`a-z`) or digit (`0-9`)
+- **Contain** only lowercase letters, digits, underscores (`_`), or hyphens (`-`)
+- **Maximum length**: 32 characters
+
+#### Syntax
+
+```rust
+/// Test summary here.
+/// @tag slug-name
+/// @tag another_tag
+#[test]
+fn test_example() { }
+```
+
+Values can optionally be wrapped in angle brackets:
+
+```rust
+/// @tag <auth>
+/// @tag <smoke-test>
+```
+
+#### Valid Tag Examples
+
+| Tag            | Description                     |
+| -------------- | ------------------------------- |
+| `smoke`        | Smoke tests that run quickly    |
+| `regression`   | Regression test suite           |
+| `integration`  | Integration tests               |
+| `unit`         | Unit tests                      |
+| `slow`         | Tests that take a long time     |
+| `db`           | Tests requiring database access |
+| `auth`         | Authentication-related tests    |
+| `api`          | API endpoint tests              |
+| `1-basic`      | Tags can start with digits      |
+| `feature_flag` | Underscores are allowed         |
+
+#### Invalid Tag Examples
+
+| Tag                                      | Problem                        |
+| ---------------------------------------- | ------------------------------ |
+| `Smoke`                                  | Uppercase letters not allowed  |
+| `smoke test`                             | Spaces not allowed             |
+| `-invalid`                               | Cannot start with hyphen       |
+| `_invalid`                               | Cannot start with underscore   |
+| `test@auth`                              | Special characters not allowed |
+| `this-tag-is-way-too-long-for-the-limit` | Exceeds 32 characters          |
+
+#### Tag Naming Conventions
+
+Follow these conventions for consistent tag usage across the codebase:
+
+1. **Use kebab-case**: Prefer `smoke-test` over `smoke_test` or `smokeTest`
+2. **Be specific**: Use `db-postgres` instead of just `db` when relevant
+3. **Use common categories**:
+   - Scope: `unit`, `integration`, `e2e`
+   - Speed: `fast`, `slow`
+   - Features: `auth`, `api`, `db`, `fs`
+   - Priority: `smoke`, `regression`, `critical`
+
+### Optional Directives
+
+#### `@owner`
+
+Specifies the team or individual responsible for maintaining the test.
+
+```rust
+/// Validates the payment processing flow.
+/// @tag payment
+/// @owner payments-team
+#[test]
+fn test_payment_processing() { }
+```
+
+```rust
+/// Checks authentication token expiry.
+/// @tag auth
+/// @owner alice@example.com
+#[test]
+fn test_token_expiry() { }
+```
+
+If multiple `@owner` directives appear, the **last one wins**.
+
+#### `@ticket`
+
+Links the test to an issue tracker ticket or pull request.
+
+```rust
+/// Reproduces the race condition from JIRA-1234.
+/// @tag regression
+/// @ticket JIRA-1234
+#[test]
+fn test_race_condition_fix() { }
+```
+
+```rust
+/// Validates the fix for GitHub issue #567.
+/// @ticket GH-567
+#[test]
+fn test_github_issue_fix() { }
+```
+
+If multiple `@ticket` directives appear, the **last one wins**.
+
+#### `@timeout`
+
+Specifies the expected timeout for the test. The value is stored as-is and not validated by the catalog tool.
+
+```rust
+/// Stress test that may take up to 5 minutes.
+/// @tag slow
+/// @timeout 5m
+#[test]
+fn test_stress_scenario() { }
+```
+
+```rust
+/// Quick smoke test with 10 second timeout.
+/// @tag smoke
+/// @timeout 10s
+#[test]
+fn test_quick_validation() { }
+```
+
+Common formats: `10s`, `30s`, `1m`, `5m`, `10m`
+
+If multiple `@timeout` directives appear, the **last one wins**.
+
+## Complete Example
+
+Here is a fully documented test function:
+
+```rust
+/// Verifies that user login succeeds with valid credentials.
+///
+/// This test checks the complete authentication flow including:
+/// - Credential validation
+/// - Session token generation
+/// - User profile loading
+///
+/// @tag auth
+/// @tag smoke
+/// @tag integration
+/// @owner security-team
+/// @ticket JIRA-1234
+/// @timeout 30s
+#[test]
+fn test_user_login_success() {
+    let credentials = Credentials::new("user@example.com", "password123");
+    let result = auth_service.login(&credentials);
+
+    assert!(result.is_ok());
+    assert!(result.unwrap().token.is_some());
+}
+```
+
+The catalog extracts:
+
+- **Summary**: "Verifies that user login succeeds with valid credentials."
+- **Details**: The full markdown documentation (with directive lines removed)
+- **Tags**: `["auth", "smoke", "integration"]`
+- **Owner**: `"security-team"`
+- **Ticket**: `"JIRA-1234"`
+- **Timeout**: `"30s"`
+
+## Running the Tools
+
+### Build the Catalog
+
+Before using other commands, build the catalog by generating rustdoc JSON:
+
+```bash
+cargo test-catalog build
+```
+
+This runs `cargo rustdoc` with the appropriate flags to generate JSON documentation for all test targets.
+
+Options:
+
+- `-p, --path <PATH>`: Workspace root (default: current directory)
+- `-f, --force`: Force rebuild even if cache is valid
+
+### List Tests
+
+Display all tests in the catalog with optional filtering:
+
+```bash
+# List all tests
+cargo test-catalog list
+
+# List in JSON format
+cargo test-catalog list --format json
+
+# List in markdown format
+cargo test-catalog list --format md
+
+# Include full documentation
+cargo test-catalog list --long
+
+# Filter by tag (AND semantics for multiple tags)
+cargo test-catalog list --tag smoke
+cargo test-catalog list --tag auth --tag smoke
+
+# Filter by package
+cargo test-catalog list --package my_crate
+
+# Filter by target
+cargo test-catalog list --target test
+cargo test-catalog list --target test:integration_tests
+```
+
+### Export the Catalog
+
+Export the catalog to JSON for CI integration or reporting:
+
+```bash
+# Export to stdout
+cargo test-catalog export
+
+# Export to file
+cargo test-catalog export --out catalog.json
+
+# Export with filters
+cargo test-catalog export --tag smoke --out smoke-tests.json
+```
+
+### Lint Tests
+
+Check tests for documentation issues and best practices:
+
+```bash
+# Run linter with human-readable output
+cargo test-catalog lint
+
+# Run linter with JSON output (for CI)
+cargo test-catalog lint --format json
+
+# Treat warnings as errors
+cargo test-catalog lint --warnings-as-errors
+```
+
+## Common Mistakes and Fixes
+
+The linter reports violations using these rule IDs:
+
+| Rule     | Severity | Description                                 | Fix                                               |
+| -------- | -------- | ------------------------------------------- | ------------------------------------------------- |
+| **R001** | Error    | Test function has no doc comment            | Add a doc comment with at least a summary line    |
+| **R002** | Warning  | Doc comment exists but missing summary line | Add a non-empty first line before any directives  |
+| **R003** | Error    | Invalid tag slug format                     | Fix the tag to match `^[a-z0-9][a-z0-9_-]{0,31}$` |
+| **R004** | Warning  | Duplicate tag in test                       | Remove the duplicate `@tag` directive             |
+
+### R001: Missing Docs
+
+**Problem:**
+
+```rust
+#[test]
+fn test_something() { }  // No doc comment at all
+```
+
+**Fix:**
+
+```rust
+/// Verifies that something works correctly.
+#[test]
+fn test_something() { }
+```
+
+### R002: Missing Summary
+
+**Problem:**
+
+```rust
+/// @tag smoke
+/// @owner team-a
+#[test]
+fn test_something() { }  // Has directives but no summary
+```
+
+**Fix:**
+
+```rust
+/// Verifies that something works correctly.
+/// @tag smoke
+/// @owner team-a
+#[test]
+fn test_something() { }
+```
+
+### R003: Invalid Slug
+
+**Problem:**
+
+```rust
+/// Test summary.
+/// @tag My-Tag         // Uppercase not allowed
+/// @tag slow test      // Spaces not allowed
+/// @tag -starts-bad    // Cannot start with hyphen
+#[test]
+fn test_something() { }
+```
+
+**Fix:**
+
+```rust
+/// Test summary.
+/// @tag my-tag
+/// @tag slow-test
+/// @tag starts-good
+#[test]
+fn test_something() { }
+```
+
+### R004: Duplicate Tags
+
+**Problem:**
+
+```rust
+/// Test summary.
+/// @tag smoke
+/// @tag auth
+/// @tag smoke          // Duplicate!
+#[test]
+fn test_something() { }
+```
+
+**Fix:**
+
+```rust
+/// Test summary.
+/// @tag smoke
+/// @tag auth
+#[test]
+fn test_something() { }
+```
+
+## Exit Codes
+
+The lint command uses standard exit codes:
+
+| Code | Meaning                                                     |
+| ---- | ----------------------------------------------------------- |
+| 0    | Success - no violations found                               |
+| 1    | Violations - one or more lint issues detected               |
+| 2    | Tool error - internal error (e.g., failed to parse catalog) |
+
+Both errors and warnings cause exit code 1 by default.
+
+## Best Practices
+
+1. **Document all tests**: Every test should have a summary explaining its purpose.
+
+2. **Use meaningful tags**: Choose tags that help with test organization and filtering.
+
+3. **Assign owners**: For shared codebases, specify who maintains each test.
+
+4. **Link tickets**: When tests are created for specific issues, include the ticket reference.
+
+5. **Run lint in CI**: Add `cargo test-catalog lint` to your CI pipeline to catch documentation issues early.
+
+6. **Keep summaries concise**: The summary line appears in reports and listings; keep it under 80 characters.
+
+7. **Use consistent tag vocabulary**: Establish team conventions for common tags and stick to them.
+
+## References
+
+- Directive format inspired by JSDoc and similar documentation systems
+- Tag slug validation pattern: `^[a-z0-9][a-z0-9_-]{0,31}$`
+- Catalog schema version: 1
