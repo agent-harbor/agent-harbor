@@ -18,6 +18,7 @@
 //! - [`catalog`] - Catalog data model with stable unique identifiers
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
 //! - [`export`] - Export command implementation (catalog JSON generation)
+//! - [`lint`] - Linter infrastructure for test catalog validation
 //!
 //! # Usage
 //!
@@ -83,6 +84,7 @@ pub mod catalog;
 pub mod directives;
 pub mod export;
 pub mod filter;
+pub mod lint;
 pub mod list;
 pub mod parse;
 pub mod test_discovery;
