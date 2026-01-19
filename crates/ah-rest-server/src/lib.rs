@@ -8,6 +8,7 @@
 //! session management, real-time event streaming, and capability discovery.
 
 pub mod acp;
+pub mod acp_client;
 pub mod auth;
 pub mod auto_snapshot;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod services;
 pub mod state;
 pub mod task_socket;
 
+pub use acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
 pub use config::ServerConfig;
 pub use error::{ServerError, ServerResult};
 pub use server::Server;
