@@ -16,10 +16,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ## Implementation Phases
 
 ### Phase 1: Core Infrastructure ⬜ Not Started
+
 **Timeline**: Weeks 1-2  
-**Dependencies**: None  
+**Dependencies**: None
 
 #### Milestone 1.1: Data Models and Core Types
+
 **Status**: ✅ Complete
 
 - [x] Create `RepositoryInfo` struct in `ah-core`
@@ -39,11 +41,13 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Add basic README
 
 **Verification**:
+
 - [x] All unit tests pass
 - [x] Documentation compiles without warnings
 - [x] `cargo clippy` passes with no warnings
 
 **Notes**:
+
 - Implemented in `crates/ah-core/src/repository.rs`
 - Added serde support to `VcsType` in `ah-repo` for serialization
 - 7 comprehensive unit tests covering all core functionality
@@ -51,6 +55,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - 8 unit tests passing in ah-repo-providers
 
 #### Milestone 1.2: Database Schema
+
 **Status**: ✅ Complete
 
 - [x] Design `repository_catalog` table schema (renamed from `repos`)
@@ -91,12 +96,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write integration tests for database operations (TODO: follow-up)
 
 **Verification**:
+
 - [x] Migrations run successfully on fresh database
 - [x] CRUD operations work correctly (code compiles and builds)
 - [ ] Indexes improve query performance (benchmark) - TODO
 - [x] Foreign key constraints are enforced (CASCADE DELETE on metadata)
 
 #### Milestone 1.3: Repository Registry
+
 **Status**: ✅ Complete
 
 - [x] Implement `RepositoryRegistry` struct in `ah-core`
@@ -136,6 +143,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] VcsRepo caching
 
 **Verification**:
+
 - [x] Registry correctly caches and retrieves repositories (21 tests passing)
 - [x] TTL expiration works as expected (test_registry_cache_ttl_expiration)
 - [x] Persistence survives cache invalidation (test_registry_metadata_persistence)
@@ -144,38 +152,56 @@ This status document tracks the implementation of multi-repository support in Ag
 - [x] No clippy warnings
 
 **Notes**:
+
 - Implemented in `crates/ah-core/src/repository.rs`
 - Background refresh task deferred to future enhancement (manual `refresh()` available)
 - VcsRepo cache uses same TTL/LRU strategy as repository cache
 - Provider registration uses `Arc<dyn RepositoryProvider>` to avoid lock-holding across await points
 
 #### Milestone 1.4: Configuration Support
-**Status**: ⬜ Not Started
 
-- [ ] Extend `ah-config-types` with repository settings
-  - [ ] Add `[repositories]` section to schema
-  - [ ] Add `[repositories.local]` section
-  - [ ] Add `[repositories.github]` section
-  - [ ] Add `[repositories.gitlab]` section
-- [ ] Update configuration validation
-- [ ] Add default configuration values
-- [ ] Update JSON schema generation
-- [ ] Document configuration options
-- [ ] Add config migration if needed
+**Status**: ✅ Complete
+
+- [x] Extend `ah-config-types` with repository settings
+  - [x] Add `[repositories]` section to schema
+  - [x] Add `[repositories.local]` section
+  - [x] Add `[repositories.github]` section
+  - [x] Add `[repositories.gitlab]` section
+- [x] Update configuration validation
+- [x] Add default configuration values
+- [x] Update JSON schema generation
+- [x] Document configuration options
+- [x] Add config migration if needed
 
 **Verification**:
-- [ ] Configuration parses correctly
-- [ ] Schema validation works
-- [ ] Default values are sensible
-- [ ] Documentation is complete
+
+- [x] Configuration parses correctly
+- [x] Schema validation works
+- [x] Default values are sensible
+- [x] Documentation is complete
+
+**Notes**:
+
+- Created comprehensive configuration types in `crates/ah-config-types/src/repositories.rs`
+- Added `RepositoriesConfig` with cache_ttl, max_cached_repos, max_cached_vcs_repos
+- Added `LocalProviderConfig` with scan_paths, max_depth, exclude_patterns, follow_symlinks, scan_on_startup, scan_interval
+- Added `GitHubProviderConfig` with token, include_user_repos, include_org_repos, include_starred, organizations, visibility, timeout
+- Added `GitLabProviderConfig` with url, token, include_user_projects, include_group_projects, include_starred, groups, visibility, timeout
+- All configs follow kebab-case naming, include JsonSchema derives, have sensible defaults
+- Implemented validate() methods with checks for: required tokens when enabled, valid URLs, valid visibility values, positive numeric limits, non-empty patterns
+- 16 unit tests covering defaults, validation, serialization (JSON and TOML)
+- All tests pass, zero clippy warnings
+- Full inline documentation with TOML example
 
 ---
 
 ### Phase 2: Local Discovery ⬜ Not Started
+
 **Timeline**: Week 3  
 **Dependencies**: Phase 1 complete
 
 #### Milestone 2.1: LocalProvider Implementation
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement `LocalProvider` struct in `ah-repo-providers`
@@ -204,6 +230,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Test error conditions (permission denied, etc.)
 
 **Verification**:
+
 - [ ] Scans complete in < 5 seconds for 100 repos
 - [ ] Correctly handles all supported VCS types
 - [ ] Respects exclusion patterns
@@ -211,6 +238,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Works on Linux, macOS, and Windows
 
 #### Milestone 2.2: Integration with RepositoryRegistry
+
 **Status**: ⬜ Not Started
 
 - [ ] Integrate `LocalProvider` into registry
@@ -235,6 +263,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Test conflict resolution
 
 **Verification**:
+
 - [ ] Discovery finds all expected repositories
 - [ ] Background refresh doesn't block UI
 - [ ] Conflicts are resolved correctly
@@ -243,10 +272,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ---
 
 ### Phase 3: CLI Integration ⬜ Not Started
+
 **Timeline**: Week 4  
 **Dependencies**: Phase 2 complete
 
 #### Milestone 3.1: `ah repo` Subcommands
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement `ah repo list` command
@@ -278,12 +309,14 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Update current context
 
 **Verification**:
+
 - [ ] All commands work as specified
 - [ ] Help text is clear and accurate
 - [ ] JSON output is well-formed
 - [ ] Error messages are helpful
 
 #### Milestone 3.2: Shell Completions
+
 **Status**: ⬜ Not Started
 
 - [ ] Add completions for `ah repo` subcommands
@@ -297,11 +330,13 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Test completions in various shells
 
 **Verification**:
+
 - [ ] Completions work in bash, zsh, fish
 - [ ] Repository names complete correctly
 - [ ] Paths complete with proper escaping
 
 #### Milestone 3.3: Update Existing Commands
+
 **Status**: ⬜ Not Started
 
 - [ ] Update `ah task` to use repository registry
@@ -316,6 +351,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Support repository IDs in addition to paths
 
 **Verification**:
+
 - [ ] Existing workflows work unchanged
 - [ ] Registry lookups are fast (< 10ms)
 - [ ] Backward compatibility maintained
@@ -323,10 +359,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ---
 
 ### Phase 4: TUI Integration ⬜ Not Started
+
 **Timeline**: Weeks 5-6  
 **Dependencies**: Phase 3 complete
 
 #### Milestone 4.1: Repository Selector Widget
+
 **Status**: ⬜ Not Started
 
 - [ ] Design repository selector UI layout
@@ -357,6 +395,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write comprehensive tests
 
 **Verification**:
+
 - [ ] UI renders correctly in various terminal sizes
 - [ ] Fuzzy search finds expected results
 - [ ] Keyboard navigation is smooth
@@ -364,6 +403,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Colors work in 256-color and truecolor terminals
 
 #### Milestone 4.2: Global Repository Switcher
+
 **Status**: ⬜ Not Started
 
 - [ ] Add global keyboard shortcut (Ctrl+P)
@@ -389,12 +429,14 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Test keyboard shortcuts
 
 **Verification**:
+
 - [ ] Shortcut works from any view
 - [ ] Switching is fast (< 100ms)
 - [ ] UI updates correctly after switch
 - [ ] Errors are handled gracefully
 
 #### Milestone 4.3: Draft Card Repository Selector
+
 **Status**: ⬜ Not Started
 
 - [ ] Update draft card layout
@@ -419,12 +461,14 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Test UI updates
 
 **Verification**:
+
 - [ ] Selector appears in draft card
 - [ ] Selection persists across restarts
 - [ ] UI updates when repository changes
 - [ ] Works with keyboard navigation
 
 #### Milestone 4.4: Status Bar Integration
+
 **Status**: ⬜ Not Started
 
 - [ ] Add current repository to status bar
@@ -440,6 +484,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write tests
 
 **Verification**:
+
 - [ ] Status bar shows current repository
 - [ ] Click opens selector
 - [ ] Keyboard hint is visible
@@ -447,10 +492,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ---
 
 ### Phase 5: WebUI Integration ⬜ Not Started
+
 **Timeline**: Week 7  
 **Dependencies**: Phase 4 complete
 
 #### Milestone 5.1: Repository API Endpoints
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement `GET /api/v1/repositories`
@@ -480,12 +527,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write integration tests
 
 **Verification**:
+
 - [ ] All endpoints return correct status codes
 - [ ] Response schemas match documentation
 - [ ] Error handling works correctly
 - [ ] Performance is acceptable (< 100ms p95)
 
 #### Milestone 5.2: Repository Dropdown Component
+
 **Status**: ⬜ Not Started
 
 - [ ] Create `RepositorySelect` component
@@ -512,12 +561,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write component tests
 
 **Verification**:
+
 - [ ] Component renders correctly
 - [ ] Search works smoothly
 - [ ] Selection updates state
 - [ ] Accessibility requirements met
 
 #### Milestone 5.3: Repository Management Page
+
 **Status**: ⬜ Not Started
 
 - [ ] Create `/settings/repositories` route
@@ -545,12 +596,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write page tests
 
 **Verification**:
+
 - [ ] Page renders correctly
 - [ ] CRUD operations work
 - [ ] Configuration saves properly
 - [ ] Manual scan works
 
 #### Milestone 5.4: Auto-refresh and Lazy Loading
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement background refresh
@@ -571,6 +624,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Minimize re-renders
 
 **Verification**:
+
 - [ ] Auto-refresh doesn't disrupt user
 - [ ] Lazy loading feels smooth
 - [ ] Performance is good with 1000+ repos
@@ -578,10 +632,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ---
 
 ### Phase 6: Remote Providers ⬜ Not Started
+
 **Timeline**: Weeks 8-9  
 **Dependencies**: Phase 5 complete
 
 #### Milestone 6.1: GitHub Provider
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement `GitHubProvider`
@@ -607,12 +663,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Add tests (requires mock server or fixtures)
 
 **Verification**:
+
 - [ ] Lists repositories correctly
 - [ ] Search works as expected
 - [ ] Rate limiting is handled
 - [ ] Errors are user-friendly
 
 #### Milestone 6.2: GitLab Provider
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement `GitLabProvider`
@@ -630,11 +688,13 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Add tests
 
 **Verification**:
+
 - [ ] Works with GitLab.com
 - [ ] Works with self-hosted instances
 - [ ] Error handling is robust
 
 #### Milestone 6.3: OAuth Authentication Flow
+
 **Status**: ⬜ Not Started
 
 - [ ] Design OAuth flow
@@ -661,12 +721,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write tests (with mock OAuth server)
 
 **Verification**:
+
 - [ ] OAuth flow works end-to-end
 - [ ] Tokens are stored securely
 - [ ] Refresh works automatically
 - [ ] UI provides clear feedback
 
 #### Milestone 6.4: Repository Cloning
+
 **Status**: ⬜ Not Started
 
 - [ ] Implement clone functionality
@@ -692,6 +754,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Write tests
 
 **Verification**:
+
 - [ ] Cloning works with various URLs
 - [ ] Progress reporting is accurate
 - [ ] Cloned repos appear in registry
@@ -700,10 +763,12 @@ This status document tracks the implementation of multi-repository support in Ag
 ---
 
 ### Phase 7: Polish & Documentation ⬜ Not Started
+
 **Timeline**: Week 10  
 **Dependencies**: Phase 6 complete
 
 #### Milestone 7.1: Performance Optimization
+
 **Status**: ⬜ Not Started
 
 - [ ] Profile critical paths
@@ -724,11 +789,13 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Switch in < 100ms
 
 **Verification**:
+
 - [ ] Performance goals are met
 - [ ] No performance regressions
 - [ ] Benchmarks are reproducible
 
 #### Milestone 7.2: Comprehensive Testing
+
 **Status**: ⬜ Not Started
 
 - [ ] Add unit tests
@@ -751,11 +818,13 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Test with real VCS repositories
 
 **Verification**:
+
 - [ ] Test coverage > 80%
 - [ ] All critical paths tested
 - [ ] Manual tests documented
 
 #### Milestone 7.3: Documentation
+
 **Status**: ⬜ Not Started
 
 - [ ] Write user guide
@@ -778,11 +847,13 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Update main README
 
 **Verification**:
+
 - [ ] Documentation is accurate
 - [ ] Examples work as written
 - [ ] Help text is clear
 
 #### Milestone 7.4: Migration Guide
+
 **Status**: ⬜ Not Started
 
 - [ ] Document breaking changes (if any)
@@ -793,6 +864,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Upgrade from previous version
 
 **Verification**:
+
 - [ ] Migration works smoothly
 - [ ] No data loss
 - [ ] Clear upgrade path
@@ -802,6 +874,7 @@ This status document tracks the implementation of multi-repository support in Ag
 ## Testing Summary
 
 ### Unit Tests
+
 - [ ] Repository data models
 - [ ] Provider implementations
 - [ ] Cache management
@@ -809,6 +882,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Configuration parsing
 
 ### Integration Tests
+
 - [ ] Repository discovery end-to-end
 - [ ] CLI commands
 - [ ] TUI interactions
@@ -816,12 +890,14 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] REST API endpoints
 
 ### Performance Tests
+
 - [ ] Scan 1000+ repositories (< 30s)
 - [ ] Search 1000+ repositories (< 50ms)
 - [ ] Switch repositories (< 100ms)
 - [ ] Memory usage (< 100MB for 10k repos)
 
 ### Manual Tests
+
 - [ ] Linux compatibility
 - [ ] macOS compatibility
 - [ ] Windows compatibility
@@ -836,47 +912,48 @@ This status document tracks the implementation of multi-repository support in Ag
 ### Technical Risks
 
 1. **Performance at Scale**
-   - *Risk*: Scanning 1000+ repositories may be too slow
-   - *Mitigation*: Implement parallel scanning, caching, incremental updates
-   - *Fallback*: Limit initial scan scope, add manual discovery
+   - _Risk_: Scanning 1000+ repositories may be too slow
+   - _Mitigation_: Implement parallel scanning, caching, incremental updates
+   - _Fallback_: Limit initial scan scope, add manual discovery
 
 2. **Cross-platform Compatibility**
-   - *Risk*: Path handling differs across OS
-   - *Mitigation*: Extensive cross-platform testing, use `std::path` correctly
-   - *Fallback*: Document platform-specific limitations
+   - _Risk_: Path handling differs across OS
+   - _Mitigation_: Extensive cross-platform testing, use `std::path` correctly
+   - _Fallback_: Document platform-specific limitations
 
 3. **Remote API Rate Limits**
-   - *Risk*: GitHub/GitLab APIs have rate limits
-   - *Mitigation*: Implement caching, respect rate limits, add exponential backoff
-   - *Fallback*: Graceful degradation, manual refresh
+   - _Risk_: GitHub/GitLab APIs have rate limits
+   - _Mitigation_: Implement caching, respect rate limits, add exponential backoff
+   - _Fallback_: Graceful degradation, manual refresh
 
 4. **Memory Usage**
-   - *Risk*: Large catalogs may consume too much memory
-   - *Mitigation*: Implement LRU cache, lazy loading, pagination
-   - *Fallback*: Add memory limits, periodic cache cleanup
+   - _Risk_: Large catalogs may consume too much memory
+   - _Mitigation_: Implement LRU cache, lazy loading, pagination
+   - _Fallback_: Add memory limits, periodic cache cleanup
 
 ### Product Risks
 
 1. **User Adoption**
-   - *Risk*: Users may not understand new features
-   - *Mitigation*: Clear onboarding, good documentation, tutorial videos
-   - *Fallback*: Make feature optional, provide traditional workflow
+   - _Risk_: Users may not understand new features
+   - _Mitigation_: Clear onboarding, good documentation, tutorial videos
+   - _Fallback_: Make feature optional, provide traditional workflow
 
 2. **Backward Compatibility**
-   - *Risk*: Breaking existing workflows
-   - *Mitigation*: Maintain full backward compatibility, extensive testing
-   - *Fallback*: Provide migration tools, deprecation warnings
+   - _Risk_: Breaking existing workflows
+   - _Mitigation_: Maintain full backward compatibility, extensive testing
+   - _Fallback_: Provide migration tools, deprecation warnings
 
 3. **Scope Creep**
-   - *Risk*: Feature expansion beyond plan
-   - *Mitigation*: Stick to defined milestones, defer enhancements to future releases
-   - *Fallback*: Cut low-priority features if needed
+   - _Risk_: Feature expansion beyond plan
+   - _Mitigation_: Stick to defined milestones, defer enhancements to future releases
+   - _Fallback_: Cut low-priority features if needed
 
 ---
 
 ## Dependencies
 
 ### Internal Dependencies
+
 - `ah-core`: Core types and registry
 - `ah-repo`: VCS operations
 - `ah-local-db`: Persistence
@@ -887,6 +964,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - `ah-credentials`: Token storage
 
 ### External Dependencies
+
 - `octocrab`: GitHub API client
 - `gitlab`: GitLab API client (or custom REST client)
 - `rayon`: Parallel scanning
@@ -897,6 +975,7 @@ This status document tracks the implementation of multi-repository support in Ag
 ## Success Metrics
 
 ### Quantitative
+
 - [ ] Support for 10,000+ repositories without performance degradation
 - [ ] Repository switching in < 100ms
 - [ ] Repository search in < 50ms
@@ -904,6 +983,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - [ ] Memory usage < 100MB for 10k repositories
 
 ### Qualitative
+
 - [ ] User feedback is positive
 - [ ] Feature is discoverable and intuitive
 - [ ] Documentation is clear and helpful
@@ -929,14 +1009,16 @@ This status document tracks the implementation of multi-repository support in Ag
 ## Notes
 
 ### Open Questions
+
 - Should we support Perforce, SVN, or other legacy VCS?
-  - *Decision*: No, focus on Git/Hg/Bzr/Fossil for now
+  - _Decision_: No, focus on Git/Hg/Bzr/Fossil for now
 - Should we cache repository file trees for search?
-  - *Decision*: Defer to future release, focus on metadata first
+  - _Decision_: Defer to future release, focus on metadata first
 - Should we support workspace-level repository groups?
-  - *Decision*: Yes, but defer to Phase 8 (future)
+  - _Decision_: Yes, but defer to Phase 8 (future)
 
 ### Future Enhancements (Post-Phase 7)
+
 - Multi-repository tasks (execute across multiple repos)
 - Repository templates and quick-start
 - ML-based repository recommendations
@@ -948,7 +1030,6 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ## Change Log
 
-| Date | Change | Author |
-|------|--------|--------|
+| Date       | Change                          | Author       |
+| ---------- | ------------------------------- | ------------ |
 | 2026-01-19 | Initial status document created | AI Assistant |
-
