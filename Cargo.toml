@@ -298,6 +298,9 @@ libtest-mimic = "0.8"
 # Cross-platform process timeout support (for cargo-test-catalog execution)
 wait-timeout = "0.2"
 
+# Cross-platform file locking (for cargo-test-catalog concurrency control)
+fs2 = "0.4"
+
 # macOS-specific dependencies (used by agentfs-* crates)
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

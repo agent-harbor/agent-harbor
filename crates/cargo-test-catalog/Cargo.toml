@@ -41,6 +41,9 @@ glob = { workspace = true }
 # Cross-platform process timeout support
 wait-timeout = { workspace = true }
 
+# Cross-platform file locking for concurrency control
+fs2 = { workspace = true }
+
 [dev-dependencies]
 # CLI testing
 assert_cmd = { workspace = true }
