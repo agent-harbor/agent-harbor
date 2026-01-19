@@ -1281,6 +1281,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "regex",
+ "serde",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

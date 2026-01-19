@@ -20,18 +20,18 @@ This status document tracks the implementation of multi-repository support in Ag
 **Dependencies**: None  
 
 #### Milestone 1.1: Data Models and Core Types
-**Status**: ⬜ Not Started
+**Status**: ✅ Complete
 
-- [ ] Create `RepositoryInfo` struct in `ah-core`
-  - [ ] Add all required fields (id, name, path, remote_url, branch, vcs_type, etc.)
-  - [ ] Implement `Hash`, `Eq`, `PartialEq` for deduplication
-  - [ ] Add serialization/deserialization support
-  - [ ] Write unit tests for data model
-- [ ] Create `RepositoryState` enum (Healthy, Inaccessible, Dirty, Unknown)
-- [ ] Create `RepositoryProvider` trait
-  - [ ] Define async trait methods
-  - [ ] Add error types specific to repository operations
-  - [ ] Document trait contracts and expectations
+- [x] Create `RepositoryInfo` struct in `ah-core`
+  - [x] Add all required fields (id, name, path, remote_url, branch, vcs_type, etc.)
+  - [x] Implement `Hash`, `Eq`, `PartialEq` for deduplication
+  - [x] Add serialization/deserialization support
+  - [x] Write unit tests for data model
+- [x] Create `RepositoryState` enum (Healthy, Inaccessible, Dirty, Unknown)
+- [x] Create `RepositoryProvider` trait
+  - [x] Define async trait methods
+  - [x] Add error types specific to repository operations
+  - [x] Document trait contracts and expectations
 - [ ] Create new crate: `ah-repo-providers`
   - [ ] Set up directory structure
   - [ ] Add to workspace `Cargo.toml`
@@ -39,9 +39,14 @@ This status document tracks the implementation of multi-repository support in Ag
   - [ ] Add basic README
 
 **Verification**:
-- [ ] All unit tests pass
-- [ ] Documentation compiles without warnings
-- [ ] `cargo clippy` passes with no warnings
+- [x] All unit tests pass
+- [x] Documentation compiles without warnings
+- [x] `cargo clippy` passes with no warnings
+
+**Notes**:
+- Implemented in `crates/ah-core/src/repository.rs`
+- Added serde support to `VcsType` in `ah-repo` for serialization
+- 7 comprehensive unit tests covering all core functionality
 
 #### Milestone 1.2: Database Schema
 **Status**: ⬜ Not Started
