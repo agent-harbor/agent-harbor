@@ -4,7 +4,7 @@
 //! Database models and persistence operations.
 
 use ah_domain_types::TaskStatus;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a task.
@@ -1093,13 +1093,11 @@ impl<'a> RepositoryCatalogStore<'a> {
 
     /// Get metadata value for a repository.
     pub fn get_metadata(&self, repo_id: &str, key: &str) -> crate::Result<Option<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT value FROM repository_metadata WHERE repo_id = ? AND key = ?",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM repository_metadata WHERE repo_id = ? AND key = ?")?;
 
-        let result = stmt
-            .query_row(params![repo_id, key], |row| row.get(0))
-            .optional()?;
+        let result = stmt.query_row(params![repo_id, key], |row| row.get(0)).optional()?;
 
         Ok(result)
     }

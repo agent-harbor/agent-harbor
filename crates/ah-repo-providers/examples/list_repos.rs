@@ -16,7 +16,9 @@
 //! cargo run --package ah-repo-providers --example list_repos
 //! ```
 
-use ah_core::repository::{RepositoryInfo, RepositoryRegistry, RepositoryRegistryConfig, RepositoryState};
+use ah_core::repository::{
+    RepositoryInfo, RepositoryRegistry, RepositoryRegistryConfig, RepositoryState,
+};
 use ah_local_db::connection::Database;
 use ah_repo::VcsType;
 use std::path::PathBuf;
@@ -29,14 +31,16 @@ async fn main() -> anyhow::Result<()> {
 
     // Create in-memory database for demo
     let db = Database::open_in_memory()?;
-    
+
     // Configure registry with shorter TTL for demo purposes
-    let mut config = RepositoryRegistryConfig::default();
-    config.cache_ttl = Duration::from_secs(2); // Short TTL for demo
-    config.max_cached_repos = 5; // Small cache to demonstrate LRU
-    
+    let config = RepositoryRegistryConfig {
+        cache_ttl: Duration::from_secs(2), // Short TTL for demo
+        max_cached_repos: 5,               // Small cache to demonstrate LRU
+        ..Default::default()
+    };
+
     let registry = RepositoryRegistry::new(db, config)?;
-    
+
     println!("✅ Registry initialized");
     println!("   Cache TTL: 2 seconds");
     println!("   Max cached repos: 5");
@@ -94,19 +98,64 @@ async fn main() -> anyhow::Result<()> {
 
 async fn add_sample_repositories(registry: &RepositoryRegistry) -> anyhow::Result<()> {
     let repos = vec![
-        create_repo("repo-1", "Agent Harbor", "/home/user/agent-harbor", "git", Some("https://github.com/metacraft/agent-harbor.git"), "main"),
-        create_repo("repo-2", "Nimbus", "/home/user/nimbus", "git", Some("https://github.com/metacraft/nimbus.git"), "develop"),
-        create_repo("repo-3", "Docs Site", "/home/user/docs", "git", None, "main"),
-        create_repo("repo-4", "Legacy Project", "/home/user/legacy", "hg", None, "default"),
-        create_repo("repo-5", "Harbor CLI", "/home/user/harbor-cli", "git", Some("https://github.com/metacraft/harbor-cli.git"), "main"),
-        create_repo("repo-6", "Test Suite", "/home/user/test-suite", "git", None, "main"),
+        create_repo(
+            "repo-1",
+            "Agent Harbor",
+            "/home/user/agent-harbor",
+            "git",
+            Some("https://github.com/metacraft/agent-harbor.git"),
+            "main",
+        ),
+        create_repo(
+            "repo-2",
+            "Nimbus",
+            "/home/user/nimbus",
+            "git",
+            Some("https://github.com/metacraft/nimbus.git"),
+            "develop",
+        ),
+        create_repo(
+            "repo-3",
+            "Docs Site",
+            "/home/user/docs",
+            "git",
+            None,
+            "main",
+        ),
+        create_repo(
+            "repo-4",
+            "Legacy Project",
+            "/home/user/legacy",
+            "hg",
+            None,
+            "default",
+        ),
+        create_repo(
+            "repo-5",
+            "Harbor CLI",
+            "/home/user/harbor-cli",
+            "git",
+            Some("https://github.com/metacraft/harbor-cli.git"),
+            "main",
+        ),
+        create_repo(
+            "repo-6",
+            "Test Suite",
+            "/home/user/test-suite",
+            "git",
+            None,
+            "main",
+        ),
     ];
 
     for (i, mut repo) in repos.into_iter().enumerate() {
         // Add some metadata
         repo.set_metadata("project".to_string(), format!("Project {}", i + 1));
-        repo.set_metadata("team".to_string(), if i % 2 == 0 { "core" } else { "platform" }.to_string());
-        
+        repo.set_metadata(
+            "team".to_string(),
+            if i % 2 == 0 { "core" } else { "platform" }.to_string(),
+        );
+
         registry.add(repo.clone()).await?;
         println!("   ✓ Added: {} ({})", repo.name, repo.id);
     }
@@ -178,7 +227,7 @@ async fn demonstrate_cache_management(registry: &RepositoryRegistry) -> anyhow::
     // TTL expiration demo
     println!("   ⏱️  Waiting 3 seconds for TTL expiration (TTL = 2s)...");
     tokio::time::sleep(Duration::from_secs(3)).await;
-    
+
     registry.evict_expired();
     println!("   ✓ Evicted expired entries");
     println!("   Cache size after eviction: {}", registry.cache_size());
@@ -203,15 +252,18 @@ async fn demonstrate_updates(registry: &RepositoryRegistry) -> anyhow::Result<()
         repo.name = "Agent Harbor (Updated)".to_string();
         repo.state = RepositoryState::Healthy;
         repo.current_branch = Some("feature/multi-repo".to_string());
-        
+
         registry.update(repo).await?;
         println!("   ✓ Updated repository");
-        
+
         // Verify update
         if let Some(updated) = registry.get_by_id("repo-1").await? {
             println!("   New name: {}", updated.name);
             println!("   New state: {}", updated.state);
-            println!("   New branch: {}", updated.current_branch.as_deref().unwrap_or("N/A"));
+            println!(
+                "   New branch: {}",
+                updated.current_branch.as_deref().unwrap_or("N/A")
+            );
         }
     }
     println!();
@@ -225,12 +277,18 @@ async fn demonstrate_updates(registry: &RepositoryRegistry) -> anyhow::Result<()
 }
 
 async fn demonstrate_persistence(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    println!("   Cache size before invalidation: {}", registry.cache_size());
-    
+    println!(
+        "   Cache size before invalidation: {}",
+        registry.cache_size()
+    );
+
     // Invalidate all caches
     registry.invalidate_cache();
     println!("   ✓ Invalidated all caches");
-    println!("   Cache size after invalidation: {}", registry.cache_size());
+    println!(
+        "   Cache size after invalidation: {}",
+        registry.cache_size()
+    );
     println!();
 
     // Data should still be accessible from database

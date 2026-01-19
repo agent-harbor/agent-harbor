@@ -1,4 +1,4 @@
-1586
+1626
 "Fran\xE7ois"
 "fa\xE7ade"
 ACCES
@@ -19,6 +19,8 @@ ASKPASS
 AUMID
 AUTOCONFIRM
 AUTOINCREMENT
+AVCOL
+AVHW
 Akihiro
 Alcoholless
 Alpc
@@ -43,6 +45,7 @@ Bitrise
 Blocksense
 Bootability
 Breakpoint
+Broadwell
 Btrfs
 Buildroot
 Busyloop
@@ -146,6 +149,7 @@ François
 FreeBSD
 Frontmatter
 Futhermore
+GBRP
 GETINFO
 GETLK
 GETPATH
@@ -189,6 +193,7 @@ Kauth
 Khaos
 Kilian
 Kojima
+LIBVA
 LLDB
 LOCALAPPDATA
 LOCKPRG
@@ -207,6 +212,7 @@ MVVM
 Macchiato
 Madaan
 Manji
+Matroska
 Mcpjson
 Merkleization
 Microbenchmark
@@ -271,6 +277,7 @@ Petar
 Petclinic
 Phind
 Phind’s
+Pixman
 Playwright
 Pollable
 Powerline
@@ -332,6 +339,7 @@ STACKFRAME
 STARTUPINFO
 SVID
 SVIDs
+SWAYSOCK
 Sandboxed
 Sandboxing
 Schannel
@@ -394,7 +402,9 @@ Upperization
 Upperize
 Upstreaming
 Userspace
+VAAPI
 VFORK
+VKMS
 Valgrind
 Valkhof
 Veracode
@@ -402,6 +412,7 @@ Vimscript
 Volkalex
 WAITCHAIN
 WCAG
+WCAP
 WCTP
 WDAG
 WRONLY
@@ -501,6 +512,7 @@ branchable
 btrfs
 bubblewrap
 buckconfig
+buffersrc
 bufnr
 bursty
 busyloop
@@ -629,6 +641,7 @@ distros
 dladdr
 dlopen
 dlsym
+dmabuf
 dnsmasq
 dockerfiles
 dockerhub
@@ -726,6 +739,7 @@ fileapi
 filehandles
 fileno
 fileset
+filtergraph
 findstr
 findutils
 firejail
@@ -734,6 +748,7 @@ flexbox
 flistxattr
 flox
 fmorroni
+fmts
 fname
 fnid
 fobjc
@@ -742,6 +757,7 @@ fopen
 forkpty
 fpath
 fprintf
+framerates
 françois
 fremovexattr
 freopen
@@ -837,6 +853,7 @@ impls
 incovenient
 infallible
 init
+initialise
 initialprompt
 inlining
 inmem
@@ -912,7 +929,9 @@ libsandbox
 libseccomp
 libstdc
 libsystem
+libva
 libvterm
+libx
 lifecycles
 limactl
 linearizability
@@ -944,6 +963,7 @@ mangen
 manpages
 manylinux
 matplotlib
+matroska
 maxevents
 mbeta
 mbolin
@@ -1076,6 +1096,7 @@ openat
 openat2
 opencode
 opendir
+opengl
 opengraph
 openhands
 openpt
@@ -1112,7 +1133,9 @@ pidstats
 piggymetrics
 pijul
 pipefail
+pipewire
 pipx
+pixman
 pjdfs
 pjdfstest
 pjdfstests
@@ -1187,6 +1210,7 @@ quiescing
 qwen
 ramdisk
 ratatui
+rawvideo
 rdbg
 rdev
 readahead
@@ -1270,6 +1294,8 @@ schemars
 scikit
 screencopy
 screenrc
+screenrec
+screenshooter
 scriptable
 scrollback
 scrollbars
@@ -1374,6 +1400,7 @@ subcrate
 subcrates
 subparameters
 subprocess
+subprojects
 subrange
 subshell
 substituters
@@ -1436,6 +1463,7 @@ timerfd
 timespec
 timeval
 tini
+titlebar
 tlsv
 tmpfs
 tmuxinator
@@ -1458,6 +1486,7 @@ typoo
 ucred
 udata
 uiautomation
+uinput
 uintptr
 ulimit
 unaccessed
@@ -1501,6 +1530,8 @@ utimensat
 utimes
 utoipa
 uuid
+vaapi
+vainfo
 vdev
 vendored
 venv
@@ -1512,7 +1543,9 @@ viewports
 vimhelp
 vinxi
 virtio
+virtme
 virtualenv
+vkms
 vmlinux
 vmmap
 vmtemplate
@@ -1525,6 +1558,7 @@ vterm
 vterms
 wakeup
 wakeups
+wcap
 wchan
 wchmod
 wcifs
@@ -1559,6 +1593,7 @@ writepage
 writev
 wrmdir
 wstat
+wtype
 wunlink
 wutime
 xarray
@@ -1569,10 +1604,14 @@ xcframework
 xcodeenv
 xcodeproj
 xcrun
+xdpyinfo
 xfail
+xorg
+xorgserver
 xprop
 yaml
 ydotool
+ydotoold
 yourapp
 yourco
 youruser
@@ -1585,3 +1624,4 @@ zeroize
 zfsutils
 zhao
 zram
+zwlr

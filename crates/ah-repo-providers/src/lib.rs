@@ -46,11 +46,9 @@ pub use filesystem::FilesystemProvider;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[tokio::test]
     async fn test_crate_compiles() {
         // Smoke test to verify the crate structure is correct
-        assert!(true);
+        // This test intentionally does nothing - it just ensures the crate compiles
     }
 }
