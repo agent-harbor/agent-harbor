@@ -1,8 +1,17 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Rust toolchain configuration via rust-overlay.
+#
+# This module configures pkgs with rust-overlay and defines the Rust toolchain
+# with all required extensions and cross-compilation targets.
+
 { inputs, ... }:
 {
   perSystem =
     { pkgs, system, ... }:
     {
+      # Configure pkgs with rust-overlay and unfree packages
       _module.args.pkgs = import inputs.nixpkgs {
         inherit system;
         overlays = [ inputs.rust-overlay.overlays.default ];

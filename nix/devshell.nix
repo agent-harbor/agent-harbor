@@ -4,7 +4,7 @@
 # Flake-parts module for the Agent Harbor development shell.
 #
 # This module defines the devShell using perSystem, following flake-parts conventions.
-# Package sets are imported from package-sets.nix via self'.legacyPackages.
+# Package sets are imported from package-sets/ via config.legacyPackages.
 
 { ... }:
 {
@@ -22,8 +22,16 @@
       # CodeTracer Python recorder package
       inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
 
-      # Import package sets from package-sets.nix
-      inherit (self'.legacyPackages)
+      # Import package sets from package-sets/
+      inherit (config.legacyPackages)
+        # From rust-toolchain.nix
+        rustToolchain
+        rustToolchainNightly # For rustdoc JSON generation (cargo-test-catalog)
+        # From python-env.nix
+        pythonEnv
+        pythonUv
+        pythonCompressionLibs
+        # From tools.nix
         aiCodingAgents
         terminalTestTools
         videoTools
@@ -56,18 +64,14 @@
         ++ autotoolsBuildDeps
         ++ playwrightTools
         ++ nativeBuildTools
+        ++ pythonCompressionLibs
         ++ [
-          self'.legacyPackages.rustToolchain
-          self'.legacyPackages.rustToolchainNightly # For rustdoc JSON generation (cargo-test-catalog)
+          rustToolchain
+          rustToolchainNightly
+          pythonEnv
+          pythonUv
+          codetracer-python-recorder
           pkgs.just
-          (pkgs.python3.withPackages (ps: [
-            ps.pyyaml
-            ps.pexpect
-            ps.ptyprocess
-            ps.pytest
-            ps.pyzmq
-            codetracer-python-recorder
-          ]))
           pkgs.nodejs # for npx-based docson helper
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
@@ -89,20 +93,8 @@
           # Pre-commit tool for manual hook execution
           pkgs.pre-commit
 
-          # Network utilities for proxy setup
-          pkgs.netcat
-          # Additional compression libraries for mitmproxy addon
-          pkgs.python3Packages.brotli
-          pkgs.python3Packages.zstandard
-
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
-
-          # CodeTracer Python recorder
-          codetracer-python-recorder
-
-          # Python package manager for benchmark harnesses
-          pkgs.uv # Fast Python package installer (used by Terminal-Bench, Harbor)
         ];
 
       # Linux-specific packages

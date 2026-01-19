@@ -1,7 +1,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Flake-parts module for package sets (lists of related packages).
+# Development tools and package sets.
 #
 # This module defines reusable package lists via legacyPackages, following flake-parts
 # conventions. These sets can be consumed by other modules (packages.nix, devshell.nix)
@@ -101,7 +101,7 @@
       # See: nix/patches/wf-recorder-headless-colorspace.patch
       wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
-          ./patches/wf-recorder-headless-colorspace.patch
+          ../patches/wf-recorder-headless-colorspace.patch
         ];
       });
 
