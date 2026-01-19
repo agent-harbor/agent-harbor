@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 [package]
 name = "ah-repo-providers"
 version = "0.1.0"
@@ -7,8 +10,8 @@ license = "Apache-2.0"
 [dependencies]
 # Core dependencies
 ah-core = { path = "../ah-core" }
-ah-repo = { path = "../ah-repo" }
 ah-local-db = { path = "../ah-local-db" }
+ah-repo = { path = "../ah-repo" }
 
 # Async runtime
 async-trait = "0.1"
@@ -25,8 +28,8 @@ serde_json = "1.0"
 tracing = "0.1"
 
 [dev-dependencies]
-tokio-test = "0.4"
 tempfile = "3.0"
+tokio-test = "0.4"
 tracing-subscriber = "0.3"
 
 [[example]]
