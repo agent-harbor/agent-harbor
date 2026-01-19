@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use ah_core::TaskEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
-use tracing::debug;
+use tracing::{debug, trace};
 
 /// Focus states specific to task execution cards
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,7 +142,7 @@ impl TaskExecutionViewModel {
     /// Process a TaskEvent directly on this task card
     /// This is the core event processing logic that can be called directly
     pub fn process_task_event(&mut self, event: TaskEvent, settings: &Settings) {
-        debug!(
+        trace!(
             "Processing task event directly on active task {}: {:?}",
             self.id, event
         );
