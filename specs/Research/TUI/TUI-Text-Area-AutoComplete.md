@@ -47,27 +47,6 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 - The dropdown shows up to **10 suggestions**.
 - There is always an active selection (defaulting to the top-ranked item).
-- Navigation:
-  - `Up` / `Down` moves selection and **wraps around** at the ends.
-  - Mouse **click** immediately accepts the clicked item.
-  - `Tab` accepts the current selection.
-- `Esc` exits the mode by closing the dropdown and leaving the typed text intact.
-- Typing a **space** exits the mode and keeps the text as-is (no auto-accept).
-
----
-
-## 1) Features
-
-### Shared definitions (applies to all features unless overridden)
-
-**Token boundary:** “Token boundary” means **start of input** or **preceded by whitespace**.
-
-**Plain arguments:** “Plain arguments” means **not after the `@`, `/`, or `` ` `` triggers**.
-
-**Dropdown UI (standard):**
-
-- The dropdown shows up to **10 suggestions**.
-- There is always an active selection (defaulting to the top-ranked item).
 - If there are not any suggestions the dropdown list is not shown
 - Navigation:
   - `Up` / `Down` moves selected suggestion and **does not wrap around** at the ends.
@@ -79,32 +58,42 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 ---
 
-### 1.1 Free text autocompletion (ghost inline text)
+**Ghost inline text (shared):**
+
+- When the dropdown is visible (any provider), the CLI shows **inline dim-colored ghost text** for the **currently selected item** in the dropdown.
+- The ghost text is a **preview of what `Tab` would accept**, rendered as **only the remainder** after the already-typed query (i.e., it completes the current token rather than inserting a whole phrase).
+- Moving selection (`Up` / `Down`) updates the ghost text immediately to match the newly selected item.
+- The ghost text **must not be shown** if it would exceed the available terminal width.
+
+---
+
+### 1.1 Free text autocompletion
 
 #### Availability & activation
 
-- When the user types **plain arguments** (i.e., not after the `@`, `/`, or `` ` `` triggers), the CLI shows an **inline dim-colored ghost text** suggestion that completes the **current word**.
-- Autocompletion is only active when the **cursor is at the end** of the input.
-- The ghost suggestion is **suppressed** when any dropdown mode (`@`, `/`, `` ` ``) is open.
+- When the user types **plain arguments** (i.e., not after the `@`, `/`, or `` ` `` triggers), the CLI offers completions for the **current token**.
+- Autocompletion is active when the **cursor is at the end** of the input token.
 
 #### Candidate set
 
-- Suggestions are drawn from a **indexed "dictionary" of workspace terms**.
+- Suggestions are drawn from a **indexed "dictionary" of workspace terms** shown in a dropdown list.
 
 #### Matching
 
 - Suggestions are matched using **prefix-only**, **case-sensitive** comparison.
-- Only **one** suggestion is shown at a time: the **best match** for the currently typed word.
+
+#### Dropdown UI
+
+- Uses the **Dropdown UI (standard)** rules.
 
 #### Accept / dismiss
 
-- **Accept:** `Tab` inserts only the **remainder of the current word** (no multi-token/phrase insertion, no partial accept).
-- **Dismiss:** `Esc` hides the ghost suggestion without inserting anything.
-- **No suggestion:** `Tab` behaves as normal input keys (Tab inserts **4 spaces**).
+- **Accept:** `Tab` inserts only the **remainder of the current token** (no multi-token/phrase insertion, no partial accept).
+- **Dismiss:** `Esc` closes the dropdown without inserting anything.
+- **No suggestion:** `Tab` does nothing.
 
 #### Rendering & performance
 
-- The ghost text is rendered inline using a **dim** style and **must not be shown** if it would exceed the available terminal width.
 - Suggestions must feel **instant** (no noticeable latency).
 
 ---
