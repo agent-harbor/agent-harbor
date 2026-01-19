@@ -5,18 +5,52 @@
 //!
 //! This library provides functionality for:
 //! - Parsing rustdoc JSON output to extract test metadata
+//! - Discovering and identifying test functions in parsed JSON
 //! - Building structured test catalogs from workspace sources
 //! - Filtering and querying tests by attributes, module paths, and names
 //!
 //! # Modules
 //!
 //! - [`parse`] - JSON parsing for rustdoc output files
+//! - [`test_discovery`] - Test function identification and attribute extraction
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
 //!
 //! # Usage
 //!
 //! This crate is primarily used as a cargo subcommand (`cargo test-catalog`), but
 //! the library can also be used directly for programmatic access to test catalogs.
+//!
+//! ## Finding all tests in a workspace
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use cargo_test_catalog::parse::parse_all_workspace_json;
+//! use cargo_test_catalog::test_discovery::find_all_tests;
+//!
+//! // Parse all rustdoc JSON files in a workspace
+//! let workspace = Path::new("/path/to/workspace");
+//! let parsed = parse_all_workspace_json(workspace)?;
+//!
+//! // Find all test functions in each crate
+//! for pc in &parsed {
+//!     let tests = find_all_tests(&pc.krate);
+//!     println!("Found {} tests in {}", tests.len(), pc.path.display());
+//!
+//!     for test in &tests {
+//!         print!("  {} ", test.path);
+//!         if test.attrs.is_ignored {
+//!             print!("[ignored] ");
+//!         }
+//!         if test.attrs.should_panic {
+//!             print!("[should_panic] ");
+//!         }
+//!         println!("({})", test.attrs.test_macro);
+//!     }
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! ## Manual test filtering
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -27,7 +61,7 @@
 //! let workspace = Path::new("/path/to/workspace");
 //! let parsed = parse_all_workspace_json(workspace)?;
 //!
-//! // Find all test functions
+//! // Find all test functions using low-level iteration
 //! for pc in &parsed {
 //!     let tests: Vec<_> = iter_all_items(&pc.krate)
 //!         .filter(|(_, item)| {
@@ -42,3 +76,4 @@
 
 pub mod build;
 pub mod parse;
+pub mod test_discovery;
