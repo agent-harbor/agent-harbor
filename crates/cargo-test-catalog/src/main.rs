@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_test_catalog::build;
+use cargo_test_catalog::export;
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
@@ -106,13 +107,17 @@ struct ListArgs {
 /// Arguments for the `export` subcommand.
 #[derive(Parser)]
 struct ExportArgs {
-    /// Output format: json, yaml, or toml.
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Output format (currently only 'json' is supported).
     #[arg(long, short = 'f', default_value = "json")]
     format: String,
 
     /// Output file path. Defaults to stdout.
     #[arg(long, short = 'o')]
-    output: Option<String>,
+    out: Option<String>,
 }
 
 /// Arguments for the `lint` subcommand.
@@ -214,17 +219,40 @@ fn run_list(args: ListArgs) -> anyhow::Result<()> {
 }
 
 /// Export the test catalog to the specified format.
+///
+/// This command reads rustdoc JSON files from the workspace's target/doc/ directory,
+/// discovers all test functions, and exports them as a structured catalog.
+///
+/// Before running this command, ensure you have run `cargo test-catalog build` to
+/// generate the rustdoc JSON files.
 fn run_export(args: ExportArgs) -> anyhow::Result<()> {
-    let output_info = args
-        .output
-        .as_ref()
-        .map(|o| format!(" -> {o}"))
-        .unwrap_or_else(|| " -> stdout".to_string());
-
-    println!(
-        "cargo test-catalog export: not yet implemented (format: {}){output_info}",
-        args.format
+    let config = export::ExportConfig::new(
+        args.path.map(PathBuf::from),
+        args.out.map(PathBuf::from),
+        args.format,
+        None, // Toolchain info could be added in the future
     );
+
+    let result = export::execute_export(&config)?;
+
+    // Print summary to stderr (so it doesn't interfere with JSON output to stdout)
+    if result.output_path.is_some() {
+        // Output went to a file, we can print to stdout
+        println!(
+            "\nExport complete. Wrote {} test entries from {} crate(s).",
+            result.entry_count, result.crates_processed
+        );
+        if let Some(path) = &result.output_path {
+            println!("Output: {}", path.display());
+        }
+    } else {
+        // Output went to stdout, print summary to stderr
+        eprintln!(
+            "\nExport complete. Wrote {} test entries from {} crate(s).",
+            result.entry_count, result.crates_processed
+        );
+    }
+
     Ok(())
 }
 
