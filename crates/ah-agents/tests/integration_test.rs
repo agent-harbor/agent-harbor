@@ -18,8 +18,7 @@ async fn test_claude_version_detection() {
     // In actual integration tests, we'd mock this or ensure claude is installed
     let result = agent.detect_version().await;
 
-    if result.is_ok() {
-        let version = result.unwrap();
+    if let Ok(version) = result {
         tracing::info!(version = %version.version, "detected claude version");
         assert!(!version.version.is_empty());
     } else {
@@ -34,8 +33,7 @@ async fn test_codex_version_detection() {
 
     let result = agent.detect_version().await;
 
-    if result.is_ok() {
-        let version = result.unwrap();
+    if let Ok(version) = result {
         tracing::info!(version = %version.version, "detected codex version");
         assert!(!version.version.is_empty());
     } else {
