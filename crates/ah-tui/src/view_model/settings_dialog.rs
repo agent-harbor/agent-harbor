@@ -1516,6 +1516,12 @@ impl SettingsDialogState {
             return false;
         }
 
+        // Approximate number of visible rows for scrolling purposes. The
+        // actual viewport height is determined in the view layer, but
+        // keeping a reasonable window here avoids abrupt jumps that hide
+        // bottom agents as you move the selection.
+        const VISIBLE_ROWS_HINT: usize = 20;
+
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
                 if self.active_agents.selected_agent > 0 {
@@ -1524,6 +1530,18 @@ impl SettingsDialogState {
                     // Wrap to last row when moving up from the first
                     self.active_agents.selected_agent = row_count - 1;
                 }
+
+                let sel = self.active_agents.selected_agent;
+                let max_offset = row_count.saturating_sub(VISIBLE_ROWS_HINT);
+                // Keep the selection roughly centered within the visible
+                // window when possible, instead of pinning it to the very
+                // top or bottom. This avoids the feeling that the entire
+                // upper part of the page disappears as you move towards
+                // the bottom.
+                let half_window = VISIBLE_ROWS_HINT / 2;
+                let desired_offset = sel.saturating_sub(half_window);
+                self.active_agents.scroll_offset = desired_offset.min(max_offset);
+
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
@@ -1533,6 +1551,14 @@ impl SettingsDialogState {
                     // Wrap to first row when moving down from the last
                     self.active_agents.selected_agent = 0;
                 }
+
+                let sel = self.active_agents.selected_agent;
+                let max_offset = row_count.saturating_sub(VISIBLE_ROWS_HINT);
+                // Same centering behavior when moving downwards.
+                let half_window = VISIBLE_ROWS_HINT / 2;
+                let desired_offset = sel.saturating_sub(half_window);
+                self.active_agents.scroll_offset = desired_offset.min(max_offset);
+
                 true
             }
             KeyCode::Char(' ') if key.modifiers.is_empty() => {
