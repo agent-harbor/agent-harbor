@@ -21,8 +21,12 @@
 //! cargo-test-catalog build
 //! ```
 
-use clap::{Parser, Subcommand};
+mod build;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
 ///
@@ -169,11 +173,21 @@ fn run_command(command: Commands) -> anyhow::Result<()> {
 }
 
 /// Build the test catalog from workspace sources.
+///
+/// This command invokes `cargo +nightly rustdoc` with appropriate flags to generate
+/// JSON documentation for test targets. The JSON output is used to build a structured
+/// test catalog for the workspace.
 fn run_build(args: BuildArgs) -> anyhow::Result<()> {
-    let path_info = args.path.as_ref().map(|p| format!(" (path: {p})")).unwrap_or_default();
-    let force_info = if args.force { " [forced]" } else { "" };
+    let config = build::BuildConfig::new(args.path.map(PathBuf::from), args.force);
 
-    println!("cargo test-catalog build: not yet implemented{path_info}{force_info}");
+    let result = build::execute_build(&config)?;
+
+    // Print summary
+    println!(
+        "\nBuild complete. Generated {} JSON file(s).",
+        result.json_files.len()
+    );
+
     Ok(())
 }
 
