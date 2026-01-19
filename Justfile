@@ -1775,3 +1775,41 @@ evals-dry-run *args:
 # Usage: just evals-task --benchmark swe-bench --test sympy__sympy-20590 --agent claude
 evals-task *args:
     just evals-python {{VENV_SWE_BENCH}} ./scripts/run-evals.py --use-ah-task {{args}}
+
+# =============================================================================
+# Local Flake Input Overrides
+# =============================================================================
+#
+# These targets help configure local development with vendor submodules.
+# They modify .env to override flake inputs with local paths.
+#
+# After running these targets, use `direnv reload` to apply changes.
+
+# Enable local goose development (use vendor/goose submodule instead of GitHub)
+flake-use-local-goose:
+    ./scripts/flake-override.sh goose 'git+file:./vendor/goose'
+
+# Enable local opencode development (use vendor/opencode submodule instead of GitHub)
+flake-use-local-opencode:
+    ./scripts/flake-override.sh opencode 'git+file:./vendor/opencode'
+
+# Enable both local goose and opencode development
+flake-use-local-all:
+    ./scripts/flake-override.sh goose 'git+file:./vendor/goose' opencode 'git+file:./vendor/opencode'
+
+# Clear all local flake input overrides (use upstream GitHub refs)
+flake-use-upstream:
+    ./scripts/flake-override.sh --clear
+
+# Show current flake input overrides
+flake-show-overrides:
+    ./scripts/flake-override.sh --show
+
+# Sync goose flake input rev with current vendor/goose submodule HEAD
+# Use this after updating the goose submodule to update flake.nix
+flake-sync-goose-rev:
+    ./scripts/sync-flake-rev.sh goose vendor/goose
+
+# Sync opencode flake input rev with current vendor/opencode submodule HEAD
+flake-sync-opencode-rev:
+    ./scripts/sync-flake-rev.sh opencode vendor/opencode
