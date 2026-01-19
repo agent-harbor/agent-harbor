@@ -635,6 +635,247 @@ Consider these factors when deciding on shard count:
 
 A good starting point is 2-4 shards for medium test suites, scaling up as needed.
 
+## Infrastructure Integration
+
+### Just Targets
+
+The following `just` targets are available for test catalog operations:
+
+```bash
+# Build the test catalog (required before lint/list/export)
+just build-test-catalog
+
+# Lint test documentation
+just lint-test-catalog
+
+# List tests (supports filtering arguments)
+just list-test-catalog [--tag smoke] [--format json]
+
+# Export catalog to JSON
+just export-test-catalog [--out catalog.json]
+
+# Run lint as part of CI (builds catalog first)
+just ci-lint-test-catalog
+```
+
+### Pre-commit Hooks
+
+A pre-commit hook for test catalog linting is available but **disabled by default**.
+
+To enable it, edit `nix/pre-commit.nix` and set:
+
+```nix
+test-catalog-lint = {
+  enable = true;  # Change from false to true
+  ...
+};
+```
+
+**Why is it disabled by default?**
+
+1. **Nightly Rust requirement**: The `cargo test-catalog build` command requires nightly Rust for rustdoc JSON generation.
+2. **Build time**: Building the catalog on every commit adds overhead.
+3. **Pre-built catalog**: For fast pre-commit runs, the catalog should be pre-built.
+
+**Recommended workflow for teams requiring test documentation enforcement:**
+
+1. Build the catalog periodically: `just build-test-catalog`
+2. Run lint checks in CI: `just ci-lint-test-catalog`
+3. Optionally enable the pre-commit hook for strict enforcement
+
+### CI Integration
+
+For CI pipelines, use the dedicated target that builds and lints:
+
+```bash
+# In CI workflow (requires nightly Rust)
+just ci-lint-test-catalog
+```
+
+This is kept separate from the main `just ci-lint` target because:
+
+- It requires nightly Rust toolchain
+- Not all CI runners may have nightly Rust configured
+- The build step can be slow on large codebases
+
+## Migrating Existing Tests
+
+This section guides you through adding documentation to existing test functions to integrate with the test catalog.
+
+### Step 1: Run the Linter
+
+First, build the catalog and run the linter to identify undocumented tests:
+
+```bash
+just build-test-catalog
+just lint-test-catalog
+```
+
+The linter will report violations like:
+
+```text
+src/lib.rs:42 [ERROR] R001: Test function has no doc comment (test_my_function)
+src/auth.rs:15 [WARN] R002: Doc comment exists but missing summary line (test_login)
+```
+
+### Step 2: Add Documentation
+
+For each violation, add appropriate documentation:
+
+**Before (R001 - no docs):**
+
+```rust
+#[test]
+fn test_my_function() {
+    // test implementation
+}
+```
+
+**After:**
+
+```rust
+/// Verifies that my_function returns the expected result for valid input.
+#[test]
+fn test_my_function() {
+    // test implementation
+}
+```
+
+### Step 3: Add Tags for Organization
+
+Consider adding tags to group related tests:
+
+```rust
+/// Verifies user authentication with valid credentials.
+/// @tag auth
+/// @tag smoke
+#[test]
+fn test_auth_valid_credentials() { }
+```
+
+### Step 4: Iterative Approach
+
+For large codebases, migrate incrementally:
+
+1. **Start with new tests**: Require documentation for all new tests
+2. **Critical modules first**: Document tests in core functionality modules
+3. **Use grep to find undocumented tests**: `just lint-test-catalog 2>&1 | grep R001`
+4. **Track progress**: Re-run the linter periodically to see improvement
+
+### Migration Checklist
+
+- [ ] Build the catalog: `just build-test-catalog`
+- [ ] Run initial lint: `just lint-test-catalog`
+- [ ] Document tests with R001 violations (no docs)
+- [ ] Fix R002 violations (missing summary)
+- [ ] Fix R003 violations (invalid tags)
+- [ ] Remove R004 violations (duplicate tags)
+- [ ] Add appropriate tags for filtering
+- [ ] Configure CI to run `just ci-lint-test-catalog`
+
+## Recommended Tag Conventions
+
+Based on common patterns in the codebase, the following tag conventions are recommended:
+
+### Test Type Tags
+
+| Tag           | Description                                    | Example Use Case                 |
+| ------------- | ---------------------------------------------- | -------------------------------- |
+| `unit`        | Isolated unit tests with no external deps      | Testing pure functions           |
+| `integration` | Tests that integrate multiple components       | Testing service interactions     |
+| `e2e`         | End-to-end tests through the entire system     | Full workflow tests              |
+| `golden`      | Tests that compare output against golden files | Snapshot/output comparison tests |
+
+### Characteristic Tags
+
+| Tag      | Description                             | Example Use Case             |
+| -------- | --------------------------------------- | ---------------------------- |
+| `smoke`  | Quick tests for basic functionality     | CI smoke test suites         |
+| `slow`   | Tests that take significant time to run | Performance or stress tests  |
+| `flaky`  | Tests with known intermittent failures  | Tests needing retry logic    |
+| `serial` | Tests that cannot run in parallel       | Tests using shared resources |
+
+### Feature Area Tags
+
+| Tag        | Description                      | Example Use Case              |
+| ---------- | -------------------------------- | ----------------------------- |
+| `auth`     | Authentication and authorization | Login, token validation tests |
+| `api`      | API endpoint tests               | REST/gRPC endpoint tests      |
+| `database` | Tests requiring database access  | Repository, query tests       |
+| `fs`       | Filesystem operation tests       | File I/O, path handling tests |
+| `network`  | Tests requiring network access   | HTTP client tests             |
+| `sandbox`  | Sandbox/isolation tests          | Security boundary tests       |
+| `fuse`     | FUSE filesystem tests            | AgentFS FUSE tests            |
+| `cli`      | Command-line interface tests     | CLI argument parsing tests    |
+| `tui`      | Terminal UI tests                | TUI component tests           |
+
+### Priority Tags
+
+| Tag          | Description                      | Example Use Case            |
+| ------------ | -------------------------------- | --------------------------- |
+| `regression` | Tests for previously fixed bugs  | Bug fix verification        |
+| `critical`   | Tests for critical functionality | Must-pass tests for release |
+| `validation` | Input validation tests           | Edge case handling tests    |
+
+### Example Tag Usage
+
+```rust
+/// Verifies FUSE mount operation succeeds with valid configuration.
+/// @tag fuse
+/// @tag integration
+/// @tag smoke
+/// @owner platform-team
+#[test]
+fn test_fuse_mount_success() { }
+
+/// Verifies authentication token validation rejects expired tokens.
+/// @tag auth
+/// @tag unit
+/// @tag security
+/// @ticket GH-1234
+#[test]
+fn test_token_validation_expired() { }
+
+/// Stress test for concurrent file operations (takes ~2 minutes).
+/// @tag fs
+/// @tag slow
+/// @tag e2e
+/// @timeout 3m
+#[test]
+#[ignore]
+fn test_concurrent_file_stress() { }
+```
+
+### Configuring Tag Taxonomy
+
+For strict tag enforcement, configure a taxonomy in `test_catalog.toml`:
+
+```toml
+[taxonomy]
+tags = [
+    "unit",
+    "integration",
+    "e2e",
+    "smoke",
+    "slow",
+    "auth",
+    "api",
+    "database",
+    "fs",
+    "fuse",
+    "cli",
+    "tui",
+    "regression",
+    "critical",
+]
+
+[defaults]
+require_known_tags = true  # Enable R005 rule
+require_tags = true        # Enable R006 rule
+```
+
+This will flag any tests using tags not in the approved list (R005) and tests without any tags (R006).
+
 ## References
 
 - Directive format inspired by JSDoc and similar documentation systems

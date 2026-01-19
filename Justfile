@@ -100,6 +100,17 @@ ci-all:
 ci-lint:
     yarn install
     pre-commit run --all-files
+    # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
+    # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
+    # This is intentionally not integrated into the main ci-lint to avoid CI failures
+    # on systems without nightly Rust.
+
+# Lint test documentation (requires nightly Rust for rustdoc JSON)
+# This target first builds the test catalog JSON, then lints the documentation.
+# Run this in CI workflows that have nightly Rust available.
+ci-lint-test-catalog:
+    just build-test-catalog
+    just lint-test-catalog
 
 # Build the dev shell cache the same way CI does
 ci-build-devshell:
@@ -1828,3 +1839,34 @@ flake-sync-goose-rev:
 # Sync opencode flake input rev with current vendor/opencode submodule HEAD
 flake-sync-opencode-rev:
     ./scripts/sync-flake-rev.sh opencode vendor/opencode
+
+# =============================================================================
+# Test Catalog (cargo-test-catalog)
+# =============================================================================
+#
+# These targets integrate the cargo-test-catalog tool into the development
+# workflow. The test catalog enables structured test discovery, filtering,
+# and documentation linting.
+
+# Build test catalog JSON documentation from workspace test metadata
+# This generates rustdoc JSON files for test targets, then extracts catalog entries.
+# Run this before using list/export/lint commands if the catalog is out of date.
+build-test-catalog:
+    cargo run --bin cargo-test-catalog -- build
+
+# Lint test documentation for best practices and consistency
+# Checks tests for common issues such as missing documentation (R001),
+# missing summary lines (R002), invalid tag slugs (R003), duplicate tags (R004).
+# Exit code 0 = no violations, 1 = violations found, 2 = tool error.
+lint-test-catalog:
+    cargo run --bin cargo-test-catalog -- lint
+
+# List all tests in the catalog with optional filtering
+# Usage: just list-test-catalog [--tag smoke] [--format json]
+list-test-catalog *args:
+    cargo run --bin cargo-test-catalog -- list {{args}}
+
+# Export the test catalog to JSON (useful for CI integration)
+# Usage: just export-test-catalog [--out catalog.json] [--tag smoke]
+export-test-catalog *args:
+    cargo run --bin cargo-test-catalog -- export {{args}}
