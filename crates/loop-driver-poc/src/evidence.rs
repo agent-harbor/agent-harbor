@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use loop_driver_poc::SnapshotRecord;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 /// - Exit status
 /// - Verification results
 /// - Review summary
+/// - Filesystem snapshots (when enabled)
 #[derive(Clone)]
 pub struct EvidenceCollector {
     /// Output directory for this session's evidence
@@ -44,6 +46,9 @@ pub struct EvidenceCollector {
 
     /// Supervisor ACP transcript buffer
     supervisor_transcript: Vec<String>,
+
+    /// Filesystem snapshots taken during the session (for time-travel)
+    snapshots: Vec<SnapshotRecord>,
 }
 
 /// Exit status information
@@ -127,6 +132,7 @@ impl EvidenceCollector {
             stderr_buffer: Vec::new(),
             coordinator_transcript: Vec::new(),
             supervisor_transcript: Vec::new(),
+            snapshots: Vec::new(),
         })
     }
 
@@ -224,6 +230,36 @@ impl EvidenceCollector {
     #[allow(dead_code)]
     pub fn record_stderr(&mut self, output: &str) {
         self.stderr_buffer.push(output.to_string());
+    }
+
+    /// Record a filesystem snapshot taken during the session.
+    ///
+    /// Snapshots are buffered and written to `26_snapshots.jsonl` on finalize.
+    /// Each snapshot represents a point-in-time state of the workspace that
+    /// can be restored for time-travel debugging.
+    pub fn record_snapshot(&mut self, snapshot: &SnapshotRecord) {
+        tracing::debug!(
+            snapshot_id = %snapshot.id,
+            label = %snapshot.label,
+            sequence = snapshot.sequence,
+            "Recording snapshot in evidence"
+        );
+        self.snapshots.push(snapshot.clone());
+    }
+
+    /// Get all recorded snapshots.
+    pub fn get_snapshots(&self) -> &[SnapshotRecord] {
+        &self.snapshots
+    }
+
+    /// Get a snapshot by ID.
+    pub fn get_snapshot(&self, id: &str) -> Option<&SnapshotRecord> {
+        self.snapshots.iter().find(|s| s.id == id)
+    }
+
+    /// Get the last snapshot taken.
+    pub fn get_last_snapshot(&self) -> Option<&SnapshotRecord> {
+        self.snapshots.last()
     }
 
     /// Write the coordinator prompt.
@@ -488,6 +524,25 @@ impl EvidenceCollector {
                 .context("Failed to write verification results")?;
         }
 
+        // Write snapshots if any were recorded
+        if !self.snapshots.is_empty() {
+            let snapshots_path = self.output_dir.join("26_snapshots.jsonl");
+            let mut snapshots_content = String::new();
+            for snapshot in &self.snapshots {
+                let json =
+                    serde_json::to_string(snapshot).context("Failed to serialize snapshot")?;
+                snapshots_content.push_str(&json);
+                snapshots_content.push('\n');
+            }
+            fs::write(&snapshots_path, snapshots_content).context("Failed to write snapshots")?;
+
+            tracing::info!(
+                count = self.snapshots.len(),
+                path = %snapshots_path.display(),
+                "Wrote snapshot records"
+            );
+        }
+
         // Generate review summary
         self.generate_review_summary(exit_status, verification_results)?;
 
@@ -673,6 +728,14 @@ impl EvidenceCollector {
         }
         if self.output_dir.join("25_merge_result.json").exists() {
             summary.push_str("- `25_merge_result.json` - Merge outcome\n");
+        }
+
+        // Filesystem snapshots for time-travel (M3, numbered 26)
+        if !self.snapshots.is_empty() {
+            summary.push_str(&format!(
+                "- `26_snapshots.jsonl` - {} filesystem snapshots for time-travel\n",
+                self.snapshots.len()
+            ));
         }
 
         summary.push_str("\n## Review Checklist\n\n");

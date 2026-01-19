@@ -49,6 +49,7 @@ use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use ah_fs_snapshots_traits::SnapshotProviderKind;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
@@ -78,6 +79,41 @@ impl From<SandboxModeArg> for SandboxMode {
         match arg {
             SandboxModeArg::Dynamic => SandboxMode::Dynamic,
             SandboxModeArg::Static => SandboxMode::Static,
+        }
+    }
+}
+
+/// Filesystem snapshot provider for CLI argument parsing.
+///
+/// Controls which snapshot provider to use for time-travel capabilities.
+/// The provider preference follows: ZFS -> Btrfs -> AgentFS -> Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum FsSnapshotProviderArg {
+    /// Auto-detect the best available provider based on filesystem type.
+    /// Detection preference: ZFS -> Btrfs -> AgentFS -> Git.
+    Auto,
+    /// Use ZFS snapshots (requires ZFS filesystem).
+    Zfs,
+    /// Use Btrfs snapshots (requires Btrfs filesystem).
+    Btrfs,
+    /// Use AgentFS user-space filesystem snapshots.
+    Agentfs,
+    /// Use Git-based snapshots (works on any filesystem with a git repository).
+    Git,
+    /// Disable snapshot creation entirely (default).
+    #[default]
+    Disable,
+}
+
+impl From<FsSnapshotProviderArg> for SnapshotProviderKind {
+    fn from(arg: FsSnapshotProviderArg) -> Self {
+        match arg {
+            FsSnapshotProviderArg::Auto => SnapshotProviderKind::Auto,
+            FsSnapshotProviderArg::Zfs => SnapshotProviderKind::Zfs,
+            FsSnapshotProviderArg::Btrfs => SnapshotProviderKind::Btrfs,
+            FsSnapshotProviderArg::Agentfs => SnapshotProviderKind::AgentFs,
+            FsSnapshotProviderArg::Git => SnapshotProviderKind::Git,
+            FsSnapshotProviderArg::Disable => SnapshotProviderKind::Disable,
         }
     }
 }
@@ -206,6 +242,29 @@ struct Args {
     /// Can be specified multiple times.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
     overlay: Vec<PathBuf>,
+
+    // ===== Filesystem Snapshot Configuration =====
+    /// Filesystem snapshot provider for time-travel capabilities.
+    ///
+    /// Creates snapshots before each terminal command execution, enabling
+    /// workspace restoration for debugging and branching.
+    ///
+    /// Provider options:
+    /// - auto: Auto-detect best available (ZFS -> Btrfs -> AgentFS -> Git)
+    /// - zfs: Use ZFS snapshots (requires ZFS filesystem)
+    /// - btrfs: Use Btrfs snapshots (requires Btrfs filesystem)
+    /// - agentfs: Use AgentFS user-space filesystem
+    /// - git: Use Git-based snapshots (works on any git repository)
+    /// - disable: No snapshots (default)
+    #[arg(long, value_enum, default_value = "disable")]
+    fs_snapshots: FsSnapshotProviderArg,
+
+    /// Minimum interval between snapshots in milliseconds.
+    ///
+    /// Prevents snapshot thrashing during rapid command execution.
+    /// Default is 500ms to balance granularity with overhead.
+    #[arg(long, default_value = "500")]
+    snapshot_min_interval_ms: u64,
 }
 
 impl Args {
@@ -554,13 +613,15 @@ async fn run_from_status_file(
         "Evidence collection initialized"
     );
 
-    // Create session configuration with sandbox config from CLI flags
+    // Create session configuration with sandbox and snapshot config from CLI flags
     let session_config = session::SessionConfig {
         workspace_dir: args.workspace.clone(),
         agent_command: agent.command.clone(),
         timeout_secs: args.timeout,
         session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
         sandbox_config: args.build_sandbox_config(),
+        snapshot_provider: args.fs_snapshots.into(),
+        snapshot_min_interval_ms: args.snapshot_min_interval_ms,
     };
 
     // Create session runner

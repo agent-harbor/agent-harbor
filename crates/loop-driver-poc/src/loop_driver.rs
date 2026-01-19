@@ -192,6 +192,10 @@ impl LoopDriver {
                 // loop_driver.rs doesn't currently propagate sandbox config
                 // (could be added via LoopConfig in future if needed)
                 sandbox_config: None,
+                // Snapshot configuration - disabled by default in loop_driver
+                // Could be extended via LoopConfig in future if needed
+                snapshot_provider: ah_fs_snapshots_traits::SnapshotProviderKind::Disable,
+                snapshot_min_interval_ms: 500,
             };
 
             let mut session_runner = SessionRunner::new(session_config, evidence.clone());

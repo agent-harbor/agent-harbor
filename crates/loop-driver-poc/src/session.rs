@@ -13,10 +13,13 @@ use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use ah_fs_snapshots_traits::SnapshotProviderKind;
 use anyhow::{Context, Result};
 use chrono::Utc;
+use loop_driver_poc::snapshot_config::{SnapshotConfig, SnapshotManager};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -38,6 +41,12 @@ pub struct SessionConfig {
 
     /// Sandbox configuration for terminal commands (None = no sandbox)
     pub sandbox_config: Option<SandboxConfig>,
+
+    /// Filesystem snapshot provider kind (Disable = no snapshots)
+    pub snapshot_provider: SnapshotProviderKind,
+
+    /// Minimum interval between snapshots in milliseconds
+    pub snapshot_min_interval_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -48,6 +57,8 @@ impl Default for SessionConfig {
             timeout_secs: 600,
             session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
             sandbox_config: None,
+            snapshot_provider: SnapshotProviderKind::Disable,
+            snapshot_min_interval_ms: 500,
         }
     }
 }
@@ -78,6 +89,9 @@ pub struct SessionRunner {
 
     /// Status file before session (for change detection)
     status_file_before: Option<StatusFile>,
+
+    /// Snapshot manager for creating snapshots at tool boundaries
+    snapshot_manager: Option<Arc<SnapshotManager>>,
 }
 
 impl SessionRunner {
@@ -92,11 +106,48 @@ impl SessionRunner {
     ///
     /// A new session runner ready to execute agent sessions.
     pub fn new(config: SessionConfig, evidence: EvidenceCollector) -> Self {
+        // Initialize snapshot manager if snapshots are enabled
+        let snapshot_manager = if !matches!(config.snapshot_provider, SnapshotProviderKind::Disable)
+        {
+            let snapshot_config = SnapshotConfig::new(
+                config.snapshot_provider.clone(),
+                config.workspace_dir.clone(),
+            )
+            .with_min_interval_ms(config.snapshot_min_interval_ms);
+
+            match SnapshotManager::new(snapshot_config) {
+                Ok(manager) => {
+                    info!(
+                        provider = ?config.snapshot_provider,
+                        "Snapshot manager initialized for session"
+                    );
+                    Some(Arc::new(manager))
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        provider = ?config.snapshot_provider,
+                        "Failed to initialize snapshot manager, continuing without snapshots"
+                    );
+                    None
+                }
+            }
+        } else {
+            debug!("Snapshots disabled for session");
+            None
+        };
+
         Self {
             config,
             evidence,
             status_file_before: None,
+            snapshot_manager,
         }
+    }
+
+    /// Get the snapshot manager, if available.
+    pub fn snapshot_manager(&self) -> Option<&Arc<SnapshotManager>> {
+        self.snapshot_manager.as_ref()
     }
 
     /// Get reference to the evidence collector.
@@ -296,7 +347,7 @@ impl SessionRunner {
 
             // Poll all available events
             while let Some(event) = session.poll_event() {
-                if self.process_event(&event) {
+                if self.process_event(&event).await {
                     // Completion detected via stopReason in ACP message
                     debug!("Session completion detected via stopReason");
                     return Ok(CompletionReason::Normal);
@@ -321,8 +372,13 @@ impl SessionRunner {
     }
 
     /// Process a single event and record it in evidence.
+    ///
+    /// This method also creates filesystem snapshots at tool boundaries when
+    /// snapshots are enabled. Snapshots are created before each terminal command
+    /// execution (SandboxCommandStarted event) to enable time-travel debugging.
+    ///
     /// Returns true if session completion was detected (stopReason in ACP message).
-    fn process_event(&mut self, event: &TaskEvent) -> bool {
+    async fn process_event(&mut self, event: &TaskEvent) -> bool {
         match event {
             TaskEvent::RawAcpMessage { raw_json, .. } => {
                 // Record all ACP messages
@@ -348,6 +404,38 @@ impl SessionRunner {
                 ..
             } => {
                 debug!(execution_id = %execution_id, command = %command, "Command started");
+
+                // Create a snapshot before the command executes (at tool boundary)
+                // This enables time-travel to the state before each command
+                if let Some(snapshot_manager) = &self.snapshot_manager {
+                    let label = format!("before-cmd-{}", execution_id);
+                    match snapshot_manager.create_snapshot(&label, Some(command)).await {
+                        Ok(Some(record)) => {
+                            debug!(
+                                snapshot_id = %record.id,
+                                execution_id = %execution_id,
+                                "Created snapshot at command boundary"
+                            );
+                            // Record snapshot in evidence
+                            self.evidence.record_snapshot(&record);
+                        }
+                        Ok(None) => {
+                            // Rate limited, no snapshot created
+                            debug!(
+                                execution_id = %execution_id,
+                                "Snapshot creation rate-limited"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                execution_id = %execution_id,
+                                "Failed to create snapshot at command boundary"
+                            );
+                        }
+                    }
+                }
+
                 self.evidence.record_stdout(&format!(">>> Command started: {}\n", command));
                 false
             }
