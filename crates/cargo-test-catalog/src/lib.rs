@@ -84,6 +84,7 @@
 
 pub mod build;
 pub mod catalog;
+pub mod config;
 pub mod directives;
 pub mod execution;
 pub mod export;
