@@ -25,6 +25,7 @@ pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;
 pub mod repositories_enumerator;
+pub mod repository;
 pub mod rest_task_manager;
 pub mod session;
 pub mod task;
@@ -98,6 +99,9 @@ pub use agent_catalog::{
 
 /// REST API-based task manager implementation.
 pub use rest_task_manager::{GenericRestTaskManager, RestApiClient, RestTaskManager};
+
+/// Repository catalog and discovery infrastructure.
+pub use repository::{RepositoryInfo, RepositoryProvider, RepositoryState};
 
 /// Workspace files enumeration for repository file discovery.
 pub use workspace_files_enumerator::{
