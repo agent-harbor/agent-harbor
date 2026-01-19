@@ -61,7 +61,7 @@
       # Using blocksense-network fork which has the crunchy outputHash fix
       # For local development with the vendor submodule, use NIX_FLAKE_OVERRIDE_INPUTS
       # in your .env file. See .env.example for details.
-      url = "github:blocksense-network/goose?rev=e1753de240ca6a1eba3abe058afcc041bebc7d75";
+      url = "github:blocksense-network/goose?rev=24d79724742ff893ae1ed33356547d6dd98f6cbb";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
