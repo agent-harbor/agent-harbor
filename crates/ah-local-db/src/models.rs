@@ -15,8 +15,9 @@
 //! Note: Loop-specific state (strategy, iteration, phase) is NOT stored in the
 //! database. The loop driver manages its own state in files (e.g., `.ah/loop-state.json`).
 
+use ah_domain_types::TaskStatus;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sqlx::{AnyPool, Row};
 use std::str::FromStr;
 
 // =============================================================================
@@ -123,195 +124,136 @@ pub struct TaskFilter {
 ///
 /// Provides CRUD operations and query methods for TaskRecord entities.
 /// Tasks are the primary user-facing entity - the user's unit of work.
-///
-/// All operations are automatically scoped to the tenant specified in TenantContext.
 pub struct TaskStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> TaskStore<'a> {
-    /// Create a new TaskStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    /// Create a new TaskStore with the given database connection.
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
     /// Create a new task and return the created record.
-    ///
-    /// The task is automatically assigned to the tenant from the TenantContext.
-    pub async fn create(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
+    pub fn create(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
         let id = params.id.clone().unwrap_or_default();
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        sqlx::query(
+        self.conn.execute(
             r#"
-            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            INSERT INTO tasks (id, prompt, workspace_path, status, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
             "#,
-        )
-        .bind(&id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&params.prompt)
-        .bind(&params.workspace_path)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool)
-        .await?;
+            params![id.0, params.prompt, params.workspace_path, now, now],
+        )?;
 
-        self.get(&id)
-            .await?
+        self.get(&id)?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created task"))
     }
 
     /// Get a task by its ID.
-    ///
-    /// Only returns the task if it belongs to the current tenant.
-    /// Returns None if the task doesn't exist or belongs to a different tenant.
-    pub async fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
-        let row = sqlx::query(
+    pub fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, prompt, workspace_path, status, created_at, updated_at
-            FROM tasks WHERE id = ? AND tenant_id = ?
+            FROM tasks WHERE id = ?
             "#,
-        )
-        .bind(&id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
+        let mut rows = stmt.query_map(params![id.0], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
 
     /// Update a task with the given parameters.
-    ///
-    /// Only updates the task if it belongs to the current tenant.
-    /// Returns an error if the task doesn't exist or belongs to a different tenant.
-    pub async fn update(
-        &self,
-        id: &TaskId,
-        params: &UpdateTaskParams,
-    ) -> crate::Result<TaskRecord> {
+    pub fn update(&self, id: &TaskId, params: &UpdateTaskParams) -> crate::Result<TaskRecord> {
         let current = self
-            .get(id)
-            .await?
+            .get(id)?
             .ok_or_else(|| crate::Error::generic(format!("Task {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let status = params.status.as_ref().unwrap_or(&current.status);
         let workspace_path = params.workspace_path.as_ref().or(current.workspace_path.as_ref());
 
-        // Include tenant_id in WHERE clause to prevent cross-tenant modification
-        sqlx::query(
+        self.conn.execute(
             r#"
             UPDATE tasks
             SET status = ?, workspace_path = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ?
             "#,
-        )
-        .bind(status)
-        .bind(workspace_path)
-        .bind(&now)
-        .bind(&id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            params![status, workspace_path, now, id.0],
+        )?;
 
-        self.get(id)
-            .await?
+        self.get(id)?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated task"))
     }
 
     /// List tasks with optional filtering.
-    ///
-    /// Only returns tasks belonging to the current tenant.
-    pub async fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
+    pub fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
         let mut sql = String::from(
             "SELECT id, prompt, workspace_path, status, created_at, updated_at \
-             FROM tasks WHERE tenant_id = ?",
+             FROM tasks WHERE 1=1",
         );
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if filter.status.is_some() {
+        if let Some(ref status) = filter.status {
             sql.push_str(" AND status = ?");
+            param_values.push(Box::new(status.clone()));
         }
 
-        if filter.workspace_path_prefix.is_some() {
+        if let Some(ref prefix) = filter.workspace_path_prefix {
             sql.push_str(" AND workspace_path LIKE ?");
+            param_values.push(Box::new(format!("{}%", prefix)));
         }
 
         sql.push_str(" ORDER BY created_at DESC");
 
-        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
-        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if !(0..=10000).contains(&limit) {
-                return Err(crate::Error::generic("Invalid limit value"));
-            }
-            sql.push_str(&format!(" LIMIT {limit}"));
+            sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
-            if offset < 0 {
-                return Err(crate::Error::generic("Invalid offset value"));
-            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut query = sqlx::query(&sql);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
 
-        // Bind tenant_id first (corresponds to WHERE tenant_id = ?)
-        query = query.bind(self.tenant.tenant_id().as_str());
-
-        if let Some(ref status) = filter.status {
-            query = query.bind(status);
-        }
-        if let Some(ref prefix) = filter.workspace_path_prefix {
-            query = query.bind(format!("{}%", prefix));
-        }
-
-        let rows = query.fetch_all(self.pool).await?;
+        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// Delete a task by its ID.
-    ///
-    /// Only deletes the task if it belongs to the current tenant.
-    /// Silently succeeds (0 rows affected) if the task doesn't exist or belongs to a different tenant.
-    pub async fn delete(&self, id: &TaskId) -> crate::Result<()> {
-        sqlx::query("DELETE FROM tasks WHERE id = ? AND tenant_id = ?")
-            .bind(&id.0)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
+    pub fn delete(&self, id: &TaskId) -> crate::Result<()> {
+        self.conn.execute("DELETE FROM tasks WHERE id = ?", params![id.0])?;
         Ok(())
     }
 
     /// Get all sessions belonging to a task.
-    ///
-    /// Only returns sessions if the task belongs to the current tenant.
-    pub async fn get_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
-        let session_store = SessionStore::new(self.pool, self.tenant);
-        session_store.list_by_task(task_id).await
+    pub fn get_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
+        let session_store = SessionStore::new(self.conn);
+        session_store.list_by_task(task_id)
     }
 
     /// Helper function to map a database row to a TaskRecord.
-    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<TaskRecord> {
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
         Ok(TaskRecord {
-            id: TaskId(row.try_get(0)?),
-            prompt: row.try_get(1)?,
-            workspace_path: row.try_get(2)?,
-            status: row.try_get(3)?,
-            created_at: row.try_get(4)?,
-            updated_at: row.try_get(5)?,
+            id: TaskId(row.get(0)?),
+            prompt: row.get(1)?,
+            workspace_path: row.get(2)?,
+            status: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
         })
     }
 }
@@ -440,118 +382,105 @@ pub struct DraftRecord {
 
 /// Database operations for repositories.
 pub struct RepoStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> RepoStore<'a> {
-    /// Create a new RepoStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new repository record.
-    ///
-    /// The repository is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+    pub fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
+        self.conn.execute(
             r#"
-            INSERT INTO repos (tenant_id, vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO repos (vcs, root_path, remote_url, default_branch, created_at)
+            VALUES (?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.vcs)
-        .bind(&record.root_path)
-        .bind(&record.remote_url)
-        .bind(&record.default_branch)
-        .bind(&record.created_at)
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![
+                record.vcs,
+                record.root_path,
+                record.remote_url,
+                record.default_branch,
+                record.created_at
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
-    /// Get a repository by its root path.
-    ///
-    /// Only returns the repository if it belongs to the current tenant.
-    pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
+    pub fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE root_path = ? AND tenant_id = ?
+            FROM repos WHERE root_path = ?
             "#,
-        )
-        .bind(root_path)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
+        let mut rows = stmt.query_map(params![root_path], |row| {
+            Ok(RepoRecord {
+                id: row.get(0)?,
+                vcs: row.get(1)?,
+                root_path: row.get(2)?,
+                remote_url: row.get(3)?,
+                default_branch: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
 
-    /// List all repositories for the current tenant.
-    pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
+    pub fn list(&self) -> crate::Result<Vec<RepoRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE tenant_id = ? ORDER BY created_at DESC
+            FROM repos ORDER BY created_at DESC
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(RepoRecord {
+                id: row.get(0)?,
+                vcs: row.get(1)?,
+                root_path: row.get(2)?,
+                remote_url: row.get(3)?,
+                default_branch: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
 
         let mut repos = Vec::new();
         for row in rows {
-            repos.push(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            });
+            repos.push(row?);
         }
         Ok(repos)
     }
 
-    /// Get a repository by its ID.
-    ///
-    /// Only returns the repository if it belongs to the current tenant.
-    pub async fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
+    pub fn get_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE id = ? AND tenant_id = ?
+            FROM repos WHERE id = ?
             "#,
-        )
-        .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(RepoRecord {
-                id: row.try_get(0)?,
-                vcs: row.try_get(1)?,
-                root_path: row.try_get(2)?,
-                remote_url: row.try_get(3)?,
-                default_branch: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-            })),
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok(RepoRecord {
+                id: row.get(0)?,
+                vcs: row.get(1)?,
+                root_path: row.get(2)?,
+                remote_url: row.get(3)?,
+                default_branch: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
@@ -559,65 +488,49 @@ impl<'a> RepoStore<'a> {
 
 /// Database operations for agents.
 pub struct AgentStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> AgentStore<'a> {
-    /// Create a new AgentStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new agent record.
-    ///
-    /// The agent is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &AgentRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+    pub fn insert(&self, record: &AgentRecord) -> crate::Result<i64> {
+        self.conn.execute(
             r#"
-            INSERT INTO agents (tenant_id, name, version, metadata)
-            VALUES (?, ?, ?, ?) RETURNING id
+            INSERT INTO agents (name, version, metadata)
+            VALUES (?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.name)
-        .bind(&record.version)
-        .bind(&record.metadata)
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![record.name, record.version, record.metadata],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
-    /// Get an agent by its name and version.
-    ///
-    /// Only returns the agent if it belongs to the current tenant.
-    pub async fn get_by_name_version(
+    pub fn get_by_name_version(
         &self,
         name: &str,
         version: &str,
     ) -> crate::Result<Option<AgentRecord>> {
-        let row = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, name, version, metadata
-            FROM agents WHERE name = ? AND version = ? AND tenant_id = ?
+            FROM agents WHERE name = ? AND version = ?
             "#,
-        )
-        .bind(name)
-        .bind(version)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(AgentRecord {
-                id: row.try_get(0)?,
-                name: row.try_get(1)?,
-                version: row.try_get(2)?,
-                metadata: row.try_get(3)?,
-            })),
+        let mut rows = stmt.query_map(params![name, version], |row| {
+            Ok(AgentRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                version: row.get(2)?,
+                metadata: row.get(3)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
@@ -625,293 +538,238 @@ impl<'a> AgentStore<'a> {
 
 /// Database operations for runtimes.
 pub struct RuntimeStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> RuntimeStore<'a> {
-    /// Create a new RuntimeStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new runtime record.
-    ///
-    /// The runtime is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &RuntimeRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+    pub fn insert(&self, record: &RuntimeRecord) -> crate::Result<i64> {
+        self.conn.execute(
             r#"
-            INSERT INTO runtimes (tenant_id, type, devcontainer_path, metadata)
-            VALUES (?, ?, ?, ?) RETURNING id
+            INSERT INTO runtimes (type, devcontainer_path, metadata)
+            VALUES (?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.type_)
-        .bind(&record.devcontainer_path)
-        .bind(&record.metadata)
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![record.type_, record.devcontainer_path, record.metadata],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
-    /// Get or insert the 'local' runtime for the current tenant.
-    ///
-    /// Only accesses runtimes belonging to the current tenant.
-    pub async fn get_or_insert_local(&self) -> crate::Result<i64> {
-        // Try to find existing local runtime for this tenant
-        let row = sqlx::query(
+    pub fn get_or_insert_local(&self) -> crate::Result<i64> {
+        // Try to find existing local runtime
+        let mut stmt = self.conn.prepare(
             r#"
-            SELECT id FROM runtimes WHERE type = 'local' AND tenant_id = ?
+            SELECT id FROM runtimes WHERE type = 'local'
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        if let Some(row) = row {
-            return Ok(row.try_get(0)?);
+        let mut rows = stmt.query_map(params![], |row| row.get::<_, i64>(0))?;
+
+        if let Some(Ok(id)) = rows.next() {
+            return Ok(id);
         }
 
-        // Insert new local runtime for this tenant
-        let row = sqlx::query(
+        // Insert new local runtime
+        self.conn.execute(
             r#"
-            INSERT INTO runtimes (tenant_id, type, devcontainer_path, metadata)
-            VALUES (?, 'local', NULL, NULL) RETURNING id
+            INSERT INTO runtimes (type, devcontainer_path, metadata)
+            VALUES ('local', NULL, NULL)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 }
 
 /// Database operations for sessions.
-///
-/// All operations are automatically scoped to the tenant specified in TenantContext.
 pub struct SessionStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> SessionStore<'a> {
-    /// Create a new SessionStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
     /// Insert a new session record.
-    ///
-    /// The session is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
-        sqlx::query(
+    pub fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
+        self.conn.execute(
             r#"
             INSERT INTO sessions (
-                id, tenant_id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.task_id)
-        .bind(record.repo_id)
-        .bind(record.workspace_id)
-        .bind(record.agent_id)
-        .bind(record.runtime_id)
-        .bind(&record.multiplexer_kind)
-        .bind(&record.mux_session)
-        .bind(record.mux_window)
-        .bind(&record.pane_left)
-        .bind(&record.pane_right)
-        .bind(record.pid_agent)
-        .bind(&record.status)
-        .bind(&record.log_path)
-        .bind(&record.workspace_path)
-        .bind(&record.started_at)
-        .bind(&record.ended_at)
-        .bind(&record.agent_config)
-        .bind(&record.runtime_config)
-        .execute(self.pool)
-        .await?;
+            params![
+                record.id,
+                record.task_id,
+                record.repo_id,
+                record.workspace_id,
+                record.agent_id,
+                record.runtime_id,
+                record.multiplexer_kind,
+                record.mux_session,
+                record.mux_window,
+                record.pane_left,
+                record.pane_right,
+                record.pid_agent,
+                record.status,
+                record.log_path,
+                record.workspace_path,
+                record.started_at,
+                record.ended_at,
+                record.agent_config,
+                record.runtime_config
+            ],
+        )?;
         Ok(())
     }
 
     /// Get a session by its ID.
-    ///
-    /// Only returns the session if it belongs to the current tenant.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
-        let row = sqlx::query(
+    pub fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
-            FROM sessions WHERE id = ? AND tenant_id = ?
+            FROM sessions WHERE id = ?
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
+        let mut rows = stmt.query_map(params![session_id], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
 
     /// List sessions belonging to a task.
-    ///
-    /// Only returns sessions that belong to the current tenant.
-    pub async fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
-        let rows = sqlx::query(
+    pub fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
-            FROM sessions WHERE task_id = ? AND tenant_id = ?
+            FROM sessions WHERE task_id = ?
             ORDER BY started_at ASC
             "#,
-        )
-        .bind(&task_id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map(params![task_id.0], Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// Helper function to map a database row to a SessionRecord.
-    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<SessionRecord> {
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {
         Ok(SessionRecord {
-            id: row.try_get(0)?,
-            task_id: row.try_get(1)?,
-            repo_id: row.try_get(2)?,
-            workspace_id: row.try_get(3)?,
-            agent_id: row.try_get(4)?,
-            runtime_id: row.try_get(5)?,
-            multiplexer_kind: row.try_get(6)?,
-            mux_session: row.try_get(7)?,
-            mux_window: row.try_get(8)?,
-            pane_left: row.try_get(9)?,
-            pane_right: row.try_get(10)?,
-            pid_agent: row.try_get(11)?,
-            status: row.try_get(12)?,
-            log_path: row.try_get(13)?,
-            workspace_path: row.try_get(14)?,
-            started_at: row.try_get(15)?,
-            ended_at: row.try_get(16)?,
-            agent_config: row.try_get(17)?,
-            runtime_config: row.try_get(18)?,
+            id: row.get(0)?,
+            task_id: row.get(1)?,
+            repo_id: row.get(2)?,
+            workspace_id: row.get(3)?,
+            agent_id: row.get(4)?,
+            runtime_id: row.get(5)?,
+            multiplexer_kind: row.get(6)?,
+            mux_session: row.get(7)?,
+            mux_window: row.get(8)?,
+            pane_left: row.get(9)?,
+            pane_right: row.get(10)?,
+            pid_agent: row.get(11)?,
+            status: row.get(12)?,
+            log_path: row.get(13)?,
+            workspace_path: row.get(14)?,
+            started_at: row.get(15)?,
+            ended_at: row.get(16)?,
+            agent_config: row.get(17)?,
+            runtime_config: row.get(18)?,
         })
     }
 
-    pub async fn update_status(
+    pub fn update_status(
         &self,
         session_id: &str,
         status: &str,
         ended_at: Option<&str>,
     ) -> crate::Result<()> {
-        sqlx::query(
+        self.conn.execute(
             r#"
             UPDATE sessions
             SET status = ?, ended_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ?
             "#,
-        )
-        .bind(status)
-        .bind(ended_at)
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            params![status, ended_at, session_id],
+        )?;
         Ok(())
     }
 
     /// Update a session record with all fields.
-    ///
-    /// Only updates the session if it belongs to the current tenant.
-    pub async fn update(&self, record: &SessionRecord) -> crate::Result<()> {
-        sqlx::query(
+    pub fn update(&self, record: &SessionRecord) -> crate::Result<()> {
+        self.conn.execute(
             r#"
             UPDATE sessions
             SET task_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
                 multiplexer_kind = ?, mux_session = ?, mux_window = ?, pane_left = ?,
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ?
             "#,
-        )
-        .bind(&record.task_id)
-        .bind(record.repo_id)
-        .bind(record.workspace_id)
-        .bind(record.agent_id)
-        .bind(record.runtime_id)
-        .bind(&record.multiplexer_kind)
-        .bind(&record.mux_session)
-        .bind(record.mux_window)
-        .bind(&record.pane_left)
-        .bind(&record.pane_right)
-        .bind(record.pid_agent)
-        .bind(&record.status)
-        .bind(&record.log_path)
-        .bind(&record.workspace_path)
-        .bind(&record.started_at)
-        .bind(&record.ended_at)
-        .bind(&record.agent_config)
-        .bind(&record.runtime_config)
-        .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            params![
+                record.task_id,
+                record.repo_id,
+                record.workspace_id,
+                record.agent_id,
+                record.runtime_id,
+                record.multiplexer_kind,
+                record.mux_session,
+                record.mux_window,
+                record.pane_left,
+                record.pane_right,
+                record.pid_agent,
+                record.status,
+                record.log_path,
+                record.workspace_path,
+                record.started_at,
+                record.ended_at,
+                record.agent_config,
+                record.runtime_config,
+                record.id
+            ],
+        )?;
         Ok(())
     }
 
-    /// Delete a session by its ID.
-    ///
-    /// Only deletes the session if it belongs to the current tenant.
-    pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE id = ? AND tenant_id = ?")
-            .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
+    pub fn delete(&self, session_id: &str) -> crate::Result<()> {
+        self.conn.execute("DELETE FROM sessions WHERE id = ?", params![session_id])?;
         Ok(())
     }
 
     /// List all sessions ordered by start time (newest first).
-    ///
-    /// Only returns sessions that belong to the current tenant.
-    pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
-        let rows = sqlx::query(
+    pub fn list(&self) -> crate::Result<Vec<SessionRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
             FROM sessions
-            WHERE tenant_id = ?
             ORDER BY started_at DESC
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map([], Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
@@ -919,81 +777,70 @@ impl<'a> SessionStore<'a> {
 
 /// Database operations for task launch parameters (legacy).
 pub struct TaskLaunchParamsStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> TaskLaunchParamsStore<'a> {
-    /// Create a new TaskLaunchParamsStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new task launch parameters record.
-    ///
-    /// The record is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+    pub fn insert(&self, record: &TaskLaunchParamsRecord) -> crate::Result<i64> {
+        self.conn.execute(
             r#"
-            INSERT INTO task_launch_params (tenant_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO task_launch_params (session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.session_id)
-        .bind(&record.prompt)
-        .bind(&record.repo_url)
-        .bind(&record.branch)
-        .bind(&record.commit)
-        .bind(&record.delivery)
-        .bind(record.instances)
-        .bind(&record.labels)
-        .bind(record.browser_automation)
-        .bind(&record.browser_profile)
-        .bind(&record.chatgpt_username)
-        .bind(&record.codex_workspace)
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![
+                record.session_id,
+                record.prompt,
+                record.repo_url,
+                record.branch,
+                record.commit,
+                record.delivery,
+                record.instances,
+                record.labels,
+                record.browser_automation,
+                record.browser_profile,
+                record.chatgpt_username,
+                record.codex_workspace
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
-    /// Get task launch parameters by session ID.
-    ///
-    /// Only returns parameters if they belong to the current tenant.
-    pub async fn get_by_session(
+    pub fn get_by_session(
         &self,
         session_id: &str,
     ) -> crate::Result<Option<TaskLaunchParamsRecord>> {
-        let row = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
-            FROM task_launch_params WHERE session_id = ? AND tenant_id = ?
+            FROM task_launch_params WHERE session_id = ?
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(TaskLaunchParamsRecord {
-                id: row.try_get(0)?,
-                session_id: row.try_get(1)?,
-                prompt: row.try_get(2)?,
-                repo_url: row.try_get(3)?,
-                branch: row.try_get(4)?,
-                commit: row.try_get(5)?,
-                delivery: row.try_get(6)?,
-                instances: row.try_get(7)?,
-                labels: row.try_get(8)?,
-                browser_automation: row.try_get(9)?,
-                browser_profile: row.try_get(10)?,
-                chatgpt_username: row.try_get(11)?,
-                codex_workspace: row.try_get(12)?,
-            })),
+        let mut rows = stmt.query_map(params![session_id], |row| {
+            Ok(TaskLaunchParamsRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                prompt: row.get(2)?,
+                repo_url: row.get(3)?,
+                branch: row.get(4)?,
+                commit: row.get(5)?,
+                delivery: row.get(6)?,
+                instances: row.get(7)?,
+                labels: row.get(8)?,
+                browser_automation: row.get(9)?,
+                browser_profile: row.get(10)?,
+                chatgpt_username: row.get(11)?,
+                codex_workspace: row.get(12)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
@@ -1001,71 +848,59 @@ impl<'a> TaskLaunchParamsStore<'a> {
 
 /// Database operations for filesystem snapshots.
 pub struct FsSnapshotStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> FsSnapshotStore<'a> {
-    /// Create a new FsSnapshotStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new filesystem snapshot record.
-    ///
-    /// The snapshot is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+    pub fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
+        self.conn.execute(
             r#"
-            INSERT INTO fs_snapshots (tenant_id, session_id, ts, provider, ref, path, parent_id, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO fs_snapshots (session_id, ts, provider, ref, path, parent_id, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.session_id)
-        .bind(&record.ts)
-        .bind(&record.provider)
-        .bind(&record.ref_)
-        .bind(&record.path)
-        .bind(record.parent_id)
-        .bind(&record.metadata)
-        .fetch_one(self.pool)
-        .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+            params![
+                record.session_id,
+                record.ts,
+                record.provider,
+                record.ref_,
+                record.path,
+                record.parent_id,
+                record.metadata
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
-    /// List filesystem snapshots by session ID.
-    ///
-    /// Only returns snapshots that belong to the current tenant.
-    pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
-        let rows = sqlx::query(
+    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, session_id, ts, provider, ref, path, parent_id, metadata
             FROM fs_snapshots
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ?
             ORDER BY ts ASC
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map(params![session_id], |row| {
+            Ok(FsSnapshotRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                ts: row.get(2)?,
+                provider: row.get(3)?,
+                ref_: row.get(4)?,
+                path: row.get(5)?,
+                parent_id: row.get(6)?,
+                metadata: row.get(7)?,
+            })
+        })?;
 
         let mut snapshots = Vec::new();
-        for row in rows {
-            snapshots.push(FsSnapshotRecord {
-                id: row.try_get(0)?,
-                session_id: row.try_get(1)?,
-                ts: row.try_get(2)?,
-                provider: row.try_get(3)?,
-                ref_: row.try_get(4)?,
-                path: row.try_get(5)?,
-                parent_id: row.try_get(6)?,
-                metadata: row.try_get(7)?,
-            });
+        for record in records {
+            snapshots.push(record?);
         }
         Ok(snapshots)
     }
@@ -1073,54 +908,39 @@ impl<'a> FsSnapshotStore<'a> {
 
 /// Database operations for key-value store.
 pub struct KvStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> KvStore<'a> {
-    /// Create a new KvStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Set a key-value pair within a scope.
-    ///
-    /// All keys are automatically scoped to the current tenant.
-    pub async fn set(&self, scope: &str, key: &str, value: Option<&str>) -> crate::Result<()> {
-        sqlx::query(
+    pub fn set(&self, scope: &str, key: &str, value: Option<&str>) -> crate::Result<()> {
+        self.conn.execute(
             r#"
-            INSERT OR REPLACE INTO kv (tenant_id, scope, k, v)
-            VALUES (?, ?, ?, ?)
+            INSERT OR REPLACE INTO kv (scope, k, v)
+            VALUES (?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(scope)
-        .bind(key)
-        .bind(value)
-        .execute(self.pool)
-        .await?;
+            params![scope, key, value],
+        )?;
         Ok(())
     }
 
-    /// Get a value by scope and key.
-    ///
-    /// Only returns values that belong to the current tenant.
-    pub async fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
-        let row = sqlx::query(
+    pub fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
             r#"
-            SELECT v FROM kv WHERE scope = ? AND k = ? AND tenant_id = ?
+            SELECT v FROM kv WHERE scope = ? AND k = ?
             "#,
-        )
-        .bind(scope)
-        .bind(key)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(row.try_get(0)?),
+        let mut rows =
+            stmt.query_map(params![scope, key], |row| row.get::<_, Option<String>>(0))?;
+
+        match rows.next() {
+            Some(Ok(Some(value))) => Ok(Some(value)),
+            Some(Ok(None)) => Ok(None),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
@@ -1128,128 +948,107 @@ impl<'a> KvStore<'a> {
 
 /// Database operations for drafts.
 pub struct DraftStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> DraftStore<'a> {
-    /// Create a new DraftStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
-    /// Insert a new draft record.
-    ///
-    /// The draft is automatically assigned to the tenant from the TenantContext.
-    pub async fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
-        sqlx::query(
+    pub fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
+        self.conn.execute(
             r#"
-            INSERT INTO drafts (tenant_id, id, description, repository, branch, models, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO drafts (id, description, repository, branch, models, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&record.id)
-        .bind(&record.description)
-        .bind(&record.repository)
-        .bind(&record.branch)
-        .bind(&record.models)
-        .bind(&record.created_at)
-        .bind(&record.updated_at)
-        .execute(self.pool)
-        .await?;
+            params![
+                record.id,
+                record.description,
+                record.repository,
+                record.branch,
+                record.models,
+                record.created_at,
+                record.updated_at
+            ],
+        )?;
         Ok(())
     }
 
-    /// Get a draft by its ID.
-    ///
-    /// Only returns the draft if it belongs to the current tenant.
-    pub async fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
-        let row = sqlx::query(
+    pub fn get_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at
-            FROM drafts WHERE id = ? AND tenant_id = ?
+            FROM drafts WHERE id = ?
             "#,
-        )
-        .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(DraftRecord {
-                id: row.try_get(0)?,
-                description: row.try_get(1)?,
-                repository: row.try_get(2)?,
-                branch: row.try_get(3)?,
-                models: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-                updated_at: row.try_get(6)?,
-            })),
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok(DraftRecord {
+                id: row.get(0)?,
+                description: row.get(1)?,
+                repository: row.get(2)?,
+                branch: row.get(3)?,
+                models: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
 
-    /// List all drafts for the current tenant.
-    pub async fn list(&self) -> crate::Result<Vec<DraftRecord>> {
-        let rows = sqlx::query(
+    pub fn list(&self) -> crate::Result<Vec<DraftRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at
-            FROM drafts WHERE tenant_id = ? ORDER BY updated_at DESC
+            FROM drafts ORDER BY updated_at DESC
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(DraftRecord {
+                id: row.get(0)?,
+                description: row.get(1)?,
+                repository: row.get(2)?,
+                branch: row.get(3)?,
+                models: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
 
         let mut drafts = Vec::new();
         for row in rows {
-            drafts.push(DraftRecord {
-                id: row.try_get(0)?,
-                description: row.try_get(1)?,
-                repository: row.try_get(2)?,
-                branch: row.try_get(3)?,
-                models: row.try_get(4)?,
-                created_at: row.try_get(5)?,
-                updated_at: row.try_get(6)?,
-            });
+            drafts.push(row?);
         }
         Ok(drafts)
     }
 
-    /// Update a draft.
-    ///
-    /// Only updates the draft if it belongs to the current tenant.
-    pub async fn update(&self, record: &DraftRecord) -> crate::Result<()> {
-        sqlx::query(
+    pub fn update(&self, record: &DraftRecord) -> crate::Result<()> {
+        self.conn.execute(
             r#"
             UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ?
             "#,
-        )
-        .bind(&record.description)
-        .bind(&record.repository)
-        .bind(&record.branch)
-        .bind(&record.models)
-        .bind(&record.updated_at)
-        .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            params![
+                record.description,
+                record.repository,
+                record.branch,
+                record.models,
+                record.updated_at,
+                record.id
+            ],
+        )?;
         Ok(())
     }
 
-    /// Delete a draft by its ID.
-    ///
-    /// Only deletes the draft if it belongs to the current tenant.
-    pub async fn delete(&self, id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM drafts WHERE id = ? AND tenant_id = ?")
-            .bind(id)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
+    pub fn delete(&self, id: &str) -> crate::Result<()> {
+        self.conn.execute("DELETE FROM drafts WHERE id = ?", params![id])?;
         Ok(())
     }
 }
@@ -1446,74 +1245,63 @@ pub struct FeedbackRequestFilter {
 /// Provides CRUD operations and query methods for FeedbackRequestRecord entities.
 /// Feedback requests are used for asynchronous human feedback during loop execution.
 pub struct FeedbackRequestStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> FeedbackRequestStore<'a> {
-    /// Create a new FeedbackRequestStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    /// Create a new FeedbackRequestStore with the given database connection.
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
     /// Create a new feedback request and return the created record.
-    ///
-    /// The feedback request is automatically assigned to the tenant from the TenantContext.
-    pub async fn create(
+    pub fn create(
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
 
-        let row = sqlx::query(
+        self.conn.execute(
             r#"
             INSERT INTO feedback_requests (
-                tenant_id, task_id, feedback_type, question, options,
+                task_id, feedback_type, question, options,
                 content_dir, status, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&params.task_id)
-        .bind(params.feedback_type.to_string())
-        .bind(&params.question)
-        .bind(&options_json)
-        .bind(&params.content_dir)
-        .bind(&now)
-        .bind(&now)
-        .bind(&params.expires_at)
-        .fetch_one(self.pool)
-        .await?;
+            rusqlite::params![
+                params.task_id,
+                params.feedback_type.to_string(),
+                params.question,
+                options_json,
+                params.content_dir,
+                now,
+                now,
+                params.expires_at
+            ],
+        )?;
 
-        let id: i64 = row.try_get(0)?;
-        let id = FeedbackRequestId(id);
-        self.get(id)
-            .await?
+        let id = FeedbackRequestId(self.conn.last_insert_rowid());
+        self.get(id)?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created feedback request"))
     }
 
     /// Get a feedback request by its ID.
-    ///
-    /// Only returns the feedback request if it belongs to the current tenant.
-    pub async fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
-        let row = sqlx::query(
+    pub fn get(&self, id: FeedbackRequestId) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
-            FROM feedback_requests WHERE id = ? AND tenant_id = ?
+            FROM feedback_requests WHERE id = ?
             "#,
-        )
-        .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
+        let mut rows = stmt.query_map(rusqlite::params![id.0], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
@@ -1522,16 +1310,14 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only non-None fields in UpdateFeedbackRequestParams are updated.
     /// The updated_at timestamp is always refreshed.
-    /// Only updates the feedback request if it belongs to the current tenant.
-    pub async fn update(
+    pub fn update(
         &self,
         id: FeedbackRequestId,
         params: &UpdateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
         // First, fetch the current record to merge with updates
         let current = self
-            .get(id)
-            .await?
+            .get(id)?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -1543,164 +1329,126 @@ impl<'a> FeedbackRequestStore<'a> {
         };
         let response_json = response.as_ref().map(serde_json::to_string).transpose()?;
 
-        sqlx::query(
+        self.conn.execute(
             r#"
             UPDATE feedback_requests
             SET status = ?, response = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ?
             "#,
-        )
-        .bind(status.to_string())
-        .bind(&response_json)
-        .bind(&now)
-        .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            rusqlite::params![status.to_string(), response_json, now, id.0],
+        )?;
 
-        self.get(id)
-            .await?
+        self.get(id)?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve updated feedback request"))
     }
 
+    /// List feedback requests for a session.
     /// List feedback requests for a task.
-    ///
-    /// Only returns feedback requests that belong to the current tenant.
-    pub async fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
+    pub fn list_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
             FROM feedback_requests
-            WHERE task_id = ? AND tenant_id = ?
+            WHERE task_id = ?
             ORDER BY created_at DESC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map(rusqlite::params![task_id], Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// List feedback requests with optional filtering.
-    ///
-    /// Only returns feedback requests that belong to the current tenant.
-    pub async fn list(
+    pub fn list(
         &self,
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         // Build the query dynamically based on filter options
-        // Always include tenant_id filter for security
         let mut sql = String::from(
             "SELECT id, task_id, feedback_type, question, options, \
              content_dir, status, response, created_at, updated_at, expires_at \
-             FROM feedback_requests WHERE tenant_id = ?",
+             FROM feedback_requests WHERE 1=1",
         );
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if filter.task_id.is_some() {
+        if let Some(ref task_id) = filter.task_id {
             sql.push_str(" AND task_id = ?");
+            param_values.push(Box::new(task_id.clone()));
         }
 
-        if filter.status.is_some() {
+        if let Some(status) = filter.status {
             sql.push_str(" AND status = ?");
+            param_values.push(Box::new(status.to_string()));
         }
 
-        if filter.feedback_type.is_some() {
+        if let Some(feedback_type) = filter.feedback_type {
             sql.push_str(" AND feedback_type = ?");
+            param_values.push(Box::new(feedback_type.to_string()));
         }
 
         sql.push_str(" ORDER BY created_at DESC");
 
-        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
-        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if !(0..=10000).contains(&limit) {
-                return Err(crate::Error::generic("Invalid limit value"));
-            }
-            sql.push_str(&format!(" LIMIT {limit}"));
+            sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
-            if offset < 0 {
-                return Err(crate::Error::generic("Invalid offset value"));
-            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut query = sqlx::query(&sql);
+        let mut stmt = self.conn.prepare(&sql)?;
 
-        // Bind tenant_id first
-        query = query.bind(self.tenant.tenant_id().as_str());
+        // Convert param_values to references for the query
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
 
-        if let Some(ref task_id) = filter.task_id {
-            query = query.bind(task_id);
-        }
-
-        if let Some(status) = filter.status {
-            query = query.bind(status.to_string());
-        }
-
-        if let Some(feedback_type) = filter.feedback_type {
-            query = query.bind(feedback_type.to_string());
-        }
-
-        let rows = query.fetch_all(self.pool).await?;
+        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// Get pending feedback requests for a task.
-    ///
-    /// Only returns feedback requests that belong to the current tenant.
-    pub async fn list_pending_by_task(
-        &self,
-        task_id: &str,
-    ) -> crate::Result<Vec<FeedbackRequestRecord>> {
-        let rows = sqlx::query(
+    pub fn list_pending_by_task(&self, task_id: &str) -> crate::Result<Vec<FeedbackRequestRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, task_id, feedback_type, question, options,
                    content_dir, status, response, created_at, updated_at, expires_at
             FROM feedback_requests
-            WHERE task_id = ? AND status = 'pending' AND tenant_id = ?
+            WHERE task_id = ? AND status = 'pending'
             ORDER BY created_at ASC
             "#,
-        )
-        .bind(task_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map(rusqlite::params![task_id], Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// Delete a feedback request by its ID.
-    ///
-    /// Only deletes the feedback request if it belongs to the current tenant.
-    pub async fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
-        sqlx::query("DELETE FROM feedback_requests WHERE id = ? AND tenant_id = ?")
-            .bind(id.0)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
+    pub fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM feedback_requests WHERE id = ?",
+            rusqlite::params![id.0],
+        )?;
         Ok(())
     }
 
     /// Withdraw a feedback request (set status to withdrawn).
-    pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+    pub fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
         self.update(
             id,
             &UpdateFeedbackRequestParams {
@@ -1708,19 +1456,17 @@ impl<'a> FeedbackRequestStore<'a> {
                 ..Default::default()
             },
         )
-        .await
     }
 
     /// Submit a response to a feedback request.
-    pub async fn respond(
+    pub fn respond(
         &self,
         id: FeedbackRequestId,
         response: serde_json::Value,
     ) -> crate::Result<FeedbackRequestRecord> {
         // Verify the request is pending
         let request = self
-            .get(id)
-            .await?
+            .get(id)?
             .ok_or_else(|| crate::Error::generic(format!("Feedback request {} not found", id)))?;
 
         if !request.is_pending() {
@@ -1737,30 +1483,24 @@ impl<'a> FeedbackRequestStore<'a> {
                 response: Some(response),
             },
         )
-        .await
     }
 
     /// Expire feedback requests that have passed their expiration time.
     ///
-    /// Only expires feedback requests belonging to the current tenant.
     /// Returns the number of requests that were expired.
-    pub async fn expire_overdue(&self) -> crate::Result<usize> {
+    pub fn expire_overdue(&self) -> crate::Result<usize> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let result = sqlx::query(
+        let count = self.conn.execute(
             r#"
             UPDATE feedback_requests
             SET status = 'expired', updated_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND tenant_id = ?
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ?
             "#,
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
-        .await?;
+            rusqlite::params![now, now],
+        )?;
 
-        Ok(result.rows_affected() as usize)
+        Ok(count)
     }
 
     /// Helper function to map a database row to a FeedbackRequestRecord.
@@ -1768,25 +1508,25 @@ impl<'a> FeedbackRequestStore<'a> {
     /// Expected column order:
     /// id, task_id, feedback_type, question, options, content_dir, status,
     /// response, created_at, updated_at, expires_at
-    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
-        let feedback_type_str: String = row.try_get(2)?;
-        let options_str: Option<String> = row.try_get(4)?;
-        let status_str: String = row.try_get(6)?;
-        let response_str: Option<String> = row.try_get(7)?;
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<FeedbackRequestRecord> {
+        let feedback_type_str: String = row.get(2)?;
+        let options_str: Option<String> = row.get(4)?;
+        let status_str: String = row.get(6)?;
+        let response_str: Option<String> = row.get(7)?;
 
         Ok(FeedbackRequestRecord {
-            id: FeedbackRequestId(row.try_get(0)?),
-            task_id: row.try_get(1)?,
+            id: FeedbackRequestId(row.get(0)?),
+            task_id: row.get(1)?,
             feedback_type: FeedbackType::from_str(&feedback_type_str)
                 .unwrap_or(FeedbackType::Question),
-            question: row.try_get(3)?,
+            question: row.get(3)?,
             options: options_str.and_then(|s| serde_json::from_str(&s).ok()),
-            content_dir: row.try_get(5)?,
+            content_dir: row.get(5)?,
             status: FeedbackStatus::from_str(&status_str).unwrap_or(FeedbackStatus::Pending),
             response: response_str.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.try_get(8)?,
-            updated_at: row.try_get(9)?,
-            expires_at: row.try_get(10)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+            expires_at: row.get(10)?,
         })
     }
 }
@@ -1808,53 +1548,15 @@ impl std::fmt::Display for AuditEventId {
 /// Type of audit event.
 ///
 /// Categorizes the kind of operation that was audited.
-///
-/// # Security Event Types (M7: Security Audit and Hardening)
-///
-/// The following event types are used for security audit logging:
-///
-/// - `AuthSuccess`: Successful authentication (login, JWT validation)
-/// - `AuthFailure`: Failed authentication attempt
-/// - `AuthzFailure`: Authorization failure (access denied to resource)
-/// - `TenantSwitch`: Tenant context change
-/// - `RateLimitExceeded`: Rate limit exceeded
-/// - `ResourceCreated`: Security-relevant resource created
-/// - `ResourceDeleted`: Security-relevant resource deleted
-///
-/// See specs/Public/Multi-Tenant-Access-Point.status.org M7 for details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditEventType {
-    // ==========================================================================
-    // Sandbox Events (existing)
-    // ==========================================================================
     /// Filesystem access decision (read, write, execute, etc.)
     FsAccessDecision,
     /// Process execution attempt
     ProcessExec,
     /// Network access attempt
     NetworkAccess,
-
-    // ==========================================================================
-    // Security Events (M7: Security Audit and Hardening)
-    // ==========================================================================
-    /// Successful authentication (login, JWT validation)
-    AuthSuccess,
-    /// Failed authentication attempt (invalid credentials, expired token)
-    AuthFailure,
-    /// Authorization failure (access denied to resource)
-    AuthzFailure,
-    /// Tenant context change (for tracking tenant switches)
-    TenantSwitch,
-    /// Rate limit exceeded for a tenant or IP
-    RateLimitExceeded,
-    /// Security-relevant resource created (task, session, etc.)
-    ResourceCreated,
-    /// Security-relevant resource deleted
-    ResourceDeleted,
-    /// API access (for audit trail of sensitive operations)
-    ApiAccess,
-
     /// Other/unknown event type
     Other(String),
 }
@@ -1862,19 +1564,9 @@ pub enum AuditEventType {
 impl std::fmt::Display for AuditEventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // Sandbox events
             AuditEventType::FsAccessDecision => write!(f, "fs_access_decision"),
             AuditEventType::ProcessExec => write!(f, "process_exec"),
             AuditEventType::NetworkAccess => write!(f, "network_access"),
-            // Security events
-            AuditEventType::AuthSuccess => write!(f, "auth_success"),
-            AuditEventType::AuthFailure => write!(f, "auth_failure"),
-            AuditEventType::AuthzFailure => write!(f, "authz_failure"),
-            AuditEventType::TenantSwitch => write!(f, "tenant_switch"),
-            AuditEventType::RateLimitExceeded => write!(f, "rate_limit_exceeded"),
-            AuditEventType::ResourceCreated => write!(f, "resource_created"),
-            AuditEventType::ResourceDeleted => write!(f, "resource_deleted"),
-            AuditEventType::ApiAccess => write!(f, "api_access"),
             AuditEventType::Other(s) => write!(f, "{}", s),
         }
     }
@@ -1885,19 +1577,9 @@ impl FromStr for AuditEventType {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.to_lowercase().as_str() {
-            // Sandbox events
             "fs_access_decision" => AuditEventType::FsAccessDecision,
             "process_exec" => AuditEventType::ProcessExec,
             "network_access" => AuditEventType::NetworkAccess,
-            // Security events
-            "auth_success" => AuditEventType::AuthSuccess,
-            "auth_failure" => AuditEventType::AuthFailure,
-            "authz_failure" => AuditEventType::AuthzFailure,
-            "tenant_switch" => AuditEventType::TenantSwitch,
-            "rate_limit_exceeded" => AuditEventType::RateLimitExceeded,
-            "resource_created" => AuditEventType::ResourceCreated,
-            "resource_deleted" => AuditEventType::ResourceDeleted,
-            "api_access" => AuditEventType::ApiAccess,
             other => AuditEventType::Other(other.to_string()),
         })
     }
@@ -2063,82 +1745,72 @@ pub struct AuditEventStats {
 /// Provides CRUD operations and query methods for AuditEventRecord entities.
 /// Audit events capture security-relevant information about sandbox operations.
 pub struct AuditEventStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+    conn: &'a rusqlite::Connection,
 }
 
 impl<'a> AuditEventStore<'a> {
-    /// Create a new AuditEventStore with the given database pool and tenant context.
-    ///
-    /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    /// Create a new AuditEventStore with the given database connection.
+    pub fn new(conn: &'a rusqlite::Connection) -> Self {
+        Self { conn }
     }
 
     /// Create a new audit event and return the created record.
-    ///
-    /// The audit event is automatically assigned to the tenant from the TenantContext.
-    pub async fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
+    pub fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
         let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
 
-        let row = sqlx::query(
+        self.conn.execute(
             r#"
             INSERT INTO audit_events (
-                tenant_id, session_id, timestamp, event_type, path, operation, pid,
+                session_id, timestamp, event_type, path, operation, pid,
                 allowed, reason, details
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .bind(&params.session_id)
-        .bind(params.timestamp)
-        .bind(params.event_type.to_string())
-        .bind(&params.path)
-        .bind(params.operation.to_string())
-        .bind(params.pid)
-        .bind(params.allowed)
-        .bind(&params.reason)
-        .bind(&details_json)
-        .fetch_one(self.pool)
-        .await?;
+            params![
+                params.session_id,
+                params.timestamp,
+                params.event_type.to_string(),
+                params.path,
+                params.operation.to_string(),
+                params.pid,
+                params.allowed,
+                params.reason,
+                details_json
+            ],
+        )?;
 
-        let id = AuditEventId(row.try_get::<i64, _>(0)?);
-        self.get(id)
-            .await?
+        let id = AuditEventId(self.conn.last_insert_rowid());
+        self.get(id)?
             .ok_or_else(|| crate::Error::generic("Failed to retrieve created audit event"))
     }
 
     /// Insert multiple audit events in a batch (more efficient for bulk inserts).
-    ///
-    /// All audit events are automatically assigned to the tenant from the TenantContext.
-    pub async fn create_batch(&self, events: &[CreateAuditEventParams]) -> crate::Result<usize> {
+    pub fn create_batch(&self, events: &[CreateAuditEventParams]) -> crate::Result<usize> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            INSERT INTO audit_events (
+                session_id, timestamp, event_type, path, operation, pid,
+                allowed, reason, details
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )?;
+
         let mut count = 0;
         for params in events {
             let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
 
-            sqlx::query(
-                r#"
-                INSERT INTO audit_events (
-                    tenant_id, session_id, timestamp, event_type, path, operation, pid,
-                    allowed, reason, details
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(self.tenant.tenant_id().as_str())
-            .bind(&params.session_id)
-            .bind(params.timestamp)
-            .bind(params.event_type.to_string())
-            .bind(&params.path)
-            .bind(params.operation.to_string())
-            .bind(params.pid)
-            .bind(params.allowed)
-            .bind(&params.reason)
-            .bind(&details_json)
-            .execute(self.pool)
-            .await?;
+            stmt.execute(params![
+                params.session_id,
+                params.timestamp,
+                params.event_type.to_string(),
+                params.path,
+                params.operation.to_string(),
+                params.pid,
+                params.allowed,
+                params.reason,
+                details_json
+            ])?;
             count += 1;
         }
 
@@ -2146,265 +1818,220 @@ impl<'a> AuditEventStore<'a> {
     }
 
     /// Get an audit event by its ID.
-    ///
-    /// Only returns the audit event if it belongs to the current tenant.
-    pub async fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
-        let row = sqlx::query(
+    pub fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
-            FROM audit_events WHERE id = ? AND tenant_id = ?
+            FROM audit_events WHERE id = ?
             "#,
-        )
-        .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
+        )?;
 
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
+        let mut rows = stmt.query_map(params![id.0], Self::map_row)?;
+
+        match rows.next() {
+            Some(Ok(record)) => Ok(Some(record)),
+            Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
     }
 
     /// List audit events for a session.
-    ///
-    /// Only returns audit events that belong to the current tenant.
-    pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
-        let rows = sqlx::query(
+    pub fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
             FROM audit_events
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ?
             ORDER BY timestamp DESC
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let records = stmt.query_map(params![session_id], Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// List audit events with optional filtering.
-    ///
-    /// Only returns audit events that belong to the current tenant.
-    pub async fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
+    pub fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
         let mut sql = String::from(
             "SELECT id, session_id, timestamp, event_type, path, operation, pid, \
              allowed, reason, details, created_at \
-             FROM audit_events WHERE tenant_id = ?",
+             FROM audit_events WHERE 1=1",
         );
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-        if filter.session_id.is_some() {
+        if let Some(ref session_id) = filter.session_id {
             sql.push_str(" AND session_id = ?");
+            param_values.push(Box::new(session_id.clone()));
         }
 
-        if filter.event_type.is_some() {
+        if let Some(ref event_type) = filter.event_type {
             sql.push_str(" AND event_type = ?");
+            param_values.push(Box::new(event_type.to_string()));
         }
 
-        if filter.path_prefix.is_some() {
+        if let Some(ref path_prefix) = filter.path_prefix {
             sql.push_str(" AND path LIKE ?");
+            param_values.push(Box::new(format!("{}%", path_prefix)));
         }
 
-        if filter.operation.is_some() {
+        if let Some(ref operation) = filter.operation {
             sql.push_str(" AND operation = ?");
+            param_values.push(Box::new(operation.to_string()));
         }
 
         if filter.denied_only {
             sql.push_str(" AND allowed = 0");
         }
 
-        if filter.timestamp_start.is_some() {
+        if let Some(start) = filter.timestamp_start {
             sql.push_str(" AND timestamp >= ?");
+            param_values.push(Box::new(start));
         }
 
-        if filter.timestamp_end.is_some() {
+        if let Some(end) = filter.timestamp_end {
             sql.push_str(" AND timestamp <= ?");
+            param_values.push(Box::new(end));
         }
 
         sql.push_str(" ORDER BY timestamp DESC");
 
-        // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
-        // Validate explicitly to prevent SQL injection
         if let Some(limit) = filter.limit {
-            if !(0..=10000).contains(&limit) {
-                return Err(crate::Error::generic("Invalid limit value"));
-            }
-            sql.push_str(&format!(" LIMIT {limit}"));
+            sql.push_str(&format!(" LIMIT {}", limit));
         }
 
         if let Some(offset) = filter.offset {
-            if offset < 0 {
-                return Err(crate::Error::generic("Invalid offset value"));
-            }
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut query = sqlx::query(&sql);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
 
-        // Bind tenant_id first
-        query = query.bind(self.tenant.tenant_id().as_str());
-
-        if let Some(ref session_id) = filter.session_id {
-            query = query.bind(session_id);
-        }
-
-        if let Some(ref event_type) = filter.event_type {
-            query = query.bind(event_type.to_string());
-        }
-
-        if let Some(ref path_prefix) = filter.path_prefix {
-            query = query.bind(format!("{}%", path_prefix));
-        }
-
-        if let Some(ref operation) = filter.operation {
-            query = query.bind(operation.to_string());
-        }
-
-        if let Some(start) = filter.timestamp_start {
-            query = query.bind(start);
-        }
-
-        if let Some(end) = filter.timestamp_end {
-            query = query.bind(end);
-        }
-
-        let rows = query.fetch_all(self.pool).await?;
+        let records = stmt.query_map(param_refs.as_slice(), Self::map_row)?;
 
         let mut result = Vec::new();
-        for row in rows {
-            result.push(Self::map_row(&row)?);
+        for record in records {
+            result.push(record?);
         }
         Ok(result)
     }
 
     /// Get statistics about audit events for a session.
-    ///
-    /// Only includes audit events that belong to the current tenant.
-    pub async fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
+    pub fn stats_by_session(&self, session_id: &str) -> crate::Result<AuditEventStats> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let row = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT
                 COUNT(*) as total,
                 SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
                 SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
             FROM audit_events
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ?
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_one(self.pool)
-        .await?;
+        )?;
 
-        stats.total_events = row.try_get(0)?;
-        stats.allowed_events = row.try_get(1)?;
-        stats.denied_events = row.try_get(2)?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(row) = rows.next()? {
+            stats.total_events = row.get(0)?;
+            stats.allowed_events = row.get(1)?;
+            stats.denied_events = row.get(2)?;
+        }
 
         // Get top denied paths
-        let rows = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE session_id = ? AND allowed = 0 AND tenant_id = ?
+            WHERE session_id = ? AND allowed = 0
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
 
         for row in rows {
-            stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
+            stats.top_denied_paths.push(row?);
         }
 
         Ok(stats)
     }
 
-    /// Get global statistics about audit events for the current tenant.
-    ///
-    /// Only includes audit events that belong to the current tenant.
-    pub async fn stats(&self) -> crate::Result<AuditEventStats> {
+    /// Get global statistics about audit events.
+    pub fn stats(&self) -> crate::Result<AuditEventStats> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let row = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT
                 COUNT(*) as total,
                 SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
                 SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
             FROM audit_events
-            WHERE tenant_id = ?
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_one(self.pool)
-        .await?;
+        )?;
 
-        stats.total_events = row.try_get(0)?;
-        stats.allowed_events = row.try_get(1)?;
-        stats.denied_events = row.try_get(2)?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            stats.total_events = row.get(0)?;
+            stats.allowed_events = row.get(1)?;
+            stats.denied_events = row.get(2)?;
+        }
 
         // Get top denied paths
-        let rows = sqlx::query(
+        let mut stmt = self.conn.prepare(
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE allowed = 0 AND tenant_id = ?
+            WHERE allowed = 0
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
-        )
-        .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
 
         for row in rows {
-            stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
+            stats.top_denied_paths.push(row?);
         }
 
         Ok(stats)
     }
 
     /// Delete all audit events for a session.
-    ///
-    /// Only deletes audit events that belong to the current tenant.
-    pub async fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE session_id = ? AND tenant_id = ?")
-            .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
-        Ok(result.rows_affected() as usize)
+    pub fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
+        let count = self.conn.execute(
+            "DELETE FROM audit_events WHERE session_id = ?",
+            params![session_id],
+        )?;
+        Ok(count)
     }
 
     /// Delete audit events older than a given timestamp.
     ///
     /// This is useful for implementing retention policies.
-    /// Only deletes audit events that belong to the current tenant.
-    pub async fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < ? AND tenant_id = ?")
-            .bind(timestamp)
-            .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
-            .await?;
-        Ok(result.rows_affected() as usize)
+    pub fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
+        let count = self.conn.execute(
+            "DELETE FROM audit_events WHERE timestamp < ?",
+            params![timestamp],
+        )?;
+        Ok(count)
     }
 
     /// Helper function to map a database row to an AuditEventRecord.
@@ -2412,26 +2039,23 @@ impl<'a> AuditEventStore<'a> {
     /// Expected column order:
     /// id, session_id, timestamp, event_type, path, operation, pid,
     /// allowed, reason, details, created_at
-    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<AuditEventRecord> {
-        let event_type_str: String = row.try_get(3)?;
-        let operation_str: String = row.try_get(5)?;
-        let details_str: Option<String> = row.try_get(9)?;
+    fn map_row(row: &rusqlite::Row) -> rusqlite::Result<AuditEventRecord> {
+        let event_type_str: String = row.get(3)?;
+        let operation_str: String = row.get(5)?;
+        let details_str: Option<String> = row.get(9)?;
 
         Ok(AuditEventRecord {
-            id: AuditEventId(row.try_get(0)?),
-            session_id: row.try_get(1)?,
-            timestamp: row.try_get(2)?,
+            id: AuditEventId(row.get(0)?),
+            session_id: row.get(1)?,
+            timestamp: row.get(2)?,
             event_type: AuditEventType::from_str(&event_type_str).unwrap(),
-            path: row.try_get(4)?,
+            path: row.get(4)?,
             operation: FsOperation::from_str(&operation_str).unwrap(),
-            pid: row.try_get(6)?,
-            allowed: {
-                let allowed_val: i64 = row.try_get(7)?;
-                allowed_val != 0
-            },
-            reason: row.try_get(8)?,
+            pid: row.get(6)?,
+            allowed: row.get::<_, i64>(7)? != 0,
+            reason: row.get(8)?,
             details: details_str.and_then(|s| serde_json::from_str(&s).ok()),
-            created_at: row.try_get(10)?,
+            created_at: row.get(10)?,
         })
     }
 }
@@ -2443,26 +2067,24 @@ impl<'a> AuditEventStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, TenantContext};
+    use crate::Database;
 
     /// Helper to create an in-memory database for testing.
-    async fn setup_test_db() -> Database {
-        Database::open_in_memory().await.expect("Failed to create in-memory database")
+    fn setup_test_db() -> Database {
+        Database::open_in_memory().expect("Failed to create in-memory database")
     }
 
     /// Helper to create and insert a minimal TaskRecord for testing.
     /// This is needed for tests that create feedback requests with task_id references,
     /// since feedback_requests.task_id has a foreign key constraint to tasks.id.
-    async fn insert_test_task(db: &Database, id: &str) {
-        let tenant_ctx = TenantContext::default();
-        let task_store = super::TaskStore::new(db.pool(), &tenant_ctx);
+    fn insert_test_task(conn: &rusqlite::Connection, id: &str) {
+        let task_store = super::TaskStore::new(conn);
         task_store
             .create(&CreateTaskParams {
                 id: Some(TaskId(id.to_string())),
                 prompt: format!("Test prompt for task {}", id),
                 workspace_path: Some("/test/workspace".to_string()),
             })
-            .await
             .expect("Failed to insert test task");
     }
 
@@ -2524,16 +2146,16 @@ mod tests {
     // FeedbackRequestStore tests
     // =========================================================================
 
-    #[tokio::test]
-    async fn test_feedback_request_create_and_get() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_create_and_get() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create a task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
         // Create a feedback request
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2543,7 +2165,6 @@ mod tests {
                 content_dir: Some("test/content".to_string()),
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         assert_eq!(feedback.task_id, "test-task".to_string());
@@ -2554,20 +2175,20 @@ mod tests {
         assert_eq!(feedback.content_dir, Some("test/content".to_string()));
 
         // Get the feedback request by ID
-        let retrieved = feedback_store.get(feedback.id).await.unwrap().unwrap();
+        let retrieved = feedback_store.get(feedback.id).unwrap().unwrap();
         assert_eq!(retrieved.id, feedback.id);
         assert_eq!(retrieved.question, feedback.question);
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_with_options() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_with_options() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let options = serde_json::json!([
             {"id": "a", "label": "Option A"},
             {"id": "b", "label": "Option B"},
@@ -2583,7 +2204,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         assert_eq!(feedback.feedback_type, FeedbackType::Options);
@@ -2591,15 +2211,15 @@ mod tests {
         assert_eq!(feedback.options.unwrap(), options);
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_respond() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_respond() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2609,7 +2229,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         assert!(feedback.is_pending());
@@ -2617,7 +2236,7 @@ mod tests {
 
         // Respond to the feedback
         let response = serde_json::json!(true);
-        let updated = feedback_store.respond(feedback.id, response.clone()).await.unwrap();
+        let updated = feedback_store.respond(feedback.id, response.clone()).unwrap();
 
         assert_eq!(updated.status, FeedbackStatus::Answered);
         assert!(updated.is_terminal());
@@ -2625,15 +2244,15 @@ mod tests {
         assert_eq!(updated.response, Some(response));
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_cannot_respond_twice() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_cannot_respond_twice() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2643,30 +2262,26 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         // First response succeeds
-        feedback_store
-            .respond(feedback.id, serde_json::json!("First answer"))
-            .await
-            .unwrap();
+        feedback_store.respond(feedback.id, serde_json::json!("First answer")).unwrap();
 
         // Second response should fail
-        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer")).await;
+        let result = feedback_store.respond(feedback.id, serde_json::json!("Second answer"));
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cannot respond"));
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_withdraw() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_withdraw() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2676,24 +2291,23 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
-        let withdrawn = feedback_store.withdraw(feedback.id).await.unwrap();
+        let withdrawn = feedback_store.withdraw(feedback.id).unwrap();
         assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
         assert!(withdrawn.is_terminal());
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_list_by_task() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_list_by_task() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create tasks first (required for foreign key constraint)
-        insert_test_task(&db, "task-1").await;
-        insert_test_task(&db, "task-2").await;
+        insert_test_task(&conn, "task-1");
+        insert_test_task(&conn, "task-2");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
 
         // Create feedback for task 1
         feedback_store
@@ -2705,7 +2319,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2716,7 +2329,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         // Create feedback for task 2
@@ -2729,27 +2341,26 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         // List feedback for task 1
-        let task1_feedback = feedback_store.list_by_task("task-1").await.unwrap();
+        let task1_feedback = feedback_store.list_by_task("task-1").unwrap();
         assert_eq!(task1_feedback.len(), 2);
 
         // List feedback for task 2
-        let task2_feedback = feedback_store.list_by_task("task-2").await.unwrap();
+        let task2_feedback = feedback_store.list_by_task("task-2").unwrap();
         assert_eq!(task2_feedback.len(), 1);
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_list_pending() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_list_pending() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
 
         // Create multiple feedback requests
         let fb1 = feedback_store
@@ -2761,7 +2372,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2772,7 +2382,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2783,29 +2392,28 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         // Respond to fb1 and withdraw fb2
-        feedback_store.respond(fb1.id, serde_json::json!("answer")).await.unwrap();
-        feedback_store.withdraw(fb2.id).await.unwrap();
+        feedback_store.respond(fb1.id, serde_json::json!("answer")).unwrap();
+        feedback_store.withdraw(fb2.id).unwrap();
 
         // List pending - should only get 1
-        let pending = feedback_store.list_pending_by_task("test-task").await.unwrap();
+        let pending = feedback_store.list_pending_by_task("test-task").unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].question, "Question 3");
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_filter() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_filter() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create tasks first (required for foreign key constraint)
-        insert_test_task(&db, "task-1").await;
-        insert_test_task(&db, "task-2").await;
+        insert_test_task(&conn, "task-1");
+        insert_test_task(&conn, "task-2");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
 
         // Create various feedback requests
         feedback_store
@@ -2817,7 +2425,6 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
@@ -2828,16 +2435,15 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
-        feedback_store.respond(fb2.id, serde_json::json!("a")).await.unwrap();
+        feedback_store.respond(fb2.id, serde_json::json!("a")).unwrap();
 
         // Filter by task_id
         let filter = FeedbackRequestFilter {
             task_id: Some("task-1".to_string()),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).await.unwrap();
+        let results = feedback_store.list(&filter).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].task_id, "task-1".to_string());
 
@@ -2846,7 +2452,7 @@ mod tests {
             status: Some(FeedbackStatus::Answered),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).await.unwrap();
+        let results = feedback_store.list(&filter).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].question, "Q2");
 
@@ -2855,20 +2461,20 @@ mod tests {
             feedback_type: Some(FeedbackType::Question),
             ..Default::default()
         };
-        let results = feedback_store.list(&filter).await.unwrap();
+        let results = feedback_store.list(&filter).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].question, "Q1");
     }
 
-    #[tokio::test]
-    async fn test_feedback_request_delete() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_feedback_request_delete() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
         // Create task first (required for foreign key constraint)
-        insert_test_task(&db, "test-task").await;
+        insert_test_task(&conn, "test-task");
 
-        let tenant_ctx = TenantContext::default();
-        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback_store = FeedbackRequestStore::new(&conn);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
                 task_id: "test-task".to_string(),
@@ -2878,17 +2484,16 @@ mod tests {
                 content_dir: None,
                 expires_at: None,
             })
-            .await
             .unwrap();
 
         // Verify it exists
-        assert!(feedback_store.get(feedback.id).await.unwrap().is_some());
+        assert!(feedback_store.get(feedback.id).unwrap().is_some());
 
         // Delete it
-        feedback_store.delete(feedback.id).await.unwrap();
+        feedback_store.delete(feedback.id).unwrap();
 
         // Verify it's gone
-        assert!(feedback_store.get(feedback.id).await.unwrap().is_none());
+        assert!(feedback_store.get(feedback.id).unwrap().is_none());
     }
 
     #[test]
@@ -3051,12 +2656,12 @@ mod tests {
     // AuditEventStore tests
     // =========================================================================
 
-    #[tokio::test]
-    async fn test_audit_event_create_and_get() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_create_and_get() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -3069,7 +2674,6 @@ mod tests {
                 reason: None,
                 details: Some(serde_json::json!({"extra": "data"})),
             })
-            .await
             .unwrap();
 
         assert_eq!(event.session_id, Some("session-1".to_string()));
@@ -3083,17 +2687,17 @@ mod tests {
         assert!(event.details.is_some());
 
         // Verify we can retrieve it
-        let retrieved = audit_store.get(event.id).await.unwrap().unwrap();
+        let retrieved = audit_store.get(event.id).unwrap().unwrap();
         assert_eq!(retrieved.id, event.id);
         assert_eq!(retrieved.path, event.path);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_create_denied() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_create_denied() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -3106,7 +2710,6 @@ mod tests {
                 reason: Some("Blacklisted path".to_string()),
                 details: None,
             })
-            .await
             .unwrap();
 
         assert!(!event.allowed);
@@ -3114,12 +2717,12 @@ mod tests {
         assert_eq!(event.reason, Some("Blacklisted path".to_string()));
     }
 
-    #[tokio::test]
-    async fn test_audit_event_create_batch() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_create_batch() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
         let events = vec![
             CreateAuditEventParams {
                 session_id: Some("session-1".to_string()),
@@ -3156,20 +2759,20 @@ mod tests {
             },
         ];
 
-        let count = audit_store.create_batch(&events).await.unwrap();
+        let count = audit_store.create_batch(&events).unwrap();
         assert_eq!(count, 3);
 
         // Verify all events were created
-        let all_events = audit_store.list_by_session("session-1").await.unwrap();
+        let all_events = audit_store.list_by_session("session-1").unwrap();
         assert_eq!(all_events.len(), 3);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_list_by_session() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_list_by_session() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         // Create events for two sessions
         for i in 0..3 {
@@ -3185,7 +2788,6 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
         }
         for i in 0..2 {
@@ -3201,26 +2803,25 @@ mod tests {
                     reason: Some("Denied".to_string()),
                     details: None,
                 })
-                .await
                 .unwrap();
         }
 
-        let session1_events = audit_store.list_by_session("session-1").await.unwrap();
+        let session1_events = audit_store.list_by_session("session-1").unwrap();
         assert_eq!(session1_events.len(), 3);
         for event in &session1_events {
             assert_eq!(event.session_id, Some("session-1".to_string()));
         }
 
-        let session2_events = audit_store.list_by_session("session-2").await.unwrap();
+        let session2_events = audit_store.list_by_session("session-2").unwrap();
         assert_eq!(session2_events.len(), 2);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_filter_by_type() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_filter_by_type() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         audit_store
             .create(&CreateAuditEventParams {
@@ -3234,7 +2835,6 @@ mod tests {
                 reason: None,
                 details: None,
             })
-            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -3248,24 +2848,23 @@ mod tests {
                 reason: None,
                 details: None,
             })
-            .await
             .unwrap();
 
         let filter = AuditEventFilter {
             event_type: Some(AuditEventType::FsAccessDecision),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).await.unwrap();
+        let results = audit_store.list(&filter).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].event_type, AuditEventType::FsAccessDecision);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_filter_denied_only() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_filter_denied_only() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         // Create some allowed and denied events
         for i in 0..5 {
@@ -3285,7 +2884,6 @@ mod tests {
                     },
                     details: None,
                 })
-                .await
                 .unwrap();
         }
 
@@ -3293,19 +2891,19 @@ mod tests {
             denied_only: true,
             ..Default::default()
         };
-        let results = audit_store.list(&filter).await.unwrap();
+        let results = audit_store.list(&filter).unwrap();
         assert_eq!(results.len(), 2);
         for event in &results {
             assert!(event.is_denied());
         }
     }
 
-    #[tokio::test]
-    async fn test_audit_event_filter_path_prefix() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_filter_path_prefix() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         audit_store
             .create(&CreateAuditEventParams {
@@ -3319,7 +2917,6 @@ mod tests {
                 reason: None,
                 details: None,
             })
-            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -3333,7 +2930,6 @@ mod tests {
                 reason: None,
                 details: None,
             })
-            .await
             .unwrap();
         audit_store
             .create(&CreateAuditEventParams {
@@ -3347,26 +2943,25 @@ mod tests {
                 reason: Some("Denied".to_string()),
                 details: None,
             })
-            .await
             .unwrap();
 
         let filter = AuditEventFilter {
             path_prefix: Some("/home/user".to_string()),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).await.unwrap();
+        let results = audit_store.list(&filter).unwrap();
         assert_eq!(results.len(), 2);
         for event in &results {
             assert!(event.path.starts_with("/home/user"));
         }
     }
 
-    #[tokio::test]
-    async fn test_audit_event_filter_timestamp_range() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_filter_timestamp_range() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         for i in 0..10 {
             audit_store
@@ -3381,7 +2976,6 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
         }
 
@@ -3390,7 +2984,7 @@ mod tests {
             timestamp_end: Some(1600),
             ..Default::default()
         };
-        let results = audit_store.list(&filter).await.unwrap();
+        let results = audit_store.list(&filter).unwrap();
         // Timestamps 1300, 1400, 1500, 1600 = 4 events
         assert_eq!(results.len(), 4);
         for event in &results {
@@ -3398,12 +2992,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_audit_event_stats() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_stats() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         // Create events: 5 allowed, 3 denied (2 for /etc/shadow, 1 for /etc/passwd)
         for i in 0..5 {
@@ -3419,7 +3013,6 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
         }
         for _ in 0..2 {
@@ -3435,7 +3028,6 @@ mod tests {
                     reason: Some("Blacklisted".to_string()),
                     details: None,
                 })
-                .await
                 .unwrap();
         }
         audit_store
@@ -3450,10 +3042,9 @@ mod tests {
                 reason: Some("Blacklisted".to_string()),
                 details: None,
             })
-            .await
             .unwrap();
 
-        let stats = audit_store.stats_by_session("session-1").await.unwrap();
+        let stats = audit_store.stats_by_session("session-1").unwrap();
         assert_eq!(stats.total_events, 8);
         assert_eq!(stats.allowed_events, 5);
         assert_eq!(stats.denied_events, 3);
@@ -3463,12 +3054,12 @@ mod tests {
         assert_eq!(stats.top_denied_paths[0].1, 2);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_delete_by_session() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_delete_by_session() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         // Create events for two sessions
         for i in 0..3 {
@@ -3484,7 +3075,6 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
             audit_store
                 .create(&CreateAuditEventParams {
@@ -3498,29 +3088,28 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
         }
 
         // Delete session-1 events
-        let deleted = audit_store.delete_by_session("session-1").await.unwrap();
+        let deleted = audit_store.delete_by_session("session-1").unwrap();
         assert_eq!(deleted, 3);
 
         // Verify session-1 events are gone
-        let session1_events = audit_store.list_by_session("session-1").await.unwrap();
+        let session1_events = audit_store.list_by_session("session-1").unwrap();
         assert!(session1_events.is_empty());
 
         // Verify session-2 events remain
-        let session2_events = audit_store.list_by_session("session-2").await.unwrap();
+        let session2_events = audit_store.list_by_session("session-2").unwrap();
         assert_eq!(session2_events.len(), 3);
     }
 
-    #[tokio::test]
-    async fn test_audit_event_delete_older_than() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_delete_older_than() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
 
         // Create events with different timestamps
         for i in 0..10 {
@@ -3536,29 +3125,28 @@ mod tests {
                     reason: None,
                     details: None,
                 })
-                .await
                 .unwrap();
         }
 
         // Delete events older than timestamp 1500
-        let deleted = audit_store.delete_older_than(1500).await.unwrap();
+        let deleted = audit_store.delete_older_than(1500).unwrap();
         // Events with timestamps 1000, 1100, 1200, 1300, 1400 = 5 events deleted
         assert_eq!(deleted, 5);
 
         // Verify remaining events
-        let remaining = audit_store.list(&AuditEventFilter::default()).await.unwrap();
+        let remaining = audit_store.list(&AuditEventFilter::default()).unwrap();
         assert_eq!(remaining.len(), 5);
         for event in &remaining {
             assert!(event.timestamp >= 1500);
         }
     }
 
-    #[tokio::test]
-    async fn test_audit_event_without_session_id() {
-        let db = setup_test_db().await;
+    #[test]
+    fn test_audit_event_without_session_id() {
+        let db = setup_test_db();
+        let conn = db.connection().lock().unwrap();
 
-        let tenant_ctx = TenantContext::default();
-        let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+        let audit_store = AuditEventStore::new(&conn);
         let event = audit_store
             .create(&CreateAuditEventParams {
                 session_id: None, // No session ID
@@ -3571,236 +3159,337 @@ mod tests {
                 reason: None,
                 details: None,
             })
-            .await
             .unwrap();
 
         assert!(event.session_id.is_none());
 
         // Can still retrieve it
-        let retrieved = audit_store.get(event.id).await.unwrap().unwrap();
+        let retrieved = audit_store.get(event.id).unwrap().unwrap();
         assert!(retrieved.session_id.is_none());
     }
+}
 
-    // =========================================================================
-    // M2: Multi-Tenant Schema Integration Tests
-    // =========================================================================
+// =============================================================================
+// Repository Catalog Types
+// =============================================================================
 
-    /// M2 Integration Test: Unified schema applies correctly to SQLite
-    /// Verifies that all 11 tables are created with tenant_id columns and correct constraints.
-    #[tokio::test]
-    async fn test_unified_schema_sqlite() {
-        let db = setup_test_db().await;
-        let pool = db.pool();
+/// Database model for repository catalog entries.
+///
+/// Represents a discovered repository in the catalog with metadata.
+/// This is the database representation - convert to/from ah_core::RepositoryInfo
+/// for external use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryCatalogRecord {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub remote_url: Option<String>,
+    pub current_branch: Option<String>,
+    pub vcs_type: String,
+    pub last_accessed: i64,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
 
-        // Verify tenants table exists with all columns
-        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
-            .bind("00000000-0000-0000-0000-000000000000")
-            .fetch_one(pool)
-            .await
-            .expect("Failed to query tenants table");
+/// Database model for repository metadata entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryMetadataRecord {
+    pub repo_id: String,
+    pub key: String,
+    pub value: String,
+}
 
-        let tenant_id: String = row.try_get(0).unwrap();
-        assert_eq!(tenant_id, "00000000-0000-0000-0000-000000000000");
+/// Store for repository catalog operations.
+///
+/// Provides CRUD operations for the repository catalog and metadata tables.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_local_db::connection::Database;
+/// use ah_local_db::models::RepositoryCatalogStore;
+///
+/// # fn example() -> ah_local_db::Result<()> {
+/// let db = Database::open(":memory:")?;
+/// let conn = db.conn();
+/// let store = RepositoryCatalogStore { conn };
+///
+/// // Insert a repository
+/// let repo = ah_local_db::models::RepositoryCatalogRecord {
+///     id: "repo-123".to_string(),
+///     name: "My Repo".to_string(),
+///     path: "/path/to/repo".to_string(),
+///     remote_url: Some("https://github.com/user/repo.git".to_string()),
+///     current_branch: Some("main".to_string()),
+///     vcs_type: "git".to_string(),
+///     last_accessed: 1234567890,
+///     state: "healthy".to_string(),
+///     created_at: 1234567890,
+///     updated_at: 1234567890,
+/// };
+/// store.insert(&repo)?;
+///
+/// // Query by path
+/// let found = store.get_by_path("/path/to/repo")?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct RepositoryCatalogStore<'a> {
+    pub conn: &'a rusqlite::Connection,
+}
 
-        // Verify all tables have tenant_id column by querying their schemas
-        let tables_with_tenant_id = vec![
-            "repos",
-            "workspaces",
-            "agents",
-            "runtimes",
-            "tasks",
-            "sessions",
-            "drafts",
-            "events",
-            "fs_snapshots",
-            "feedback_requests",
-            "audit_events",
-        ];
-
-        for table_name in tables_with_tenant_id {
-            // SQLite: query sqlite_master to check for tenant_id column
-            let result = sqlx::query(&format!(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='{}'",
-                table_name
-            ))
-            .fetch_one(pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to query schema for table {}: {}", table_name, e));
-
-            let sql: String = result.try_get(0).unwrap();
-            assert!(
-                sql.contains("tenant_id"),
-                "Table {} should have tenant_id column",
-                table_name
-            );
-        }
+impl<'a> RepositoryCatalogStore<'a> {
+    /// Insert a new repository into the catalog.
+    pub fn insert(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO repository_catalog (
+                id, name, path, remote_url, current_branch, vcs_type,
+                last_accessed, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            params![
+                record.id,
+                record.name,
+                record.path,
+                record.remote_url,
+                record.current_branch,
+                record.vcs_type,
+                record.last_accessed,
+                record.state,
+                record.created_at,
+                record.updated_at
+            ],
+        )?;
+        Ok(())
     }
 
-    /// M2 Integration Test: All tenant_id columns reference tenants(id)
-    /// Verifies foreign key constraints are properly defined.
-    ///
-    /// Note: Due to SQLite limitations, REFERENCES constraints cannot be added via
-    /// ALTER TABLE with DEFAULT values. This test verifies that tenant_id columns
-    /// exist and can be queried, but does not enforce FK constraints at the DB level
-    /// for migrated tables. New tables created from scratch will have FK constraints.
-    #[tokio::test]
-    async fn test_tenant_id_foreign_keys() {
-        let db = setup_test_db().await;
-        let pool = db.pool();
-
-        // Verify that we can insert a task with a valid tenant_id (the default tenant)
-        let result = sqlx::query(
-            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind("test-task-valid-tenant")
-        .bind("00000000-0000-0000-0000-000000000000") // Default tenant
-        .bind("Test prompt")
-        .bind("pending")
-        .bind("2024-01-01T00:00:00Z")
-        .bind("2024-01-01T00:00:00Z")
-        .execute(pool)
-        .await;
-
-        assert!(
-            result.is_ok(),
-            "Inserting a task with valid tenant_id should succeed"
-        );
-
-        // Note: We cannot test FK constraint violations in migrated tables due to
-        // SQLite limitations. FK constraints will be enforced in M3 when we add
-        // application-level validation via TenantContext.
+    /// Update an existing repository in the catalog.
+    pub fn update(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            UPDATE repository_catalog
+            SET name = ?, path = ?, remote_url = ?, current_branch = ?,
+                vcs_type = ?, last_accessed = ?, state = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+            params![
+                record.name,
+                record.path,
+                record.remote_url,
+                record.current_branch,
+                record.vcs_type,
+                record.last_accessed,
+                record.state,
+                record.updated_at,
+                record.id
+            ],
+        )?;
+        Ok(())
     }
 
-    /// M2 Integration Test: Inserting rows without tenant_id fails
-    /// Verifies NOT NULL constraint is enforced on tenant_id columns.
-    #[tokio::test]
-    async fn test_tenant_id_not_null_enforced() {
-        let db = setup_test_db().await;
-        let pool = db.pool();
+    /// Get a repository by ID.
+    pub fn get(&self, id: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE id = ?
+            "#,
+        )?;
 
-        // Try to insert a task without tenant_id (should fail due to NOT NULL constraint)
-        // Note: We can't actually omit the column in a raw INSERT, so we try NULL
-        let result = sqlx::query(
-            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
-             VALUES (?, NULL, ?, ?, ?, ?)",
-        )
-        .bind("test-task-null-tenant")
-        .bind("Test prompt")
-        .bind("pending")
-        .bind("2024-01-01T00:00:00Z")
-        .bind("2024-01-01T00:00:00Z")
-        .execute(pool)
-        .await;
-
-        assert!(
-            result.is_err(),
-            "Inserting a task with NULL tenant_id should fail due to NOT NULL constraint"
-        );
-
-        let err_msg = result.unwrap_err().to_string().to_lowercase();
-        assert!(
-            err_msg.contains("not null") || err_msg.contains("constraint"),
-            "Error should be a NOT NULL constraint violation, got: {}",
-            err_msg
-        );
-    }
-
-    /// M2 Integration Test: Composite indexes on tenant_id exist
-    /// Verifies performance indexes for tenant-scoped queries are created.
-    #[tokio::test]
-    async fn test_tenant_id_indexes_exist() {
-        let db = setup_test_db().await;
-        let pool = db.pool();
-
-        // Query sqlite_master to get all indexes
-        let rows = sqlx::query("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index'")
-            .fetch_all(pool)
-            .await
-            .expect("Failed to query indexes");
-
-        // Expected tenant-related indexes
-        let expected_indexes = vec![
-            ("idx_repos_tenant", "repos"),
-            ("idx_workspaces_tenant", "workspaces"),
-            ("idx_agents_tenant", "agents"),
-            ("idx_runtimes_tenant", "runtimes"),
-            ("idx_tasks_tenant", "tasks"),
-            ("idx_tasks_tenant_status", "tasks"),
-            ("idx_sessions_tenant", "sessions"),
-            ("idx_sessions_tenant_status", "sessions"),
-            ("idx_drafts_tenant", "drafts"),
-            ("idx_events_tenant", "events"),
-            ("idx_fs_snapshots_tenant", "fs_snapshots"),
-            ("idx_feedback_requests_tenant", "feedback_requests"),
-            ("idx_audit_events_tenant", "audit_events"),
-        ];
-
-        for (index_name, table_name) in expected_indexes {
-            let found = rows.iter().any(|row| {
-                let name: String = row.try_get(0).unwrap_or_default();
-                let tbl: String = row.try_get(1).unwrap_or_default();
-                name == index_name && tbl == table_name
-            });
-
-            assert!(
-                found,
-                "Index {} should exist on table {}",
-                index_name, table_name
-            );
-        }
-    }
-
-    /// M2 Integration Test: Default tenant (tenant zero) exists after migration
-    /// Verifies the bootstrap tenant for single-user mode is created.
-    #[tokio::test]
-    async fn test_default_tenant_bootstrap() {
-        let db = setup_test_db().await;
-        let pool = db.pool();
-
-        // Query for the default tenant
-        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
-            .bind("00000000-0000-0000-0000-000000000000")
-            .fetch_optional(pool)
-            .await
-            .expect("Failed to query default tenant");
-
-        assert!(row.is_some(), "Default tenant should exist after migration");
-
-        let row = row.unwrap();
-        let id: String = row.try_get(0).unwrap();
-        let name: String = row.try_get(1).unwrap();
-        let slug: String = row.try_get(2).unwrap();
-        let status: String = row.try_get(3).unwrap();
-
-        assert_eq!(id, "00000000-0000-0000-0000-000000000000");
-        assert_eq!(name, "Default");
-        assert_eq!(slug, "default");
-        assert_eq!(status, "active");
-
-        // Verify we can insert records using the default tenant
-        let tenant_ctx = TenantContext::default();
-        let task_store = TaskStore::new(pool, &tenant_ctx);
-        let _task = task_store
-            .create(&CreateTaskParams {
-                id: Some(TaskId("test-task-default-tenant".to_string())),
-                prompt: "Test with default tenant".to_string(),
-                workspace_path: None,
+        let result = stmt
+            .query_row(params![id], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
             })
-            .await
-            .expect("Should be able to create task with default tenant");
+            .optional()?;
 
-        // Verify the task was created with the default tenant_id
-        let row = sqlx::query("SELECT tenant_id FROM tasks WHERE id = ?")
-            .bind("test-task-default-tenant")
-            .fetch_one(pool)
-            .await
-            .expect("Failed to query task tenant_id");
+        Ok(result)
+    }
 
-        let tenant_id: String = row.try_get(0).unwrap();
-        assert_eq!(
-            tenant_id, "00000000-0000-0000-0000-000000000000",
-            "Task should be created with default tenant_id"
-        );
+    /// Get a repository by path.
+    pub fn get_by_path(&self, path: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE path = ?
+            "#,
+        )?;
+
+        let result = stmt
+            .query_row(params![path], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .optional()?;
+
+        Ok(result)
+    }
+
+    /// List all repositories in the catalog.
+    pub fn list(&self) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            ORDER BY last_accessed DESC
+            "#,
+        )?;
+
+        let repos = stmt
+            .query_map(params![], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(repos)
+    }
+
+    /// Search repositories by query string (searches name, path, and remote_url).
+    pub fn search(&self, query: &str) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let pattern = format!("%{}%", query);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE name LIKE ? OR path LIKE ? OR remote_url LIKE ?
+            ORDER BY last_accessed DESC
+            "#,
+        )?;
+
+        let repos = stmt
+            .query_map(params![pattern, pattern, pattern], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(repos)
+    }
+
+    /// Delete a repository from the catalog.
+    ///
+    /// This will cascade delete all associated metadata entries.
+    pub fn delete(&self, id: &str) -> crate::Result<()> {
+        self.conn.execute("DELETE FROM repository_catalog WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
+    /// Update the last_accessed timestamp for a repository.
+    pub fn touch(&self, id: &str, timestamp: i64) -> crate::Result<()> {
+        self.conn.execute(
+            "UPDATE repository_catalog SET last_accessed = ?, updated_at = ? WHERE id = ?",
+            params![timestamp, timestamp, id],
+        )?;
+        Ok(())
+    }
+
+    /// Set metadata for a repository.
+    pub fn set_metadata(&self, repo_id: &str, key: &str, value: &str) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO repository_metadata (repo_id, key, value)
+            VALUES (?, ?, ?)
+            "#,
+            params![repo_id, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Get metadata value for a repository.
+    pub fn get_metadata(&self, repo_id: &str, key: &str) -> crate::Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT value FROM repository_metadata WHERE repo_id = ? AND key = ?",
+        )?;
+
+        let result = stmt
+            .query_row(params![repo_id, key], |row| row.get(0))
+            .optional()?;
+
+        Ok(result)
+    }
+
+    /// Get all metadata for a repository.
+    pub fn get_all_metadata(
+        &self,
+        repo_id: &str,
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM repository_metadata WHERE repo_id = ?")?;
+
+        let metadata = stmt
+            .query_map(params![repo_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+
+        Ok(metadata)
+    }
+
+    /// Delete metadata entry for a repository.
+    pub fn delete_metadata(&self, repo_id: &str, key: &str) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM repository_metadata WHERE repo_id = ? AND key = ?",
+            params![repo_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Delete all metadata for a repository.
+    pub fn delete_all_metadata(&self, repo_id: &str) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM repository_metadata WHERE repo_id = ?",
+            params![repo_id],
+        )?;
+        Ok(())
     }
 }
