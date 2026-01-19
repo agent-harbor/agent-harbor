@@ -46,8 +46,20 @@ tempfile = { workspace = true }
 # serde_json is already in [dependencies] and available for tests
 # anyhow is also in [dependencies] and available for tests
 
+# Custom test harness support for external YAML tests
+# See: https://github.com/LukasKalbertodt/libtest-mimic
+libtest-mimic = { workspace = true }
+
 # We need to expose the parse module for integration tests.
 # The binary is named cargo-test-catalog, so tests import via that name.
 [lib]
 name = "cargo_test_catalog"
 path = "src/lib.rs"
+
+# External test harness using libtest-mimic for YAML-defined tests.
+# This harness allows nextest to discover and run external tests defined in YAML files.
+# Each YAML test becomes a separate test case that can be filtered, timed, and reported.
+# See: tests/external_harness.rs for implementation details.
+[[test]]
+name = "external_harness"
+harness = false
