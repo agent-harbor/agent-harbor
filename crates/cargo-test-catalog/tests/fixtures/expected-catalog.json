@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "generated_at": "IGNORED_IN_COMPARISON",
+  "entries": [
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_01_full_documentation",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_01_full_documentation",
+      "summary": "Test with complete documentation demonstrating all features.",
+      "details_markdown": "Test with complete documentation demonstrating all features.\n\nThis test verifies that the user authentication flow works correctly\nwhen valid credentials are provided. It exercises the full login path\nincluding session token generation.",
+      "tags": ["auth", "smoke"],
+      "owner": "security-team",
+      "ticket": "JIRA-1234",
+      "timeout": "30s",
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_02_minimal_documentation",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_02_minimal_documentation",
+      "summary": "Test with minimal documentation - just a summary line.",
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_03_multiple_tags",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_03_multiple_tags",
+      "summary": "Test demonstrating multiple classification tags.",
+      "details_markdown": "Test demonstrating multiple classification tags.\n\nThis test is tagged with several categories to show that multiple\ntags are correctly extracted and included in the catalog.",
+      "tags": ["integration", "database", "slow", "regression"],
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_04_no_documentation",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_04_no_documentation",
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_05_no_summary",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_05_no_summary",
+      "details_markdown": "This test has documentation details but the first line is blank,\nwhich means there is no summary. This should trigger R002.",
+      "tags": ["validation"],
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_06_invalid_tag",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_06_invalid_tag",
+      "summary": "Test with an invalid tag slug format.",
+      "details_markdown": "Test with an invalid tag slug format.\n\nThe tag below uses uppercase letters which violates the slug format\nrules. This should trigger R003.",
+      "tags": ["InvalidTag", "valid-tag"],
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_07_duplicate_tags",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_07_duplicate_tags",
+      "summary": "Test with duplicate tags.",
+      "details_markdown": "Test with duplicate tags.\n\nThe same tag appears multiple times which is wasteful and may indicate\ncopy-paste errors. This should trigger R004.",
+      "tags": ["smoke", "regression", "smoke"],
+      "attrs": {},
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_08_ignored",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_08_ignored",
+      "summary": "Test with ignore attribute.",
+      "details_markdown": "Test with ignore attribute.\n\nThis test has the #[ignore] attribute and should have `ignore: true`\nin the catalog entry.",
+      "tags": ["slow"],
+      "owner": "platform-team",
+      "attrs": {
+        "ignore": true
+      },
+      "origin": "rustdoc"
+    },
+    {
+      "id": "golden-test-crate/lib:golden_test_crate::tests::test_09_should_panic",
+      "package": "golden-test-crate",
+      "target_kind": "lib",
+      "target_name": "golden_test_crate",
+      "path": "tests::test_09_should_panic",
+      "summary": "Test with should_panic attribute.",
+      "details_markdown": "Test with should_panic attribute.\n\nThis test expects a panic to occur. The catalog should capture\nthe `should_panic: true` attribute.",
+      "tags": ["error-handling"],
+      "attrs": {
+        "should_panic": true
+      },
+      "origin": "rustdoc"
+    }
+  ]
+}
