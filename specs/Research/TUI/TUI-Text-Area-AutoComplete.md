@@ -19,8 +19,6 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 - [10) Testing (must-have)](#10-testing-must-have)
 - [11) CI & Feature Flag](#11-ci--feature-flag)
 - [12) Upstreaming](#12-upstreaming)
-- [13) Implementation Checklist](#13-implementation-checklist)
-- [14) Implementation Status](#14-implementation-status)
 
 ---
 
@@ -70,13 +68,14 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 - The dropdown shows up to **10 suggestions**.
 - There is always an active selection (defaulting to the top-ranked item).
+- If there are not any suggestions the dropdown list is not shown
 - Navigation:
-  - `Up` / `Down` moves selection and **wraps around** at the ends.
+  - `Up` / `Down` moves selected suggestion and **does not wrap around** at the ends.
   - Mouse **click** immediately accepts the clicked item.
   - `Tab` accepts the current selection.
 - `Esc` exits the mode by closing the dropdown and leaving the typed text intact.
 - Typing a **space** exits the mode and keeps the text as-is (no auto-accept), and the **space is inserted** into the input.
-- **Backspace** hides the dropdown list.
+- **Backspace** refreshes the dropdown list with new suggestions.
 
 ---
 
@@ -580,33 +579,5 @@ Make snapshots deterministic (fixed terminal size, theme, corpus, and fake time)
 
 - Open a PR to upstream `tui-textarea` with the two getters + docstrings.
 - Keep our branch rebased; avoid behavior changes in the fork.
-
----
-
-## 13) Implementation Checklist
-
-- [x] Add fork dependency + `inline-autocomplete` feature.
-- [x] Implement `Provider` for `/` workflows and `@` files/resources.
-- [x] Implement `Matcher` using `nucleo`.
-- [x] Build `InlineMenuVM`, debounce, and request-ID wiring.
-- [x] Add coordinate mapper using fork getters; add clipping.
-- [x] Render inside editor rect: editor → `Clear(popup)` → `List`.
-- [x] Insert semantics; caret restore.
-- [x] Golden/unit/perf tests; CI matrix.
-- [x] Prepare upstream PR with getters.
-
----
-
-## 14) Implementation Status
-
-**This specification has been fully implemented** as of 14-10-2026. The inline autocomplete functionality is now available in the TUI with the following key components:
-
-- **Forked tui-textarea**: Uses `https://github.com/blocksense-network/tui-textarea` branch `agent-harbor` with `viewport_origin()` and `gutter_width()` getters.
-- **Nucleo fuzzy matching**: Implemented in `crates/ah-tui/src/view_model/autocomplete.rs` with async cache refresh.
-- **Inline rendering**: Both suggestion menu and ghost text rendering in `crates/ah-tui/src/view/autocomplete.rs`.
-- **Full integration**: Available in task description editor with `/` workflows and `@` file completion.
-- **Comprehensive testing**: Test suite in `crates/ah-tui/tests/autocomplete_tests.rs`.
-
-The implementation follows this spec exactly, including coordinate mapping, debounced search, and keyboard navigation.
 
 ---
