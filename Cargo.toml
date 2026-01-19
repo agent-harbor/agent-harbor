@@ -81,6 +81,8 @@ members = [
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
   "crates/ah-workflows",
+  # Testing tools
+  "crates/cargo-test-catalog",
   "crates/cloud-automation-core",
   "crates/cloud-providers",
   "crates/config-core",
@@ -239,6 +241,9 @@ stackable-hooks = { path = "./crates/stackable-hooks", features = [
 tools = { path = "./tests/tools/mock-tui-dashboard" }
 tui-testing = { path = "./crates/tui-testing" }
 vm-enforcement = { path = "./tests/vm-enforcement" }
+
+# Testing tools
+cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
 
 agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 anyhow = "1.0"

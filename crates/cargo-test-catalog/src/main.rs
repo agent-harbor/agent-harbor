@@ -1,0 +1,251 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `cargo-test-catalog` - A cargo subcommand for building and managing a test catalog.
+//!
+//! This tool extracts test metadata from Rust source files and builds a structured
+//! catalog that can be used for test discovery, filtering, and reporting.
+//!
+//! # Usage
+//!
+//! As a cargo subcommand:
+//! ```bash
+//! cargo test-catalog build      # Build the test catalog from workspace
+//! cargo test-catalog list       # List all tests in the catalog
+//! cargo test-catalog export     # Export the catalog to various formats
+//! cargo test-catalog lint       # Lint tests for best practices
+//! ```
+//!
+//! Or directly:
+//! ```bash
+//! cargo-test-catalog build
+//! ```
+
+use clap::{Parser, Subcommand};
+use std::process::ExitCode;
+
+/// A cargo subcommand for building and managing a test catalog from Rust test metadata.
+///
+/// The test catalog enables structured test discovery, filtering by attributes,
+/// and integration with CI/CD pipelines for selective test execution.
+#[derive(Parser)]
+#[command(
+    name = "cargo-test-catalog",
+    bin_name = "cargo-test-catalog",
+    about = "Build and manage a test catalog from Rust test metadata",
+    version,
+    propagate_version = true,
+    subcommand_required = true,
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Build the test catalog by scanning the workspace for test functions.
+    ///
+    /// This command parses all Rust source files in the workspace, extracts test
+    /// function metadata (names, attributes, module paths), and builds a structured
+    /// catalog. The catalog is cached for fast subsequent lookups.
+    Build(BuildArgs),
+
+    /// List all tests in the catalog with optional filtering.
+    ///
+    /// Displays tests from the catalog with support for filtering by crate,
+    /// module, test name patterns, and custom attributes.
+    List(ListArgs),
+
+    /// Export the test catalog to various formats.
+    ///
+    /// Supports exporting to JSON, YAML, or other formats for integration with
+    /// external tools, CI systems, or reporting dashboards.
+    Export(ExportArgs),
+
+    /// Lint tests for best practices and consistency.
+    ///
+    /// Checks tests for common issues such as missing documentation, improper
+    /// naming conventions, missing timeout attributes, or other configurable
+    /// best practice rules.
+    Lint(LintArgs),
+}
+
+/// Arguments for the `build` subcommand.
+#[derive(Parser)]
+struct BuildArgs {
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Force rebuild even if the cache is valid.
+    #[arg(long, short = 'f')]
+    force: bool,
+}
+
+/// Arguments for the `list` subcommand.
+#[derive(Parser)]
+struct ListArgs {
+    /// Filter tests by crate name.
+    #[arg(long, short = 'c')]
+    crate_name: Option<String>,
+
+    /// Filter tests by module path pattern (supports glob patterns).
+    #[arg(long, short = 'm')]
+    module: Option<String>,
+
+    /// Filter tests by name pattern (supports glob patterns).
+    #[arg(long, short = 'n')]
+    name: Option<String>,
+}
+
+/// Arguments for the `export` subcommand.
+#[derive(Parser)]
+struct ExportArgs {
+    /// Output format: json, yaml, or toml.
+    #[arg(long, short = 'f', default_value = "json")]
+    format: String,
+
+    /// Output file path. Defaults to stdout.
+    #[arg(long, short = 'o')]
+    output: Option<String>,
+}
+
+/// Arguments for the `lint` subcommand.
+#[derive(Parser)]
+struct LintArgs {
+    /// Path to a custom lint configuration file.
+    #[arg(long, short = 'c')]
+    config: Option<String>,
+
+    /// Treat warnings as errors.
+    #[arg(long)]
+    warnings_as_errors: bool,
+}
+
+fn main() -> ExitCode {
+    // Handle cargo subcommand invocation style.
+    // When invoked as `cargo test-catalog build`, cargo passes:
+    //   argv[0] = "cargo-test-catalog"
+    //   argv[1] = "test-catalog"
+    //   argv[2] = "build"
+    // We need to filter out the redundant "test-catalog" argument.
+    let args: Vec<String> = std::env::args().collect();
+    let filtered_args: Vec<String> = if args.len() > 1 && args[1] == "test-catalog" {
+        // Remove the "test-catalog" argument when invoked via cargo
+        std::iter::once(args[0].clone()).chain(args.into_iter().skip(2)).collect()
+    } else {
+        args
+    };
+
+    let cli = match Cli::try_parse_from(filtered_args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Let clap handle the error display (including --help and --version)
+            e.exit();
+        }
+    };
+
+    let result = run_command(cli.command);
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Execute the given command and return the result.
+fn run_command(command: Commands) -> anyhow::Result<()> {
+    match command {
+        Commands::Build(args) => run_build(args),
+        Commands::List(args) => run_list(args),
+        Commands::Export(args) => run_export(args),
+        Commands::Lint(args) => run_lint(args),
+    }
+}
+
+/// Build the test catalog from workspace sources.
+fn run_build(args: BuildArgs) -> anyhow::Result<()> {
+    let path_info = args.path.as_ref().map(|p| format!(" (path: {p})")).unwrap_or_default();
+    let force_info = if args.force { " [forced]" } else { "" };
+
+    println!("cargo test-catalog build: not yet implemented{path_info}{force_info}");
+    Ok(())
+}
+
+/// List tests from the catalog with optional filtering.
+fn run_list(args: ListArgs) -> anyhow::Result<()> {
+    let mut filters = Vec::new();
+    if let Some(c) = &args.crate_name {
+        filters.push(format!("crate={c}"));
+    }
+    if let Some(m) = &args.module {
+        filters.push(format!("module={m}"));
+    }
+    if let Some(n) = &args.name {
+        filters.push(format!("name={n}"));
+    }
+
+    let filter_info = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" (filters: {})", filters.join(", "))
+    };
+
+    println!("cargo test-catalog list: not yet implemented{filter_info}");
+    Ok(())
+}
+
+/// Export the test catalog to the specified format.
+fn run_export(args: ExportArgs) -> anyhow::Result<()> {
+    let output_info = args
+        .output
+        .as_ref()
+        .map(|o| format!(" -> {o}"))
+        .unwrap_or_else(|| " -> stdout".to_string());
+
+    println!(
+        "cargo test-catalog export: not yet implemented (format: {}){output_info}",
+        args.format
+    );
+    Ok(())
+}
+
+/// Lint tests for best practices.
+fn run_lint(args: LintArgs) -> anyhow::Result<()> {
+    let config_info = args.config.as_ref().map(|c| format!(" (config: {c})")).unwrap_or_default();
+    let strict_info = if args.warnings_as_errors {
+        " [strict]"
+    } else {
+        ""
+    };
+
+    println!("cargo test-catalog lint: not yet implemented{config_info}{strict_info}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Verify that the CLI definition is valid and can be built.
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// Verify that --help can be generated without panicking.
+    #[test]
+    fn help_text_can_be_generated() {
+        let mut cmd = Cli::command();
+        let mut buffer = Vec::new();
+        cmd.write_help(&mut buffer).unwrap();
+        let help = String::from_utf8(buffer).unwrap();
+        assert!(help.contains("test catalog"));
+    }
+}

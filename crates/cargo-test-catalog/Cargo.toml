@@ -1,0 +1,30 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "cargo-test-catalog"
+description = "A cargo subcommand for building and managing a test catalog from Rust test metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Named cargo-test-catalog to allow invocation as `cargo test-catalog`
+[[bin]]
+name = "cargo-test-catalog"
+path = "src/main.rs"
+
+[dependencies]
+# CLI parsing with derive macros
+clap = { workspace = true, features = ["derive"] }
+
+# Error handling
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# CLI testing
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
+tempfile = { workspace = true }

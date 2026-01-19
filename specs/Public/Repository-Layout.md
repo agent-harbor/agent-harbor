@@ -218,6 +218,7 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 ### Crate mapping (selected)
 
 - CLI/TUI: `ah-cli`, `ah-tui`, `tui-testing`, `ah-core`, `ah-domain-types`, `ah-logging`, `config-core`, `ah-config-types`, `ah-state`, `ah-repo`, `ah-workflows`, `ah-rest-client`, `ah-rest-server`, `ah-scenario-format`, `ah-notify`, `ah-fleet`, `ah-agents`, `ah-agent-claude`, `ah-agent-codex`, `ah-schemas`.
+- Testing Tools: `cargo-test-catalog` (cargo subcommand for building and managing test catalogs from Rust test metadata), `ah-status-lint` (linter for status.org files).
 - GUI (Electron native addons): `ah-gui-webui-manager`. (`ah-gui-core` deprecated)
 - AgentFS: `agentfs` (high-level client with transport abstraction), `agentfs-core`, `agentfs-proto`, `agentfs-client`, `agentfs-fuse-host`, `agentfs-winfsp-host`, `agentfs-ffi`, `agentfs-e2e-tests` (filesystem-agnostic integration tests).
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
