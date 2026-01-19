@@ -31,6 +31,8 @@ ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
