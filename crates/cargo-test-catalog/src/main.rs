@@ -24,9 +24,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use cargo_test_catalog::build;
 use cargo_test_catalog::export;
 use cargo_test_catalog::filter::FilterConfig;
+use cargo_test_catalog::lint;
 use cargo_test_catalog::list;
 use clap::{Parser, Subcommand};
 
@@ -175,13 +177,25 @@ struct ExportArgs {
 /// Arguments for the `lint` subcommand.
 #[derive(Parser)]
 struct LintArgs {
-    /// Path to a custom lint configuration file.
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Output format: human (default), json
+    #[arg(long, short = 'f', default_value = "human")]
+    format: String,
+
+    /// Path to a custom lint configuration file (not yet implemented).
     #[arg(long, short = 'c')]
     config: Option<String>,
 
     /// Treat warnings as errors.
     #[arg(long)]
     warnings_as_errors: bool,
+
+    /// Only check for test existence (stub for future validation).
+    #[arg(long)]
+    check_tests: bool,
 }
 
 fn main() -> ExitCode {
@@ -212,6 +226,12 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // Check if this is a LintExitError - if so, return the appropriate
+            // exit code without printing an error message (diagnostics were already printed)
+            if let Some(lint_err) = e.downcast_ref::<LintExitError>() {
+                return ExitCode::from(lint_err.code as u8);
+            }
+
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
@@ -337,17 +357,125 @@ fn run_export(args: ExportArgs) -> anyhow::Result<()> {
 }
 
 /// Lint tests for best practices.
+///
+/// This command runs lint rules against the test catalog and reports
+/// any violations. The exit code reflects the lint results:
+/// - 0: No violations found
+/// - 1: One or more violations detected
+/// - 2: Internal tool error
+///
+/// Warnings are treated as violations by default (exit code 1). Use
+/// `--warnings-as-errors` to treat warnings with the same severity as errors
+/// for CI enforcement purposes.
 fn run_lint(args: LintArgs) -> anyhow::Result<()> {
-    let config_info = args.config.as_ref().map(|c| format!(" (config: {c})")).unwrap_or_default();
-    let strict_info = if args.warnings_as_errors {
-        " [strict]"
-    } else {
-        ""
+    use lint::output::{OutputFormat, format_diagnostics};
+    use lint::{LintExitCode, Linter, default_rules};
+
+    // Handle stub flags
+    if args.check_tests {
+        eprintln!("Note: --check-tests flag is not yet implemented.");
+    }
+
+    if args.config.is_some() {
+        eprintln!("Note: --config flag is not yet implemented. Using default rules.");
+    }
+
+    // Parse the output format
+    let format: OutputFormat = args.format.parse()?;
+
+    // Resolve the workspace path
+    let workspace_path = match &args.path {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            std::fs::canonicalize(&path)
+                .with_context(|| format!("Failed to resolve workspace path: {}", path.display()))?
+        }
+        None => std::env::current_dir().context("Failed to get current directory")?,
     };
 
-    println!("cargo test-catalog lint: not yet implemented{config_info}{strict_info}");
+    // Discover and parse all rustdoc JSON files
+    let parsed_crates = cargo_test_catalog::parse::parse_all_workspace_json(&workspace_path)?;
+
+    if parsed_crates.is_empty() {
+        eprintln!(
+            "Warning: No rustdoc JSON files found in {}/target/doc/",
+            workspace_path.display()
+        );
+        eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
+
+        // Output empty result in the requested format
+        let result = lint::LintResult::new();
+        let output = format_diagnostics(&result, format);
+        print!("{}", output);
+
+        // Exit with success since there are no violations (just no tests to lint)
+        return Ok(());
+    }
+
+    // Extract catalog entries from parsed crates
+    let entries = cargo_test_catalog::export::extract_catalog_entries(&parsed_crates)?;
+
+    if entries.is_empty() {
+        // No tests found - report this gracefully
+        if format == OutputFormat::Human {
+            eprintln!("Note: No test functions found in the workspace.");
+        }
+
+        let result = lint::LintResult::new();
+        let output = format_diagnostics(&result, format);
+        print!("{}", output);
+
+        return Ok(());
+    }
+
+    // Create linter with default rules
+    let mut linter = Linter::new();
+    linter.add_rules(default_rules());
+
+    // Run the linter
+    let result = linter.run(&entries);
+
+    // Format and output the results
+    let output = format_diagnostics(&result, format);
+    print!("{}", output);
+
+    // Determine exit code
+    let exit_code = if result.has_errors {
+        LintExitCode::VIOLATIONS
+    } else if result.has_warnings {
+        // Warnings also cause exit code 1 (violations)
+        // This is consistent with the LintExitCode::from(&result) behavior
+        LintExitCode::VIOLATIONS
+    } else {
+        LintExitCode::SUCCESS
+    };
+
+    // If there are violations, we need to exit with a non-zero code
+    // We do this by returning an error that will be handled by main()
+    if exit_code != LintExitCode::SUCCESS {
+        // Use a custom error type that main() can detect
+        return Err(LintExitError { code: exit_code }.into());
+    }
+
     Ok(())
 }
+
+/// Error type for lint exit codes.
+///
+/// This error is used to signal to main() that the lint command should
+/// exit with a specific exit code, without printing an additional error message.
+#[derive(Debug)]
+struct LintExitError {
+    code: i32,
+}
+
+impl std::fmt::Display for LintExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lint violations found")
+    }
+}
+
+impl std::error::Error for LintExitError {}
 
 #[cfg(test)]
 mod tests {

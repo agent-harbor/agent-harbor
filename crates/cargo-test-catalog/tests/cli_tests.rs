@@ -154,45 +154,12 @@ fn test_cli_unknown_command_exits_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that stub subcommands print their "not yet implemented" message and exit successfully.
-///
-/// Note: The `build` subcommand is implemented and tested in `build_tests.rs`.
-/// Note: The `export` subcommand is implemented and tested in `export_tests.rs`.
-/// Note: The `list` subcommand is implemented and tested in `list_tests.rs`.
-#[test]
-fn test_subcommands_print_not_implemented() -> anyhow::Result<()> {
-    let tmp = TempDir::new()?;
-
-    // Test each stub subcommand (excluding `build`, `export`, and `list` which are now implemented)
-    let subcommands = ["lint"];
-
-    for subcmd in subcommands {
-        let log = unique_log(&tmp, &format!("stub-{subcmd}"));
-
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cargo-test-catalog"));
-        let output = cmd.arg(subcmd).output()?;
-
-        append_output(&log, &output)?;
-
-        if !output.status.success() {
-            panic_with_logs(&format!("{subcmd} should exit with success"), &log, &output);
-        }
-
-        let stdout = String::from_utf8(output.stdout)?;
-
-        assert!(
-            predicate::str::contains("not yet implemented").eval(&stdout),
-            "{subcmd} should print 'not yet implemented', got: {stdout}"
-        );
-
-        assert!(
-            predicate::str::contains(subcmd).eval(&stdout),
-            "{subcmd} output should mention the subcommand name, got: {stdout}"
-        );
-    }
-
-    Ok(())
-}
+// Note: The test_subcommands_print_not_implemented test was removed because
+// all subcommands (build, list, export, lint) are now fully implemented.
+// - `build` subcommand is tested in `build_tests.rs`
+// - `export` subcommand is tested in `export_tests.rs`
+// - `list` subcommand is tested in `list_tests.rs`
+// - `lint` subcommand is tested in `lint_cli_tests.rs`
 
 /// Verifies that subcommand help is accessible via `<subcommand> --help`.
 #[test]
