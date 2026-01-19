@@ -95,11 +95,14 @@
 //! <unknown>: [WARNING] RULE-ID: message (test_id)
 //! ```
 
+pub mod rules;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::CatalogEntry;
+use rules::{MissingDocsRule, MissingSummaryRule};
 
 // =============================================================================
 // Exit Codes
@@ -882,6 +885,70 @@ impl fmt::Debug for Linter {
             .field("rule_ids", &self.rule_ids().collect::<Vec<_>>())
             .finish()
     }
+}
+
+// =============================================================================
+// Default Rules
+// =============================================================================
+
+/// Returns a vector containing all built-in lint rules.
+///
+/// This function provides a convenient way to initialize a linter with all
+/// the standard rules. The rules returned are:
+///
+/// | ID   | Description                                      | Severity |
+/// |------|--------------------------------------------------|----------|
+/// | R001 | Test function has no doc comment                 | Error    |
+/// | R002 | Doc comment exists but missing summary line      | Warning  |
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::{Linter, default_rules};
+///
+/// // Create a linter with all default rules
+/// let mut linter = Linter::new();
+/// linter.add_rules(default_rules());
+///
+/// // Verify the rules were added
+/// assert_eq!(linter.rule_count(), 2);
+///
+/// // Check rule IDs
+/// let ids: Vec<_> = linter.rule_ids().collect();
+/// assert!(ids.contains(&"R001"));
+/// assert!(ids.contains(&"R002"));
+/// ```
+///
+/// # Usage with Custom Rules
+///
+/// You can combine default rules with custom rules:
+///
+/// ```rust
+/// use cargo_test_catalog::lint::{Linter, LintRule, LintDiagnostic, LintSeverity, default_rules};
+/// use cargo_test_catalog::catalog::CatalogEntry;
+///
+/// // Define a custom rule
+/// struct CustomRule;
+///
+/// impl LintRule for CustomRule {
+///     fn id(&self) -> &'static str { "custom" }
+///     fn description(&self) -> &'static str { "Custom rule" }
+///     fn severity(&self) -> LintSeverity { LintSeverity::Warning }
+///     fn check(&self, _entry: &CatalogEntry) -> Vec<LintDiagnostic> { vec![] }
+/// }
+///
+/// // Create linter with default + custom rules
+/// let mut linter = Linter::new();
+/// linter.add_rules(default_rules());
+/// linter.add_rule(Box::new(CustomRule));
+///
+/// assert_eq!(linter.rule_count(), 3);
+/// ```
+pub fn default_rules() -> Vec<Box<dyn LintRule>> {
+    vec![
+        Box::new(MissingDocsRule::new()),
+        Box::new(MissingSummaryRule::new()),
+    ]
 }
 
 // =============================================================================
