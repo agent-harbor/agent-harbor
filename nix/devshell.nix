@@ -4,7 +4,7 @@
 # Flake-parts module for the Agent Harbor development shell.
 #
 # This module defines the devShell using perSystem, following flake-parts conventions.
-# It references packages from nix/packages.nix via self'.packages and self'.legacyPackages.
+# Package sets are imported from package-sets.nix via self'.legacyPackages.
 
 { ... }:
 {
@@ -12,18 +12,32 @@
     {
       pkgs,
       self',
+      inputs',
       config,
       ...
     }:
     let
-      hostIsDarwin = pkgs.stdenv.hostPlatform.isDarwin;
-      hostIsLinux = pkgs.stdenv.hostPlatform.isLinux;
+      inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
-      # AI coding agents from packages.nix
-      aiCodingAgents = self'.legacyPackages.aiCodingAgents;
+      # CodeTracer Python recorder package
+      inherit (inputs'.codetracer-python-recorder.packages) codetracer-python-recorder;
 
-      # CodeTracer Python recorder from packages.nix
-      codetracerPythonRecorder = self'.legacyPackages.codetracerPythonRecorder;
+      # Import package sets from package-sets.nix
+      inherit (self'.legacyPackages)
+        aiCodingAgents
+        terminalTestTools
+        videoTools
+        guiTestTools
+        vaapiSupport
+        containerRuntimes
+        versionControlSystems
+        markdownTools
+        formattingTools
+        cargoTools
+        autotoolsBuildDeps
+        playwrightTools
+        nativeBuildTools
+        ;
 
       # Yarn plugins
       yarnOutdated = pkgs.fetchurl {
@@ -33,167 +47,73 @@
       };
 
       # Common packages for all systems
-      commonPackages = aiCodingAgents ++ [
-        config.legacyPackages.rustToolchain
-        config.legacyPackages.rustToolchainNightly # For rustdoc JSON generation (cargo-test-catalog)
-        pkgs.just
-        (pkgs.python3.withPackages (ps: [
-          ps.pyyaml
-          ps.pexpect
-          ps.ptyprocess
-          ps.pytest
-          ps.pyzmq
-          codetracerPythonRecorder
-        ]))
-        pkgs.git
-        pkgs.lazygit
-        pkgs.fossil
-        pkgs.mercurial
-        pkgs.jujutsu
-        pkgs.nodejs # for npx-based docson helper
-        pkgs.yarn-berry # Yarn PnP package manager
-        # Mermaid validation (diagram syntax)
-        (pkgs.nodePackages."@mermaid-js/mermaid-cli")
-        pkgs.noto-fonts
+      commonPackages =
+        aiCodingAgents
+        ++ versionControlSystems
+        ++ markdownTools
+        ++ formattingTools
+        ++ cargoTools
+        ++ autotoolsBuildDeps
+        ++ playwrightTools
+        ++ nativeBuildTools
+        ++ [
+          self'.legacyPackages.rustToolchain
+          self'.legacyPackages.rustToolchainNightly # For rustdoc JSON generation (cargo-test-catalog)
+          pkgs.just
+          (pkgs.python3.withPackages (ps: [
+            ps.pyyaml
+            ps.pexpect
+            ps.ptyprocess
+            ps.pytest
+            ps.pyzmq
+            codetracer-python-recorder
+          ]))
+          pkgs.nodejs # for npx-based docson helper
+          pkgs.yarn-berry # Yarn PnP package manager
+          pkgs.noto-fonts
 
-        # Markdown linting & link/prose checking
-        pkgs.nodePackages.markdownlint-cli2
-        pkgs.lychee
-        pkgs.vale
-        pkgs.nodePackages.cspell
-        pkgs.nodePackages.prettier
-        # Commit message linting
-        pkgs.nodePackages."@commitlint/cli"
-        pkgs.shfmt
-        pkgs.taplo
-        pkgs.addlicense
+          # Server management utilities for test orchestration
+          pkgs.netcat # For port checking (nc command)
+          pkgs.procps # For process management (pgrep, kill, etc.)
+          pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
+          pkgs.process-compose # Process orchestration for API testing
 
-        # Autotools for building C projects (pjdfstest, etc.)
-        pkgs.autoconf
-        pkgs.automake
-        pkgs.libtool
+          # Terminal recording and sharing
+          pkgs.asciinema # Terminal session recorder
+          pkgs.fzf
+          pkgs.sqlite # For examining the databases of Cursor and VS Code
 
-        # pkgs.nodePackages."ajv-cli" # JSON Schema validator
+          # ASCII art tools for logo conversion
+          pkgs.chafa
 
-        # WebUI testing
-        # Playwright driver and browsers (bundled system libs for headless testing)
-        pkgs.playwright-driver # The driver itself
-        pkgs.playwright-driver.browsers # Bundled browsers with required libs
-        # Server management utilities for test orchestration
-        pkgs.netcat # For port checking (nc command)
-        pkgs.procps # For process management (pgrep, kill, etc.)
-        pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
-        pkgs.process-compose # Process orchestration for API testing
+          # Pre-commit tool for manual hook execution
+          pkgs.pre-commit
 
-        # Terminal recording and sharing
-        pkgs.asciinema # Terminal session recorder
-        pkgs.fzf
-        pkgs.sqlite # For examining the databases of Cursor and VS Code
+          # Network utilities for proxy setup
+          pkgs.netcat
+          # Additional compression libraries for mitmproxy addon
+          pkgs.python3Packages.brotli
+          pkgs.python3Packages.zstandard
 
-        # ASCII art tools for logo conversion
-        pkgs.chafa
+          # Filesystem testing
+          self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
 
-        # Cargo tools
-        pkgs.cargo-outdated
-        pkgs.cargo-nextest
-        pkgs.cargo-insta
+          # CodeTracer Python recorder
+          codetracer-python-recorder
 
-        # Pre-commit tool for manual hook execution
-        pkgs.pre-commit
-
-        # OpenSSL for Rust crates that require it
-        pkgs.openssl
-
-        # Network utilities for proxy setup
-        pkgs.netcat
-        # Additional compression libraries for mitmproxy addon
-        pkgs.python3Packages.brotli
-        pkgs.python3Packages.zstandard
-
-        # Filesystem testing
-        self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
-
-        # Native build tooling for Rust crates needing system libs
-        pkgs.pkg-config
-        pkgs.openssl.dev
-        pkgs.zlib.dev
-
-        # CodeTracer Python recorder
-        codetracerPythonRecorder
-
-        # Python package manager for benchmark harnesses
-        pkgs.uv # Fast Python package installer (used by Terminal-Bench, Harbor)
-      ];
-
-      ah-mux-test-tools = [
-        pkgs.ncurses
-        pkgs.tmux
-        pkgs.screen
-        pkgs.zellij
-        pkgs.kitty
-        pkgs.wezterm
-        pkgs.neovim
-        pkgs.vim
-        pkgs.emacs
-      ]
-      ++ pkgs.lib.optionals hostIsLinux [
-        pkgs.tilix
-        pkgs.ghostty
-      ]
-      ++ pkgs.lib.optionals hostIsDarwin [
-        pkgs.iterm2
-      ];
-
-      # Patched wf-recorder for headless Wayland recording
-      # The upstream wf-recorder has a bug where headless wlroots compositors produce
-      # frames with inconsistent colorspace metadata, causing FFmpeg's buffersrc filter
-      # to reject frames after the first one. This patch normalizes colorspace metadata
-      # on every frame before passing to FFmpeg.
-      # See: nix/patches/wf-recorder-headless-colorspace.patch
-      wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [
-          ./patches/wf-recorder-headless-colorspace.patch
+          # Python package manager for benchmark harnesses
+          pkgs.uv # Fast Python package installer (used by Terminal-Bench, Harbor)
         ];
-      });
-
-      # Cross-platform video tools for testing and recording
-      videoTools = [
-        pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
-        pkgs.mpv # Video player for live streaming
-      ];
-
-      # GUI testing tools for headless environments (Linux-only)
-      # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
-      gui-test-tools = pkgs.lib.optionals hostIsLinux [
-        pkgs.xorg.xorgserver # Xvfb for virtual display
-        pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
-        pkgs.weston # Wayland compositor for headless testing
-        # Sway: full-featured wlroots compositor with proper headless output management
-        # (has an active render loop, unlike cage which sleeps when no window is mapped)
-        pkgs.sway
-        pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
-        # (Note: cage sleeps when no window is mapped, making video recording timing-sensitive)
-        pkgs.wayland-utils # wayland-info for verifying Wayland is working
-        wf-recorder-patched # Patched Wayland video recording (fixes headless colorspace bug)
-        pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)
-        # VAAPI support for hardware-accelerated video encoding (required for wl-screenrec)
-        pkgs.libva # VA-API library
-        pkgs.libva-utils # vainfo and other VA-API utilities
-        pkgs.intel-media-driver # Intel VAAPI driver for newer Intel GPUs (Broadwell+)
-      ];
 
       # Linux-specific packages
-      linuxPackages = (
-        pkgs.lib.optionals hostIsLinux [
+      linuxPackages = pkgs.lib.optionals isLinux (
+        containerRuntimes
+        ++ vaapiSupport
+        ++ [
           # Use Chromium on Linux for mermaid-cli's Puppeteer
           pkgs.chromium
           # Linux-only filesystem utilities for snapshot functionality
           pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
-          # Container runtimes for testing container workloads in sandbox
-          pkgs.docker
-          pkgs.podman
-          pkgs.docker-compose
-          pkgs.incus
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring
           # TODO: it should be possible to enable mitmproxy on macOS, but there
@@ -218,7 +138,7 @@
       # macFUSE requires a kernel extension which cannot be managed through nix
       # due to macOS security requirements (kext approval in System Settings).
       #
-      darwinPackages = pkgs.lib.optionals hostIsDarwin [
+      darwinPackages = pkgs.lib.optionals isDarwin [
         # Xcode environment wrapper
         (pkgs.xcodeenv.composeXcodeWrapper {
           versions = [ "16.0" ]; # Match your installed Xcode version
@@ -240,13 +160,13 @@
         ++ linuxPackages
         ++ darwinPackages
         ++ config.pre-commit.settings.enabledPackages
-        ++ ah-mux-test-tools
+        ++ terminalTestTools
         ++ videoTools
-        ++ gui-test-tools;
+        ++ guiTestTools;
 
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
-        if hostIsLinux then
+        if isLinux then
           ''
             export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
             export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
@@ -258,7 +178,7 @@
           "";
 
       exportDarwinEnvVars =
-        if hostIsDarwin then
+        if isDarwin then
           ''
             # Clean up environment variables that might point to wrong tools
             unset DEVELOPER_DIR
@@ -305,9 +225,9 @@
           echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
 
           echo "Agent harbor development environment loaded${
-            if hostIsDarwin then
+            if isDarwin then
               " (macOS)"
-            else if hostIsLinux then
+            else if isLinux then
               " (Linux)"
             else
               ""
