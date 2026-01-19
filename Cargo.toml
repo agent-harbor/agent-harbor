@@ -295,6 +295,9 @@ glob = "0.3"
 # Custom test harness support (for cargo-test-catalog external harness)
 libtest-mimic = "0.8"
 
+# Cross-platform process timeout support (for cargo-test-catalog execution)
+wait-timeout = "0.2"
+
 # macOS-specific dependencies (used by agentfs-* crates)
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

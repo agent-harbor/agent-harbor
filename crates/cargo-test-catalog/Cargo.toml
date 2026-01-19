@@ -38,6 +38,9 @@ chrono = { workspace = true }
 # File path pattern matching for YAML discovery
 glob = { workspace = true }
 
+# Cross-platform process timeout support
+wait-timeout = { workspace = true }
+
 [dev-dependencies]
 # CLI testing
 assert_cmd = { workspace = true }

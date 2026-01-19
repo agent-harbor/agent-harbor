@@ -20,6 +20,7 @@
 //! - [`export`] - Export command implementation (catalog JSON generation)
 //! - [`lint`] - Linter infrastructure for test catalog validation
 //! - [`yaml`] - YAML schema for external test definitions
+//! - [`execution`] - External test execution with timeout support
 //!
 //! # Usage
 //!
@@ -83,6 +84,7 @@
 pub mod build;
 pub mod catalog;
 pub mod directives;
+pub mod execution;
 pub mod export;
 pub mod filter;
 pub mod lint;
