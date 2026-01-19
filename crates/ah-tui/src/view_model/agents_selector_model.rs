@@ -5711,7 +5711,6 @@ impl ViewModel {
                         if new_index != modal.selected_index {
                             modal.selected_index = new_index;
                             self.needs_redraw = true;
-                            return true;
                         }
                     }
                 }
@@ -5750,11 +5749,24 @@ impl ViewModel {
                     if new_index != modal.selected_index {
                         modal.selected_index = new_index;
                         self.needs_redraw = true;
-                        return true;
                     }
                 }
-                _ => {} // Other modal types don't have scrollable lists
+                _ => {
+                    // Other modal types (e.g. LaunchOptions, Settings) don't
+                    // have their own scrollable lists, but while they are
+                    // visible we still want scroll events to be treated as
+                    // belonging to the modal rather than leaking through to
+                    // the background dashboard. This keeps the task list from
+                    // changing focus/selection while a modal is open.
+                }
             }
+
+            // When any modal is active, mouse scroll should never be routed to
+            // the underlying dashboard. Even if the modal cannot scroll any
+            // further (or has no scrollable content), we consume the event
+            // here so that background elements do not move while a dialog is
+            // on top.
+            return true;
         }
 
         if self.autocomplete.is_open() {

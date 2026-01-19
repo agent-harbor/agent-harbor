@@ -36,7 +36,7 @@ use ah_tui::view_model::agents_selector_model::{
     AdvancedLaunchOptions, LaunchOptionsColumn, MouseAction,
 };
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState};
+use ah_tui::view_model::{DashboardFocusState, ModalState, Msg};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
@@ -989,6 +989,125 @@ fn test_enter_key_saves_and_closes_like_a_key() {
     writeln!(log, "✓ Enter key works like 'A' key - saves and closes").expect("write log");
 
     // Success message
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn mouse_scroll_does_not_move_dashboard_focus_with_launch_options_open() {
+    let (mut log, log_path) =
+        common::create_test_log("launch_options_mouse_scroll_no_background_focus_change");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Setup: focus the first draft card and its AdvancedOptions button,
+    // then open the LaunchOptions modal from that card.
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Launch options modal should be open (log: {log_hint})",
+    );
+
+    let initial_focus = vm.focus_element;
+    writeln!(
+        log,
+        "Initial focus before scroll: {:?} (modal_state: {:?})",
+        initial_focus, vm.modal_state
+    )
+    .expect("write log");
+
+    // Scroll while the modal is open. Previously this would also change the
+    // dashboard focus via hierarchical navigation; now it should be confined
+    // to the modal only and not move the background task selection.
+    vm.update(Msg::MouseScrollDown).unwrap();
+    vm.update(Msg::MouseScrollUp).unwrap();
+
+    writeln!(
+        log,
+        "Focus after scroll: {:?} (modal_state: {:?})",
+        vm.focus_element, vm.modal_state
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should remain open after scroll (log: {log_hint})",
+    );
+    assert_eq!(
+        vm.focus_element, initial_focus,
+        "Dashboard focus should not change when scrolling with LaunchOptions modal open (log: {log_hint})",
+    );
+
+    println!("✓ Test passed. See log for details (if needed): {log_hint}");
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn arrow_keys_do_not_move_dashboard_focus_with_launch_options_open() {
+    let (mut log, log_path) =
+        common::create_test_log("launch_options_arrow_keys_no_background_focus_change");
+    let log_hint = log_path.display().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+
+    // Focus the first draft card and its AdvancedOptions button, then open the
+    // LaunchOptions modal from that card.
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::AdvancedOptionsButton;
+    }
+
+    let draft_id = vm.draft_cards[0].id.clone();
+    vm.open_launch_options_modal(draft_id);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Launch options modal should be open (log: {log_hint})",
+    );
+
+    let initial_focus = vm.focus_element;
+    writeln!(
+        log,
+        "Initial focus before arrow keys: {:?} (modal_state: {:?})",
+        initial_focus, vm.modal_state
+    )
+    .expect("write log");
+
+    // Send Up/Down arrow keys while the modal is open. These keys should be
+    // handled entirely by the modal's navigation logic and must not change the
+    // underlying dashboard focus.
+    let down_key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    let up_key = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+
+    let _ = vm.handle_key_event(down_key);
+    let _ = vm.handle_key_event(up_key);
+
+    writeln!(
+        log,
+        "Focus after arrow keys: {:?} (modal_state: {:?})",
+        vm.focus_element, vm.modal_state
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::LaunchOptions,
+        "Modal should remain open after arrow keys (log: {log_hint})",
+    );
+    assert_eq!(
+        vm.focus_element, initial_focus,
+        "Dashboard focus should not change when using Up/Down arrows with LaunchOptions modal open (log: {log_hint})",
+    );
+
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
