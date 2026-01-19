@@ -54,7 +54,7 @@ use ah_domain_types::TaskState;
 use ah_domain_types::task::ToolStatus;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_image::StatefulImage;
-use tracing::{debug, warn};
+use tracing::{trace, warn};
 
 // ============================================================================
 // CONTROL CONSTANTS
@@ -541,12 +541,12 @@ pub fn render(
                             MouseAction::ActivateAdvancedOptionsModal,
                         );
                         // Debug: log registered hit regions
-                        debug!("Registered button hit regions:");
-                        debug!("  Repository: {:?}", layout.repository_button);
-                        debug!("  Branch: {:?}", layout.branch_button);
-                        debug!("  Model: {:?}", layout.model_button);
-                        debug!("  Go: {:?}", layout.go_button);
-                        debug!("  Advanced Options: {:?}", layout.advanced_options_button);
+                        trace!("Registered button hit regions:");
+                        trace!("  Repository: {:?}", layout.repository_button);
+                        trace!("  Branch: {:?}", layout.branch_button);
+                        trace!("  Model: {:?}", layout.model_button);
+                        trace!("  Go: {:?}", layout.go_button);
+                        trace!("  Advanced Options: {:?}", layout.advanced_options_button);
                     }
                 }
             }
@@ -922,7 +922,7 @@ fn render_active_task_card(
                     // Debug: log raw thought before sanitization
                     // Use Unicode-aware character truncation to avoid panics on multi-byte chars
                     let thought_preview: String = thought.chars().take(100).collect();
-                    tracing::debug!(
+                    tracing::trace!(
                         "AgentThought before sanitization (len={}): {:?}",
                         thought.len(),
                         thought_preview
@@ -935,7 +935,7 @@ fn render_active_task_card(
                     // Debug: log after sanitization
                     // Use Unicode-aware character truncation to avoid panics on multi-byte chars
                     let sanitized_preview: String = sanitized_thought.chars().take(100).collect();
-                    tracing::debug!(
+                    tracing::trace!(
                         "AgentThought after sanitization (len={}): {:?}",
                         sanitized_thought.len(),
                         sanitized_preview
