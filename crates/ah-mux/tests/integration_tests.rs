@@ -1129,6 +1129,7 @@ mod tests {
         /// Comprehensive kitty test - requires GUI/X11 environment
         /// Run with: just test-mux-kitty (inside Xvfb)
         #[test]
+        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
         #[cfg(feature = "kitty")]
         #[serial_test::file_serial]
         fn test_kitty_comprehensive() {
@@ -1143,6 +1144,7 @@ mod tests {
         /// Comprehensive wezterm test - requires GUI/X11 environment
         /// Run with: just test-mux-wezterm (inside Xvfb)
         #[test]
+        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
         #[cfg(feature = "wezterm")]
         #[serial_test::file_serial]
         fn test_wezterm_comprehensive() {
@@ -1157,6 +1159,7 @@ mod tests {
         /// Comprehensive tilix test - requires GUI/X11 environment
         /// Run with: just test-mux-tilix (inside Xvfb)
         #[test]
+        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
         #[cfg(all(target_os = "linux", feature = "tilix"))]
         #[serial_test::file_serial]
         fn test_tilix_comprehensive() {
