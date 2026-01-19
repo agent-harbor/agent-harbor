@@ -8,11 +8,13 @@
 //! - Discovering and identifying test functions in parsed JSON
 //! - Building structured test catalogs from workspace sources
 //! - Filtering and querying tests by attributes, module paths, and names
+//! - Parsing directive metadata from test documentation comments
 //!
 //! # Modules
 //!
 //! - [`parse`] - JSON parsing for rustdoc output files
 //! - [`test_discovery`] - Test function identification and attribute extraction
+//! - [`directives`] - Directive parsing from doc comments (tags, owner, ticket, timeout)
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
 //!
 //! # Usage
@@ -75,5 +77,6 @@
 //! ```
 
 pub mod build;
+pub mod directives;
 pub mod parse;
 pub mod test_discovery;

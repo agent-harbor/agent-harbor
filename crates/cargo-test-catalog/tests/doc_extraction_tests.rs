@@ -660,22 +660,27 @@ fn test_extract_docs_direct() -> Result<()> {
 /// Test that DocComment implements PartialEq correctly.
 #[test]
 fn test_doc_comment_equality() {
+    use cargo_test_catalog::directives::ParsedDirectives;
+
     let doc1 = DocComment {
         summary: Some("Summary".to_string()),
         details_markdown: Some("Details".to_string()),
         raw: Some("Raw".to_string()),
+        directives: ParsedDirectives::default(),
     };
 
     let doc2 = DocComment {
         summary: Some("Summary".to_string()),
         details_markdown: Some("Details".to_string()),
         raw: Some("Raw".to_string()),
+        directives: ParsedDirectives::default(),
     };
 
     let doc3 = DocComment {
         summary: Some("Different".to_string()),
         details_markdown: Some("Details".to_string()),
         raw: Some("Raw".to_string()),
+        directives: ParsedDirectives::default(),
     };
 
     assert_eq!(doc1, doc2, "Equal DocComments should be equal");
@@ -686,7 +691,7 @@ fn test_doc_comment_equality() {
 // Test: DocComment default
 // =============================================================================
 
-/// Test that DocComment::default() returns all None values.
+/// Test that DocComment::default() returns all None values and empty directives.
 #[test]
 fn test_doc_comment_default_values() {
     let doc = DocComment::default();
@@ -697,4 +702,20 @@ fn test_doc_comment_default_values() {
         "Default details should be None"
     );
     assert!(doc.raw.is_none(), "Default raw should be None");
+    assert!(
+        doc.directives.tags.is_empty(),
+        "Default directives should have no tags"
+    );
+    assert!(
+        doc.directives.owner.is_none(),
+        "Default directives should have no owner"
+    );
+    assert!(
+        doc.directives.ticket.is_none(),
+        "Default directives should have no ticket"
+    );
+    assert!(
+        doc.directives.timeout.is_none(),
+        "Default directives should have no timeout"
+    );
 }
