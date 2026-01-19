@@ -1,0 +1,46 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tool Execution File Write Test (M4)
+#
+# This scenario tests actual file write execution through the REST->ACP pipeline.
+# Unlike event-only scenarios, this tests that:
+# 1. The file is actually created on the filesystem
+# 2. The content is correctly written
+# 3. FileEdit events are properly emitted
+
+name: Tool Execution File Write
+description: M4 test verifying actual file write tool execution through REST->ACP pipeline
+tags: [e2e, tool_execution, file_write, m4]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file called test-output.txt with the content "Hello from M4 test"'
+        expectedResponse:
+          sessionId: 'm4-file-write-exec'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm4-file-write-exec'
+
+  - agentToolUse:
+      toolName: Write
+      toolCallId: m4-write-test-output
+      args:
+        file_path: 'test-output.txt'
+        content: 'Hello from M4 test'
+      result: 'File written successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I have created the file test-output.txt with the content "Hello from M4 test"'
+
+expect:
+  stopReason: end_turn

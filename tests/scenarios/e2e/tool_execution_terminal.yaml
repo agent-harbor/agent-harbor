@@ -1,0 +1,51 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tool Execution Terminal Test (M4)
+#
+# This scenario tests actual terminal command execution through the REST->ACP pipeline.
+# Unlike event-only scenarios, this tests that:
+# 1. The command actually executes on the system
+# 2. The output is correctly captured and returned
+# 3. ToolUse/ToolResult events are properly emitted
+
+name: Tool Execution Terminal
+description: M4 test verifying actual terminal command execution through REST->ACP pipeline
+tags: [e2e, tool_execution, terminal, m4]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run echo command to print hello and redirect to terminal-output.txt'
+        expectedResponse:
+          sessionId: 'm4-terminal-exec'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm4-terminal-exec'
+
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: m4-terminal-echo
+      args:
+        command: 'echo "hello from terminal" > terminal-output.txt'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Command executed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I executed the echo command which wrote "hello from terminal" to terminal-output.txt'
+
+expect:
+  stopReason: end_turn

@@ -1,0 +1,51 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Tool Execution File Read Test (M4)
+#
+# This scenario tests actual file read execution through the REST->ACP pipeline.
+# Unlike event-only scenarios, this tests that:
+# 1. The file actually exists and is read from the filesystem
+# 2. The correct content is returned to the agent
+# 3. FileRead events are properly emitted
+
+name: Tool Execution File Read
+description: M4 test verifying actual file read tool execution through REST->ACP pipeline
+tags: [e2e, tool_execution, file_read, m4]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read the test-input.txt file and tell me what it contains'
+        expectedResponse:
+          sessionId: 'm4-file-read-exec'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm4-file-read-exec'
+
+  # Agent reads the pre-created test file
+  - agentFileReads:
+      files:
+        - path: 'test-input.txt'
+          expectedContent: 'Test content for file read verification'
+
+  - agentToolUse:
+      toolName: Read
+      toolCallId: m4-read-test-input
+      args:
+        file_path: 'test-input.txt'
+      result: 'Test content for file read verification'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'The file test-input.txt contains: "Test content for file read verification"'
+
+expect:
+  stopReason: end_turn
