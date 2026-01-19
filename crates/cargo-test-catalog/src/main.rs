@@ -30,6 +30,7 @@ use cargo_test_catalog::export;
 use cargo_test_catalog::filter::FilterConfig;
 use cargo_test_catalog::lint;
 use cargo_test_catalog::list;
+use cargo_test_catalog::nextest_filter;
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
@@ -78,6 +79,22 @@ enum Commands {
     /// naming conventions, missing timeout attributes, or other configurable
     /// best practice rules.
     Lint(LintArgs),
+
+    /// Generate nextest filter expressions from catalog queries.
+    ///
+    /// This command queries the test catalog and generates a nextest-compatible
+    /// filter expression that can be used with `cargo nextest run -E`.
+    ///
+    /// # Example
+    ///
+    /// ```bash
+    /// # Run tests with a specific tag
+    /// cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
+    ///
+    /// # Run only external YAML tests
+    /// cargo nextest run -E "$(cargo test-catalog nextest-filter --external-only)"
+    /// ```
+    NextestFilter(NextestFilterArgs),
 }
 
 /// Arguments for the `build` subcommand.
@@ -198,6 +215,47 @@ struct LintArgs {
     check_tests: bool,
 }
 
+/// Arguments for the `nextest-filter` subcommand.
+///
+/// Generate nextest filter expressions from catalog queries. The output can be
+/// passed directly to `cargo nextest run -E "<filter>"`.
+#[derive(Parser)]
+struct NextestFilterArgs {
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Filter tests by tag (repeatable, uses AND semantics).
+    ///
+    /// Multiple `--tag` flags require ALL tags to be present on a test.
+    /// Example: `--tag slow --tag integration` matches tests with both tags.
+    #[arg(long, short = 't')]
+    tag: Vec<String>,
+
+    /// Filter tests by package name (exact match).
+    #[arg(long)]
+    package: Option<String>,
+
+    /// Include only external YAML tests (tests with `ext::` prefix).
+    ///
+    /// This is mutually exclusive with `--rustdoc-only`.
+    #[arg(long, conflicts_with = "rustdoc_only")]
+    external_only: bool,
+
+    /// Include only rustdoc-discovered tests (excludes external YAML tests).
+    ///
+    /// This is mutually exclusive with `--external-only`.
+    #[arg(long, conflicts_with = "external_only")]
+    rustdoc_only: bool,
+
+    /// Path to discover external YAML test definitions.
+    ///
+    /// If provided, YAML test definition files will be discovered from this
+    /// directory and included in the filter generation.
+    #[arg(long)]
+    yaml_path: Option<String>,
+}
+
 fn main() -> ExitCode {
     // Handle cargo subcommand invocation style.
     // When invoked as `cargo test-catalog build`, cargo passes:
@@ -245,6 +303,7 @@ fn run_command(command: Commands) -> anyhow::Result<()> {
         Commands::List(args) => run_list(args),
         Commands::Export(args) => run_export(args),
         Commands::Lint(args) => run_lint(args),
+        Commands::NextestFilter(args) => run_nextest_filter(args),
     }
 }
 
@@ -456,6 +515,57 @@ fn run_lint(args: LintArgs) -> anyhow::Result<()> {
         // Use a custom error type that main() can detect
         return Err(LintExitError { code: exit_code }.into());
     }
+
+    Ok(())
+}
+
+/// Generate a nextest filter expression from catalog queries.
+///
+/// This command queries the test catalog based on the provided filters
+/// and generates a nextest-compatible filter expression. The output
+/// is a single line that can be used with `cargo nextest run -E`.
+///
+/// # Example
+///
+/// ```bash
+/// cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
+/// ```
+fn run_nextest_filter(args: NextestFilterArgs) -> anyhow::Result<()> {
+    use cargo_test_catalog::catalog::Origin;
+
+    // Resolve the workspace path
+    let workspace_path = match &args.path {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            std::fs::canonicalize(&path)
+                .with_context(|| format!("Failed to resolve workspace path: {}", path.display()))?
+        }
+        None => std::env::current_dir().context("Failed to get current directory")?,
+    };
+
+    // Determine origin filter based on flags
+    let origin_filter = if args.external_only {
+        Some(Origin::ExternalYaml)
+    } else if args.rustdoc_only {
+        Some(Origin::Rustdoc)
+    } else {
+        None
+    };
+
+    // Build the configuration
+    let config = nextest_filter::NextestFilterConfig {
+        workspace_path,
+        tags: args.tag,
+        package: args.package,
+        origin: origin_filter,
+        yaml_path: args.yaml_path.map(PathBuf::from),
+    };
+
+    // Execute the nextest-filter command
+    let filter_expr = nextest_filter::run_nextest_filter(&config)?;
+
+    // Output the filter expression (single line, no trailing newline for shell substitution)
+    print!("{}", filter_expr);
 
     Ok(())
 }

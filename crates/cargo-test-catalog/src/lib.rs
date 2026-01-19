@@ -21,6 +21,7 @@
 //! - [`lint`] - Linter infrastructure for test catalog validation
 //! - [`yaml`] - YAML schema for external test definitions
 //! - [`execution`] - External test execution with timeout support
+//! - [`nextest_filter`] - Generate nextest filter expressions from catalog queries
 //!
 //! # Usage
 //!
@@ -89,6 +90,7 @@ pub mod export;
 pub mod filter;
 pub mod lint;
 pub mod list;
+pub mod nextest_filter;
 pub mod parse;
 pub mod test_discovery;
 pub mod yaml;

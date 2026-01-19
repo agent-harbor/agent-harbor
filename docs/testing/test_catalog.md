@@ -428,8 +428,95 @@ Both errors and warnings cause exit code 1 by default.
 
 7. **Use consistent tag vocabulary**: Establish team conventions for common tags and stick to them.
 
+## Nextest Filtering
+
+The test catalog integrates with [nextest](https://nexte.st/) to enable running specific tests based on catalog metadata. The `nextest-filter` subcommand generates filter expressions compatible with `cargo nextest run -E`.
+
+### Generate Filter Expressions
+
+```bash
+# Generate a filter for tests with a specific tag
+cargo test-catalog nextest-filter --tag slow
+
+# Generate a filter for multiple tags (AND semantics)
+cargo test-catalog nextest-filter --tag slow --tag integration
+
+# Generate a filter for external YAML tests only
+cargo test-catalog nextest-filter --external-only
+
+# Generate a filter for rustdoc tests only
+cargo test-catalog nextest-filter --rustdoc-only
+
+# Filter by package
+cargo test-catalog nextest-filter --package my_crate --tag smoke
+```
+
+### Running Tests with nextest
+
+The output of `nextest-filter` can be used directly with `cargo nextest run -E`:
+
+```bash
+# Run all tests with the "slow" tag
+cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
+
+# Run only external YAML tests
+cargo nextest run -E "$(cargo test-catalog nextest-filter --external-only)"
+
+# Combine with other nextest filters
+cargo nextest run -E "$(cargo test-catalog nextest-filter --tag smoke) & !test(/flaky/)"
+```
+
+### Filter Expression Format
+
+The generated filter expressions use nextest's filter language:
+
+- Single test: `test(/^ext::api_smoke$/)`
+- Multiple tests: `(test(/^ext::api_smoke$/) | test(/^ext::db_migration$/))`
+- No matches: `none()`
+
+The patterns use anchored regex (`^...$`) to ensure exact test name matching.
+
+### External Test Naming Convention
+
+External tests defined in YAML files are run through a test harness that names them with an `ext::` prefix. For example:
+
+- YAML test ID: `api_smoke`
+- Harness test name: `ext::api_smoke`
+- Filter pattern: `test(/^ext::api_smoke$/)`
+
+This naming convention allows easy filtering of external tests versus rustdoc-discovered tests.
+
+### Typical Workflow
+
+1. **Build the catalog** (if not already done):
+
+   ```bash
+   cargo test-catalog build
+   ```
+
+2. **List available tests and tags**:
+
+   ```bash
+   cargo test-catalog list --tag slow
+   ```
+
+3. **Run filtered tests with nextest**:
+
+   ```bash
+   cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
+   ```
+
+4. **Combine with CI pipelines**:
+   ```yaml
+   # Example GitHub Actions step
+   - name: Run slow tests
+     run: |
+       cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
+   ```
+
 ## References
 
 - Directive format inspired by JSDoc and similar documentation systems
 - Tag slug validation pattern: `^[a-z0-9][a-z0-9_-]{0,31}$`
 - Catalog schema version: 1
+- [Nextest filter documentation](https://nexte.st/docs/filtersets/reference/)
