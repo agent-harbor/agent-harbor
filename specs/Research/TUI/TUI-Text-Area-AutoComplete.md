@@ -67,12 +67,12 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 ---
 
-### 1.1 Free text autocompletion
+### 1.1 Workspace terms (free text autocompletion)
 
 #### Availability & activation
 
 - When the user types **plain arguments** (i.e., not after the `@`, `/`, or `` ` `` triggers), the CLI offers completions for the **current token**.
-- Autocompletion is active when the **cursor is at the end** of the input token.
+- Autocompletion is active only when the **cursor is at the end** of the input token.
 
 #### Candidate set
 
@@ -80,7 +80,7 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 #### Matching
 
-- Suggestions are matched using **prefix-only**, **case-sensitive** comparison.
+- Suggestions are matched using **prefix-only**, **case-insensitive** comparison.
 
 #### Dropdown UI
 
@@ -90,7 +90,6 @@ This guide shows exactly how to implement auto-completion-style, inline autocomp
 
 - **Accept:** `Tab` inserts only the **remainder of the current token** (no multi-token/phrase insertion, no partial accept).
 - **Dismiss:** `Esc` closes the dropdown without inserting anything.
-- **No suggestion:** `Tab` does nothing.
 
 #### Rendering & performance
 
