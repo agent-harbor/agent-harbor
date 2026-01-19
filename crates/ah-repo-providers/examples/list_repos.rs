@@ -1,15 +1,16 @@
 // Copyright (C) 2024 Metacraft Labs
 // SPDX-License-Identifier: Apache-2.0
 
-//! Example: Repository Registry Demo
+//! Example: Repository Discovery with LocalProvider
 //!
-//! This demonstrates the RepositoryRegistry from Milestone 1.3, showcasing:
-//! - Adding repositories to the catalog
-//! - Retrieving by ID and path
-//! - Searching repositories
-//! - Cache management (TTL, LRU eviction)
-//! - Persistence across operations
-//! - Concurrent access
+//! This demonstrates the LocalProvider from Milestone 2.1 and 2.2, showcasing:
+//! - Automatic discovery of VCS repositories from local filesystem
+//! - Integration with RepositoryRegistry
+//! - Parallel scanning with rayon
+//! - VCS detection (Git, Mercurial, Bazaar, Fossil)
+//! - Metadata extraction (remote URL, branch, state)
+//! - Exclusion patterns (node_modules, target, etc.)
+//! - Search and retrieval of discovered repositories
 //!
 //! Run with:
 //! ```bash
@@ -18,319 +19,272 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use ah_core::repository::{
-    RepositoryInfo, RepositoryRegistry, RepositoryRegistryConfig, RepositoryState,
-};
+use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_local_db::connection::Database;
-use ah_repo::VcsType;
+use ah_repo_providers::LocalProvider;
+use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("🗄️  Repository Registry Demo (Milestone 1.3)\n");
+    // Enable logging for better visibility
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .init();
+
+    println!("🔍 LocalProvider Discovery Demo (Milestones 2.1 & 2.2)\n");
     println!("═══════════════════════════════════════════════════════════\n");
 
     // Create in-memory database for demo
     let db = Database::open_in_memory()?;
 
-    // Configure registry with shorter TTL for demo purposes
+    // Configure registry
     let config = RepositoryRegistryConfig {
-        cache_ttl: Duration::from_secs(2), // Short TTL for demo
-        max_cached_repos: 5,               // Small cache to demonstrate LRU
+        cache_ttl: Duration::from_secs(300),
+        max_cached_repos: 100,
         ..Default::default()
     };
 
     let registry = RepositoryRegistry::new(db, config)?;
+    println!("✅ Registry initialized\n");
 
-    println!("✅ Registry initialized");
-    println!("   Cache TTL: 2 seconds");
-    println!("   Max cached repos: 5");
-    println!();
-
-    // Demo 1: Adding repositories
-    println!("📝 Demo 1: Adding Repositories");
+    // Demo 1: Configure LocalProvider
+    println!("📝 Demo 1: Configure LocalProvider");
     println!("───────────────────────────────────────────────────────────");
-    add_sample_repositories(&registry).await?;
+    let provider = configure_local_provider()?;
+    registry.register_provider(Arc::new(provider));
     println!();
 
-    // Demo 2: Retrieving repositories
-    println!("🔍 Demo 2: Retrieving Repositories");
+    // Demo 2: Discover repositories
+    println!("🔎 Demo 2: Discover Repositories");
     println!("───────────────────────────────────────────────────────────");
-    demonstrate_retrieval(&registry).await?;
+    let discovered_count = discover_repositories(&registry).await?;
     println!();
 
-    // Demo 3: Searching
-    println!("🔎 Demo 3: Searching Repositories");
+    // Demo 3: List discovered repositories
+    println!("📚 Demo 3: List Discovered Repositories");
     println!("───────────────────────────────────────────────────────────");
-    demonstrate_search(&registry).await?;
+    list_repositories(&registry).await?;
     println!();
 
-    // Demo 4: Cache management
-    println!("💾 Demo 4: Cache Management");
+    // Demo 4: Search repositories
+    println!("🔍 Demo 4: Search Repositories");
     println!("───────────────────────────────────────────────────────────");
-    demonstrate_cache_management(&registry).await?;
+    search_repositories(&registry).await?;
     println!();
 
-    // Demo 5: Updates and touch
-    println!("✏️  Demo 5: Updates and Touch Operations");
-    println!("───────────────────────────────────────────────────────────");
-    demonstrate_updates(&registry).await?;
-    println!();
-
-    // Demo 6: Persistence
-    println!("💽 Demo 6: Persistence (Cache Invalidation)");
-    println!("───────────────────────────────────────────────────────────");
-    demonstrate_persistence(&registry).await?;
-    println!();
+    // Demo 5: Get repository details
+    if discovered_count > 0 {
+        println!("📖 Demo 5: Repository Details");
+        println!("───────────────────────────────────────────────────────────");
+        show_repository_details(&registry).await?;
+        println!();
+    }
 
     println!("═══════════════════════════════════════════════════════════");
-    println!("✨ All demos complete!");
+    println!("✨ Discovery complete!");
     println!("\n💡 Key Features Demonstrated:");
-    println!("   ✓ CRUD operations with automatic persistence");
-    println!("   ✓ Dual caching (repositories + VcsRepo)");
-    println!("   ✓ TTL-based cache expiration");
-    println!("   ✓ LRU eviction at capacity");
-    println!("   ✓ Path-based indexing");
-    println!("   ✓ Full-text search");
-    println!("   ✓ Thread-safe concurrent access");
+    println!("   ✓ LocalProvider configuration");
+    println!("   ✓ Automatic VCS detection (Git, Hg, Bzr, Fossil)");
+    println!("   ✓ Parallel filesystem scanning");
+    println!("   ✓ Metadata extraction (remote, branch, state)");
+    println!("   ✓ Exclusion patterns");
+    println!("   ✓ Integration with RepositoryRegistry");
+    println!("   ✓ Search and retrieval");
 
     Ok(())
 }
 
-async fn add_sample_repositories(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    let repos = vec![
-        create_repo(
-            "repo-1",
-            "Agent Harbor",
-            "/home/user/agent-harbor",
-            "git",
-            Some("https://github.com/metacraft/agent-harbor.git"),
-            "main",
-        ),
-        create_repo(
-            "repo-2",
-            "Nimbus",
-            "/home/user/nimbus",
-            "git",
-            Some("https://github.com/metacraft/nimbus.git"),
-            "develop",
-        ),
-        create_repo(
-            "repo-3",
-            "Docs Site",
-            "/home/user/docs",
-            "git",
-            None,
-            "main",
-        ),
-        create_repo(
-            "repo-4",
-            "Legacy Project",
-            "/home/user/legacy",
-            "hg",
-            None,
-            "default",
-        ),
-        create_repo(
-            "repo-5",
-            "Harbor CLI",
-            "/home/user/harbor-cli",
-            "git",
-            Some("https://github.com/metacraft/harbor-cli.git"),
-            "main",
-        ),
-        create_repo(
-            "repo-6",
-            "Test Suite",
-            "/home/user/test-suite",
-            "git",
-            None,
-            "main",
-        ),
-    ];
+fn configure_local_provider() -> anyhow::Result<LocalProvider> {
+    // Determine scan paths
+    let scan_paths: Vec<PathBuf> = if let Ok(workspace) = env::var("AH_WORKSPACE") {
+        vec![PathBuf::from(workspace)]
+    } else {
+        // Default: scan current directory and common code locations
+        let mut paths = vec![env::current_dir()?];
 
-    for (i, mut repo) in repos.into_iter().enumerate() {
-        // Add some metadata
-        repo.set_metadata("project".to_string(), format!("Project {}", i + 1));
-        repo.set_metadata(
-            "team".to_string(),
-            if i % 2 == 0 { "core" } else { "platform" }.to_string(),
-        );
-
-        registry.add(repo.clone()).await?;
-        println!("   ✓ Added: {} ({})", repo.name, repo.id);
-    }
-
-    let total = registry.list_all().await?.len();
-    println!("\n   📊 Total repositories: {}", total);
-    println!("   💾 Cache size: {}", registry.cache_size());
-
-    Ok(())
-}
-
-async fn demonstrate_retrieval(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    // Get by ID
-    if let Some(repo) = registry.get_by_id("repo-1").await? {
-        println!("   ✓ Retrieved by ID: {}", repo.name);
-        println!("     Path: {}", repo.path.display());
-        println!("     VCS: {:?}", repo.vcs_type);
-        if let Some(url) = &repo.remote_url {
-            println!("     Remote: {}", url);
+        // Try to expand common code directories
+        for candidate in ["~/code", "~/projects", "~/repos"] {
+            if let Ok(expanded) = shellexpand::full(candidate) {
+                let path = PathBuf::from(expanded.as_ref());
+                if path.exists() {
+                    paths.push(path);
+                }
+            }
         }
-    }
-    println!();
-
-    // Get by path
-    if let Some(repo) = registry.get_by_path("/home/user/nimbus").await? {
-        println!("   ✓ Retrieved by path: {}", repo.name);
-        println!("     ID: {}", repo.id);
-        println!("     State: {}", repo.state);
-    }
-    println!();
-
-    // List all
-    let all_repos = registry.list_all().await?;
-    println!("   ✓ Listed all: {} repositories", all_repos.len());
-    println!("   💾 Cache size after listing: {}", registry.cache_size());
-
-    Ok(())
-}
-
-async fn demonstrate_search(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    // Search for "harbor"
-    let results = registry.search("harbor").await?;
-    println!("   🔎 Search 'harbor': {} results", results.len());
-    for repo in results {
-        println!("     • {} ({})", repo.name, repo.path.display());
-    }
-    println!();
-
-    // Search for "nimbus"
-    let results = registry.search("nimbus").await?;
-    println!("   🔎 Search 'nimbus': {} results", results.len());
-    for repo in results {
-        println!("     • {} ({})", repo.name, repo.path.display());
-    }
-
-    Ok(())
-}
-
-async fn demonstrate_cache_management(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    println!("   Initial cache size: {}", registry.cache_size());
-    println!();
-
-    // LRU eviction demo
-    println!("   💡 Note: Cache max is 5, we added 6 repos");
-    println!("   Cache should have evicted oldest entry (LRU)");
-    println!("   Current cache size: {}", registry.cache_size());
-    println!();
-
-    // TTL expiration demo
-    println!("   ⏱️  Waiting 3 seconds for TTL expiration (TTL = 2s)...");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    registry.evict_expired();
-    println!("   ✓ Evicted expired entries");
-    println!("   Cache size after eviction: {}", registry.cache_size());
-    println!();
-
-    // Re-populate cache
-    let _ = registry.get_by_id("repo-1").await?;
-    let _ = registry.get_by_id("repo-2").await?;
-    println!("   ✓ Re-populated cache with 2 entries");
-    println!("   Cache size: {}", registry.cache_size());
-
-    Ok(())
-}
-
-async fn demonstrate_updates(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    // Update repository
-    if let Some(mut repo) = registry.get_by_id("repo-1").await? {
-        println!("   Original name: {}", repo.name);
-        println!("   Original state: {}", repo.state);
-        println!();
-
-        repo.name = "Agent Harbor (Updated)".to_string();
-        repo.state = RepositoryState::Healthy;
-        repo.current_branch = Some("feature/multi-repo".to_string());
-
-        registry.update(repo).await?;
-        println!("   ✓ Updated repository");
-
-        // Verify update
-        if let Some(updated) = registry.get_by_id("repo-1").await? {
-            println!("   New name: {}", updated.name);
-            println!("   New state: {}", updated.state);
-            println!(
-                "   New branch: {}",
-                updated.current_branch.as_deref().unwrap_or("N/A")
-            );
-        }
-    }
-    println!();
-
-    // Touch operation
-    println!("   ⏱️  Touch operation (update timestamp)...");
-    registry.touch("repo-2").await?;
-    println!("   ✓ Touched repo-2 (last_accessed updated)");
-
-    Ok(())
-}
-
-async fn demonstrate_persistence(registry: &RepositoryRegistry) -> anyhow::Result<()> {
-    println!(
-        "   Cache size before invalidation: {}",
-        registry.cache_size()
-    );
-
-    // Invalidate all caches
-    registry.invalidate_cache();
-    println!("   ✓ Invalidated all caches");
-    println!(
-        "   Cache size after invalidation: {}",
-        registry.cache_size()
-    );
-    println!();
-
-    // Data should still be accessible from database
-    if let Some(repo) = registry.get_by_id("repo-1").await? {
-        println!("   ✓ Retrieved from database after cache clear");
-        println!("     Name: {}", repo.name);
-        println!("     (Data persisted correctly!)");
-        println!();
-        println!("   Cache size after DB reload: {}", registry.cache_size());
-    }
-
-    Ok(())
-}
-
-fn create_repo(
-    id: &str,
-    name: &str,
-    path: &str,
-    vcs: &str,
-    remote: Option<&str>,
-    branch: &str,
-) -> RepositoryInfo {
-    let vcs_type = match vcs {
-        "git" => VcsType::Git,
-        "hg" => VcsType::Hg,
-        "bzr" => VcsType::Bzr,
-        "fossil" => VcsType::Fossil,
-        _ => VcsType::Git,
+        paths
     };
 
-    let mut repo = RepositoryInfo::new(
-        id.to_string(),
-        name.to_string(),
-        PathBuf::from(path),
-        vcs_type,
+    println!("   📂 Scan paths:");
+    for path in &scan_paths {
+        println!("      • {}", path.display());
+    }
+    println!();
+
+    // Configure with common exclusions
+    let exclude_patterns = vec![
+        "node_modules".to_string(),
+        "target".to_string(),
+        ".cargo".to_string(),
+        ".npm".to_string(),
+        ".cache".to_string(),
+        "vendor".to_string(),
+        "build".to_string(),
+        "dist".to_string(),
+        ".next".to_string(),
+        ".nuxt".to_string(),
+        "__pycache__".to_string(),
+        ".venv".to_string(),
+        "venv".to_string(),
+    ];
+
+    println!("   ⚙️  Configuration:");
+    println!("      Max depth: 4");
+    println!("      Follow symlinks: false");
+    println!(
+        "      Exclude patterns: {} patterns",
+        exclude_patterns.len()
     );
+    println!();
 
-    repo.remote_url = remote.map(|s| s.to_string());
-    repo.current_branch = Some(branch.to_string());
-    repo.state = RepositoryState::Healthy;
+    Ok(LocalProvider::new(scan_paths)
+        .with_max_depth(4)
+        .with_exclude_patterns(exclude_patterns)
+        .with_follow_symlinks(false))
+}
 
-    repo
+async fn discover_repositories(registry: &RepositoryRegistry) -> anyhow::Result<usize> {
+    println!("   🔍 Starting discovery...");
+    let start = std::time::Instant::now();
+
+    let count = registry.discover_all().await?;
+
+    let duration = start.elapsed();
+    println!("   ✅ Discovery complete!");
+    println!("      Repositories found: {}", count);
+    println!("      Time elapsed: {:?}", duration);
+    println!("      Cache size: {}", registry.cache_size());
+
+    Ok(count)
+}
+
+async fn list_repositories(registry: &RepositoryRegistry) -> anyhow::Result<()> {
+    let repos = registry.list_all().await?;
+
+    if repos.is_empty() {
+        println!("   ℹ️  No repositories discovered");
+        println!("      Try setting AH_WORKSPACE environment variable");
+        println!("      or ensure you have Git repositories in:");
+        println!("      • Current directory");
+        println!("      • ~/code");
+        println!("      • ~/projects");
+        println!("      • ~/repos");
+        return Ok(());
+    }
+
+    println!("   📊 Total repositories: {}", repos.len());
+    println!();
+
+    // Group by VCS type
+    let mut by_vcs = std::collections::HashMap::new();
+    for repo in &repos {
+        *by_vcs.entry(format!("{:?}", repo.vcs_type)).or_insert(0) += 1;
+    }
+
+    println!("   📈 By VCS type:");
+    for (vcs, count) in by_vcs {
+        println!("      {} repositories: {}", vcs, count);
+    }
+    println!();
+
+    // Show first 5 repositories
+    println!("   📝 Sample repositories:");
+    for (i, repo) in repos.iter().take(5).enumerate() {
+        println!("      {}. {} ({:?})", i + 1, repo.name, repo.vcs_type);
+        println!("         Path: {}", repo.path.display());
+        if let Some(url) = &repo.remote_url {
+            println!("         Remote: {}", url);
+        }
+        if let Some(branch) = &repo.current_branch {
+            println!("         Branch: {}", branch);
+        }
+        println!("         State: {}", repo.state);
+        println!();
+    }
+
+    if repos.len() > 5 {
+        println!("      ... and {} more", repos.len() - 5);
+    }
+
+    Ok(())
+}
+
+async fn search_repositories(registry: &RepositoryRegistry) -> anyhow::Result<()> {
+    // Try searching for common terms
+    let search_terms = vec!["agent", "harbor", "test", "cli", "api"];
+
+    for term in search_terms {
+        let results = registry.search(term).await?;
+        if !results.is_empty() {
+            println!("   🔎 Search '{}': {} result(s)", term, results.len());
+            for repo in results.iter().take(3) {
+                println!("      • {} ({})", repo.name, repo.path.display());
+            }
+            if results.len() > 3 {
+                println!("      ... and {} more", results.len() - 3);
+            }
+            println!();
+            break; // Show only first successful search
+        }
+    }
+
+    Ok(())
+}
+
+async fn show_repository_details(registry: &RepositoryRegistry) -> anyhow::Result<()> {
+    let repos = registry.list_all().await?;
+
+    if let Some(repo) = repos.first() {
+        println!("   📖 Detailed view of: {}", repo.name);
+        println!("      ─────────────────────────────────────────────");
+        println!("      ID: {}", repo.id);
+        println!("      Path: {}", repo.path.display());
+        println!("      VCS Type: {:?}", repo.vcs_type);
+        println!("      State: {}", repo.state);
+
+        if let Some(url) = &repo.remote_url {
+            println!("      Remote URL: {}", url);
+        }
+
+        if let Some(branch) = &repo.current_branch {
+            println!("      Current Branch: {}", branch);
+        }
+
+        if !repo.metadata.is_empty() {
+            println!("      Metadata:");
+            for (key, value) in &repo.metadata {
+                println!("         {}: {}", key, value);
+            }
+        }
+
+        // Show a few more interesting repos if available
+        println!();
+        if repos.len() > 1 {
+            println!("   📚 Additional repositories:");
+            for (i, repo) in repos.iter().skip(1).take(3).enumerate() {
+                println!(
+                    "      {}. {} ({:?}) - {}",
+                    i + 2,
+                    repo.name,
+                    repo.vcs_type,
+                    repo.path.display()
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
