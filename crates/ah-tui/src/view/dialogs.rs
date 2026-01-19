@@ -1096,11 +1096,11 @@ pub fn render_model_selection_modal_with_hit_regions(
 
         for (i, (global_idx, option_item)) in visible_options.into_iter().enumerate() {
             let y = options_area.y + i as u16;
-            // Shared layout: [name column] [count] [-] [+]
+            // Shared layout: [name column] [-] [count] [+]
             let model_name_width = options_area.width.saturating_sub(8); // Reserve space for count and buttons
-            let count_x = options_area.x + model_name_width;
-            let minus_x = count_x + 3;
-            let plus_x = minus_x + 2;
+            let minus_x = options_area.x + model_name_width;
+            let count_x = minus_x + 2;
+            let plus_x = count_x + 3;
 
             match option_item {
                 crate::view_model::agents_selector_model::FilteredOption::Option {
