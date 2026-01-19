@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Interactive demo of the repository catalog API
 # Run: ./crates/ah-repo-providers/demo-interactive.sh
 
@@ -10,7 +13,7 @@ echo "🎯 Creating interactive demo..."
 echo
 
 # Create a temporary test program
-cat > /tmp/repo_catalog_demo.rs <<'RUST'
+cat >/tmp/repo_catalog_demo.rs <<'RUST'
 use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 use ah_repo::VcsType;
 use ah_repo_providers::FilesystemProvider;
@@ -118,24 +121,24 @@ RUST
 
 echo "📦 Compiling demo..."
 rustc --edition 2021 \
-    -L target/debug/deps \
-    --extern ah_core=target/debug/libah_core.rlib \
-    --extern ah_repo=target/debug/libah_repo.rlib \
-    --extern ah_repo_providers=target/debug/libah_repo_providers.rlib \
-    --extern tokio=target/debug/deps/libtokio-*.rlib \
-    --extern anyhow=target/debug/deps/libanyhow-*.rlib \
-    --extern serde_json=target/debug/deps/libserde_json-*.rlib \
-    /tmp/repo_catalog_demo.rs \
-    -o /tmp/repo_catalog_demo 2>/dev/null || {
-    
-    echo "⚠️  Direct compilation failed. Using cargo run instead..."
-    echo
-    
-    # Fallback: create a temp crate
-    mkdir -p /tmp/repo_demo
-    cd /tmp/repo_demo
-    
-    cat > Cargo.toml <<'EOF'
+  -L target/debug/deps \
+  --extern ah_core=target/debug/libah_core.rlib \
+  --extern ah_repo=target/debug/libah_repo.rlib \
+  --extern ah_repo_providers=target/debug/libah_repo_providers.rlib \
+  --extern tokio=target/debug/deps/libtokio-*.rlib \
+  --extern anyhow=target/debug/deps/libanyhow-*.rlib \
+  --extern serde_json=target/debug/deps/libserde_json-*.rlib \
+  /tmp/repo_catalog_demo.rs \
+  -o /tmp/repo_catalog_demo 2>/dev/null || {
+
+  echo "⚠️  Direct compilation failed. Using cargo run instead..."
+  echo
+
+  # Fallback: create a temp crate
+  mkdir -p /tmp/repo_demo
+  cd /tmp/repo_demo
+
+  cat >Cargo.toml <<'EOF'
 [package]
 name = "repo-demo"
 version = "0.1.0"
@@ -149,13 +152,13 @@ tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
 serde_json = "1.0"
 EOF
-    
-    mkdir -p src
-    cp /tmp/repo_catalog_demo.rs src/main.rs
-    
-    cargo run -q
-    
-    exit 0
+
+  mkdir -p src
+  cp /tmp/repo_catalog_demo.rs src/main.rs
+
+  cargo run -q
+
+  exit 0
 }
 
 echo "✅ Compilation successful"

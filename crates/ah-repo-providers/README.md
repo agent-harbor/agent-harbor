@@ -9,15 +9,19 @@ This crate implements the `RepositoryProvider` trait from `ah-core`, providing p
 ## Providers
 
 ### Filesystem Provider
+
 Scans local directories for version control repositories (Git, Hg, Bzr, Fossil).
 
-### Configuration Provider  
+### Configuration Provider
+
 Loads repository metadata from Agent Harbor configuration files.
 
 ### Database Provider
+
 Retrieves cached repository information from the local database.
 
 ### Recently Used Provider
+
 Tracks and provides recently accessed repositories from system history.
 
 ## Usage
@@ -29,11 +33,11 @@ use ah_repo_providers::{FilesystemProvider, RepositoryProvider};
 async fn main() -> anyhow::Result<()> {
     let provider = FilesystemProvider::new(vec!["/path/to/workspace".into()]);
     let repos = provider.list_repositories().await?;
-    
+
     for repo in repos {
         println!("Found: {} at {}", repo.name, repo.path);
     }
-    
+
     Ok(())
 }
 ```

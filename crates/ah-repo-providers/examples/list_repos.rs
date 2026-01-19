@@ -16,6 +16,8 @@
 //! cargo run --package ah-repo-providers --example list_repos
 //! ```
 
+#![allow(clippy::disallowed_methods)]
+
 use ah_core::repository::{
     RepositoryInfo, RepositoryRegistry, RepositoryRegistryConfig, RepositoryState,
 };
