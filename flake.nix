@@ -209,52 +209,6 @@
                   overlays = [ rust-overlay.overlays.default ];
                   config.allowUnfree = true; # Allow unfree packages like claude-code
                 };
-                legacyAgentTask = pkgs.stdenv.mkDerivation {
-                  pname = "agent-task-scripts";
-                  version = "0.1.0";
-                  src = null;
-                  dontUnpack = true;
-                  installPhase = ''
-                    runHook preInstall
-
-                    mkdir -p "$out/bin"
-                    cp -r ${./bin}/. "$out/bin/"
-                    chmod -R +x "$out/bin"
-
-                    mkdir -p "$out/legacy"
-                    cp -r ${./legacy}/. "$out/legacy/"
-
-                    runHook postInstall
-                  '';
-                  meta = with pkgs.lib; {
-                    description = "Legacy Ruby agent-task scripts bundled with their relative library files";
-                    license = licenses.mit;
-                  };
-                };
-                ah-script = pkgs.writeShellScriptBin "ah" ''
-                  PATH=${
-                    pkgs.lib.makeBinPath (
-                      (aiCodingAgentsForSystem system)
-                      ++ [
-                        pkgs.asciinema
-                      ]
-                    )
-                  }:$PATH
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/agent-task "$@"
-                '';
-                get-task = pkgs.writeShellScriptBin "get-task" ''
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/get-task "$@"
-                '';
-                start-work = pkgs.writeShellScriptBin "start-work" ''
-                  exec ${pkgs.ruby}/bin/ruby ${legacyAgentTask}/bin/start-work "$@"
-                '';
-                legacy-cloud-agent-utils = pkgs.symlinkJoin {
-                  name = "agent-utils";
-                  paths = [
-                    get-task
-                    start-work
-                  ];
-                };
                 fs = lib.fileset;
                 rustWorkspaceFiles = fs.unions [
                   ./Cargo.toml
@@ -548,7 +502,6 @@
                 ah-followerd = ah-followerd-binary;
                 agent-harbor = agent-harbor;
                 sandbox-tools = sandbox-tools;
-                legacy-cloud-agent-utils = legacy-cloud-agent-utils;
                 pjdfstest = pjdfstest;
                 sosumi-docs-downloader = sosumi-docs-downloader.packages.${system}.sosumi-docs-downloader;
                 codetracer-python-recorder = codetracerPythonRecorderForSystem system;
@@ -606,7 +559,6 @@
                   config.allSystems.${system}.legacyPackages.rustToolchain
                   config.allSystems.${system}.legacyPackages.rustToolchainNightly
                   pkgs.just
-                  pkgs.ruby
                   (pkgs.python3.withPackages (ps: [
                     ps.pyyaml
                     ps.pexpect
@@ -615,9 +567,6 @@
                     ps.pyzmq
                     codetracerPythonRecorder
                   ]))
-                  pkgs.ruby
-                  pkgs.bundler
-                  pkgs.rubocop
                   pkgs.git
                   pkgs.lazygit
                   pkgs.fossil
