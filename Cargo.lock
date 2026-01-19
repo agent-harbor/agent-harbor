@@ -1156,6 +1156,7 @@ name = "ah-repo-providers"
 version = "0.1.0"
 dependencies = [
  "ah-core",
+ "ah-local-db",
  "ah-repo",
  "anyhow",
  "async-trait",
