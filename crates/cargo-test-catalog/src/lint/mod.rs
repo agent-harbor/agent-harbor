@@ -31,6 +31,12 @@
 //! - `VIOLATIONS (1)`: One or more violations detected
 //! - `TOOL_ERROR (2)`: Internal tool error (e.g., failed to parse catalog)
 //!
+//! # Output Formats
+//!
+//! The lint command supports two output formats (see [`output`] module):
+//! - **Human**: Colored diagnostic output with summary line (default)
+//! - **JSON**: Structured JSON for CI parsing
+//!
 //! # Usage
 //!
 //! ```rust
@@ -95,6 +101,7 @@
 //! <unknown>: [WARNING] RULE-ID: message (test_id)
 //! ```
 
+pub mod output;
 pub mod rules;
 
 use std::fmt;
