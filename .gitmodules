@@ -36,4 +36,4 @@
 	url = https://github.com/zed-industries/codex-acp
 [submodule "vendor/goose"]
 	path = vendor/goose
-	url = https://github.com/block/goose
+	url = https://github.com/blocksense-network/goose
