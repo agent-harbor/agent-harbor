@@ -27,9 +27,10 @@ thiserror = { workspace = true }
 # See: https://docs.rs/rustdoc-types
 rustdoc-types = { workspace = true }
 
-# JSON serialization
+# JSON and YAML serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 
 # Date/time handling for catalog timestamps
 chrono = { workspace = true }
