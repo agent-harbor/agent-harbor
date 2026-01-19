@@ -88,6 +88,7 @@ tower_governor = "0.4"
 futures = { workspace = true }
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["codec"] }
 
 # URL handling
 url = { workspace = true }
