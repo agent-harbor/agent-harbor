@@ -6,9 +6,22 @@
 //! This component provides a unified terminal execution layer that can be used across
 //! different modes (access point, TUI, etc.). It handles:
 //! - Terminal command execution via PassthroughRecorder
-//! - Sandbox configuration and enforcement
+//! - Sandbox configuration and enforcement (Linux only)
 //! - Session socket management for multi-follower observation
 //! - Unique execution ID generation and tracking
+//!
+//! # Sandbox Enforcement
+//!
+//! When `sandbox_config` is provided in `TerminalExecConfig`, commands are executed
+//! inside a sandboxed environment using Linux namespaces (via `sandbox-core`). The
+//! sandbox provides:
+//!
+//! - Network isolation (loopback only by default, internet via slirp4netns if enabled)
+//! - Process isolation via PID namespace
+//! - Filesystem isolation with read-only mounts and configurable RW paths
+//! - Resource limits via cgroups v2
+//!
+//! On non-Linux platforms, sandbox configuration is logged but not enforced.
 //!
 //! # Architecture
 //!
@@ -16,6 +29,9 @@
 //! handles the low-level PTY management and session socket creation. Since PassthroughRecorder
 //! uses non-Send types, each terminal execution runs in its own dedicated thread with
 //! its own tokio runtime (similar to the access_point.rs implementation).
+//!
+//! When sandboxing is enabled on Linux, commands are wrapped with the sandbox process
+//! manager which creates the necessary namespaces before executing the command.
 //!
 //! # Example Usage
 //!
@@ -28,7 +44,7 @@
 //! async fn main() -> anyhow::Result<()> {
 //!     let config = TerminalExecConfig {
 //!         session_socket_dir: PathBuf::from("/tmp/sessions"),
-//!         sandbox_config: None,
+//!         sandbox_config: None, // No sandbox - commands run directly
 //!         default_cwd: Some(PathBuf::from("/workspace")),
 //!         output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
 //!         session_socket_grace_period: Duration::from_secs(5),
@@ -158,6 +174,22 @@ impl TerminalHandle {
 ///
 /// This component manages multiple concurrent terminal executions, each running
 /// in its own dedicated thread with PTY and session socket support.
+///
+/// # Sandbox Enforcement (Linux)
+///
+/// When `sandbox_config` is provided in the configuration, commands are automatically
+/// wrapped to execute inside a sandboxed environment. On Linux, this uses the
+/// `sandbox-core` crate to create namespace isolation (user, mount, PID, network).
+///
+/// The sandbox provides:
+/// - **Network isolation**: Loopback only by default, internet access via slirp4netns
+///   when `allow_network` is enabled
+/// - **Process isolation**: Separate PID namespace prevents seeing host processes
+/// - **Filesystem isolation**: Read-only mounts with configurable RW paths
+/// - **Resource limits**: cgroups v2 limits on PIDs, memory, and CPU
+///
+/// On non-Linux platforms, sandbox configuration is logged but commands execute
+/// without sandbox enforcement (sandboxing is not yet supported on other platforms).
 pub struct TerminalCommandExecutor {
     config: TerminalExecConfig,
     active_terminals: Arc<Mutex<HashMap<String, TerminalHandle>>>,
@@ -179,6 +211,150 @@ impl TerminalCommandExecutor {
             config,
             active_terminals: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Build command and arguments for sandbox-wrapped execution (Linux only).
+    ///
+    /// When sandbox_config is provided on Linux, this wraps the original command
+    /// to execute inside a sandboxed environment using the `ah agent sandbox` CLI.
+    /// This approach ensures proper namespace isolation while maintaining PTY support
+    /// through PassthroughRecorder.
+    ///
+    /// On non-Linux platforms or when sandbox_config is None, returns the original
+    /// command and arguments unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The original command to execute
+    /// * `args` - The original arguments
+    /// * `cwd` - Working directory for sandbox execution
+    ///
+    /// # Returns
+    ///
+    /// A tuple of (effective_command, effective_args) for PassthroughRecorder.
+    #[cfg(target_os = "linux")]
+    fn build_sandboxed_command(
+        &self,
+        command: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> (String, Vec<String>) {
+        let sandbox_config = match &self.config.sandbox_config {
+            Some(cfg) => cfg,
+            None => {
+                // No sandbox config - return original command unchanged
+                return (command.to_string(), args.to_vec());
+            }
+        };
+
+        info!(
+            command = %command,
+            allow_network = sandbox_config.effective_allow_network(),
+            "Wrapping command for sandbox execution"
+        );
+
+        // Find the `ah` binary path
+        // First try to find it via which, then fall back to assuming it's in PATH
+        let ah_binary = which::which("ah")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "ah".to_string());
+
+        // Build sandbox arguments
+        let mut sandbox_args = vec![
+            "agent".to_string(),
+            "sandbox".to_string(),
+            "--type".to_string(),
+            "local".to_string(),
+        ];
+
+        // Add network flag if enabled
+        if sandbox_config.effective_allow_network() {
+            sandbox_args.push("--allow-network".to_string());
+            sandbox_args.push("yes".to_string());
+        }
+
+        // Add container support if enabled
+        if sandbox_config.effective_containers() {
+            sandbox_args.push("--allow-containers".to_string());
+            sandbox_args.push("yes".to_string());
+        }
+
+        // Add KVM support if enabled
+        if sandbox_config.effective_allow_kvm() {
+            sandbox_args.push("--allow-kvm".to_string());
+            sandbox_args.push("yes".to_string());
+        }
+
+        // Add RW paths if configured
+        for rw_path in &sandbox_config.rw_paths {
+            sandbox_args.push("--mount-rw".to_string());
+            sandbox_args.push(rw_path.clone());
+        }
+
+        // Add working directory RW mount (to allow writes in the working directory)
+        if let Some(dir) = cwd {
+            sandbox_args.push("--mount-rw".to_string());
+            sandbox_args.push(dir.to_string_lossy().to_string());
+        } else if let Some(ref default_cwd) = self.config.default_cwd {
+            sandbox_args.push("--mount-rw".to_string());
+            sandbox_args.push(default_cwd.to_string_lossy().to_string());
+        }
+
+        // Add overlay paths if configured
+        for overlay_path in &sandbox_config.overlay_paths {
+            sandbox_args.push("--overlay".to_string());
+            sandbox_args.push(overlay_path.clone());
+        }
+
+        // Add tmpfs size if configured
+        if let Some(ref tmpfs_size) = sandbox_config.tmpfs_size {
+            sandbox_args.push("--tmpfs-size".to_string());
+            sandbox_args.push(tmpfs_size.clone());
+        }
+
+        // Add command separator and the actual command
+        sandbox_args.push("--".to_string());
+        sandbox_args.push(command.to_string());
+        sandbox_args.extend(args.iter().cloned());
+
+        debug!(
+            ah_binary = %ah_binary,
+            sandbox_args = ?sandbox_args,
+            "Built sandbox-wrapped command"
+        );
+
+        (ah_binary, sandbox_args)
+    }
+
+    /// Non-Linux fallback: returns original command unchanged.
+    ///
+    /// Sandbox enforcement is not yet supported on non-Linux platforms.
+    /// When sandbox_config is provided, a warning is logged.
+    #[cfg(not(target_os = "linux"))]
+    fn build_sandboxed_command(
+        &self,
+        command: &str,
+        args: &[String],
+        _cwd: Option<&Path>,
+    ) -> (String, Vec<String>) {
+        if self.config.sandbox_config.is_some() {
+            warn!(
+                command = %command,
+                "Sandbox configuration provided but sandboxing is not supported on this platform. \
+                 Command will execute without sandbox enforcement."
+            );
+        }
+        (command.to_string(), args.to_vec())
+    }
+
+    /// Check if sandboxing is enabled for this executor.
+    pub fn is_sandboxed(&self) -> bool {
+        self.config.sandbox_config.is_some()
+    }
+
+    /// Get a reference to the sandbox configuration, if any.
+    pub fn sandbox_config(&self) -> Option<&SandboxConfig> {
+        self.config.sandbox_config.as_ref()
     }
 
     /// Execute a terminal command.
@@ -221,7 +397,7 @@ impl TerminalCommandExecutor {
         let session_socket_path =
             self.config.session_socket_dir.join(format!("{}.sock", execution_id));
 
-        // Build full command string for display
+        // Build full command string for display (original command, not wrapped)
         let full_command = if args.is_empty() {
             command.to_string()
         } else {
@@ -232,9 +408,17 @@ impl TerminalCommandExecutor {
         let effective_cwd =
             cwd.map(|p| p.to_path_buf()).or_else(|| self.config.default_cwd.clone());
 
+        // Build the effective command and args, potentially wrapping for sandbox
+        // On Linux with sandbox_config, this wraps the command with `ah agent sandbox`
+        let (effective_command, effective_args) = self.build_sandboxed_command(command, args, cwd);
+
+        let is_sandboxed = self.config.sandbox_config.is_some();
+
         debug!(
             execution_id = %execution_id,
-            command = %full_command,
+            original_command = %full_command,
+            effective_command = %effective_command,
+            sandboxed = is_sandboxed,
             cwd = ?effective_cwd,
             socket_path = %session_socket_path.display(),
             "Creating terminal execution"
@@ -244,8 +428,8 @@ impl TerminalCommandExecutor {
         // Note: We import ah_recorder types here. The ah-recorder dependency
         // must be added to Cargo.toml
         let recorder_config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
-            command: command.to_string(),
-            args: args.to_vec(),
+            command: effective_command,
+            args: effective_args,
             env_vars: env.to_vec(),
             session_socket_path: Some(session_socket_path.clone()),
             pty_cols: self.config.pty_cols,
@@ -655,4 +839,337 @@ mod tests {
     // Note: Full integration tests for TerminalCommandExecutor with actual
     // PassthroughRecorder execution should be in integration tests, not unit tests,
     // as they require spawning real processes and Unix sockets.
+
+    // =========================================================================
+    // Sandbox Integration Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn test_terminal_executor_no_sandbox_when_none() {
+        // Test that commands execute without modification when sandbox_config is None
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        // Create executor without sandbox config
+        let config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone(),
+            sandbox_config: None, // No sandboxing
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        // Verify that sandboxing is not enabled
+        assert!(
+            !executor.is_sandboxed(),
+            "Executor should not be sandboxed when sandbox_config is None"
+        );
+        assert!(
+            executor.sandbox_config().is_none(),
+            "sandbox_config() should return None"
+        );
+
+        // Execute a command and verify it runs successfully
+        let (execution_id, _socket_path) = executor
+            .create_terminal(
+                "sh",
+                &["-c".to_string(), "echo hello".to_string()],
+                None,
+                &[],
+            )
+            .await
+            .expect("Failed to create terminal");
+
+        // Wait for command to complete
+        let mut attempts = 0;
+        while executor.is_running(&execution_id).await && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+
+        // Verify command completed successfully
+        let exit_status = executor.get_exit_status(&execution_id).await;
+        assert!(exit_status.is_some(), "Exit status should be captured");
+        assert_eq!(
+            exit_status.unwrap().code,
+            Some(0),
+            "Command should exit with code 0"
+        );
+
+        // Cleanup
+        executor.release(&execution_id).await;
+    }
+
+    #[tokio::test]
+    async fn test_build_sandboxed_command_no_config() {
+        // Test that build_sandboxed_command returns original command when no sandbox config
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: None,
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
+
+        assert_eq!(cmd, "echo", "Command should be unchanged without sandbox");
+        assert_eq!(
+            args,
+            vec!["hello".to_string()],
+            "Args should be unchanged without sandbox"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_build_sandboxed_command_with_config() {
+        // Test that build_sandboxed_command wraps command when sandbox config is present
+        use ah_config_types::sandbox::SandboxConfig;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let sandbox_config = SandboxConfig {
+            allow_network: Some(false), // Network disabled
+            ..Default::default()
+        };
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: Some(sandbox_config),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        assert!(
+            executor.is_sandboxed(),
+            "Executor should be sandboxed when sandbox_config is Some"
+        );
+
+        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
+
+        // On Linux with sandbox config, command should be wrapped
+        // The command should be "ah" (or full path to ah)
+        assert!(
+            cmd.ends_with("ah") || cmd == "ah",
+            "Command should be 'ah' binary, got: {}",
+            cmd
+        );
+
+        // Args should contain sandbox subcommand and the original command
+        assert!(
+            args.contains(&"agent".to_string()),
+            "Args should contain 'agent': {:?}",
+            args
+        );
+        assert!(
+            args.contains(&"sandbox".to_string()),
+            "Args should contain 'sandbox': {:?}",
+            args
+        );
+        assert!(
+            args.contains(&"--".to_string()),
+            "Args should contain '--' separator: {:?}",
+            args
+        );
+        assert!(
+            args.contains(&"echo".to_string()),
+            "Args should contain original command 'echo': {:?}",
+            args
+        );
+        assert!(
+            args.contains(&"hello".to_string()),
+            "Args should contain original arg 'hello': {:?}",
+            args
+        );
+
+        // Should NOT have --allow-network flag since we set it to false
+        assert!(
+            !args.windows(2).any(|w| w == ["--allow-network", "yes"]),
+            "Args should not have --allow-network yes when disabled: {:?}",
+            args
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_build_sandboxed_command_with_network_enabled() {
+        // Test that network flag is passed when allow_network is true
+        use ah_config_types::sandbox::SandboxConfig;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let sandbox_config = SandboxConfig {
+            allow_network: Some(true), // Network enabled
+            ..Default::default()
+        };
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: Some(sandbox_config),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        let (_cmd, args) =
+            executor.build_sandboxed_command("curl", &["https://example.com".to_string()], None);
+
+        // Should have --allow-network yes flag
+        let has_network_flag = args.windows(2).any(|w| w == ["--allow-network", "yes"]);
+        assert!(
+            has_network_flag,
+            "Args should have --allow-network yes when network is enabled: {:?}",
+            args
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_build_sandboxed_command_with_rw_paths() {
+        // Test that RW paths are passed correctly
+        use ah_config_types::sandbox::SandboxConfig;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let sandbox_config = SandboxConfig {
+            rw_paths: vec!["/tmp/test".to_string(), "/home/user/work".to_string()],
+            ..Default::default()
+        };
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: Some(sandbox_config),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        let (_cmd, args) = executor.build_sandboxed_command("ls", &[], None);
+
+        // Should have --mount-rw flags for each path
+        let mount_rw_count = args.iter().filter(|a| *a == "--mount-rw").count();
+        assert!(
+            mount_rw_count >= 2,
+            "Should have at least 2 --mount-rw flags for configured paths: {:?}",
+            args
+        );
+
+        assert!(
+            args.contains(&"/tmp/test".to_string()),
+            "Should contain /tmp/test path: {:?}",
+            args
+        );
+        assert!(
+            args.contains(&"/home/user/work".to_string()),
+            "Should contain /home/user/work path: {:?}",
+            args
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_build_sandboxed_command_with_cwd() {
+        // Test that working directory is added as RW mount
+        use ah_config_types::sandbox::SandboxConfig;
+        use std::path::Path;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let sandbox_config = SandboxConfig::default();
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: Some(sandbox_config),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        let cwd = Path::new("/workspace/project");
+        let (_cmd, args) = executor.build_sandboxed_command("ls", &[], Some(cwd));
+
+        // Should have --mount-rw flag for the working directory
+        assert!(
+            args.contains(&"/workspace/project".to_string()),
+            "Should contain working directory as RW mount: {:?}",
+            args
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn test_build_sandboxed_command_non_linux_fallback() {
+        // Test that on non-Linux platforms, sandbox config is ignored with a warning
+        use ah_config_types::sandbox::SandboxConfig;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let sandbox_config = SandboxConfig {
+            allow_network: Some(false),
+            ..Default::default()
+        };
+
+        let config = TerminalExecConfig {
+            session_socket_dir,
+            sandbox_config: Some(sandbox_config),
+            ..Default::default()
+        };
+
+        let executor = TerminalCommandExecutor::new(config);
+
+        // Even with sandbox config, is_sandboxed should return true
+        // but the command should not be wrapped
+        assert!(
+            executor.is_sandboxed(),
+            "is_sandboxed() should return true when sandbox_config is Some"
+        );
+
+        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
+
+        // On non-Linux, command should be unchanged (sandboxing not supported)
+        assert_eq!(cmd, "echo", "On non-Linux, command should be unchanged");
+        assert_eq!(
+            args,
+            vec!["hello".to_string()],
+            "On non-Linux, args should be unchanged"
+        );
+    }
+
+    // Note: The following test requires the `ah` binary to be available in PATH
+    // and is an integration test that actually executes a sandboxed command.
+    // It should be run manually or as part of the full integration test suite.
+    //
+    // #[cfg(target_os = "linux")]
+    // #[tokio::test]
+    // #[ignore] // Run with: cargo test -- --ignored
+    // async fn test_terminal_executor_sandbox_enforcement() {
+    //     // This test verifies that commands actually execute inside a sandbox
+    //     // when sandbox_config is provided. It requires the `ah` binary.
+    //     //
+    //     // To verify sandbox enforcement, we check that:
+    //     // 1. Network is isolated (can't reach external hosts)
+    //     // 2. Process is in a new namespace
+    //     //
+    //     // See the ah-agents integration tests for full e2e sandbox tests.
+    // }
 }

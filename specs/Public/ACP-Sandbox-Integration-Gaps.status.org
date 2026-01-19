@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review gaps with team; decide on M0 implementation approach (agent-wrapping vs terminal-wrapping)
-  :last_updated: 2025-01-17
-  :current_milestone: M0
+  :next_steps: Implement M1 (Sandbox Integration for TerminalCommandExecutor)
+  :last_updated: 2025-01-19
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -27,7 +27,7 @@
 
 ** M0: Gap Documentation and Architecture Decision
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
@@ -35,7 +35,7 @@
     - [x] Document current sandbox_config plumbing
     - [x] Identify where sandbox enforcement should occur
     - [x] Document snapshot integration gaps
-    - [ ] Architecture decision: agent-wrapping vs terminal-wrapping
+    - [x] Architecture decision: agent-wrapping vs terminal-wrapping
 
 *** Verification
     - test_name: verify_gap_documentation_complete
@@ -83,9 +83,16 @@
     - crates/ah-cli/src/agent/start.rs:249-378 - Reference: how ah agent start uses sandbox
     - crates/sandbox-core/src/lib.rs - Sandbox implementation
 
-*** Outstanding Tasks
-    - [ ] Decide on architecture approach (agent-wrapping vs terminal-wrapping)
-    - [ ] Review with team before proceeding to implementation
+*** Architecture Decision (2025-01-19)
+    Selected approach: *Terminal-wrapping* (M1-M3 path)
+
+    Rationale:
+    - Fine-grained control over individual command sandboxing
+    - Enables snapshot creation at tool boundaries (M3)
+    - Better aligned with ACP's design for intercepting tool calls
+    - Agent retains flexibility for operations that don't require sandboxing
+
+    M4 (Agent-wrapping) remains available as an alternative for simpler deployments.
 
 ** M1: Sandbox Integration for TerminalCommandExecutor
    :PROPERTIES:

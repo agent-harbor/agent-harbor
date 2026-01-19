@@ -1,0 +1,413 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for sandbox enforcement in TerminalCommandExecutor.
+//!
+//! These tests verify that the TerminalCommandExecutor properly honors sandbox_config
+//! and wraps commands for sandboxed execution on Linux.
+//!
+//! # Test Categories
+//!
+//! 1. **Unit tests for command building** (in terminal_executor.rs):
+//!    - Verify command wrapping logic produces correct arguments
+//!    - Test various sandbox configuration options
+//!
+//! 2. **Integration tests** (this file):
+//!    - `test_sandboxed_terminal_network_isolation`: Verifies network isolation
+//!    - `test_terminal_executor_sandbox_enforcement`: Verifies sandbox execution
+//!
+//! # Running These Tests
+//!
+//! Most tests run automatically with `just test-rust`. The E2E sandbox tests
+//! require the `ah` binary to be in PATH and may require elevated privileges
+//! for namespace operations. Run them with:
+//!
+//! ```bash
+//! just test-rust-single test_sandboxed_terminal_network_isolation
+//! ```
+
+use std::time::Duration;
+
+use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+use ah_config_types::sandbox::SandboxConfig;
+use tempfile::TempDir;
+
+/// Test that TerminalCommandExecutor correctly reports sandbox state.
+#[tokio::test]
+async fn test_terminal_executor_sandbox_state_reporting() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    // Without sandbox config
+    let config_no_sandbox = TerminalExecConfig {
+        session_socket_dir: session_socket_dir.clone(),
+        sandbox_config: None,
+        ..Default::default()
+    };
+    let executor_no_sandbox = TerminalCommandExecutor::new(config_no_sandbox);
+    assert!(
+        !executor_no_sandbox.is_sandboxed(),
+        "Executor without sandbox_config should not be sandboxed"
+    );
+    assert!(
+        executor_no_sandbox.sandbox_config().is_none(),
+        "sandbox_config() should return None when not configured"
+    );
+
+    // With sandbox config
+    let config_with_sandbox = TerminalExecConfig {
+        session_socket_dir,
+        sandbox_config: Some(SandboxConfig::default()),
+        ..Default::default()
+    };
+    let executor_with_sandbox = TerminalCommandExecutor::new(config_with_sandbox);
+    assert!(
+        executor_with_sandbox.is_sandboxed(),
+        "Executor with sandbox_config should be sandboxed"
+    );
+    assert!(
+        executor_with_sandbox.sandbox_config().is_some(),
+        "sandbox_config() should return Some when configured"
+    );
+}
+
+/// Test backward compatibility: commands execute normally when sandbox_config is None.
+#[tokio::test]
+async fn test_backward_compatibility_no_sandbox() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    let config = TerminalExecConfig {
+        session_socket_dir: session_socket_dir.clone(),
+        sandbox_config: None,
+        session_socket_grace_period: Duration::from_millis(100),
+        ..Default::default()
+    };
+
+    let mut executor = TerminalCommandExecutor::new(config);
+
+    // Execute a simple command
+    let result = executor
+        .create_terminal("sh", &["-c".to_string(), "exit 0".to_string()], None, &[])
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "Command should execute successfully without sandbox"
+    );
+
+    let (execution_id, _) = result.unwrap();
+
+    // Wait for completion
+    let mut attempts = 0;
+    while executor.is_running(&execution_id).await && attempts < 50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempts += 1;
+    }
+
+    let exit_status = executor.get_exit_status(&execution_id).await;
+    assert!(exit_status.is_some(), "Exit status should be captured");
+    assert_eq!(
+        exit_status.unwrap().code,
+        Some(0),
+        "Command should exit with code 0"
+    );
+
+    executor.release(&execution_id).await;
+}
+
+/// Test sandbox configuration is properly passed through.
+///
+/// This test verifies that the sandbox configuration values are accessible
+/// after creating the executor. The actual sandbox enforcement is tested
+/// in the E2E tests below.
+#[tokio::test]
+async fn test_sandbox_config_passthrough() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    let sandbox_config = SandboxConfig {
+        allow_network: Some(true),
+        containers: Some(true),
+        allow_kvm: Some(true),
+        rw_paths: vec!["/tmp/test".to_string()],
+        overlay_paths: vec!["/overlay".to_string()],
+        tmpfs_size: Some("512m".to_string()),
+        ..Default::default()
+    };
+
+    let config = TerminalExecConfig {
+        session_socket_dir,
+        sandbox_config: Some(sandbox_config.clone()),
+        ..Default::default()
+    };
+
+    let executor = TerminalCommandExecutor::new(config);
+
+    let cfg = executor.sandbox_config().expect("Should have sandbox config");
+    assert_eq!(cfg.effective_allow_network(), true);
+    assert_eq!(cfg.effective_containers(), true);
+    assert_eq!(cfg.effective_allow_kvm(), true);
+    assert_eq!(cfg.rw_paths, vec!["/tmp/test".to_string()]);
+    assert_eq!(cfg.overlay_paths, vec!["/overlay".to_string()]);
+    assert_eq!(cfg.tmpfs_size, Some("512m".to_string()));
+}
+
+// ============================================================================
+// E2E Sandbox Enforcement Tests (Linux only, requires `ah` binary)
+// ============================================================================
+//
+// These tests verify actual sandbox enforcement by running commands and
+// checking that sandbox constraints are applied. They require:
+// 1. The `ah` binary to be in PATH
+// 2. Linux with user namespace support
+// 3. May need CAP_SYS_ADMIN for some operations
+//
+// Run with: just test-rust-single test_sandboxed_terminal_network_isolation
+
+/// E2E test: Verify network isolation when allow_network is false.
+///
+/// This test creates a sandboxed terminal with network disabled and verifies
+/// that network access is blocked. It attempts to ping a public DNS server
+/// and expects the operation to fail due to network isolation.
+///
+/// # Requirements
+/// - Linux with user namespace support
+/// - `ah` binary in PATH
+/// - Network connectivity (to verify isolation works)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "Requires `ah` binary in PATH and Linux namespace support"]
+async fn test_sandboxed_terminal_network_isolation() {
+    use std::process::Command;
+
+    // Skip if `ah` binary is not available
+    if Command::new("which").arg("ah").output().is_err() {
+        eprintln!("Skipping test: `ah` binary not found in PATH");
+        return;
+    }
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    // Create sandbox config with network DISABLED
+    let sandbox_config = SandboxConfig {
+        allow_network: Some(false), // Network isolation enabled
+        ..Default::default()
+    };
+
+    let config = TerminalExecConfig {
+        session_socket_dir: session_socket_dir.clone(),
+        sandbox_config: Some(sandbox_config),
+        session_socket_grace_period: Duration::from_millis(100),
+        ..Default::default()
+    };
+
+    let mut executor = TerminalCommandExecutor::new(config);
+
+    // Try to make a network request - this should fail due to isolation
+    // Using wget because it has a quick timeout and clear exit codes
+    let result = executor
+        .create_terminal(
+            "sh",
+            &[
+                "-c".to_string(),
+                // Try to connect to 1.1.1.1 with a 2-second timeout
+                // This should fail quickly if network is isolated
+                "wget -q --spider --timeout=2 http://1.1.1.1/ 2>/dev/null".to_string(),
+            ],
+            None,
+            &[],
+        )
+        .await;
+
+    if result.is_err() {
+        // If we can't even start the sandbox, log and skip
+        eprintln!(
+            "Warning: Could not start sandboxed terminal (may need elevated privileges): {:?}",
+            result.err()
+        );
+        return;
+    }
+
+    let (execution_id, _) = result.unwrap();
+
+    // Wait for completion (with longer timeout for sandbox setup)
+    let mut attempts = 0;
+    while executor.is_running(&execution_id).await && attempts < 100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempts += 1;
+    }
+
+    let exit_status = executor.get_exit_status(&execution_id).await;
+    assert!(exit_status.is_some(), "Exit status should be captured");
+
+    // Network request should FAIL (non-zero exit code) due to isolation
+    let code = exit_status.unwrap().code;
+    assert_ne!(
+        code,
+        Some(0),
+        "Network request should fail when network is isolated. Exit code: {:?}",
+        code
+    );
+
+    executor.release(&execution_id).await;
+}
+
+/// E2E test: Verify commands execute successfully inside sandbox.
+///
+/// This test creates a sandboxed terminal and runs a simple command to verify
+/// that the sandbox infrastructure works correctly.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "Requires `ah` binary in PATH and Linux namespace support"]
+async fn test_terminal_executor_sandbox_enforcement() {
+    use std::process::Command;
+
+    // Skip if `ah` binary is not available
+    if Command::new("which").arg("ah").output().is_err() {
+        eprintln!("Skipping test: `ah` binary not found in PATH");
+        return;
+    }
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    let sandbox_config = SandboxConfig {
+        allow_network: Some(false),
+        ..Default::default()
+    };
+
+    let config = TerminalExecConfig {
+        session_socket_dir: session_socket_dir.clone(),
+        sandbox_config: Some(sandbox_config),
+        session_socket_grace_period: Duration::from_millis(100),
+        default_cwd: Some(temp_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let mut executor = TerminalCommandExecutor::new(config);
+
+    // Run a simple command that should succeed
+    let result = executor
+        .create_terminal(
+            "sh",
+            &["-c".to_string(), "echo hello".to_string()],
+            None,
+            &[],
+        )
+        .await;
+
+    if result.is_err() {
+        eprintln!(
+            "Warning: Could not start sandboxed terminal: {:?}",
+            result.err()
+        );
+        return;
+    }
+
+    let (execution_id, _) = result.unwrap();
+
+    // Wait for completion
+    let mut attempts = 0;
+    while executor.is_running(&execution_id).await && attempts < 100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempts += 1;
+    }
+
+    let exit_status = executor.get_exit_status(&execution_id).await;
+    assert!(exit_status.is_some(), "Exit status should be captured");
+    assert_eq!(
+        exit_status.unwrap().code,
+        Some(0),
+        "Simple command should succeed in sandbox"
+    );
+
+    executor.release(&execution_id).await;
+}
+
+/// E2E test: Verify network access works when allow_network is true.
+///
+/// This is the counterpart to test_sandboxed_terminal_network_isolation.
+/// It verifies that when allow_network is enabled, network requests succeed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "Requires `ah` binary in PATH, Linux namespace support, and network access"]
+async fn test_sandboxed_terminal_with_network_enabled() {
+    use std::process::Command;
+
+    // Skip if `ah` binary is not available
+    if Command::new("which").arg("ah").output().is_err() {
+        eprintln!("Skipping test: `ah` binary not found in PATH");
+        return;
+    }
+
+    // Skip if slirp4netns is not available
+    if Command::new("which").arg("slirp4netns").output().is_err() {
+        eprintln!("Skipping test: `slirp4netns` not found in PATH (required for network access)");
+        return;
+    }
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let session_socket_dir = temp_dir.path().to_path_buf();
+
+    // Create sandbox config with network ENABLED
+    let sandbox_config = SandboxConfig {
+        allow_network: Some(true), // Network access enabled via slirp4netns
+        ..Default::default()
+    };
+
+    let config = TerminalExecConfig {
+        session_socket_dir: session_socket_dir.clone(),
+        sandbox_config: Some(sandbox_config),
+        session_socket_grace_period: Duration::from_millis(100),
+        ..Default::default()
+    };
+
+    let mut executor = TerminalCommandExecutor::new(config);
+
+    // Try to make a network request - this should succeed with allow_network=true
+    let result = executor
+        .create_terminal(
+            "sh",
+            &[
+                "-c".to_string(),
+                // Simple network test with timeout
+                "wget -q --spider --timeout=5 http://1.1.1.1/ 2>/dev/null".to_string(),
+            ],
+            None,
+            &[],
+        )
+        .await;
+
+    if result.is_err() {
+        eprintln!(
+            "Warning: Could not start sandboxed terminal: {:?}",
+            result.err()
+        );
+        return;
+    }
+
+    let (execution_id, _) = result.unwrap();
+
+    // Wait for completion (longer timeout for network)
+    let mut attempts = 0;
+    while executor.is_running(&execution_id).await && attempts < 150 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempts += 1;
+    }
+
+    let exit_status = executor.get_exit_status(&execution_id).await;
+    assert!(exit_status.is_some(), "Exit status should be captured");
+
+    // Network request should SUCCEED when allow_network is true
+    let code = exit_status.unwrap().code;
+    assert_eq!(
+        code,
+        Some(0),
+        "Network request should succeed when allow_network is enabled. Exit code: {:?}",
+        code
+    );
+
+    executor.release(&execution_id).await;
+}

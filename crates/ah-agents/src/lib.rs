@@ -23,6 +23,57 @@
 //! - `amp` - Amp agent
 //! - `windsurf` - Windsurf agent
 //!
+//! # Sandbox Enforcement
+//!
+//! The [`terminal_executor::TerminalCommandExecutor`] supports sandbox enforcement on Linux
+//! when a [`SandboxConfig`](ah_config_types::sandbox::SandboxConfig) is provided.
+//!
+//! When sandboxing is enabled:
+//! - Commands are wrapped with `ah agent sandbox` for namespace isolation
+//! - Network is isolated by default (loopback only), with optional internet access via slirp4netns
+//! - Process isolation via PID namespace prevents seeing host processes
+//! - Filesystem isolation with configurable RW paths and overlays
+//! - Resource limits via cgroups v2
+//!
+//! On non-Linux platforms, sandbox configuration is logged but not enforced.
+//!
+//! ## Example: Sandboxed Terminal Execution
+//!
+//! ```no_run
+//! use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
+//! use ah_config_types::sandbox::SandboxConfig;
+//! use std::path::PathBuf;
+//! use std::time::Duration;
+//!
+//! #[tokio::main]
+//! async fn main() -> anyhow::Result<()> {
+//!     // Create sandbox configuration
+//!     let sandbox_config = SandboxConfig {
+//!         allow_network: Some(false), // Network isolated
+//!         rw_paths: vec!["/tmp/workspace".to_string()],
+//!         ..Default::default()
+//!     };
+//!
+//!     let config = TerminalExecConfig {
+//!         session_socket_dir: PathBuf::from("/tmp/sessions"),
+//!         sandbox_config: Some(sandbox_config),
+//!         default_cwd: Some(PathBuf::from("/tmp/workspace")),
+//!         ..Default::default()
+//!     };
+//!
+//!     let mut executor = TerminalCommandExecutor::new(config);
+//!
+//!     // Execute a command inside the sandbox
+//!     let (execution_id, socket_path) = executor
+//!         .create_terminal("bash", &["-c".to_string(), "echo Hello".to_string()], None, &[])
+//!         .await?;
+//!
+//!     println!("Sandboxed terminal started: {} at {}", execution_id, socket_path.display());
+//!
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # Example
 //!
 //! ```no_run
