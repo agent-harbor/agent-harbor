@@ -362,7 +362,7 @@ impl AgentStartArgs {
         let agent_software = self.agent.clone();
 
         tracing::info!(
-            agent = ?agent_type,
+            agent = ?agent_software,
             task_manager_socket = ?self.task_manager_socket,
             "AgentStartArgs::run() called"
         );
@@ -387,7 +387,8 @@ impl AgentStartArgs {
         // Check if we need to run an ACP agent with task manager socket forwarding.
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        let is_acp_with_socket = agent_type == AgentType::Acp && self.task_manager_socket.is_some();
+        let is_acp_with_socket =
+            agent_software == AgentSoftware::Acp && self.task_manager_socket.is_some();
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
@@ -1093,11 +1094,12 @@ impl AgentStartArgs {
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents)
-    async fn run_legacy_agent(&self, agent_type: AgentType) -> anyhow::Result<()> {
+    #[allow(dead_code)]
+    async fn run_legacy_agent(&self, agent_type: AgentSoftware) -> anyhow::Result<()> {
         match agent_type {
-            AgentType::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
-            AgentType::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
-            AgentType::Goose => anyhow::bail!("Goose agent is not yet implemented"),
+            AgentSoftware::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
+            AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
+            AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
         }
     }
@@ -1210,6 +1212,7 @@ fn task_event_to_session_event(
             ts.timestamp_millis() as u64,
         )),
         TaskEvent::RawAcpMessage { .. } => None,
+        &TaskEvent::WorkspacePrepared { .. } => todo!(),
     }
 }
 
