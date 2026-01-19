@@ -17,6 +17,7 @@
 //! - [`directives`] - Directive parsing from doc comments (tags, owner, ticket, timeout)
 //! - [`catalog`] - Catalog data model with stable unique identifiers
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
+//! - [`export`] - Export command implementation (catalog JSON generation)
 //!
 //! # Usage
 //!
@@ -80,5 +81,6 @@
 pub mod build;
 pub mod catalog;
 pub mod directives;
+pub mod export;
 pub mod parse;
 pub mod test_discovery;
