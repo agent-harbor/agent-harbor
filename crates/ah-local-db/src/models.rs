@@ -4,7 +4,7 @@
 //! Database models and persistence operations.
 
 use ah_domain_types::TaskStatus;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a task.
@@ -816,6 +816,327 @@ impl<'a> DraftStore<'a> {
 
     pub fn delete(&self, id: &str) -> crate::Result<()> {
         self.conn.execute("DELETE FROM drafts WHERE id = ?", params![id])?;
+        Ok(())
+    }
+}
+
+/// Database model for repository catalog entries.
+///
+/// Represents a discovered repository in the catalog with metadata.
+/// This is the database representation - convert to/from ah_core::RepositoryInfo
+/// for external use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryCatalogRecord {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub remote_url: Option<String>,
+    pub current_branch: Option<String>,
+    pub vcs_type: String,
+    pub last_accessed: i64,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Database model for repository metadata entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryMetadataRecord {
+    pub repo_id: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// Store for repository catalog operations.
+///
+/// Provides CRUD operations for the repository catalog and metadata tables.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_local_db::connection::Database;
+/// use ah_local_db::models::RepositoryCatalogStore;
+///
+/// # fn example() -> ah_local_db::Result<()> {
+/// let db = Database::open(":memory:")?;
+/// let conn = db.conn();
+/// let store = RepositoryCatalogStore { conn };
+///
+/// // Insert a repository
+/// let repo = ah_local_db::models::RepositoryCatalogRecord {
+///     id: "repo-123".to_string(),
+///     name: "My Repo".to_string(),
+///     path: "/path/to/repo".to_string(),
+///     remote_url: Some("https://github.com/user/repo.git".to_string()),
+///     current_branch: Some("main".to_string()),
+///     vcs_type: "git".to_string(),
+///     last_accessed: 1234567890,
+///     state: "healthy".to_string(),
+///     created_at: 1234567890,
+///     updated_at: 1234567890,
+/// };
+/// store.insert(&repo)?;
+///
+/// // Query by path
+/// let found = store.get_by_path("/path/to/repo")?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct RepositoryCatalogStore<'a> {
+    pub conn: &'a rusqlite::Connection,
+}
+
+impl<'a> RepositoryCatalogStore<'a> {
+    /// Insert a new repository into the catalog.
+    pub fn insert(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO repository_catalog (
+                id, name, path, remote_url, current_branch, vcs_type,
+                last_accessed, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            params![
+                record.id,
+                record.name,
+                record.path,
+                record.remote_url,
+                record.current_branch,
+                record.vcs_type,
+                record.last_accessed,
+                record.state,
+                record.created_at,
+                record.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Update an existing repository in the catalog.
+    pub fn update(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            UPDATE repository_catalog
+            SET name = ?, path = ?, remote_url = ?, current_branch = ?,
+                vcs_type = ?, last_accessed = ?, state = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+            params![
+                record.name,
+                record.path,
+                record.remote_url,
+                record.current_branch,
+                record.vcs_type,
+                record.last_accessed,
+                record.state,
+                record.updated_at,
+                record.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Get a repository by ID.
+    pub fn get(&self, id: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE id = ?
+            "#,
+        )?;
+
+        let result = stmt
+            .query_row(params![id], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .optional()?;
+
+        Ok(result)
+    }
+
+    /// Get a repository by path.
+    pub fn get_by_path(&self, path: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE path = ?
+            "#,
+        )?;
+
+        let result = stmt
+            .query_row(params![path], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .optional()?;
+
+        Ok(result)
+    }
+
+    /// List all repositories in the catalog.
+    pub fn list(&self) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            ORDER BY last_accessed DESC
+            "#,
+        )?;
+
+        let repos = stmt
+            .query_map(params![], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(repos)
+    }
+
+    /// Search repositories by query string (searches name, path, and remote_url).
+    pub fn search(&self, query: &str) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let pattern = format!("%{}%", query);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE name LIKE ? OR path LIKE ? OR remote_url LIKE ?
+            ORDER BY last_accessed DESC
+            "#,
+        )?;
+
+        let repos = stmt
+            .query_map(params![pattern, pattern, pattern], |row| {
+                Ok(RepositoryCatalogRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    remote_url: row.get(3)?,
+                    current_branch: row.get(4)?,
+                    vcs_type: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    state: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(repos)
+    }
+
+    /// Delete a repository from the catalog.
+    ///
+    /// This will cascade delete all associated metadata entries.
+    pub fn delete(&self, id: &str) -> crate::Result<()> {
+        self.conn.execute("DELETE FROM repository_catalog WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
+    /// Update the last_accessed timestamp for a repository.
+    pub fn touch(&self, id: &str, timestamp: i64) -> crate::Result<()> {
+        self.conn.execute(
+            "UPDATE repository_catalog SET last_accessed = ?, updated_at = ? WHERE id = ?",
+            params![timestamp, timestamp, id],
+        )?;
+        Ok(())
+    }
+
+    /// Set metadata for a repository.
+    pub fn set_metadata(&self, repo_id: &str, key: &str, value: &str) -> crate::Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO repository_metadata (repo_id, key, value)
+            VALUES (?, ?, ?)
+            "#,
+            params![repo_id, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Get metadata value for a repository.
+    pub fn get_metadata(&self, repo_id: &str, key: &str) -> crate::Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT value FROM repository_metadata WHERE repo_id = ? AND key = ?",
+        )?;
+
+        let result = stmt
+            .query_row(params![repo_id, key], |row| row.get(0))
+            .optional()?;
+
+        Ok(result)
+    }
+
+    /// Get all metadata for a repository.
+    pub fn get_all_metadata(
+        &self,
+        repo_id: &str,
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM repository_metadata WHERE repo_id = ?")?;
+
+        let metadata = stmt
+            .query_map(params![repo_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+
+        Ok(metadata)
+    }
+
+    /// Delete metadata entry for a repository.
+    pub fn delete_metadata(&self, repo_id: &str, key: &str) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM repository_metadata WHERE repo_id = ? AND key = ?",
+            params![repo_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Delete all metadata for a repository.
+    pub fn delete_all_metadata(&self, repo_id: &str) -> crate::Result<()> {
+        self.conn.execute(
+            "DELETE FROM repository_metadata WHERE repo_id = ?",
+            params![repo_id],
+        )?;
         Ok(())
     }
 }
