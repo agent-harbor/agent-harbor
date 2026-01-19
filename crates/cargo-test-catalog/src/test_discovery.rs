@@ -51,6 +51,8 @@ use std::path::PathBuf;
 
 use rustdoc_types::{Attribute, Crate, Id, Item, ItemEnum};
 
+use crate::directives::{ParsedDirectives, parse_directives};
+
 /// Default test macros recognized by the test discovery system.
 ///
 /// These are the most common test macros used in the Rust ecosystem.
@@ -232,14 +234,17 @@ pub struct TestAttrs {
 /// # Fields
 ///
 /// - `summary`: The first non-empty, non-directive line of the doc comment
-/// - `details_markdown`: The full doc comment content as markdown
+/// - `details_markdown`: The doc comment content as markdown (with directive lines removed)
 /// - `raw`: The original unprocessed documentation string from rustdoc
+/// - `directives`: Parsed directives extracted from the doc comment
 ///
 /// # Example
 ///
 /// For a doc comment like:
 /// ```text
 /// /// This is the summary line.
+/// /// @tag smoke
+/// /// @owner team-a
 /// ///
 /// /// This is additional detail about the test.
 /// /// It can span multiple lines.
@@ -248,28 +253,37 @@ pub struct TestAttrs {
 /// The resulting `DocComment` would have:
 /// - `summary`: `Some("This is the summary line.")`
 /// - `details_markdown`: `Some("This is the summary line.\n\nThis is additional detail...")`
-/// - `raw`: The same as `details_markdown` (raw docs are processed the same for now)
+///   (note: directive lines are removed)
+/// - `raw`: The original doc string including directives
+/// - `directives`: Contains `tags: ["smoke"]`, `owner: Some("team-a")`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocComment {
-    /// The first non-empty line of the doc comment (the "summary").
+    /// The first non-empty, non-directive line of the doc comment (the "summary").
     ///
     /// This is typically used as a brief description of the test in catalogs
     /// and reports. Returns `None` if the doc comment is empty or missing.
+    /// Directive lines are skipped when determining the summary.
     pub summary: Option<String>,
 
-    /// The full doc comment content as markdown.
+    /// The doc comment content as markdown with directive lines removed.
     ///
     /// This includes the summary line and all subsequent content, preserving
-    /// the original markdown formatting. Returns `None` if the doc comment
-    /// is empty or missing.
+    /// the original markdown formatting but excluding lines that contain
+    /// directives. Returns `None` if the doc comment is empty or missing.
     pub details_markdown: Option<String>,
 
     /// The raw documentation string from rustdoc.
     ///
-    /// This is the unprocessed string as provided by rustdoc. For most cases,
-    /// this will be the same as `details_markdown`, but having access to the
-    /// raw form can be useful for debugging or alternative processing.
+    /// This is the unprocessed string as provided by rustdoc, including any
+    /// directive lines. Having access to the raw form can be useful for
+    /// debugging or alternative processing.
     pub raw: Option<String>,
+
+    /// Parsed directives extracted from the doc comment.
+    ///
+    /// Contains metadata such as tags, owner, ticket, and timeout that were
+    /// specified using `@directive` syntax in the doc comment.
+    pub directives: ParsedDirectives,
 }
 
 /// A discovered test function with its metadata.
@@ -529,7 +543,9 @@ fn is_should_panic_attribute(attr_str: &str) -> bool {
 /// Extract documentation from a rustdoc Item.
 ///
 /// This function extracts the documentation comment from an item and parses it
-/// into a `DocComment` structure with a summary line and full markdown content.
+/// into a `DocComment` structure with a summary line, markdown content, and
+/// parsed directives. Directive lines (e.g., `@tag smoke`) are extracted and
+/// removed from the `details_markdown` field.
 ///
 /// # Arguments
 ///
@@ -538,11 +554,12 @@ fn is_should_panic_attribute(attr_str: &str) -> bool {
 /// # Returns
 ///
 /// A `DocComment` struct containing:
-/// - `summary`: The first non-empty line of the doc comment
-/// - `details_markdown`: The full doc comment as markdown
-/// - `raw`: The raw documentation string
+/// - `summary`: The first non-empty, non-directive line of the doc comment
+/// - `details_markdown`: The doc comment as markdown with directive lines removed
+/// - `raw`: The raw documentation string (including directives)
+/// - `directives`: Parsed directives (tags, owner, ticket, timeout)
 ///
-/// All fields will be `None` if the item has no documentation or only whitespace.
+/// All text fields will be `None` if the item has no documentation or only whitespace.
 ///
 /// # Example
 ///
@@ -558,6 +575,9 @@ fn is_should_panic_attribute(attr_str: &str) -> bool {
 ///     if let Some(summary) = &docs.summary {
 ///         println!("Summary: {}", summary);
 ///     }
+///     for tag in &docs.directives.tags {
+///         println!("  Tag: {}", tag);
+///     }
 /// }
 /// # Ok::<(), anyhow::Error>(())
 /// ```
@@ -571,19 +591,25 @@ pub fn extract_docs(item: &Item) -> DocComment {
                 return DocComment::default();
             }
 
-            // Parse the summary (first non-empty line)
-            let summary = parse_summary(docs_str);
+            // Parse directives from the doc comment
+            let parse_result = parse_directives(docs_str);
 
-            // The details_markdown is the full content with leading/trailing whitespace trimmed
-            let details_markdown = Some(trimmed.to_string());
+            // Parse the summary (first non-empty, non-directive line)
+            // Use the cleaned docs for summary extraction
+            let summary =
+                parse_result.cleaned_docs.as_ref().and_then(|cleaned| parse_summary(cleaned));
 
-            // Raw is the original string as-is
+            // details_markdown is the cleaned docs (with directives removed)
+            let details_markdown = parse_result.cleaned_docs;
+
+            // Raw is the original string as-is (including directives)
             let raw = Some(docs_str.clone());
 
             DocComment {
                 summary,
                 details_markdown,
                 raw,
+                directives: parse_result.directives,
             }
         }
         None => DocComment::default(),

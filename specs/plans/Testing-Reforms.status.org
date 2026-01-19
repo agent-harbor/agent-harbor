@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M0 - scaffold cargo-test-catalog crate with CLI structure
+  :next_steps: Begin M5 - implement directive parsing (@tag, @owner, etc.)
   :last_updated: 2026-01-19
-  :current_milestone: M0
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -110,7 +110,7 @@
 
 ** M0: Crate Scaffolding and CLI Structure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create the ~cargo-test-catalog~ crate with basic CLI structure using clap. The binary
@@ -146,7 +146,7 @@
 
 ** M1: Nightly Toolchain Configuration and Rustdoc JSON Generation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement the ~build~ subcommand that invokes ~cargo +nightly rustdoc~ with appropriate
@@ -181,7 +181,7 @@
 
 ** M2: Rustdoc JSON Parsing Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add ~rustdoc-types~ dependency and implement basic JSON parsing to extract the Crate
@@ -216,7 +216,7 @@
 
 ** M3: Test Function Identification
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Filter parsed items to identify test functions by checking for ~#[test]~ attribute.
@@ -257,7 +257,7 @@
 
 ** M4: Doc Comment Extraction
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extract documentation strings from test items and parse into summary and details.
