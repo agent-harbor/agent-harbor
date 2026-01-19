@@ -1786,7 +1786,7 @@ impl ViewModel {
                                         loop {
                                             match receiver.recv().await {
                                         Ok(event) => {
-                                            debug!(
+                                            trace!(
                                                 "Received event for session {}: {:?}",
                                                 session_id, event
                                             );

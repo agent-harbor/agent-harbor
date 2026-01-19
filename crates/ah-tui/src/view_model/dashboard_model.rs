@@ -85,7 +85,7 @@ use ratatui::style::{Modifier, Style};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 use uuid;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
@@ -1460,7 +1460,7 @@ impl ViewModel {
                                             #[allow(unreachable_patterns)]
                                             match receiver.recv().await {
                                                 Ok(event) => {
-                                                debug!(
+                                                trace!(
                                                     "Received event for session {}: {:?}",
                                                     session_id, event
                                                 );
