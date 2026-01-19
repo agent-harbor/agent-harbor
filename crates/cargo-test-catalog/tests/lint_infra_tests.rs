@@ -59,6 +59,7 @@ fn panic_with_log(prefix: &str, log: &Path) -> ! {
 fn create_test_entry(id: &str, owner: Option<&str>, tags: Vec<&str>) -> CatalogEntry {
     CatalogEntry {
         id: id.to_string(),
+        id_hash: None,
         package: "test_pkg".to_string(),
         target_kind: "lib".to_string(),
         target_name: "test_pkg".to_string(),
@@ -85,6 +86,7 @@ fn create_test_entry_with_source(
 ) -> CatalogEntry {
     CatalogEntry {
         id: id.to_string(),
+        id_hash: None,
         package: "test_pkg".to_string(),
         target_kind: "lib".to_string(),
         target_name: "test_pkg".to_string(),

@@ -336,6 +336,7 @@ impl LintDiagnostic {
     ///
     /// let entry = CatalogEntry {
     ///     id: "my_crate/lib:my_crate::test_foo".to_string(),
+    ///     id_hash: None,
     ///     package: "my_crate".to_string(),
     ///     target_kind: "lib".to_string(),
     ///     target_name: "my_crate".to_string(),
@@ -752,6 +753,7 @@ pub trait LintRule: Send + Sync {
 /// let entries = vec![
 ///     CatalogEntry {
 ///         id: "pkg/lib:pkg::test_with_docs".to_string(),
+///         id_hash: None,
 ///         package: "pkg".to_string(),
 ///         target_kind: "lib".to_string(),
 ///         target_name: "pkg".to_string(),
@@ -769,6 +771,7 @@ pub trait LintRule: Send + Sync {
 ///     },
 ///     CatalogEntry {
 ///         id: "pkg/lib:pkg::test_no_docs".to_string(),
+///         id_hash: None,
 ///         package: "pkg".to_string(),
 ///         target_kind: "lib".to_string(),
 ///         target_name: "pkg".to_string(),
@@ -1181,6 +1184,7 @@ mod tests {
     fn create_test_entry_with_source() -> CatalogEntry {
         CatalogEntry {
             id: "my_crate/lib:my_crate::test_foo".to_string(),
+            id_hash: None,
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
             target_name: "my_crate".to_string(),
@@ -1204,6 +1208,7 @@ mod tests {
     fn create_test_entry_no_source() -> CatalogEntry {
         CatalogEntry {
             id: "my_crate/lib:my_crate::test_no_source".to_string(),
+            id_hash: None,
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
             target_name: "my_crate".to_string(),

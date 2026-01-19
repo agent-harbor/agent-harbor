@@ -73,6 +73,7 @@ fn create_entry_with_tags(
 ) -> CatalogEntry {
     CatalogEntry {
         id: id.to_string(),
+        id_hash: None,
         package: "test_pkg".to_string(),
         target_kind: "lib".to_string(),
         target_name: "test_pkg".to_string(),

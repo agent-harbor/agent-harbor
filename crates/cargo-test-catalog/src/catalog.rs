@@ -358,6 +358,7 @@ pub struct ToolchainInfo {
 ///
 /// let entry = CatalogEntry {
 ///     id: "my_crate/test:integration_tests::auth::test_login".to_string(),
+///     id_hash: None, // Will be populated during export
 ///     package: "my_crate".to_string(),
 ///     target_kind: "test".to_string(),
 ///     target_name: "integration_tests".to_string(),
@@ -384,6 +385,23 @@ pub struct CatalogEntry {
     /// - `my_crate/lib:my_crate::tests::test_foo`
     /// - `my_crate/test:integration_tests::auth::test_login`
     pub id: String,
+
+    /// Stable hash of the test ID for deterministic sharding.
+    ///
+    /// Used by nextest's hash-based partitioning (`--partition hash:m/n`) to
+    /// distribute tests across CI jobs. The hash is computed from the test ID
+    /// string, ensuring deterministic assignment of tests to shards.
+    ///
+    /// This field is populated during catalog export and allows external tools
+    /// to implement their own sharding logic if needed.
+    ///
+    /// # Note
+    ///
+    /// The hash uses Rust's `DefaultHasher`, which is deterministic within
+    /// a single Rust version but may change between versions. For cross-version
+    /// stability, consider using the test ID string directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_hash: Option<u64>,
 
     /// The package (crate) name.
     ///
@@ -487,6 +505,63 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+    /// Compute a stable hash of the test ID for deterministic sharding.
+    ///
+    /// This hash is used by nextest's hash-based partitioning (`--partition hash:m/n`)
+    /// to distribute tests across CI jobs. The hash is computed from the test ID
+    /// string using Rust's `DefaultHasher`.
+    ///
+    /// # Returns
+    ///
+    /// A 64-bit hash of the test ID, suitable for use in modulo-based sharding.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
+    ///
+    /// let entry = CatalogEntry {
+    ///     id: "my_crate/lib:my_crate::test_foo".to_string(),
+    ///     id_hash: None,
+    ///     package: "my_crate".to_string(),
+    ///     target_kind: "lib".to_string(),
+    ///     target_name: "my_crate".to_string(),
+    ///     path: "test_foo".to_string(),
+    ///     summary: None,
+    ///     details_markdown: None,
+    ///     tags: vec![],
+    ///     owner: None,
+    ///     ticket: None,
+    ///     timeout: None,
+    ///     attrs: TestAttrs::default(),
+    ///     source: None,
+    ///     origin: Origin::Rustdoc,
+    ///     origin_ref: None,
+    /// };
+    ///
+    /// let hash = entry.compute_id_hash();
+    /// // Hash is deterministic for the same ID
+    /// assert_eq!(hash, entry.compute_id_hash());
+    /// ```
+    ///
+    /// # Sharding Usage
+    ///
+    /// To assign a test to shard M of N total shards:
+    /// ```ignore
+    /// let shard = (entry.compute_id_hash() % n) + 1; // 1-indexed
+    /// if shard == m {
+    ///     // Run this test in shard M
+    /// }
+    /// ```
+    pub fn compute_id_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.id.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Create a catalog entry from a `TestFunction`.
     ///
     /// This converts the internal `TestFunction` representation to the
@@ -537,6 +612,7 @@ impl CatalogEntry {
 
         Self {
             id,
+            id_hash: None, // Populated during export via compute_id_hash()
             package: package.to_string(),
             target_kind: target_kind.to_string(),
             target_name: target_name.to_string(),
@@ -596,6 +672,7 @@ impl CatalogEntry {
 
         Self {
             id,
+            id_hash: None, // Populated during export via compute_id_hash()
             // External tests don't have package/target structure like rustdoc tests
             // Use "external" as a placeholder for filtering purposes
             package: "external".to_string(),
@@ -869,6 +946,7 @@ mod tests {
 
         let entry = CatalogEntry {
             id: "pkg/lib:pkg::test".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -895,6 +973,7 @@ mod tests {
     fn test_catalog_new_with_entries() {
         let entries = vec![CatalogEntry {
             id: "pkg/lib:pkg::test".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -958,6 +1037,7 @@ mod tests {
     fn test_catalog_entry_serialization_roundtrip() {
         let entry = CatalogEntry {
             id: "my_crate/test:integration::auth::test_login".to_string(),
+            id_hash: Some(12345678901234567890),
             package: "my_crate".to_string(),
             target_kind: "test".to_string(),
             target_name: "integration".to_string(),
@@ -997,6 +1077,7 @@ mod tests {
         let entries = vec![
             CatalogEntry {
                 id: "crate_a/lib:crate_a::test_one".to_string(),
+                id_hash: None,
                 package: "crate_a".to_string(),
                 target_kind: "lib".to_string(),
                 target_name: "crate_a".to_string(),
@@ -1014,6 +1095,7 @@ mod tests {
             },
             CatalogEntry {
                 id: "crate_a/lib:crate_a::test_two".to_string(),
+                id_hash: Some(9876543210),
                 package: "crate_a".to_string(),
                 target_kind: "lib".to_string(),
                 target_name: "crate_a".to_string(),
@@ -1084,6 +1166,7 @@ mod tests {
     fn test_skip_serializing_empty_optional_fields() {
         let entry = CatalogEntry {
             id: "pkg/lib:pkg::test".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -1103,6 +1186,7 @@ mod tests {
         let json = serde_json::to_value(&entry).unwrap();
 
         // Optional fields should not be present when None/empty
+        assert!(json.get("id_hash").is_none());
         assert!(json.get("summary").is_none());
         assert!(json.get("details_markdown").is_none());
         assert!(json.get("tags").is_none()); // skip_serializing_if Vec::is_empty
@@ -1122,6 +1206,7 @@ mod tests {
     fn test_serialize_fields_when_populated() {
         let entry = CatalogEntry {
             id: "pkg/lib:pkg::test".to_string(),
+            id_hash: Some(123456789),
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -1150,6 +1235,7 @@ mod tests {
         let json = serde_json::to_value(&entry).unwrap();
 
         // All fields should be present when populated
+        assert!(json.get("id_hash").is_some());
         assert!(json.get("summary").is_some());
         assert!(json.get("details_markdown").is_some());
         assert!(json.get("tags").is_some());

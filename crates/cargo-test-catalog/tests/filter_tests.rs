@@ -69,6 +69,7 @@ fn create_test_entry(
 ) -> CatalogEntry {
     CatalogEntry {
         id: id.to_string(),
+        id_hash: None,
         package: package.to_string(),
         target_kind: target_kind.to_string(),
         target_name: target_name.to_string(),
