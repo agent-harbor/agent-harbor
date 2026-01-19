@@ -730,13 +730,19 @@ mod viewmodel_tests {
         if let Some(modal) = &vm.active_modal {
             // Should have model options available
             assert!(!modal.filtered_options.is_empty());
-            // First option should be selected by default
-            assert_eq!(modal.selected_index, 0);
-            let first_option_selected = modal
+            // There should be a selected option by default
+            let selected_option_index = modal
                 .filtered_options
                 .iter()
-                .any(|opt| matches!(opt, FilteredOption::Option { selected: true, .. }));
-            assert!(first_option_selected);
+                .enumerate()
+                .find_map(|(idx, opt)| match opt {
+                    FilteredOption::Option { selected: true, .. } => Some(idx),
+                    _ => None,
+                })
+                .expect("expected at least one selected option in model selector modal");
+
+            // The modal's selected_index should point at the same option row
+            assert_eq!(modal.selected_index, selected_option_index);
         }
 
         // Initially, draft card buttons should not be pressed (no focus on them)

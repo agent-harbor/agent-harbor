@@ -624,6 +624,28 @@ impl ViewModel {
                 modal.selected_index = 0;
             }
 
+            // Ensure the selected index always points at a selectable option row,
+            // not a group header. When the initial value refers to a header we
+            // move it to the first option below that header so that pressing
+            // Enter immediately selects a model, matching the PRD behavior.
+            if !filtered.is_empty() {
+                let needs_retarget = matches!(
+                    filtered.get(modal.selected_index),
+                    Some(FilteredOption::Separator { .. })
+                );
+
+                if needs_retarget {
+                    if let Some((idx, _)) = filtered
+                        .iter()
+                        .enumerate()
+                        .skip(modal.selected_index + 1)
+                        .find(|(_, opt)| matches!(opt, FilteredOption::Option { .. }))
+                    {
+                        modal.selected_index = idx;
+                    }
+                }
+            }
+
             // Mark the selected option (tree headers are not selectable for model choice)
             for (idx, option) in filtered.iter_mut().enumerate() {
                 if let FilteredOption::Option { selected, .. } = option {
@@ -674,19 +696,44 @@ impl ViewModel {
                 if modal.filtered_options.is_empty() {
                     return false;
                 }
-                match direction {
-                    NavigationDirection::Next => {
-                        modal.selected_index =
-                            (modal.selected_index + 1) % modal.filtered_options.len();
-                    }
+
+                // Navigate only between selectable option rows in the tree view,
+                // skipping non-selectable group headers. This keeps keyboard
+                // navigation aligned with how options are activated and how the
+                // PRD describes Tab/Shift+Tab behavior.
+                let option_indices: Vec<usize> = modal
+                    .filtered_options
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, opt)| match opt {
+                        FilteredOption::Option { .. } => Some(idx),
+                        FilteredOption::Separator { .. } => None,
+                    })
+                    .collect();
+
+                if option_indices.is_empty() {
+                    return false;
+                }
+
+                // Find the current position among selectable options. If the
+                // current selected_index does not correspond to an option (for
+                // example, after a group header was programmatically selected),
+                // default to the first option.
+                let current_pos =
+                    option_indices.iter().position(|&idx| idx == modal.selected_index).unwrap_or(0);
+
+                let new_pos = match direction {
+                    NavigationDirection::Next => (current_pos + 1) % option_indices.len(),
                     NavigationDirection::Previous => {
-                        if modal.selected_index == 0 {
-                            modal.selected_index = modal.filtered_options.len() - 1;
+                        if current_pos == 0 {
+                            option_indices.len() - 1
                         } else {
-                            modal.selected_index -= 1;
+                            current_pos - 1
                         }
                     }
-                }
+                };
+
+                modal.selected_index = option_indices[new_pos];
 
                 for (idx, option) in modal.filtered_options.iter_mut().enumerate() {
                     if let FilteredOption::Option { selected, .. } = option {
@@ -795,6 +842,59 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+        }
+    }
+
+    /// Line-based navigation within modals, used for Up/Down arrow keys.
+    ///
+    /// For the AgentSelection modal this moves the selection one visual row at a
+    /// time (including group headers), so keyboard users can focus agent
+    /// headers as well as individual models. It does not wrap around at the
+    /// ends of the list.
+    fn handle_modal_line_navigation(&mut self, direction: NavigationDirection) -> bool {
+        if self.modal_state == ModalState::None {
+            return false;
+        }
+
+        let Some(modal) = self.active_modal.as_mut() else {
+            return false;
+        };
+
+        // Only AgentSelection uses special line-based semantics. Other modal
+        // types continue to use the existing navigation behavior.
+        match &mut modal.modal_type {
+            ModalType::AgentSelection { .. } => {
+                let count = modal.filtered_options.len();
+                if count == 0 {
+                    return false;
+                }
+
+                let new_index = match direction {
+                    NavigationDirection::Next => {
+                        (modal.selected_index + 1).min(count.saturating_sub(1))
+                    }
+                    NavigationDirection::Previous => modal.selected_index.saturating_sub(1),
+                };
+
+                if new_index == modal.selected_index {
+                    return false;
+                }
+
+                modal.selected_index = new_index;
+
+                // Keep the "selected" flag on model rows in sync with
+                // selected_index. Group headers are visually highlighted based
+                // on selected_index directly in the view layer.
+                for (idx, option) in modal.filtered_options.iter_mut().enumerate() {
+                    if let FilteredOption::Option { selected, .. } = option {
+                        *selected = idx == modal.selected_index;
+                    }
+                }
+
+                self.needs_redraw = true;
+                true
+            }
+            _ => self.handle_modal_navigation(direction),
         }
     }
 
@@ -3108,11 +3208,30 @@ impl ViewModel {
                             self.needs_redraw = true;
                             return true;
                         } else if let KeyboardOperation::MoveToNextLine = operation {
-                            // Down arrow
+                            // Down arrow inside LaunchOptions modal
                             return self.handle_modal_navigation(NavigationDirection::Next);
                         }
                     }
                 }
+
+                // For the AgentSelection modal, Up/Down arrow keys (NextLine)
+                // should move one visual row at a time, including headers,
+                // while Tab (NextField) continues to use option-based
+                // navigation.
+                if let Some(modal) = self.active_modal.as_ref() {
+                    if matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
+                        return match operation {
+                            KeyboardOperation::MoveToNextLine => {
+                                self.handle_modal_line_navigation(NavigationDirection::Next)
+                            }
+                            KeyboardOperation::MoveToNextField => {
+                                self.handle_modal_navigation(NavigationDirection::Next)
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+
                 self.handle_modal_navigation(NavigationDirection::Next)
             }
             KeyboardOperation::MoveToPreviousLine | KeyboardOperation::MoveToPreviousField => {
@@ -3129,11 +3248,29 @@ impl ViewModel {
                             self.needs_redraw = true;
                             return true;
                         } else if let KeyboardOperation::MoveToPreviousLine = operation {
-                            // Up arrow
+                            // Up arrow inside LaunchOptions modal
                             return self.handle_modal_navigation(NavigationDirection::Previous);
                         }
                     }
                 }
+
+                // For the AgentSelection modal, Up/Down arrow keys
+                // (PreviousLine/NextLine) move by visual rows, while
+                // Shift+Tab (PreviousField) keeps option-based behavior.
+                if let Some(modal) = self.active_modal.as_ref() {
+                    if matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
+                        return match operation {
+                            KeyboardOperation::MoveToPreviousLine => {
+                                self.handle_modal_line_navigation(NavigationDirection::Previous)
+                            }
+                            KeyboardOperation::MoveToPreviousField => {
+                                self.handle_modal_navigation(NavigationDirection::Previous)
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+
                 self.handle_modal_navigation(NavigationDirection::Previous)
             }
             KeyboardOperation::MoveForwardOneCharacter => {
@@ -5554,15 +5691,15 @@ impl ViewModel {
         }
     }
 
-    /// Handle mouse scroll actions by mapping them to hierarchical navigation.
+    /// Handle mouse scroll actions over lists (modals, autocomplete, drafts).
     fn handle_mouse_scroll(&mut self, direction: NavigationDirection) -> bool {
         self.clear_exit_confirmation();
 
         // Handle modal list scrolling first
         if let Some(modal) = &mut self.active_modal {
             match &modal.modal_type {
-                ModalType::Search { .. } | ModalType::AgentSelection { .. } => {
-                    // For modal lists, change the selected index
+                ModalType::Search { .. } => {
+                    // Simple linear navigation over all search results.
                     let options_count = modal.filtered_options.len();
                     if options_count > 0 {
                         let new_index = match direction {
@@ -5576,6 +5713,44 @@ impl ViewModel {
                             self.needs_redraw = true;
                             return true;
                         }
+                    }
+                }
+                ModalType::AgentSelection { .. } => {
+                    // For the grouped agent selector, mouse scrolling should move
+                    // between *option* rows only (models), skipping group headers,
+                    // to match the expectations in PRD tests.
+                    let option_indices: Vec<usize> = modal
+                        .filtered_options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, opt)| match opt {
+                            FilteredOption::Option { .. } => Some(idx),
+                            FilteredOption::Separator { .. } => None,
+                        })
+                        .collect();
+
+                    if option_indices.is_empty() {
+                        return false;
+                    }
+
+                    // Find current position among option rows; default to the
+                    // first option if the selection somehow points elsewhere.
+                    let current_index = modal.selected_index;
+                    let current_pos =
+                        option_indices.iter().position(|&idx| idx == current_index).unwrap_or(0);
+
+                    let new_pos = match direction {
+                        NavigationDirection::Next => {
+                            (current_pos + 1).min(option_indices.len().saturating_sub(1))
+                        }
+                        NavigationDirection::Previous => current_pos.saturating_sub(1),
+                    };
+
+                    let new_index = option_indices[new_pos];
+                    if new_index != modal.selected_index {
+                        modal.selected_index = new_index;
+                        self.needs_redraw = true;
+                        return true;
                     }
                 }
                 _ => {} // Other modal types don't have scrollable lists

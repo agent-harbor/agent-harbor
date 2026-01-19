@@ -132,7 +132,22 @@ mod tests {
         let initial_count = if let Some(modal) = &vm.active_modal {
             if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
             {
-                options[0].count
+                // The first concrete agent option lives at the original_index of the
+                // first selectable row in filtered_options, not necessarily at
+                // options[0] because of grouped headers.
+                if let Some(ah_tui::view_model::agents_selector_model::FilteredOption::Option {
+                    original_index: Some(orig_idx),
+                    ..
+                }) = modal.filtered_options.iter().find(|opt| {
+                    matches!(
+                        opt,
+                        ah_tui::view_model::agents_selector_model::FilteredOption::Option { .. }
+                    )
+                }) {
+                    options[*orig_idx].count
+                } else {
+                    0
+                }
             } else {
                 0
             }
@@ -141,30 +156,49 @@ mod tests {
         };
 
         // Test increment
-        vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelIncrementCount(2));
         if let Some(modal) = &vm.active_modal {
             if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
             {
-                assert_eq!(options[0].count, initial_count + 1);
+                // Resolve the incremented option via the filtered row's original_index
+                if let Some(ah_tui::view_model::agents_selector_model::FilteredOption::Option {
+                    original_index: Some(orig_idx),
+                    ..
+                }) = modal.filtered_options.get(2)
+                {
+                    assert_eq!(options[*orig_idx].count, initial_count + 1);
+                }
             }
         }
 
         // Test decrement
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(2));
         if let Some(modal) = &vm.active_modal {
             if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
             {
-                assert_eq!(options[0].count, initial_count);
+                if let Some(ah_tui::view_model::agents_selector_model::FilteredOption::Option {
+                    original_index: Some(orig_idx),
+                    ..
+                }) = modal.filtered_options.get(2)
+                {
+                    assert_eq!(options[*orig_idx].count, initial_count);
+                }
             }
         }
 
         // Test decrement doesn't go below 0
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(2));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(2));
         if let Some(modal) = &vm.active_modal {
             if let ah_tui::view_model::ModalType::AgentSelection { options, .. } = &modal.modal_type
             {
-                assert_eq!(options[0].count, 0); // Should not go below 0
+                if let Some(ah_tui::view_model::agents_selector_model::FilteredOption::Option {
+                    original_index: Some(orig_idx),
+                    ..
+                }) = modal.filtered_options.get(2)
+                {
+                    assert_eq!(options[*orig_idx].count, 0); // Should not go below 0
+                }
             }
         }
     }

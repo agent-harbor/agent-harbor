@@ -2131,20 +2131,68 @@ mod mouse {
         // Open model selection modal
         vm.open_modal(ModalState::ModelSearch);
 
-        // Initially should be at index 0
-        assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
+        // Initially, selection should be on the first selectable option
+        // (tree headers are non-selectable and skipped).
+        assert!(vm.active_modal.is_some(), "Modal should be open");
+        let (option_indices, first_option_index) = if let Some(modal) = &vm.active_modal {
+            match &modal.modal_type {
+                ModalType::AgentSelection { options, .. } => {
+                    assert!(
+                        options.len() >= 2,
+                        "Need at least two options to test scroll navigation",
+                    );
 
-        // Scroll down should increase index
+                    let option_indices: Vec<usize> = modal
+                        .filtered_options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, opt)| match opt {
+                            FilteredOption::Option { .. } => Some(idx),
+                            FilteredOption::Separator { .. } => None,
+                        })
+                        .collect();
+
+                    assert!(
+                        option_indices.len() >= 2,
+                        "Need at least two selectable option rows",
+                    );
+
+                    let first_option_index =
+                        *option_indices.first().expect("There should be at least one option row");
+
+                    assert_eq!(
+                        modal.selected_index, first_option_index,
+                        "Initial selection should be on the first selectable option",
+                    );
+
+                    (option_indices, first_option_index)
+                }
+                _ => panic!("Expected AgentSelection modal"),
+            }
+        } else {
+            panic!("Modal should be open");
+        };
+
+        // Scroll down should move to the next option row (by ordinal)
         vm.update(Msg::MouseScrollDown).unwrap();
-        assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 1);
+        assert_eq!(
+            vm.active_modal.as_ref().unwrap().selected_index,
+            option_indices[1],
+        );
 
-        // Scroll up should decrease index
+        // Scroll up should move back to the first option
         vm.update(Msg::MouseScrollUp).unwrap();
-        assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
+        assert_eq!(
+            vm.active_modal.as_ref().unwrap().selected_index,
+            first_option_index,
+        );
 
-        // Scroll up from 0 should stay at 0
+        // Scroll up from the first option should keep the selection there
         vm.update(Msg::MouseScrollUp).unwrap();
-        assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
+        assert_eq!(
+            vm.active_modal.as_ref().unwrap().selected_index,
+            first_option_index,
+        );
     }
 
     #[test]
@@ -2167,19 +2215,35 @@ mod mouse {
         // Open model selection modal
         vm.open_modal(ModalState::ModelSearch);
 
-        // Check that modal is open and has options
+        // Check that modal is open and has options, and find the filtered
+        // row corresponding to the first option (index 0 in the options vec).
         assert!(vm.active_modal.is_some(), "Modal should be open");
-        if let Some(modal) = &vm.active_modal {
+        let target_filtered_index = if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert!(!options.is_empty(), "Options should not be empty");
                 assert_eq!(options[0].count, 1); // Default agent selection
+
+                modal
+                    .filtered_options
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, opt)| match opt {
+                        FilteredOption::Option {
+                            original_index: Some(orig_idx),
+                            ..
+                        } if *orig_idx == 0 => Some(idx),
+                        _ => None,
+                    })
+                    .expect("Should find filtered row for first option")
             } else {
                 panic!("Modal type should be AgentSelection");
             }
-        }
+        } else {
+            panic!("Modal should be open");
+        };
 
-        // Increment count
-        vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
+        // Increment count via the filtered index for the first option
+        vm.perform_mouse_action(MouseAction::ModelIncrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 2);
@@ -2187,7 +2251,7 @@ mod mouse {
         }
 
         // Increment again
-        vm.perform_mouse_action(MouseAction::ModelIncrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelIncrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 3);
@@ -2195,7 +2259,7 @@ mod mouse {
         }
 
         // Decrement
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 2);
@@ -2203,8 +2267,8 @@ mod mouse {
         }
 
         // Decrement below 0 should stay at 0
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
-        vm.perform_mouse_action(MouseAction::ModelDecrementCount(0));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(target_filtered_index));
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(target_filtered_index));
         if let Some(modal) = &vm.active_modal {
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
                 assert_eq!(options[0].count, 0);
@@ -4024,9 +4088,22 @@ mod mouse {
             }
         }
 
-        // Navigate to the first model option (should be selected by default)
-        // The first filtered option should be selected
-        assert!(vm.active_modal.as_ref().unwrap().selected_index == 0);
+        // Navigate to the first model option (should be selected by default).
+        // The selected row should be the first selectable option in the
+        // filtered list (tree headers are not selectable).
+        if let Some(modal) = &vm.active_modal {
+            let first_option_index = modal
+                .filtered_options
+                .iter()
+                .enumerate()
+                .find(|(_, opt)| matches!(opt, FilteredOption::Option { .. }))
+                .map(|(idx, _)| idx)
+                .expect("modal should contain at least one option row");
+            assert_eq!(
+                modal.selected_index, first_option_index,
+                "First selectable option should be selected by default",
+            );
+        }
 
         // Press Right arrow to increment count
         expect_screen_redraw(
@@ -4196,8 +4273,22 @@ mod mouse {
         vm.open_modal(ModalState::ModelSearch);
         assert!(vm.active_modal.is_some());
 
-        // Navigate to the first model option (should be selected by default)
-        assert!(vm.active_modal.as_ref().unwrap().selected_index == 0);
+        // Navigate to the first model option (should be selected by default).
+        // The selected row should be the first selectable option in the
+        // filtered list (tree headers are not selectable).
+        if let Some(modal) = &vm.active_modal {
+            let first_option_index = modal
+                .filtered_options
+                .iter()
+                .enumerate()
+                .find(|(_, opt)| matches!(opt, FilteredOption::Option { .. }))
+                .map(|(idx, _)| idx)
+                .expect("modal should contain at least one option row");
+            assert_eq!(
+                modal.selected_index, first_option_index,
+                "First selectable option should be selected by default",
+            );
+        }
 
         // Press Shift+= to increment count
         expect_screen_redraw(&mut vm, "pressing Shift+= to increment model count", |vm| {
@@ -4356,23 +4447,31 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             assert_eq!(modal.input_value, "claude"); // Filter should still be active
 
-            // Find the first option and check its count
-            let first_option = modal
-                .filtered_options
-                .iter()
-                .find(|opt| matches!(opt, FilteredOption::Option { .. }));
-            if let Some(FilteredOption::Option { text, .. }) = first_option {
+            // Verify that the underlying model for "Claude Code" has count 2
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
+                let claude_code_model = options
+                    .iter()
+                    .find(|opt| opt.name == "Claude Code")
+                    .expect("Claude Code should be present in options");
+                assert_eq!(
+                    claude_code_model.count, 2,
+                    "Claude Code model should have count 2 after increment",
+                );
                 assert!(
-                    text.contains("(x2)"),
-                    "First option should have count 2, got: {}",
-                    text
+                    claude_code_model.is_selected,
+                    "Claude Code model should be marked as selected",
                 );
             } else {
-                panic!("Should have at least one option");
+                panic!("Expected AgentSelection modal");
             }
 
-            // Verify that non-Clade models are still filtered out
-            let all_options_count = modal.filtered_options.len();
+            // Verify that non-Claude models are still filtered out in the
+            // visible list of selectable options (tree headers are ignored).
+            let all_options_count = modal
+                .filtered_options
+                .iter()
+                .filter(|opt| matches!(opt, FilteredOption::Option { .. }))
+                .count();
             let claude_options_count = modal
                 .filtered_options
                 .iter()
@@ -4386,7 +4485,7 @@ mod mouse {
                 .count();
             assert_eq!(
                 all_options_count, claude_options_count,
-                "All options should still be Claude models"
+                "All options should still be Claude models",
             );
         }
     }
@@ -4402,15 +4501,36 @@ mod mouse {
         vm.open_modal(ModalState::ModelSearch);
         assert!(vm.active_modal.is_some());
 
-        // Verify we have a model selection modal with multiple options
-        let initial_selected_index = if let Some(modal) = &vm.active_modal {
+        // Verify we have a model selection modal with multiple selectable options
+        let (option_indices, initial_option_pos) = if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
                     assert!(
                         options.len() >= 2,
-                        "Need at least 2 options to test navigation"
+                        "Need at least 2 options to test navigation",
                     );
-                    modal.selected_index
+
+                    let option_indices: Vec<usize> = modal
+                        .filtered_options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, opt)| match opt {
+                            FilteredOption::Option { .. } => Some(idx),
+                            FilteredOption::Separator { .. } => None,
+                        })
+                        .collect();
+
+                    assert!(
+                        option_indices.len() >= 2,
+                        "Need at least 2 selectable option rows",
+                    );
+
+                    let initial_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
+
+                    (option_indices, initial_pos)
                 }
                 _ => panic!("Expected AgentSelection modal"),
             }
@@ -4427,14 +4547,18 @@ mod mouse {
             );
         });
 
-        // Verify selection moved to next option
+        // Verify selection moved to next option (by option ordinal, not raw index)
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
-                ModalType::AgentSelection { options, .. } => {
-                    let expected_index = (initial_selected_index + 1) % options.len();
+                ModalType::AgentSelection { .. } => {
+                    let new_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
+                    let expected_pos = (initial_option_pos + 1) % option_indices.len();
                     assert_eq!(
-                        modal.selected_index, expected_index,
-                        "Selection should move to next option with Tab"
+                        new_pos, expected_pos,
+                        "Selection should move to next option with Tab",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),
@@ -4454,13 +4578,17 @@ mod mouse {
             },
         );
 
-        // Verify selection moved back to original option
+        // Verify selection moved back to original option (by option ordinal)
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { .. } => {
+                    let new_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
                     assert_eq!(
-                        modal.selected_index, initial_selected_index,
-                        "Selection should move back to original option with Shift+Tab"
+                        new_pos, initial_option_pos,
+                        "Selection should move back to original option with Shift+Tab",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),
@@ -4479,15 +4607,36 @@ mod mouse {
         vm.open_modal(ModalState::ModelSearch);
         assert!(vm.active_modal.is_some());
 
-        // Get the total number of options
-        let options_len = if let Some(modal) = &vm.active_modal {
+        // Get the total number of selectable options and the initial selection
+        let (option_indices, initial_option_pos) = if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
                     assert!(
                         options.len() >= 2,
-                        "Need at least 2 options to test wraparound"
+                        "Need at least 2 options to test wraparound",
                     );
-                    options.len()
+
+                    let option_indices: Vec<usize> = modal
+                        .filtered_options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, opt)| match opt {
+                            FilteredOption::Option { .. } => Some(idx),
+                            FilteredOption::Separator { .. } => None,
+                        })
+                        .collect();
+
+                    assert!(
+                        option_indices.len() >= 2,
+                        "Need at least 2 selectable option rows",
+                    );
+
+                    let initial_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
+
+                    (option_indices, initial_pos)
                 }
                 _ => panic!("Expected AgentSelection modal"),
             }
@@ -4496,7 +4645,7 @@ mod mouse {
         };
 
         // Navigate to the last option
-        for _ in 0..options_len {
+        for _ in 0..option_indices.len() {
             expect_screen_redraw(&mut vm, "pressing Tab to navigate forward", |vm| {
                 let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
                 assert!(
@@ -4506,13 +4655,17 @@ mod mouse {
             });
         }
 
-        // Verify we're back at the first option (wraparound)
+        // Verify we're back at the original option (wraparound by option ordinal)
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { .. } => {
+                    let new_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
                     assert_eq!(
-                        modal.selected_index, 0,
-                        "Selection should wrap around to first option after navigating past last"
+                        new_pos, initial_option_pos,
+                        "Selection should wrap around to the original option after navigating past last",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),
@@ -4528,14 +4681,18 @@ mod mouse {
             );
         });
 
-        // Verify we're at the last option
+        // Verify we're at the last option (by option ordinal)
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { .. } => {
+                    let new_pos = option_indices
+                        .iter()
+                        .position(|&idx| idx == modal.selected_index)
+                        .expect("Selected index should correspond to an option row");
                     assert_eq!(
-                        modal.selected_index,
-                        options_len - 1,
-                        "Shift+Tab from first option should wrap to last option"
+                        new_pos,
+                        option_indices.len() - 1,
+                        "Shift+Tab from first option should wrap to last option",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),

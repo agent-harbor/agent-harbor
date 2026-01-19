@@ -617,6 +617,11 @@ fn render_active_agents_tab(
     ];
 
     let available_agents = &settings_state.active_agents.available_agents;
+    let rows = if available_agents.is_empty() {
+        Vec::new()
+    } else {
+        settings_state.active_agents.rows()
+    };
 
     if available_agents.is_empty() {
         lines.push(Line::from(vec![Span::styled(
@@ -625,8 +630,6 @@ fn render_active_agents_tab(
         )]));
     } else {
         use crate::view_model::settings_dialog::ActiveAgentsRow;
-
-        let rows = settings_state.active_agents.rows();
 
         for (i, row) in rows.iter().enumerate() {
             let is_selected = i == settings_state.active_agents.selected_agent;
@@ -746,27 +749,31 @@ fn render_active_agents_tab(
         "  Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model",
         Style::default().fg(theme.muted).italic(),
     )]));
-    // Scroll the content so that the selected row stays visible within the
-    // viewport. The list content starts after the initial header + help
-    // lines; each logical row corresponds to exactly one Line in the
-    // `rows` vector above, so we can map the selected index directly to a
-    // line index.
+    // Scroll the content based on the logical scroll offset for the
+    // Active Agents tab. The list content starts after the initial header
+    // lines; each logical row corresponds to exactly one Line pushed from
+    // `rows` above, so we can map the scroll offset directly to a line
+    // index. When there are no available agents we keep the default
+    // scroll position.
 
     let header_lines = 4usize; // title, blank, description, blank
-    let selected_row = settings_state.active_agents.selected_agent;
-
-    // Compute the line index of the selected row, accounting for the
-    // fixed header lines. When there are no available agents we keep the
-    // default scroll position.
     let mut scroll_top: u16 = 0;
-    if !available_agents.is_empty() {
-        let selected_line = header_lines.saturating_add(selected_row);
-        let viewport_height = area.height as usize;
 
-        if viewport_height > 0 && selected_line >= viewport_height {
-            let offset = selected_line + 1 - viewport_height;
-            scroll_top = offset as u16;
-        }
+    if !available_agents.is_empty() {
+        let row_count = rows.len();
+        let clamped_offset =
+            settings_state.active_agents.scroll_offset.min(row_count.saturating_sub(1));
+
+        // Map the logical row offset to a line index in the full
+        // `lines` buffer and clamp it so we never scroll past the
+        // last visible content (which would show only blank space
+        // below the footer hint when at the bottom).
+        let raw_scroll: usize = header_lines.saturating_add(clamped_offset);
+        let viewport_height = area.height as usize;
+        let max_scroll_top = lines.len().saturating_sub(viewport_height);
+
+        let clamped_scroll = raw_scroll.min(max_scroll_top);
+        scroll_top = clamped_scroll.try_into().unwrap_or(0);
     }
 
     let content = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll_top, 0));
