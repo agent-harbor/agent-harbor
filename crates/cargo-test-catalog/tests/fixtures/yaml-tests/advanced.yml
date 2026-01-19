@@ -1,0 +1,43 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Advanced test definitions with all optional fields
+
+schema_version: 1
+tests:
+  - id: advanced_integration
+    description: Full integration test with all fields
+    command: ./scripts/integration-test.sh
+    name: Integration Test Suite
+    args:
+      - '--verbose'
+      - '--timeout=600'
+    tags:
+      - integration
+      - slow
+      - database
+    cwd: ./tests/integration
+    env:
+      DATABASE_URL: postgres://localhost/test
+      LOG_LEVEL: debug
+    timeout: 10m
+    expected_exit: 0
+    owner: platform-team
+    ticket: JIRA-1234
+    platform: linux
+    requires:
+      - docker
+      - postgres
+    serial_group: database
+    exclusive: false
+    max_parallel: 2
+
+  - id: advanced_api
+    description: API endpoint tests
+    command: curl
+    args: ['-f', '-X', 'GET', 'http://localhost:8080/api/health']
+    tags:
+      - api
+      - smoke
+    timeout: 30s
+    expected_exit: 0
