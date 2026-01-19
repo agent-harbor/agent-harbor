@@ -67,6 +67,7 @@ use std::path::PathBuf;
 
 use libtest_mimic::{Arguments, Failed, Trial};
 
+use cargo_test_catalog::execution::concurrency::{LockConfig, acquire_locks_for_test};
 use cargo_test_catalog::execution::{ExecutionConfig, execute_test};
 use cargo_test_catalog::yaml::ExternalTestDefinition;
 use cargo_test_catalog::yaml::discovery::{DiscoveryConfig, discover_yaml_tests};
@@ -100,10 +101,19 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
         // Execute the test command using the execution module (M22 implementation)
         //
         // This:
-        // 1. Executes the command with the specified args, env, and cwd
-        // 2. Compares the exit code with expected_exit_code
-        // 3. Handles timeouts with process termination
-        // 4. Returns Ok(()) for success or Err(Failed::from(...)) for failure
+        // 1. Acquires concurrency locks based on test constraints (M23)
+        // 2. Executes the command with the specified args, env, and cwd
+        // 3. Compares the exit code with expected_exit_code
+        // 4. Handles timeouts with process termination
+        // 5. Returns Ok(()) for success or Err(Failed::from(...)) for failure
+        // 6. Releases locks automatically when _locks goes out of scope
+
+        // Acquire concurrency locks if the test has any constraints
+        // (serial_group, exclusive, or max_parallel)
+        let lock_config = LockConfig::default();
+        let _locks = acquire_locks_for_test(&test_clone, &lock_config)
+            .map_err(|e| Failed::from(format!("failed to acquire concurrency locks: {}", e)))?;
+
         let config = ExecutionConfig {
             test: test_clone,
             cwd_override: None,
@@ -124,6 +134,7 @@ fn create_trial(test: ExternalTestDefinition) -> Trial {
                 Err(Failed::from(e.to_string()))
             }
         }
+        // _locks dropped here, releasing all concurrency locks
     })
 }
 

@@ -10,14 +10,17 @@
 //! - Enforcing timeouts with process termination
 //! - Capturing stdout and stderr for failure reporting
 //! - Mapping exit codes to pass/fail status
+//! - Concurrency control via file-based locks (serial groups, exclusive, max_parallel)
 //!
 //! # Architecture
 //!
 //! The execution flow is:
-//! 1. Build a `Command` from the test definition
-//! 2. Spawn the process with piped stdout/stderr
-//! 3. Wait for completion with timeout
-//! 4. Capture output and determine success/failure
+//! 1. Acquire any necessary concurrency locks
+//! 2. Build a `Command` from the test definition
+//! 3. Spawn the process with piped stdout/stderr
+//! 4. Wait for completion with timeout
+//! 5. Capture output and determine success/failure
+//! 6. Release locks (automatically on drop)
 //!
 //! ```text
 //! ExecutionConfig
@@ -26,15 +29,20 @@
 //!     │   ├─► command, args
 //!     │   ├─► cwd, env
 //!     │   ├─► timeout
-//!     │   └─► expected_exit
+//!     │   ├─► expected_exit
+//!     │   ├─► serial_group      ─┐
+//!     │   ├─► exclusive          │─► concurrency controls
+//!     │   └─► max_parallel      ─┘
 //!     │
 //!     └─► execute_test()
+//!         ├─► Acquire locks (if needed)
 //!         ├─► Build Command
 //!         ├─► Spawn with piped I/O
 //!         ├─► Wait with timeout
 //!         │   ├─► Success: capture output
 //!         │   └─► Timeout: kill process
-//!         └─► Return ExecutionResult
+//!         ├─► Return ExecutionResult
+//!         └─► Release locks (RAII)
 //! ```
 //!
 //! # Usage
@@ -79,6 +87,13 @@
 //!
 //! Test failures (non-zero exit code, timeout) are NOT errors - they are
 //! represented in `ExecutionResult` with `success = false`.
+//!
+//! # Concurrency Control
+//!
+//! See [`concurrency`] module for details on how tests coordinate execution
+//! across parallel nextest processes using file locks.
+
+pub mod concurrency;
 
 use std::io;
 use std::path::PathBuf;
