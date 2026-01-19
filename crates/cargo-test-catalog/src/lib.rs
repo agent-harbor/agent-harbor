@@ -22,6 +22,7 @@
 //! - [`yaml`] - YAML schema for external test definitions
 //! - [`execution`] - External test execution with timeout support
 //! - [`nextest_filter`] - Generate nextest filter expressions from catalog queries
+//! - [`results`] - Test result reporting in JSON and JUnit XML formats
 //!
 //! # Usage
 //!
@@ -93,5 +94,6 @@ pub mod lint;
 pub mod list;
 pub mod nextest_filter;
 pub mod parse;
+pub mod results;
 pub mod test_discovery;
 pub mod yaml;

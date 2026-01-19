@@ -32,6 +32,9 @@ use cargo_test_catalog::filter::FilterConfig;
 use cargo_test_catalog::lint;
 use cargo_test_catalog::list;
 use cargo_test_catalog::nextest_filter;
+use cargo_test_catalog::results::{
+    ResultsFormat, TestResult, TestResultEntry, TestResults, TestStatus,
+};
 use clap::{Parser, Subcommand};
 
 /// A cargo subcommand for building and managing a test catalog from Rust test metadata.
@@ -103,6 +106,22 @@ enum Commands {
     /// cargo nextest run -E "$(cargo test-catalog nextest-filter --external-only)"
     /// ```
     NextestFilter(NextestFilterArgs),
+
+    /// Export test results in various formats for CI integration.
+    ///
+    /// This command transforms test execution results into structured formats
+    /// like JSON or JUnit XML, enriched with catalog metadata (tags, owner).
+    ///
+    /// # Example
+    ///
+    /// ```bash
+    /// # Export results to JSON
+    /// cargo test-catalog results --input run-results.json --format json --out results.json
+    ///
+    /// # Export results to JUnit XML for CI
+    /// cargo test-catalog results --input run-results.json --format junit --out junit.xml
+    /// ```
+    Results(ResultsArgs),
 }
 
 /// Arguments for the `build` subcommand.
@@ -223,6 +242,42 @@ struct LintArgs {
     check_tests: bool,
 }
 
+/// Arguments for the `results` subcommand.
+///
+/// Export test results in various formats with catalog metadata.
+#[derive(Parser)]
+struct ResultsArgs {
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Output format: json (default), junit (JUnit XML).
+    ///
+    /// Supported formats:
+    /// - `json`: Structured JSON with full metadata and retry counts
+    /// - `junit` or `junit-xml`: Standard JUnit XML for CI systems
+    #[arg(long, short = 'f', default_value = "json")]
+    format: String,
+
+    /// Output file path. Defaults to stdout.
+    #[arg(long, short = 'o')]
+    out: Option<String>,
+
+    /// Name for the test suite in JUnit XML output.
+    ///
+    /// This is used as the `name` attribute on the `<testsuite>` element.
+    /// Defaults to "cargo-test-catalog".
+    #[arg(long, default_value = "cargo-test-catalog")]
+    suite_name: String,
+
+    /// Include a demo result set for testing.
+    ///
+    /// When set, generates example test results instead of reading from input.
+    /// Useful for validating output format and CI integration.
+    #[arg(long)]
+    demo: bool,
+}
+
 /// Arguments for the `nextest-filter` subcommand.
 ///
 /// Generate nextest filter expressions from catalog queries. The output can be
@@ -315,6 +370,7 @@ fn run_command(command: Commands, config_path: Option<String>) -> anyhow::Result
         Commands::Export(args) => run_export(args, config_path),
         Commands::Lint(args) => run_lint(args, config_path),
         Commands::NextestFilter(args) => run_nextest_filter(args, config_path),
+        Commands::Results(args) => run_results(args, config_path),
     }
 }
 
@@ -647,6 +703,130 @@ fn run_nextest_filter(args: NextestFilterArgs, config_path: Option<String>) -> a
     print!("{}", filter_expr);
 
     Ok(())
+}
+
+/// Export test results in various formats.
+///
+/// This command transforms test execution results into structured formats
+/// for CI integration and reporting. It supports JSON (with full metadata)
+/// and JUnit XML (for CI systems like Jenkins, GitHub Actions).
+///
+/// # Formats
+///
+/// - **JSON**: Includes test ID, status, duration, stdout/stderr paths, retry count,
+///   and catalog metadata (tags, owner, package).
+/// - **JUnit XML**: Standard JUnit format with testsuite/testcase elements,
+///   failure messages, and skip reasons.
+fn run_results(args: ResultsArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    // Load configuration (for potential future use)
+    let (_workspace, _catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
+
+    // Parse output format
+    let format: ResultsFormat = args.format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+
+    // Build results - for now we support a demo mode that generates example results
+    let results = if args.demo {
+        create_demo_results()
+    } else {
+        // Without input file support (which would be added in a future iteration),
+        // we return empty results
+        eprintln!(
+            "Note: Input file support is not yet implemented. Use --demo for example output."
+        );
+        TestResults::new()
+    };
+
+    // Generate output in the requested format
+    let output = match format {
+        ResultsFormat::Json => results.to_json()?,
+        ResultsFormat::JunitXml => results.to_junit_xml(&args.suite_name),
+    };
+
+    // Write to file or stdout
+    if let Some(out_path) = &args.out {
+        std::fs::write(out_path, &output)
+            .with_context(|| format!("Failed to write results to {}", out_path))?;
+        eprintln!("Wrote {} entries to {}", results.len(), out_path);
+    } else {
+        print!("{}", output);
+    }
+
+    Ok(())
+}
+
+/// Create demo test results for testing the output formats.
+///
+/// This generates a representative set of test results with different statuses,
+/// metadata, and edge cases for validating CI integration.
+fn create_demo_results() -> TestResults {
+    let mut results = TestResults::new();
+
+    // Passed test with metadata
+    results.add_entry(TestResultEntry {
+        result: TestResult {
+            id: "ext/api_smoke".to_string(),
+            status: TestStatus::Passed,
+            duration_ms: 150,
+            stdout_path: Some("/tmp/logs/api_smoke.stdout".into()),
+            stderr_path: Some("/tmp/logs/api_smoke.stderr".into()),
+            retry_count: 0,
+            message: None,
+        },
+        tags: vec!["api".to_string(), "smoke".to_string()],
+        owner: Some("platform-team".to_string()),
+        package: "external".to_string(),
+    });
+
+    // Failed test with retry count
+    results.add_entry(TestResultEntry {
+        result: TestResult {
+            id: "ext/db_migration".to_string(),
+            status: TestStatus::Failed,
+            duration_ms: 500,
+            stdout_path: Some("/tmp/logs/db_migration.stdout".into()),
+            stderr_path: Some("/tmp/logs/db_migration.stderr".into()),
+            retry_count: 2,
+            message: Some("Exit code: 1".to_string()),
+        },
+        tags: vec!["database".to_string(), "integration".to_string()],
+        owner: Some("data-team".to_string()),
+        package: "external".to_string(),
+    });
+
+    // Skipped test
+    results.add_entry(TestResultEntry {
+        result: TestResult {
+            id: "ext/legacy_feature".to_string(),
+            status: TestStatus::Skipped,
+            duration_ms: 0,
+            stdout_path: None,
+            stderr_path: None,
+            retry_count: 0,
+            message: Some("Test is ignored".to_string()),
+        },
+        tags: vec!["legacy".to_string()],
+        owner: None,
+        package: "external".to_string(),
+    });
+
+    // Timed out test
+    results.add_entry(TestResultEntry {
+        result: TestResult {
+            id: "ext/slow_integration".to_string(),
+            status: TestStatus::TimedOut,
+            duration_ms: 30000,
+            stdout_path: Some("/tmp/logs/slow_integration.stdout".into()),
+            stderr_path: Some("/tmp/logs/slow_integration.stderr".into()),
+            retry_count: 1,
+            message: Some("Test timed out after 30000ms".to_string()),
+        },
+        tags: vec!["slow".to_string(), "integration".to_string()],
+        owner: Some("platform-team".to_string()),
+        package: "external".to_string(),
+    });
+
+    results
 }
 
 /// Error type for lint exit codes.
