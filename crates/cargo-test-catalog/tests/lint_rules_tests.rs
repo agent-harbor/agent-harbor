@@ -22,7 +22,9 @@ use anyhow::Result;
 use tempfile::TempDir;
 
 use cargo_test_catalog::catalog::{CatalogEntry, Origin, Source, TestAttrs};
-use cargo_test_catalog::lint::rules::{MissingDocsRule, MissingSummaryRule};
+use cargo_test_catalog::lint::rules::{
+    DuplicateTagsRule, InvalidSlugRule, MAX_SLUG_LENGTH, MissingDocsRule, MissingSummaryRule,
+};
 use cargo_test_catalog::lint::{LintRule, LintSeverity, Linter, default_rules};
 
 // =============================================================================
@@ -58,6 +60,17 @@ fn create_entry(
     details: Option<&str>,
     source: Option<(&str, u32)>,
 ) -> CatalogEntry {
+    create_entry_with_tags(id, summary, details, source, vec![])
+}
+
+/// Create a test entry with specified documentation fields and tags.
+fn create_entry_with_tags(
+    id: &str,
+    summary: Option<&str>,
+    details: Option<&str>,
+    source: Option<(&str, u32)>,
+    tags: Vec<&str>,
+) -> CatalogEntry {
     CatalogEntry {
         id: id.to_string(),
         package: "test_pkg".to_string(),
@@ -66,7 +79,7 @@ fn create_entry(
         path: id.to_string(),
         summary: summary.map(|s| s.to_string()),
         details_markdown: details.map(|d| d.to_string()),
-        tags: vec![],
+        tags: tags.into_iter().map(|t| t.to_string()).collect(),
         owner: None,
         ticket: None,
         timeout: None,
@@ -464,7 +477,10 @@ fn test_rules_include_file_line_in_diagnostic() -> Result<()> {
 // default_rules() Tests
 // =============================================================================
 
-/// Test that default_rules() returns the expected rules.
+/// Test that default_rules() returns the expected rules (R001, R002).
+///
+/// Note: This test validates the original R001/R002 rules. See
+/// test_default_rules_includes_r003_r004 for validation of R003/R004.
 #[test]
 fn test_default_rules_returns_expected_rules() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -474,10 +490,11 @@ fn test_default_rules_returns_expected_rules() -> Result<()> {
 
     let rules = default_rules();
 
-    if rules.len() != 2 {
+    // Now has 4 rules: R001, R002, R003, R004
+    if rules.len() != 4 {
         append_to_log(
             &log,
-            &format!("Expected 2 default rules, got {}", rules.len()),
+            &format!("Expected 4 default rules, got {}", rules.len()),
         )?;
         panic_with_log("Wrong number of default rules", &log);
     }
@@ -494,17 +511,17 @@ fn test_default_rules_returns_expected_rules() -> Result<()> {
         panic_with_log("default_rules should include R002", &log);
     }
 
-    // Verify severities
+    // Verify severities for R001 and R002
     for rule in &rules {
         match rule.id() {
-            "R001" => {
+            "R001" | "R003" => {
                 if rule.severity() != LintSeverity::Error {
-                    panic_with_log("R001 should have Error severity", &log);
+                    panic_with_log(&format!("{} should have Error severity", rule.id()), &log);
                 }
             }
-            "R002" => {
+            "R002" | "R004" => {
                 if rule.severity() != LintSeverity::Warning {
-                    panic_with_log("R002 should have Warning severity", &log);
+                    panic_with_log(&format!("{} should have Warning severity", rule.id()), &log);
                 }
             }
             _ => {
@@ -530,8 +547,9 @@ fn test_default_rules_with_linter() -> Result<()> {
     let mut linter = Linter::new();
     linter.add_rules(default_rules());
 
-    if linter.rule_count() != 2 {
-        panic_with_log("Linter should have 2 rules after add_rules", &log);
+    // Now has 4 rules: R001, R002, R003, R004
+    if linter.rule_count() != 4 {
+        panic_with_log("Linter should have 4 rules after add_rules", &log);
     }
 
     // Test with entry that has no docs (R001 should fire)
@@ -835,6 +853,520 @@ fn test_diagnostic_formatting() -> Result<()> {
     }
 
     append_to_log(&log, "test_diagnostic_formatting: PASSED")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// R003: Invalid Slug Rule Tests
+// =============================================================================
+
+/// Test R003 fires for uppercase slug.
+///
+/// Verifies that tags containing uppercase letters are flagged as invalid.
+#[test]
+fn test_r003_fires_for_uppercase_slug() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r003-fires-uppercase");
+
+    append_to_log(&log, "Testing R003 fires for uppercase slug...")?;
+
+    let rule = InvalidSlugRule::new();
+
+    // Entry with uppercase tag
+    let entry = create_entry_with_tags(
+        "test_uppercase",
+        Some("Test"),
+        None,
+        None,
+        vec!["Integration"], // Uppercase I
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R003 should fire for uppercase slug", &log);
+    }
+
+    if diagnostics[0].rule_id != "R003" {
+        append_to_log(
+            &log,
+            &format!("Expected rule_id R003, got {}", diagnostics[0].rule_id),
+        )?;
+        panic_with_log("Wrong rule_id in diagnostic", &log);
+    }
+
+    if diagnostics[0].severity != LintSeverity::Error {
+        append_to_log(&log, "Expected Error severity")?;
+        panic_with_log("R003 should have Error severity", &log);
+    }
+
+    if !diagnostics[0].message.contains("Integration") {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R003 message should include the invalid slug", &log);
+    }
+
+    append_to_log(&log, "test_r003_fires_for_uppercase_slug: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R003 fires for slug with spaces.
+///
+/// Verifies that tags containing spaces are flagged as invalid.
+#[test]
+fn test_r003_fires_for_slug_with_spaces() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r003-fires-spaces");
+
+    append_to_log(&log, "Testing R003 fires for slug with spaces...")?;
+
+    let rule = InvalidSlugRule::new();
+
+    // Entry with space in tag
+    let entry = create_entry_with_tags(
+        "test_spaces",
+        Some("Test"),
+        None,
+        None,
+        vec!["unit test"], // Contains space
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R003 should fire for slug with spaces", &log);
+    }
+
+    if diagnostics[0].rule_id != "R003" {
+        panic_with_log("Wrong rule_id", &log);
+    }
+
+    if !diagnostics[0].message.contains("unit test") {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R003 message should include the invalid slug", &log);
+    }
+
+    append_to_log(&log, "test_r003_fires_for_slug_with_spaces: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R003 fires for slug that is too long.
+///
+/// Verifies that tags exceeding 32 characters are flagged as invalid.
+#[test]
+fn test_r003_fires_for_slug_too_long() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r003-fires-too-long");
+
+    append_to_log(&log, "Testing R003 fires for slug too long...")?;
+
+    let rule = InvalidSlugRule::new();
+
+    // Create a slug that exceeds 32 characters
+    let too_long_slug = "this-is-way-too-long-for-a-tag-slug"; // 35 chars
+    append_to_log(
+        &log,
+        &format!(
+            "Testing slug with {} chars (max: {})",
+            too_long_slug.len(),
+            MAX_SLUG_LENGTH
+        ),
+    )?;
+
+    if too_long_slug.len() <= MAX_SLUG_LENGTH {
+        append_to_log(
+            &log,
+            &format!(
+                "Test slug {} is not longer than max {}",
+                too_long_slug.len(),
+                MAX_SLUG_LENGTH
+            ),
+        )?;
+        panic_with_log("Test slug must exceed MAX_SLUG_LENGTH", &log);
+    }
+
+    let entry = create_entry_with_tags(
+        "test_too_long",
+        Some("Test"),
+        None,
+        None,
+        vec![too_long_slug],
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R003 should fire for slug too long", &log);
+    }
+
+    if diagnostics[0].rule_id != "R003" {
+        panic_with_log("Wrong rule_id", &log);
+    }
+
+    if !diagnostics[0].message.contains(too_long_slug) {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R003 message should include the invalid slug", &log);
+    }
+
+    append_to_log(&log, "test_r003_fires_for_slug_too_long: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R003 does not fire for valid slugs.
+///
+/// Verifies that valid tag slugs pass validation.
+#[test]
+fn test_r003_does_not_fire_for_valid_slugs() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r003-not-fire-valid");
+
+    append_to_log(&log, "Testing R003 does not fire for valid slugs...")?;
+
+    let rule = InvalidSlugRule::new();
+
+    // Various valid slugs
+    let valid_slugs = vec![
+        "integration",
+        "unit-test",
+        "db_migration",
+        "a1",
+        "slow",
+        "1test",
+        "a",
+        "0",
+    ];
+
+    for slug in &valid_slugs {
+        append_to_log(&log, &format!("Testing valid slug: '{}'", slug))?;
+    }
+
+    let entry = create_entry_with_tags("test_valid", Some("Test"), None, None, valid_slugs);
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if !diagnostics.is_empty() {
+        for d in &diagnostics {
+            append_to_log(&log, &format!("Unexpected diagnostic: {}", d.message))?;
+        }
+        panic_with_log("R003 should not fire for valid slugs", &log);
+    }
+
+    // Test exactly 32 character slug (max valid length)
+    let max_length_slug: String = "a".repeat(MAX_SLUG_LENGTH);
+    append_to_log(
+        &log,
+        &format!("Testing max length slug: {} chars", max_length_slug.len()),
+    )?;
+
+    let entry = create_entry_with_tags(
+        "test_max_length",
+        Some("Test"),
+        None,
+        None,
+        vec![&max_length_slug],
+    );
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        panic_with_log("R003 should not fire for 32-char slug", &log);
+    }
+
+    append_to_log(&log, "test_r003_does_not_fire_for_valid_slugs: PASSED")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// R004: Duplicate Tags Rule Tests
+// =============================================================================
+
+/// Test R004 fires for duplicate tags.
+///
+/// Verifies that duplicate tags in a test are flagged.
+#[test]
+fn test_r004_fires_for_duplicate_tags() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r004-fires-duplicates");
+
+    append_to_log(&log, "Testing R004 fires for duplicate tags...")?;
+
+    let rule = DuplicateTagsRule::new();
+
+    // Entry with duplicate tag
+    let entry = create_entry_with_tags(
+        "test_dup",
+        Some("Test"),
+        None,
+        None,
+        vec!["slow", "integration", "slow"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R004 should fire for duplicate tags", &log);
+    }
+
+    if diagnostics[0].rule_id != "R004" {
+        append_to_log(
+            &log,
+            &format!("Expected rule_id R004, got {}", diagnostics[0].rule_id),
+        )?;
+        panic_with_log("Wrong rule_id in diagnostic", &log);
+    }
+
+    if diagnostics[0].severity != LintSeverity::Warning {
+        append_to_log(&log, "Expected Warning severity")?;
+        panic_with_log("R004 should have Warning severity", &log);
+    }
+
+    if !diagnostics[0].message.contains("slow") {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R004 message should include the duplicate tag", &log);
+    }
+
+    append_to_log(&log, "test_r004_fires_for_duplicate_tags: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R004 does not fire for unique tags.
+///
+/// Verifies that unique tags pass validation.
+#[test]
+fn test_r004_does_not_fire_for_unique_tags() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r004-not-fire-unique");
+
+    append_to_log(&log, "Testing R004 does not fire for unique tags...")?;
+
+    let rule = DuplicateTagsRule::new();
+
+    // Entry with all unique tags
+    let entry = create_entry_with_tags(
+        "test_unique",
+        Some("Test"),
+        None,
+        None,
+        vec!["slow", "integration", "unit", "smoke"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if !diagnostics.is_empty() {
+        for d in &diagnostics {
+            append_to_log(&log, &format!("Unexpected diagnostic: {}", d.message))?;
+        }
+        panic_with_log("R004 should not fire for unique tags", &log);
+    }
+
+    // Test with no tags
+    let entry = create_entry("test_no_tags", Some("Test"), None, None);
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        panic_with_log("R004 should not fire for no tags", &log);
+    }
+
+    // Test with single tag
+    let entry = create_entry_with_tags("test_single", Some("Test"), None, None, vec!["slow"]);
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        panic_with_log("R004 should not fire for single tag", &log);
+    }
+
+    append_to_log(&log, "test_r004_does_not_fire_for_unique_tags: PASSED")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// default_rules() Tests with R003/R004
+// =============================================================================
+
+/// Test that default_rules() includes R003 and R004.
+#[test]
+fn test_default_rules_includes_r003_r004() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "default-rules-r003-r004");
+
+    append_to_log(&log, "Testing default_rules() includes R003 and R004...")?;
+
+    let rules = default_rules();
+
+    // Should now have 4 rules: R001, R002, R003, R004
+    if rules.len() != 4 {
+        append_to_log(
+            &log,
+            &format!("Expected 4 default rules, got {}", rules.len()),
+        )?;
+        panic_with_log("Wrong number of default rules", &log);
+    }
+
+    // Check rule IDs
+    let ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    append_to_log(&log, &format!("Rule IDs: {:?}", ids))?;
+
+    for expected_id in &["R001", "R002", "R003", "R004"] {
+        if !ids.contains(expected_id) {
+            panic_with_log(
+                &format!("default_rules should include {}", expected_id),
+                &log,
+            );
+        }
+    }
+
+    // Verify severities
+    for rule in &rules {
+        match rule.id() {
+            "R001" | "R003" => {
+                if rule.severity() != LintSeverity::Error {
+                    panic_with_log(&format!("{} should have Error severity", rule.id()), &log);
+                }
+            }
+            "R002" | "R004" => {
+                if rule.severity() != LintSeverity::Warning {
+                    panic_with_log(&format!("{} should have Warning severity", rule.id()), &log);
+                }
+            }
+            _ => {
+                append_to_log(&log, &format!("Unexpected rule ID: {}", rule.id()))?;
+                panic_with_log("Unexpected rule in default_rules", &log);
+            }
+        }
+    }
+
+    append_to_log(&log, "test_default_rules_includes_r003_r004: PASSED")?;
+
+    Ok(())
+}
+
+/// Test linting entries with tag issues using default rules.
+#[test]
+fn test_lint_entries_with_tag_issues() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "lint-tag-issues");
+
+    append_to_log(&log, "Testing lint entries with tag issues...")?;
+
+    let mut linter = Linter::new();
+    linter.add_rules(default_rules());
+
+    let entries = vec![
+        // Entry with invalid slug (uppercase)
+        create_entry_with_tags(
+            "test_invalid_slug",
+            Some("Test"),
+            None,
+            Some(("src/a.rs", 10)),
+            vec!["Invalid"],
+        ),
+        // Entry with duplicate tags
+        create_entry_with_tags(
+            "test_dup_tags",
+            Some("Test"),
+            None,
+            Some(("src/b.rs", 20)),
+            vec!["slow", "slow"],
+        ),
+        // Entry with both issues
+        create_entry_with_tags(
+            "test_both_issues",
+            Some("Test"),
+            None,
+            Some(("src/c.rs", 30)),
+            vec!["Invalid", "Invalid"],
+        ),
+        // Clean entry
+        create_entry_with_tags(
+            "test_clean",
+            Some("Test"),
+            None,
+            Some(("src/d.rs", 40)),
+            vec!["valid", "integration"],
+        ),
+    ];
+
+    let result = linter.run(&entries);
+
+    append_to_log(
+        &log,
+        &format!("Total diagnostics: {}", result.total_count()),
+    )?;
+    append_to_log(&log, &format!("Errors: {}", result.error_count()))?;
+    append_to_log(&log, &format!("Warnings: {}", result.warning_count()))?;
+
+    for d in &result.diagnostics {
+        append_to_log(
+            &log,
+            &format!("  {}: {} ({})", d.rule_id, d.message, d.test_id),
+        )?;
+    }
+
+    // Expected diagnostics:
+    // - test_invalid_slug: 1 R003 (invalid slug "Invalid")
+    // - test_dup_tags: 1 R004 (duplicate "slow")
+    // - test_both_issues: 2 R003 (two "Invalid" slugs) + 1 R004 (duplicate)
+    // Total: 4 R003 errors + 2 R004 warnings = 6 diagnostics
+
+    // R003 errors:
+    // - test_invalid_slug: 1 "Invalid"
+    // - test_both_issues: 2 "Invalid" (each occurrence is checked)
+    // Total: 3 R003 errors
+
+    // R004 warnings:
+    // - test_dup_tags: 1 "slow"
+    // - test_both_issues: 1 "Invalid"
+    // Total: 2 R004 warnings
+
+    if result.error_count() != 3 {
+        panic_with_log(
+            &format!("Expected 3 errors, got {}", result.error_count()),
+            &log,
+        );
+    }
+
+    if result.warning_count() != 2 {
+        panic_with_log(
+            &format!("Expected 2 warnings, got {}", result.warning_count()),
+            &log,
+        );
+    }
+
+    // Verify test_clean has no diagnostics
+    let clean_diags: Vec<_> =
+        result.diagnostics.iter().filter(|d| d.test_id == "test_clean").collect();
+    if !clean_diags.is_empty() {
+        panic_with_log("test_clean should have no diagnostics", &log);
+    }
+
+    append_to_log(&log, "test_lint_entries_with_tag_issues: PASSED")?;
 
     Ok(())
 }
