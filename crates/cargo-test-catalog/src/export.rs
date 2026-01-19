@@ -41,6 +41,7 @@
 //!     format: "json".to_string(),
 //!     toolchain: None,
 //!     filter_config: FilterConfig::default(),
+//!     yaml_path: None,
 //! };
 //!
 //! let result = execute_export(&config)?;
@@ -48,9 +49,10 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -58,6 +60,7 @@ use crate::catalog::{Catalog, CatalogEntry, ToolchainInfo};
 use crate::filter::{FilterConfig, apply_filters};
 use crate::parse::{ParsedCrate, parse_all_workspace_json};
 use crate::test_discovery::find_all_tests;
+use crate::yaml::{DiscoveryConfig, discover_yaml_tests};
 
 /// Configuration for the export command.
 ///
@@ -94,6 +97,16 @@ pub struct ExportConfig {
     /// When filters are specified, only entries matching all filter criteria
     /// will be included in the exported catalog. Filters use AND semantics.
     pub filter_config: FilterConfig,
+
+    /// Path to discover external YAML test definitions.
+    ///
+    /// If provided, YAML test definition files will be discovered from this
+    /// directory (using default glob patterns `**/*.yml` and `**/*.yaml`)
+    /// and merged into the catalog. YAML tests have IDs prefixed with `ext/`
+    /// to avoid collisions with rustdoc-discovered tests.
+    ///
+    /// If `None`, only rustdoc tests are included in the catalog.
+    pub yaml_path: Option<PathBuf>,
 }
 
 impl Default for ExportConfig {
@@ -104,6 +117,7 @@ impl Default for ExportConfig {
             format: "json".to_string(),
             toolchain: None,
             filter_config: FilterConfig::default(),
+            yaml_path: None,
         }
     }
 }
@@ -122,6 +136,7 @@ impl ExportConfig {
             format,
             toolchain,
             filter_config: FilterConfig::default(),
+            yaml_path: None,
         }
     }
 
@@ -147,6 +162,35 @@ impl ExportConfig {
             format,
             toolchain,
             filter_config,
+            yaml_path: None,
+        }
+    }
+
+    /// Create a new ExportConfig with YAML path for external test definitions.
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace_path` - Optional path to the workspace root.
+    /// * `output_path` - Optional path for the output file (None = stdout).
+    /// * `format` - Output format (currently only "json" is supported).
+    /// * `toolchain` - Optional toolchain information.
+    /// * `filter_config` - Filter configuration for filtering catalog entries.
+    /// * `yaml_path` - Optional path to discover external YAML test definitions.
+    pub fn new_with_yaml(
+        workspace_path: Option<PathBuf>,
+        output_path: Option<PathBuf>,
+        format: String,
+        toolchain: Option<ToolchainInfo>,
+        filter_config: FilterConfig,
+        yaml_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            workspace_path,
+            output_path,
+            format,
+            toolchain,
+            filter_config,
+            yaml_path,
         }
     }
 
@@ -246,7 +290,7 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     // Step 3: Discover and parse all rustdoc JSON files
     let parsed_crates = parse_all_workspace_json(&workspace_path)?;
 
-    if parsed_crates.is_empty() {
+    if parsed_crates.is_empty() && config.yaml_path.is_none() {
         eprintln!(
             "Warning: No rustdoc JSON files found in {}/target/doc/",
             workspace_path.display()
@@ -254,19 +298,29 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
         eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
     }
 
-    // Step 4: Extract tests and convert to catalog entries
-    let all_entries = extract_catalog_entries(&parsed_crates)?;
+    // Step 4: Extract tests and convert to catalog entries (from rustdoc)
+    let rustdoc_entries = extract_catalog_entries(&parsed_crates)?;
 
-    // Step 5: Apply filters to entries
+    // Step 5: Discover and extract YAML tests if yaml_path is configured
+    let yaml_entries = if let Some(yaml_path) = &config.yaml_path {
+        extract_yaml_catalog_entries(yaml_path)?
+    } else {
+        Vec::new()
+    };
+
+    // Step 6: Merge entries and validate ID uniqueness
+    let all_entries = merge_catalog_entries(rustdoc_entries, yaml_entries)?;
+
+    // Step 7: Apply filters to entries
     let entries = apply_filters(&all_entries, &config.filter_config);
 
-    // Step 6: Create the catalog
+    // Step 8: Create the catalog
     let catalog = Catalog::new_with_entries(entries, config.toolchain.clone());
 
-    // Step 7: Serialize to JSON with pretty printing (2-space indentation)
+    // Step 9: Serialize to JSON with pretty printing (2-space indentation)
     let json = serialize_catalog(&catalog)?;
 
-    // Step 8: Write to output
+    // Step 10: Write to output
     let output_path = write_output(&json, &config.output_path)?;
 
     Ok(ExportResult {
@@ -320,6 +374,119 @@ pub fn extract_catalog_entries(parsed_crates: &[ParsedCrate]) -> Result<Vec<Cata
     entries.sort_by(|a, b| a.id.cmp(&b.id));
 
     Ok(entries)
+}
+
+/// Extract catalog entries from external YAML test definitions.
+///
+/// This function discovers YAML test definition files from the specified path
+/// and converts them to catalog entries. YAML tests have IDs prefixed with
+/// `ext/` to avoid collisions with rustdoc-discovered tests.
+///
+/// # Arguments
+///
+/// * `yaml_path` - Path to the directory containing YAML test definitions.
+///
+/// # Returns
+///
+/// A vector of `CatalogEntry` structs representing external tests.
+///
+/// # Errors
+///
+/// Returns an error if YAML discovery or parsing fails.
+pub fn extract_yaml_catalog_entries(yaml_path: &Path) -> Result<Vec<CatalogEntry>> {
+    // Configure discovery with the provided path
+    let config = DiscoveryConfig::with_search_root(yaml_path.to_path_buf());
+
+    // Discover and parse YAML test files
+    let discovery_result = discover_yaml_tests(&config).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to discover YAML tests from {}: {}",
+            yaml_path.display(),
+            e
+        )
+    })?;
+
+    // Print warnings if any
+    for warning in &discovery_result.warnings {
+        eprintln!("Warning (YAML): {}", warning);
+    }
+
+    // Convert external test definitions to catalog entries
+    let mut entries = Vec::new();
+    for test in &discovery_result.tests {
+        // Get the YAML file path from the test sources
+        let yaml_file = discovery_result
+            .test_sources
+            .get(&test.id)
+            .cloned()
+            .unwrap_or_else(|| yaml_path.to_path_buf());
+
+        let entry = CatalogEntry::from_external_test(test, &yaml_file);
+        entries.push(entry);
+    }
+
+    // Sort entries by ID for consistent output
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(entries)
+}
+
+/// Merge rustdoc and YAML catalog entries, validating ID uniqueness.
+///
+/// This function combines entries from both sources while ensuring no ID
+/// collisions exist. YAML test IDs are already prefixed with `ext/` by
+/// `CatalogEntry::from_external_test`, which should prevent collisions
+/// with rustdoc IDs that follow the `{package}/{target_kind}:{target_name}::{path}`
+/// format. However, this function performs an explicit check as a safety measure.
+///
+/// # Arguments
+///
+/// * `rustdoc_entries` - Entries discovered from rustdoc JSON.
+/// * `yaml_entries` - Entries from external YAML test definitions.
+///
+/// # Returns
+///
+/// A merged vector of all entries, sorted by ID.
+///
+/// # Errors
+///
+/// Returns an error if duplicate IDs are found across the two sources.
+pub fn merge_catalog_entries(
+    rustdoc_entries: Vec<CatalogEntry>,
+    yaml_entries: Vec<CatalogEntry>,
+) -> Result<Vec<CatalogEntry>> {
+    // Collect all IDs to check for duplicates
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut duplicate_ids: Vec<String> = Vec::new();
+
+    // Check rustdoc entries
+    for entry in &rustdoc_entries {
+        if !seen_ids.insert(entry.id.clone()) {
+            duplicate_ids.push(entry.id.clone());
+        }
+    }
+
+    // Check YAML entries against seen IDs
+    for entry in &yaml_entries {
+        if !seen_ids.insert(entry.id.clone()) {
+            duplicate_ids.push(entry.id.clone());
+        }
+    }
+
+    // Report any duplicates
+    if !duplicate_ids.is_empty() {
+        bail!(
+            "Duplicate test IDs found across rustdoc and YAML sources: {}",
+            duplicate_ids.join(", ")
+        );
+    }
+
+    // Merge and sort entries
+    let mut all_entries = rustdoc_entries;
+    all_entries.extend(yaml_entries);
+    all_entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(all_entries)
 }
 
 /// Extract the package name from a parsed crate.
@@ -583,6 +750,7 @@ mod tests {
             format: "json".to_string(),
             toolchain: None,
             filter_config: FilterConfig::default(),
+            yaml_path: None,
         };
 
         let result = execute_export(&config);
@@ -597,5 +765,327 @@ mod tests {
         let parsed: Catalog = serde_json::from_str(&content).unwrap();
         assert!(parsed.entries.is_empty());
         assert_eq!(parsed.version, 1);
+    }
+
+    // =========================================================================
+    // Unified Catalog Model Tests (M19)
+    // =========================================================================
+
+    #[test]
+    fn test_merge_catalog_entries_empty_lists() {
+        let result = merge_catalog_entries(vec![], vec![]);
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_merge_catalog_entries_rustdoc_only() {
+        use crate::catalog::{Origin, TestAttrs};
+
+        let rustdoc_entries = vec![
+            CatalogEntry {
+                id: "pkg/lib:pkg::test_a".to_string(),
+                package: "pkg".to_string(),
+                target_kind: "lib".to_string(),
+                target_name: "pkg".to_string(),
+                path: "test_a".to_string(),
+                summary: None,
+                details_markdown: None,
+                tags: vec![],
+                owner: None,
+                ticket: None,
+                timeout: None,
+                attrs: TestAttrs::default(),
+                source: None,
+                origin: Origin::Rustdoc,
+                origin_ref: None,
+            },
+            CatalogEntry {
+                id: "pkg/lib:pkg::test_b".to_string(),
+                package: "pkg".to_string(),
+                target_kind: "lib".to_string(),
+                target_name: "pkg".to_string(),
+                path: "test_b".to_string(),
+                summary: None,
+                details_markdown: None,
+                tags: vec![],
+                owner: None,
+                ticket: None,
+                timeout: None,
+                attrs: TestAttrs::default(),
+                source: None,
+                origin: Origin::Rustdoc,
+                origin_ref: None,
+            },
+        ];
+
+        let result = merge_catalog_entries(rustdoc_entries, vec![]);
+        assert!(result.is_ok());
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 2);
+        // Should be sorted by ID
+        assert_eq!(entries[0].id, "pkg/lib:pkg::test_a");
+        assert_eq!(entries[1].id, "pkg/lib:pkg::test_b");
+    }
+
+    #[test]
+    fn test_merge_catalog_entries_yaml_only() {
+        use crate::catalog::{Origin, OriginRef, TestAttrs};
+
+        let yaml_entries = vec![CatalogEntry {
+            id: "ext/api_smoke".to_string(),
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: "api_smoke".to_string(),
+            path: "api_smoke".to_string(),
+            summary: Some("API smoke test".to_string()),
+            details_markdown: None,
+            tags: vec!["smoke".to_string()],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: Some(OriginRef::Yaml {
+                yaml_file: PathBuf::from("tests/catalog/api.yml"),
+            }),
+        }];
+
+        let result = merge_catalog_entries(vec![], yaml_entries);
+        assert!(result.is_ok());
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "ext/api_smoke");
+        assert_eq!(entries[0].origin, Origin::ExternalYaml);
+    }
+
+    #[test]
+    fn test_merge_catalog_entries_both_origins() {
+        use crate::catalog::{Origin, OriginRef, TestAttrs};
+
+        let rustdoc_entries = vec![CatalogEntry {
+            id: "pkg/lib:pkg::test_rust".to_string(),
+            package: "pkg".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "pkg".to_string(),
+            path: "test_rust".to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::Rustdoc,
+            origin_ref: None,
+        }];
+
+        let yaml_entries = vec![CatalogEntry {
+            id: "ext/test_external".to_string(),
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: "test_external".to_string(),
+            path: "test_external".to_string(),
+            summary: Some("External test".to_string()),
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: Some(OriginRef::Yaml {
+                yaml_file: PathBuf::from("tests.yml"),
+            }),
+        }];
+
+        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        assert!(result.is_ok());
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 2);
+
+        // Should be sorted by ID: ext/test_external comes before pkg/lib:pkg::test_rust
+        assert_eq!(entries[0].id, "ext/test_external");
+        assert_eq!(entries[0].origin, Origin::ExternalYaml);
+        assert_eq!(entries[1].id, "pkg/lib:pkg::test_rust");
+        assert_eq!(entries[1].origin, Origin::Rustdoc);
+    }
+
+    #[test]
+    fn test_merge_catalog_entries_detects_duplicate_ids() {
+        use crate::catalog::{Origin, TestAttrs};
+
+        // Create two entries with the same ID (this shouldn't happen in practice
+        // because YAML IDs are prefixed with ext/, but we test the detection)
+        let rustdoc_entries = vec![CatalogEntry {
+            id: "duplicate_id".to_string(),
+            package: "pkg".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "pkg".to_string(),
+            path: "test".to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::Rustdoc,
+            origin_ref: None,
+        }];
+
+        let yaml_entries = vec![CatalogEntry {
+            id: "duplicate_id".to_string(),
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: "test".to_string(),
+            path: "test".to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: None,
+        }];
+
+        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("Duplicate test IDs"));
+        assert!(err.to_string().contains("duplicate_id"));
+    }
+
+    #[test]
+    fn test_unified_catalog_unique_ids() {
+        use crate::catalog::{Origin, OriginRef, TestAttrs};
+
+        // Verify that YAML tests with ext/ prefix don't collide with rustdoc tests
+        let rustdoc_entries = vec![CatalogEntry {
+            id: "my_crate/lib:my_crate::api_smoke".to_string(), // Rustdoc ID format
+            package: "my_crate".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "my_crate".to_string(),
+            path: "api_smoke".to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::Rustdoc,
+            origin_ref: None,
+        }];
+
+        let yaml_entries = vec![CatalogEntry {
+            id: "ext/api_smoke".to_string(), // YAML ID format with ext/ prefix
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: "api_smoke".to_string(),
+            path: "api_smoke".to_string(),
+            summary: Some("API smoke test".to_string()),
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: Some(OriginRef::Yaml {
+                yaml_file: PathBuf::from("tests.yml"),
+            }),
+        }];
+
+        // These should NOT collide because the ID formats are different
+        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        assert!(result.is_ok());
+        let entries = result.unwrap();
+        assert_eq!(entries.len(), 2);
+
+        // Verify both entries are present
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"ext/api_smoke"));
+        assert!(ids.contains(&"my_crate/lib:my_crate::api_smoke"));
+    }
+
+    #[test]
+    fn test_origin_field_correct_after_merge() {
+        use crate::catalog::{Origin, OriginRef, TestAttrs};
+
+        let rustdoc_entries = vec![CatalogEntry {
+            id: "pkg/lib:pkg::test_rust".to_string(),
+            package: "pkg".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "pkg".to_string(),
+            path: "test_rust".to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::Rustdoc,
+            origin_ref: Some(OriginRef::Rustdoc {
+                file: Some(PathBuf::from("src/lib.rs")),
+                line: Some(42),
+            }),
+        }];
+
+        let yaml_entries = vec![CatalogEntry {
+            id: "ext/test_yaml".to_string(),
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: "test_yaml".to_string(),
+            path: "test_yaml".to_string(),
+            summary: Some("YAML test".to_string()),
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: Some(OriginRef::Yaml {
+                yaml_file: PathBuf::from("tests/catalog/tests.yml"),
+            }),
+        }];
+
+        let result = merge_catalog_entries(rustdoc_entries, yaml_entries);
+        assert!(result.is_ok());
+        let entries = result.unwrap();
+
+        // Find and verify the rustdoc entry
+        let rustdoc_entry = entries.iter().find(|e| e.id == "pkg/lib:pkg::test_rust").unwrap();
+        assert_eq!(rustdoc_entry.origin, Origin::Rustdoc);
+        match &rustdoc_entry.origin_ref {
+            Some(OriginRef::Rustdoc { file, line }) => {
+                assert_eq!(file, &Some(PathBuf::from("src/lib.rs")));
+                assert_eq!(line, &Some(42));
+            }
+            _ => panic!("Expected OriginRef::Rustdoc"),
+        }
+
+        // Find and verify the YAML entry
+        let yaml_entry = entries.iter().find(|e| e.id == "ext/test_yaml").unwrap();
+        assert_eq!(yaml_entry.origin, Origin::ExternalYaml);
+        match &yaml_entry.origin_ref {
+            Some(OriginRef::Yaml { yaml_file }) => {
+                assert_eq!(yaml_file, &PathBuf::from("tests/catalog/tests.yml"));
+            }
+            _ => panic!("Expected OriginRef::Yaml"),
+        }
     }
 }

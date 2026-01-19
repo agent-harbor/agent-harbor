@@ -401,6 +401,7 @@ fn test_golden_catalog_matches_expected() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let export_result = match execute_export(&export_config) {

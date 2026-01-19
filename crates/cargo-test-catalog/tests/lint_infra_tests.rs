@@ -72,6 +72,7 @@ fn create_test_entry(id: &str, owner: Option<&str>, tags: Vec<&str>) -> CatalogE
         attrs: TestAttrs::default(),
         source: None,
         origin: Origin::Rustdoc,
+        origin_ref: None,
     }
 }
 
@@ -100,6 +101,7 @@ fn create_test_entry_with_source(
             line,
         }),
         origin: Origin::Rustdoc,
+        origin_ref: None,
     }
 }
 

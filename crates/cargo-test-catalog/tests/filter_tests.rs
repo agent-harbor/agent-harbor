@@ -82,6 +82,7 @@ fn create_test_entry(
         attrs: TestAttrs::default(),
         source: None,
         origin,
+        origin_ref: None,
     }
 }
 

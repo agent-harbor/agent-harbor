@@ -363,6 +363,7 @@ pub fn parse_origin(s: &str) -> Result<Origin> {
 ///         attrs: TestAttrs::default(),
 ///         source: None,
 ///         origin: Origin::Rustdoc,
+///         origin_ref: None,
 ///     },
 /// ];
 ///
@@ -606,6 +607,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin,
+            origin_ref: None,
         }
     }
 

@@ -81,6 +81,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::test_discovery::TestFunction;
+use crate::yaml::ExternalTestDefinition;
 
 /// Current schema version for the catalog format.
 ///
@@ -264,6 +265,7 @@ impl Catalog {
     ///     attrs: TestAttrs::default(),
     ///     source: None,
     ///     origin: Origin::Rustdoc,
+    ///     origin_ref: None,
     /// };
     ///
     /// catalog.add_entry(entry);
@@ -369,6 +371,7 @@ pub struct ToolchainInfo {
 ///     attrs: TestAttrs { ignore: false, should_panic: false },
 ///     source: Some(Source { file: PathBuf::from("tests/auth.rs"), line: 42 }),
 ///     origin: Origin::Rustdoc,
+///     origin_ref: None,
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -471,6 +474,16 @@ pub struct CatalogEntry {
     /// Indicates where the catalog entry came from (e.g., rustdoc JSON,
     /// external YAML file).
     pub origin: Origin,
+
+    /// Source-specific reference for this entry.
+    ///
+    /// Provides additional details about the origin:
+    /// - For rustdoc entries: file path and line number
+    /// - For YAML entries: path to the YAML definition file
+    ///
+    /// This field is optional for backward compatibility with existing catalogs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_ref: Option<OriginRef>,
 }
 
 impl CatalogEntry {
@@ -516,6 +529,12 @@ impl CatalogEntry {
             line: loc.line,
         });
 
+        // Build the origin_ref from source information
+        let origin_ref = Some(OriginRef::Rustdoc {
+            file: source.as_ref().map(|s| s.file.clone()),
+            line: source.as_ref().map(|s| s.line),
+        });
+
         Self {
             id,
             package: package.to_string(),
@@ -534,6 +553,72 @@ impl CatalogEntry {
             },
             source,
             origin: Origin::Rustdoc,
+            origin_ref,
+        }
+    }
+
+    /// Create a catalog entry from an external YAML test definition.
+    ///
+    /// This converts an `ExternalTestDefinition` from a YAML file to a
+    /// `CatalogEntry`. The ID is prefixed with `ext/` to avoid collisions
+    /// with rustdoc-discovered tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `test` - The external test definition from YAML.
+    /// * `yaml_file` - Path to the YAML file where the test was defined.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::path::Path;
+    /// use cargo_test_catalog::catalog::CatalogEntry;
+    /// use cargo_test_catalog::yaml::ExternalTestDefinition;
+    ///
+    /// let test = ExternalTestDefinition {
+    ///     id: "api_smoke".to_string(),
+    ///     description: "Verify API health endpoint".to_string(),
+    ///     command: "curl".to_string(),
+    ///     args: vec!["-f".to_string(), "http://localhost:8080/health".to_string()],
+    ///     tags: vec!["api".to_string(), "smoke".to_string()],
+    ///     timeout: Some("30s".to_string()),
+    ///     owner: Some("platform-team".to_string()),
+    ///     ..Default::default()
+    /// };
+    ///
+    /// let entry = CatalogEntry::from_external_test(&test, Path::new("tests/catalog/api.yml"));
+    /// assert_eq!(entry.id, "ext/api_smoke");
+    /// assert_eq!(entry.tags, vec!["api", "smoke"]);
+    /// ```
+    pub fn from_external_test(test: &ExternalTestDefinition, yaml_file: &std::path::Path) -> Self {
+        // Generate the catalog ID with ext/ prefix to avoid collisions
+        let id = test.catalog_id();
+
+        Self {
+            id,
+            // External tests don't have package/target structure like rustdoc tests
+            // Use "external" as a placeholder for filtering purposes
+            package: "external".to_string(),
+            target_kind: "external".to_string(),
+            target_name: test.id.clone(),
+            // Use the test ID as the path since there's no module path
+            path: test.id.clone(),
+            // Use description as summary
+            summary: Some(test.description.clone()),
+            // Use description as details_markdown if no separate details exist
+            details_markdown: Some(test.description.clone()),
+            tags: test.tags.clone(),
+            owner: test.owner.clone(),
+            ticket: test.ticket.clone(),
+            timeout: test.timeout.clone(),
+            // External tests don't have Rust attributes
+            attrs: TestAttrs::default(),
+            // External tests don't have source location in Rust code
+            source: None,
+            origin: Origin::ExternalYaml,
+            origin_ref: Some(OriginRef::Yaml {
+                yaml_file: yaml_file.to_path_buf(),
+            }),
         }
     }
 }
@@ -576,6 +661,56 @@ pub struct Source {
 
     /// Line number where the test function starts (1-indexed).
     pub line: u32,
+}
+
+/// Source-specific reference details for the catalog entry.
+///
+/// This enum provides additional context about where a catalog entry
+/// originated from, with type-specific information for each origin type.
+///
+/// # Variants
+///
+/// - `Yaml`: Contains the path to the YAML file that defined the test
+/// - `Rustdoc`: Contains file and line information from rustdoc JSON
+///
+/// # Serialization
+///
+/// Uses untagged serialization so the JSON output depends on which fields
+/// are present. YAML entries have a `yaml_file` field, while Rustdoc
+/// entries have `file` and `line` fields.
+///
+/// # Important
+///
+/// The variant order matters for untagged deserialization. The `Yaml` variant
+/// with its required `yaml_file` field must come before `Rustdoc` which has
+/// all-optional fields, otherwise serde may incorrectly deserialize Yaml
+/// entries as Rustdoc entries with empty fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum OriginRef {
+    /// Reference for YAML-defined external tests.
+    ///
+    /// Contains the path to the YAML file that defined this test.
+    /// This variant is listed first because it has a required field,
+    /// which ensures correct untagged deserialization.
+    Yaml {
+        /// Path to the YAML test definition file.
+        yaml_file: PathBuf,
+    },
+
+    /// Reference for rustdoc-discovered tests.
+    ///
+    /// Contains the source file path and line number where the test
+    /// function is defined. This duplicates the information in the
+    /// `source` field but provides a consistent structure across origins.
+    Rustdoc {
+        /// Source file path (relative to workspace root).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+        /// Line number where the test function starts (1-indexed).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+    },
 }
 
 /// Origin of a catalog entry.
@@ -747,6 +882,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
 
         catalog.add_entry(entry);
@@ -772,6 +908,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         }];
 
         let toolchain = ToolchainInfo {
@@ -840,6 +977,10 @@ mod tests {
                 line: 42,
             }),
             origin: Origin::Rustdoc,
+            origin_ref: Some(OriginRef::Rustdoc {
+                file: Some(PathBuf::from("tests/auth.rs")),
+                line: Some(42),
+            }),
         };
 
         // Serialize to JSON
@@ -869,6 +1010,7 @@ mod tests {
                 attrs: TestAttrs::default(),
                 source: None,
                 origin: Origin::Rustdoc,
+                origin_ref: None,
             },
             CatalogEntry {
                 id: "crate_a/lib:crate_a::test_two".to_string(),
@@ -891,6 +1033,10 @@ mod tests {
                     line: 100,
                 }),
                 origin: Origin::Rustdoc,
+                origin_ref: Some(OriginRef::Rustdoc {
+                    file: Some(PathBuf::from("src/lib.rs")),
+                    line: Some(100),
+                }),
             },
         ];
 
@@ -951,6 +1097,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
 
         let json = serde_json::to_value(&entry).unwrap();
@@ -963,6 +1110,7 @@ mod tests {
         assert!(json.get("ticket").is_none());
         assert!(json.get("timeout").is_none());
         assert!(json.get("source").is_none());
+        assert!(json.get("origin_ref").is_none());
 
         // But ignore and should_panic should not be present when false
         let attrs_json = &json["attrs"];
@@ -993,6 +1141,10 @@ mod tests {
                 line: 10,
             }),
             origin: Origin::Rustdoc,
+            origin_ref: Some(OriginRef::Rustdoc {
+                file: Some(PathBuf::from("src/lib.rs")),
+                line: Some(10),
+            }),
         };
 
         let json = serde_json::to_value(&entry).unwrap();
@@ -1005,9 +1157,144 @@ mod tests {
         assert!(json.get("ticket").is_some());
         assert!(json.get("timeout").is_some());
         assert!(json.get("source").is_some());
+        assert!(json.get("origin_ref").is_some());
 
         let attrs_json = &json["attrs"];
         assert!(attrs_json.get("ignore").is_some());
         assert!(attrs_json.get("should_panic").is_some());
+    }
+
+    // =========================================================================
+    // OriginRef Tests
+    // =========================================================================
+
+    #[test]
+    fn test_origin_ref_rustdoc_serialization() {
+        let origin_ref = OriginRef::Rustdoc {
+            file: Some(PathBuf::from("src/lib.rs")),
+            line: Some(42),
+        };
+
+        let json = serde_json::to_value(&origin_ref).unwrap();
+
+        assert_eq!(json.get("file").unwrap(), "src/lib.rs");
+        assert_eq!(json.get("line").unwrap(), 42);
+        // Should not have yaml_file field
+        assert!(json.get("yaml_file").is_none());
+    }
+
+    #[test]
+    fn test_origin_ref_yaml_serialization() {
+        let origin_ref = OriginRef::Yaml {
+            yaml_file: PathBuf::from("tests/catalog/smoke.yml"),
+        };
+
+        let json = serde_json::to_value(&origin_ref).unwrap();
+
+        assert_eq!(json.get("yaml_file").unwrap(), "tests/catalog/smoke.yml");
+        // Should not have file/line fields
+        assert!(json.get("file").is_none());
+        assert!(json.get("line").is_none());
+    }
+
+    #[test]
+    fn test_origin_ref_roundtrip() {
+        // Test Rustdoc variant
+        let rustdoc_ref = OriginRef::Rustdoc {
+            file: Some(PathBuf::from("src/test.rs")),
+            line: Some(100),
+        };
+        let json = serde_json::to_string(&rustdoc_ref).unwrap();
+        let deserialized: OriginRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(rustdoc_ref, deserialized);
+
+        // Test Yaml variant
+        let yaml_ref = OriginRef::Yaml {
+            yaml_file: PathBuf::from("tests/smoke.yml"),
+        };
+        let json = serde_json::to_string(&yaml_ref).unwrap();
+        let deserialized: OriginRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(yaml_ref, deserialized);
+    }
+
+    // =========================================================================
+    // from_external_test Tests
+    // =========================================================================
+
+    #[test]
+    fn test_from_external_test_basic() {
+        use crate::yaml::ExternalTestDefinition;
+
+        let test = ExternalTestDefinition {
+            id: "api_smoke".to_string(),
+            description: "Verify API health endpoint".to_string(),
+            command: "curl".to_string(),
+            args: vec!["-f".to_string(), "http://localhost:8080/health".to_string()],
+            tags: vec!["api".to_string(), "smoke".to_string()],
+            timeout: Some("30s".to_string()),
+            owner: Some("platform-team".to_string()),
+            ticket: Some("JIRA-123".to_string()),
+            ..Default::default()
+        };
+
+        let yaml_file = PathBuf::from("tests/catalog/api.yml");
+        let entry = CatalogEntry::from_external_test(&test, &yaml_file);
+
+        // Verify ID has ext/ prefix
+        assert_eq!(entry.id, "ext/api_smoke");
+
+        // Verify origin is set correctly
+        assert_eq!(entry.origin, Origin::ExternalYaml);
+
+        // Verify origin_ref has YAML file path
+        match &entry.origin_ref {
+            Some(OriginRef::Yaml { yaml_file: path }) => {
+                assert_eq!(path, &PathBuf::from("tests/catalog/api.yml"));
+            }
+            _ => panic!("Expected OriginRef::Yaml"),
+        }
+
+        // Verify other fields
+        assert_eq!(entry.package, "external");
+        assert_eq!(entry.target_kind, "external");
+        assert_eq!(entry.target_name, "api_smoke");
+        assert_eq!(entry.path, "api_smoke");
+        assert_eq!(
+            entry.summary,
+            Some("Verify API health endpoint".to_string())
+        );
+        assert_eq!(entry.tags, vec!["api", "smoke"]);
+        assert_eq!(entry.timeout, Some("30s".to_string()));
+        assert_eq!(entry.owner, Some("platform-team".to_string()));
+        assert_eq!(entry.ticket, Some("JIRA-123".to_string()));
+
+        // External tests should not have Rust attributes
+        assert!(!entry.attrs.ignore);
+        assert!(!entry.attrs.should_panic);
+
+        // External tests should not have source location
+        assert!(entry.source.is_none());
+    }
+
+    #[test]
+    fn test_from_external_test_minimal() {
+        use crate::yaml::ExternalTestDefinition;
+
+        let test = ExternalTestDefinition {
+            id: "simple_test".to_string(),
+            description: "A simple test".to_string(),
+            command: "./test.sh".to_string(),
+            ..Default::default()
+        };
+
+        let yaml_file = PathBuf::from("tests.yml");
+        let entry = CatalogEntry::from_external_test(&test, &yaml_file);
+
+        assert_eq!(entry.id, "ext/simple_test");
+        assert_eq!(entry.origin, Origin::ExternalYaml);
+        assert!(entry.tags.is_empty());
+        assert!(entry.owner.is_none());
+        assert!(entry.ticket.is_none());
+        assert!(entry.timeout.is_none());
     }
 }

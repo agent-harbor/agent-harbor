@@ -108,6 +108,7 @@ use crate::lint::{LintDiagnostic, LintRule, LintSeverity};
 ///     attrs: TestAttrs::default(),
 ///     source: None,
 ///     origin: Origin::Rustdoc,
+///     origin_ref: None,
 /// };
 ///
 /// let diagnostics = rule.check(&entry);
@@ -216,6 +217,7 @@ impl LintRule for MissingDocsRule {
 ///     attrs: TestAttrs::default(),
 ///     source: None,
 ///     origin: Origin::Rustdoc,
+///     origin_ref: None,
 /// };
 ///
 /// let diagnostics = rule.check(&entry);
@@ -345,6 +347,7 @@ pub const MAX_SLUG_LENGTH: usize = 32;
 ///     attrs: TestAttrs::default(),
 ///     source: None,
 ///     origin: Origin::Rustdoc,
+///     origin_ref: None,
 /// };
 ///
 /// let diagnostics = rule.check(&entry);
@@ -480,6 +483,7 @@ impl LintRule for InvalidSlugRule {
 ///     attrs: TestAttrs::default(),
 ///     source: None,
 ///     origin: Origin::Rustdoc,
+///     origin_ref: None,
 /// };
 ///
 /// let diagnostics = rule.check(&entry);
@@ -603,6 +607,7 @@ mod tests {
                 line,
             }),
             origin: Origin::Rustdoc,
+            origin_ref: None,
         }
     }
 

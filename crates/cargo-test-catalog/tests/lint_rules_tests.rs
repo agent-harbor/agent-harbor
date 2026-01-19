@@ -89,6 +89,7 @@ fn create_entry_with_tags(
             line,
         }),
         origin: Origin::Rustdoc,
+        origin_ref: None,
     }
 }
 

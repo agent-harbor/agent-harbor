@@ -47,6 +47,7 @@
 //!     format: OutputFormat::Table,
 //!     long: false,
 //!     filter_config: FilterConfig::default(),
+//!     yaml_path: None,
 //! };
 //!
 //! let result = execute_list(&config)?;
@@ -60,7 +61,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::catalog::CatalogEntry;
-use crate::export::extract_catalog_entries;
+use crate::export::{extract_catalog_entries, extract_yaml_catalog_entries, merge_catalog_entries};
 use crate::filter::{FilterConfig, apply_filters};
 use crate::parse::parse_all_workspace_json;
 
@@ -163,6 +164,13 @@ pub struct ListConfig {
     /// When filters are specified, only entries matching all filter criteria
     /// will be included in the output. Filters use AND semantics.
     pub filter_config: FilterConfig,
+
+    /// Path to discover external YAML test definitions.
+    ///
+    /// If provided, YAML test definition files will be discovered from this
+    /// directory and merged into the output. YAML tests have IDs prefixed with
+    /// `ext/` to avoid collisions with rustdoc-discovered tests.
+    pub yaml_path: Option<PathBuf>,
 }
 
 impl Default for ListConfig {
@@ -172,6 +180,7 @@ impl Default for ListConfig {
             format: OutputFormat::Table,
             long: false,
             filter_config: FilterConfig::default(),
+            yaml_path: None,
         }
     }
 }
@@ -190,6 +199,7 @@ impl ListConfig {
             format,
             long,
             filter_config: FilterConfig::default(),
+            yaml_path: None,
         }
     }
 
@@ -212,6 +222,32 @@ impl ListConfig {
             format,
             long,
             filter_config,
+            yaml_path: None,
+        }
+    }
+
+    /// Create a new ListConfig with YAML path for external test definitions.
+    ///
+    /// # Arguments
+    ///
+    /// * `workspace_path` - Optional path to the workspace root.
+    /// * `format` - Output format for displaying the catalog.
+    /// * `long` - Whether to include full details_markdown.
+    /// * `filter_config` - Filter configuration for filtering catalog entries.
+    /// * `yaml_path` - Optional path to discover external YAML test definitions.
+    pub fn new_with_yaml(
+        workspace_path: Option<PathBuf>,
+        format: OutputFormat,
+        long: bool,
+        filter_config: FilterConfig,
+        yaml_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            workspace_path,
+            format,
+            long,
+            filter_config,
+            yaml_path,
         }
     }
 
@@ -296,7 +332,7 @@ pub fn execute_list(config: &ListConfig) -> Result<ListResult> {
     // Step 2: Discover and parse all rustdoc JSON files
     let parsed_crates = parse_all_workspace_json(&workspace_path)?;
 
-    if parsed_crates.is_empty() {
+    if parsed_crates.is_empty() && config.yaml_path.is_none() {
         eprintln!(
             "Warning: No rustdoc JSON files found in {}/target/doc/",
             workspace_path.display()
@@ -304,15 +340,25 @@ pub fn execute_list(config: &ListConfig) -> Result<ListResult> {
         eprintln!("Make sure to run 'cargo test-catalog build' first to generate JSON files.");
     }
 
-    // Step 3: Extract catalog entries
-    let all_entries = extract_catalog_entries(&parsed_crates)?;
+    // Step 3: Extract catalog entries (from rustdoc)
+    let rustdoc_entries = extract_catalog_entries(&parsed_crates)?;
     let crates_processed = parsed_crates.len();
 
-    // Step 4: Apply filters to entries
+    // Step 4: Discover and extract YAML tests if yaml_path is configured
+    let yaml_entries = if let Some(yaml_path) = &config.yaml_path {
+        extract_yaml_catalog_entries(yaml_path)?
+    } else {
+        Vec::new()
+    };
+
+    // Step 5: Merge entries and validate ID uniqueness
+    let all_entries = merge_catalog_entries(rustdoc_entries, yaml_entries)?;
+
+    // Step 6: Apply filters to entries
     let entries = apply_filters(&all_entries, &config.filter_config);
     let entry_count = entries.len();
 
-    // Step 5: Format and write output
+    // Step 7: Format and write output
     let output = format_output(&entries, config)?;
     write_output(&output)?;
 
@@ -829,6 +875,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
         let entries = vec![entry];
 
@@ -880,6 +927,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
         let entries = vec![entry];
 
@@ -941,6 +989,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
         let entries = vec![entry];
 
@@ -967,6 +1016,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         };
         let entries = vec![entry];
 
@@ -998,6 +1048,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         }
     }
 }

@@ -136,7 +136,7 @@ use rules::{DuplicateTagsRule, InvalidSlugRule, MissingDocsRule, MissingSummaryR
 /// use cargo_test_catalog::lint::LintResult;
 ///
 /// let result = LintResult::new();
-/// assert_eq!(LintExitCode::from(&result), LintExitCode::SUCCESS);
+/// assert_eq!(LintExitCode::from(&result).0, LintExitCode::SUCCESS);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LintExitCode(pub i32);
@@ -344,6 +344,7 @@ impl LintDiagnostic {
     ///     attrs: TestAttrs::default(),
     ///     source: None,
     ///     origin: Origin::Rustdoc,
+    ///     origin_ref: None,
     /// };
     ///
     /// let diagnostic = LintDiagnostic::new(
@@ -759,6 +760,7 @@ pub trait LintRule: Send + Sync {
 ///         attrs: TestAttrs::default(),
 ///         source: None,
 ///         origin: Origin::Rustdoc,
+///         origin_ref: None,
 ///     },
 ///     CatalogEntry {
 ///         id: "pkg/lib:pkg::test_no_docs".to_string(),
@@ -775,6 +777,7 @@ pub trait LintRule: Send + Sync {
 ///         attrs: TestAttrs::default(),
 ///         source: None,
 ///         origin: Origin::Rustdoc,
+///         origin_ref: None,
 ///     },
 /// ];
 ///
@@ -1107,6 +1110,7 @@ mod tests {
                 line: 42,
             }),
             origin: Origin::Rustdoc,
+            origin_ref: None,
         }
     }
 
@@ -1126,6 +1130,7 @@ mod tests {
             attrs: TestAttrs::default(),
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         }
     }
 
