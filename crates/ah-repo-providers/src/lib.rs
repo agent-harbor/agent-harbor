@@ -19,11 +19,11 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use ah_repo_providers::FilesystemProvider;
+//! use ah_repo_providers::LocalProvider;
 //! use ah_core::RepositoryProvider;
 //!
 //! # async fn example() -> anyhow::Result<()> {
-//! let provider = FilesystemProvider::new(vec!["/workspace".into()]);
+//! let provider = LocalProvider::new(vec!["/workspace".into()]);
 //! let repos = provider.list_repositories().await?;
 //! # Ok(())
 //! # }
@@ -33,13 +33,13 @@
 pub use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 
 // Provider modules (to be implemented in subsequent milestones)
-mod filesystem;
+mod local;
 // mod configuration;
 // mod database;
 // mod recently_used;
 
 // Re-export provider implementations
-pub use filesystem::FilesystemProvider;
+pub use local::LocalProvider;
 // pub use configuration::ConfigurationProvider;
 // pub use database::DatabaseProvider;
 // pub use recently_used::RecentlyUsedProvider;

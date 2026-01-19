@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
+use tracing::warn;
 
 /// State of a repository indicating its health and accessibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -700,6 +701,83 @@ impl RepositoryRegistry {
         }
 
         Ok(())
+    }
+
+    /// Discover repositories from all registered providers.
+    ///
+    /// Queries all registered providers for their repository lists and adds
+    /// any new repositories to the catalog. Existing repositories are skipped
+    /// to avoid duplicates.
+    ///
+    /// Returns the number of newly discovered repositories.
+    pub async fn discover_all(&self) -> Result<usize> {
+        let providers = {
+            let providers_lock = self.providers.read().unwrap();
+            providers_lock.clone()
+        };
+
+        let mut discovered_count = 0;
+
+        for provider in providers.iter() {
+            match provider.list_repositories().await {
+                Ok(repos) => {
+                    for repo in repos {
+                        // Check if already exists
+                        if self.get_by_id(&repo.id).await?.is_none() {
+                            match self.add(repo).await {
+                                Ok(()) => {
+                                    discovered_count += 1;
+                                }
+                                Err(e) => {
+                                    warn!("Failed to add discovered repository: {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "Provider {} failed to list repositories: {}",
+                        provider.name(),
+                        e
+                    );
+                }
+            }
+        }
+
+        Ok(discovered_count)
+    }
+
+    /// Discover repositories from a specific provider by name.
+    ///
+    /// # Arguments
+    ///
+    /// * `provider_name` - Name of the provider to query
+    ///
+    /// Returns the number of newly discovered repositories.
+    pub async fn discover_from(&self, provider_name: &str) -> Result<usize> {
+        let providers = {
+            let providers_lock = self.providers.read().unwrap();
+            providers_lock.clone()
+        };
+
+        let provider = providers
+            .iter()
+            .find(|p| p.name() == provider_name)
+            .ok_or_else(|| anyhow::anyhow!("Provider not found: {}", provider_name))?;
+
+        let repos = provider.list_repositories().await?;
+        let mut discovered_count = 0;
+
+        for repo in repos {
+            // Check if already exists
+            if self.get_by_id(&repo.id).await?.is_none() {
+                self.add(repo).await?;
+                discovered_count += 1;
+            }
+        }
+
+        Ok(discovered_count)
     }
 
     /// Get the number of cached repositories.
