@@ -406,7 +406,7 @@ impl Sandbox {
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts
-        // outside the sandbox namespace (e.g., /tmp/ah_zfs_mount_*). Without this,
+        // outside the sandbox namespace (e.g., /~/.cache/ah/zfs/ah_zfs_mount_*). Without this,
         // the sandbox's tmpfs on /tmp will shadow these mounts.
         if let Some(ref fs_config) = self.filesystem_config {
             process_manager = process_manager.with_filesystem_config(fs_config.clone());

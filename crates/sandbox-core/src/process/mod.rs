@@ -69,13 +69,13 @@ pub struct ProcessConfig {
 /// snapshot mount, the sandbox creates a bind mount from the snapshot to the original
 /// working directory path in a private mount namespace. This ensures path consistency -
 /// users see their original project paths (e.g., /home/user/project) instead of
-/// temporary mount points (e.g., /tmp/ah_zfs_mount_*).
+/// temporary mount points (e.g., /~/.cache/ah/zfs/ah_zfs_mount_*).
 ///
 /// Originally designed for AgentFS (F18 of FUSE.status.md), this approach is now
 /// used universally for all snapshot providers.
 #[derive(Debug, Clone)]
 pub struct AgentFsOverlayConfig {
-    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentfs" or "/tmp/ah_zfs_mount_*")
+    /// Path to the snapshot/overlay mount (e.g., "/tmp/agentfs" or "/~/.cache/ah/zfs/ah_zfs_mount_*")
     pub fuse_mount_path: String,
     /// Path to the branch/snapshot view within the mount (usually same as mount path)
     pub branch_view_path: String,
