@@ -196,7 +196,7 @@ async fn detect_and_send_agent_events(events_sender: &mut Option<OwnedWriteHalf>
         // Extract error message (basic heuristic)
         let error_message = buffer.trim().to_string();
         let event = SessionEvent::error(error_message, chrono::Utc::now().timestamp() as u64);
-        debug!("Sending error event via task manager socket: {:?}", event);
+        trace!("Sending error event via task manager socket: {:?}", event);
         if let Err(e) = send_sse_event(events_sender, event).await {
             warn!("Failed to send error event: {}", e);
         }
@@ -219,7 +219,7 @@ async fn detect_and_send_agent_events(events_sender: &mut Option<OwnedWriteHalf>
                     None,
                     chrono::Utc::now().timestamp() as u64,
                 );
-                debug!(
+                trace!(
                     "Sending file edit event via task manager socket: {:?}",
                     event
                 );
