@@ -146,6 +146,76 @@ The loop driver includes safety guards that refuse to run unless the workspace i
 
 This prevents accidental modification of production code. Use `--skip-safety` to override (dangerous, for testing only).
 
+## Sandbox Execution
+
+The loop driver can execute agent terminal commands in a Linux namespace sandbox for enhanced security. When sandbox mode is enabled, commands run with filesystem isolation, optional network restrictions, and resource limits.
+
+### Enabling Sandbox Mode
+
+```bash
+# Basic sandbox execution
+loop-driver-poc \
+  --workspace /tmp/project \
+  --task "Build the project" \
+  --sandbox
+
+# Sandbox with network access (e.g., for npm install)
+loop-driver-poc \
+  --workspace /tmp/project \
+  --task "Install dependencies and run tests" \
+  --sandbox \
+  --allow-network
+
+# Static mode with explicit read-write paths
+loop-driver-poc \
+  --workspace /tmp/project \
+  --task "Generate documentation" \
+  --sandbox \
+  --sandbox-mode static \
+  --mount-rw /home/user/.cache
+```
+
+### Sandbox Modes
+
+| Mode        | Description                                                             |
+| ----------- | ----------------------------------------------------------------------- |
+| **dynamic** | Interactive allow-list with approval prompts for first access (default) |
+| **static**  | Read-only view with pre-configured blacklists; no interactive gating    |
+
+### Sandbox Flags
+
+| Flag              | Description                                                            |
+| ----------------- | ---------------------------------------------------------------------- |
+| `--sandbox`       | Enable sandbox execution for terminal commands                         |
+| `--allow-network` | Allow internet egress via slirp4netns (default: loopback-only)         |
+| `--sandbox-mode`  | Sandbox mode: `dynamic` or `static` (default: `dynamic`)               |
+| `--mount-rw`      | Additional read-write mount path (can be specified multiple times)     |
+| `--overlay`       | Overlay mount path for copy-on-write (can be specified multiple times) |
+
+### Example: Sandboxed Development Task
+
+```bash
+# Run a development task with sandbox isolation
+# - Network access for package downloads
+# - Read-write access to cargo cache
+# - Overlay for /usr/local modifications
+RUST_LOG=info loop-driver-poc \
+  --workspace /tmp/rust-project \
+  --task "Add a new feature with tests" \
+  --sandbox \
+  --allow-network \
+  --mount-rw /home/user/.cargo \
+  --overlay /usr/local
+```
+
+### Requirements
+
+Sandbox execution requires:
+
+- Linux operating system
+- User namespace support (typically available on modern Linux kernels)
+- For network access: slirp4netns utility
+
 ## Evidence Collection
 
 All session artifacts are captured to a timestamped directory:
@@ -201,6 +271,16 @@ Agent Selection:
                                    Coordinator agent type (M2 mode, defaults to --agent-type)
       --coordinator-agent-cmd <CMD>
                                    Custom coordinator command (M2 mode)
+
+Sandbox Configuration:
+      --sandbox                    Enable sandbox execution for terminal commands
+      --allow-network              Allow network access in sandbox (requires --sandbox)
+      --sandbox-mode <MODE>        Sandbox mode: dynamic or static [default: dynamic]
+                                   (requires --sandbox)
+      --mount-rw <PATH>            Additional read-write mount paths (repeatable)
+                                   (requires --sandbox)
+      --overlay <PATH>             Overlay mount paths for copy-on-write (repeatable)
+                                   (requires --sandbox)
 
 Safety:
       --skip-safety                Skip safety validation (DANGEROUS)

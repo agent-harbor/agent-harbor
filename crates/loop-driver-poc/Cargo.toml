@@ -28,6 +28,7 @@ uuid = { workspace = true }
 
 # AH dependencies
 ah-agents = { workspace = true }
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 
