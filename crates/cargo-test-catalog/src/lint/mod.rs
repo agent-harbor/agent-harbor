@@ -103,6 +103,7 @@
 
 pub mod output;
 pub mod rules;
+pub mod yaml_rules;
 
 use std::fmt;
 
