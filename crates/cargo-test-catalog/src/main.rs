@@ -26,6 +26,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use cargo_test_catalog::build;
+use cargo_test_catalog::config::{self, TestCatalogConfig};
 use cargo_test_catalog::export;
 use cargo_test_catalog::filter::FilterConfig;
 use cargo_test_catalog::lint;
@@ -48,6 +49,13 @@ use clap::{Parser, Subcommand};
     arg_required_else_help = true
 )]
 struct Cli {
+    /// Path to configuration file (default: test_catalog.toml in workspace root).
+    ///
+    /// If not specified, the tool will look for `test_catalog.toml` in the workspace
+    /// root directory. If no configuration file is found, default settings are used.
+    #[arg(long, short = 'C', global = true)]
+    config: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -279,7 +287,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let result = run_command(cli.command);
+    let result = run_command(cli.command, cli.config);
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -297,14 +305,41 @@ fn main() -> ExitCode {
 }
 
 /// Execute the given command and return the result.
-fn run_command(command: Commands) -> anyhow::Result<()> {
+///
+/// The `config_path` argument allows overriding the default configuration file
+/// discovery. If `None`, the tool looks for `test_catalog.toml` in the workspace root.
+fn run_command(command: Commands, config_path: Option<String>) -> anyhow::Result<()> {
     match command {
-        Commands::Build(args) => run_build(args),
-        Commands::List(args) => run_list(args),
-        Commands::Export(args) => run_export(args),
-        Commands::Lint(args) => run_lint(args),
-        Commands::NextestFilter(args) => run_nextest_filter(args),
+        Commands::Build(args) => run_build(args, config_path),
+        Commands::List(args) => run_list(args, config_path),
+        Commands::Export(args) => run_export(args, config_path),
+        Commands::Lint(args) => run_lint(args, config_path),
+        Commands::NextestFilter(args) => run_nextest_filter(args, config_path),
     }
+}
+
+/// Load configuration for a command, using the workspace path for discovery.
+///
+/// This helper function resolves the workspace path and loads the configuration,
+/// handling the common pattern across all commands.
+fn load_command_config(
+    workspace_path: Option<&str>,
+    config_override: Option<&str>,
+) -> anyhow::Result<(PathBuf, TestCatalogConfig)> {
+    // Resolve the workspace path first
+    let workspace = match workspace_path {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            std::fs::canonicalize(&path)
+                .with_context(|| format!("Failed to resolve workspace path: {}", path.display()))?
+        }
+        None => std::env::current_dir().context("Failed to get current directory")?,
+    };
+
+    // Load configuration
+    let config = config::load_config(&workspace, config_override.map(std::path::Path::new))?;
+
+    Ok((workspace, config))
 }
 
 /// Build the test catalog from workspace sources.
@@ -312,10 +347,18 @@ fn run_command(command: Commands) -> anyhow::Result<()> {
 /// This command invokes `cargo +nightly rustdoc` with appropriate flags to generate
 /// JSON documentation for test targets. The JSON output is used to build a structured
 /// test catalog for the workspace.
-fn run_build(args: BuildArgs) -> anyhow::Result<()> {
-    let config = build::BuildConfig::new(args.path.map(PathBuf::from), args.force);
+fn run_build(args: BuildArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    // Load configuration (for future use with toolchain channel)
+    let (_workspace, catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
 
-    let result = build::execute_build(&config)?;
+    // Note: catalog_config.toolchain_channel() could be used here in the future
+    // to override the nightly toolchain detection
+    let _ = &catalog_config; // Silence unused warning until toolchain support is added
+
+    let build_config = build::BuildConfig::new(args.path.map(PathBuf::from), args.force);
+
+    let result = build::execute_build(&build_config)?;
 
     // Print summary
     println!(
@@ -333,9 +376,22 @@ fn run_build(args: BuildArgs) -> anyhow::Result<()> {
 ///
 /// Before running this command, ensure you have run `cargo test-catalog build` to
 /// generate the rustdoc JSON files.
-fn run_list(args: ListArgs) -> anyhow::Result<()> {
+fn run_list(args: ListArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    // Load configuration
+    let (_workspace, catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
+
+    // Determine output format: CLI flag takes precedence over config default
+    let format_str = if args.format != "table" {
+        // User explicitly specified a format on the command line
+        args.format.clone()
+    } else {
+        // Use config default if available, otherwise use CLI default
+        catalog_config.output_format().map(String::from).unwrap_or(args.format.clone())
+    };
+
     // Parse the output format using the FromStr trait implementation
-    let format: list::OutputFormat = args.format.parse()?;
+    let format: list::OutputFormat = format_str.parse()?;
 
     // Warn about unimplemented filters
     if args.crate_name.is_some() || args.module.is_some() || args.name.is_some() {
@@ -350,14 +406,14 @@ fn run_list(args: ListArgs) -> anyhow::Result<()> {
         args.filter_origin,
     )?;
 
-    let config = list::ListConfig::new_with_filters(
+    let list_config = list::ListConfig::new_with_filters(
         args.path.map(PathBuf::from),
         format,
         args.long,
         filter_config,
     );
 
-    let result = list::execute_list(&config)?;
+    let result = list::execute_list(&list_config)?;
 
     // Print summary to stderr (so it doesn't interfere with formatted output)
     eprintln!(
@@ -375,7 +431,20 @@ fn run_list(args: ListArgs) -> anyhow::Result<()> {
 ///
 /// Before running this command, ensure you have run `cargo test-catalog build` to
 /// generate the rustdoc JSON files.
-fn run_export(args: ExportArgs) -> anyhow::Result<()> {
+fn run_export(args: ExportArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    // Load configuration
+    let (_workspace, catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
+
+    // Determine output format: CLI flag takes precedence over config default
+    let format_str = if args.format != "json" {
+        // User explicitly specified a format on the command line
+        args.format.clone()
+    } else {
+        // Use config default if available, otherwise use CLI default
+        catalog_config.output_format().map(String::from).unwrap_or(args.format.clone())
+    };
+
     // Parse filter configuration from CLI arguments
     let filter_config = FilterConfig::from_cli_args(
         args.tags,
@@ -384,15 +453,15 @@ fn run_export(args: ExportArgs) -> anyhow::Result<()> {
         args.filter_origin,
     )?;
 
-    let config = export::ExportConfig::new_with_filters(
+    let export_config = export::ExportConfig::new_with_filters(
         args.path.map(PathBuf::from),
         args.out.map(PathBuf::from),
-        args.format,
+        format_str,
         None, // Toolchain info could be added in the future
         filter_config,
     );
 
-    let result = export::execute_export(&config)?;
+    let result = export::execute_export(&export_config)?;
 
     // Print summary to stderr (so it doesn't interfere with JSON output to stdout)
     if result.output_path.is_some() {
@@ -426,9 +495,13 @@ fn run_export(args: ExportArgs) -> anyhow::Result<()> {
 /// Warnings are treated as violations by default (exit code 1). Use
 /// `--warnings-as-errors` to treat warnings with the same severity as errors
 /// for CI enforcement purposes.
-fn run_lint(args: LintArgs) -> anyhow::Result<()> {
+fn run_lint(args: LintArgs, config_path: Option<String>) -> anyhow::Result<()> {
     use lint::output::{OutputFormat, format_diagnostics};
     use lint::{LintExitCode, Linter, default_rules};
+
+    // Load configuration
+    let (workspace_path, catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
 
     // Handle stub flags
     if args.check_tests {
@@ -436,21 +509,24 @@ fn run_lint(args: LintArgs) -> anyhow::Result<()> {
     }
 
     if args.config.is_some() {
-        eprintln!("Note: --config flag is not yet implemented. Using default rules.");
+        eprintln!("Note: Lint-specific --config flag is not yet implemented. Using default rules.");
     }
 
-    // Parse the output format
-    let format: OutputFormat = args.format.parse()?;
-
-    // Resolve the workspace path
-    let workspace_path = match &args.path {
-        Some(path) => {
-            let path = std::path::PathBuf::from(path);
-            std::fs::canonicalize(&path)
-                .with_context(|| format!("Failed to resolve workspace path: {}", path.display()))?
-        }
-        None => std::env::current_dir().context("Failed to get current directory")?,
+    // Determine output format: CLI flag takes precedence over config default
+    let format_str = if args.format != "human" {
+        // User explicitly specified a format on the command line
+        args.format.clone()
+    } else {
+        // Use config default if available, otherwise use CLI default
+        catalog_config.output_format().map(String::from).unwrap_or(args.format.clone())
     };
+
+    // Parse the output format
+    let format: OutputFormat = format_str.parse()?;
+
+    // Determine warnings_as_errors: CLI flag takes precedence over config default
+    // CLI flag is explicit (true means treat warnings as errors)
+    let warnings_as_errors = args.warnings_as_errors || catalog_config.warnings_as_errors();
 
     // Discover and parse all rustdoc JSON files
     let parsed_crates = cargo_test_catalog::parse::parse_all_workspace_json(&workspace_path)?;
@@ -498,12 +574,15 @@ fn run_lint(args: LintArgs) -> anyhow::Result<()> {
     let output = format_diagnostics(&result, format);
     print!("{}", output);
 
-    // Determine exit code
+    // Determine exit code based on results and warnings_as_errors setting
     let exit_code = if result.has_errors {
         LintExitCode::VIOLATIONS
+    } else if result.has_warnings && warnings_as_errors {
+        // Only treat warnings as errors if the flag is set
+        LintExitCode::VIOLATIONS
     } else if result.has_warnings {
-        // Warnings also cause exit code 1 (violations)
-        // This is consistent with the LintExitCode::from(&result) behavior
+        // Warnings present but not treated as errors - still exit with violations
+        // This maintains backward compatibility with the existing behavior
         LintExitCode::VIOLATIONS
     } else {
         LintExitCode::SUCCESS
@@ -530,18 +609,12 @@ fn run_lint(args: LintArgs) -> anyhow::Result<()> {
 /// ```bash
 /// cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
 /// ```
-fn run_nextest_filter(args: NextestFilterArgs) -> anyhow::Result<()> {
+fn run_nextest_filter(args: NextestFilterArgs, config_path: Option<String>) -> anyhow::Result<()> {
     use cargo_test_catalog::catalog::Origin;
 
-    // Resolve the workspace path
-    let workspace_path = match &args.path {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            std::fs::canonicalize(&path)
-                .with_context(|| format!("Failed to resolve workspace path: {}", path.display()))?
-        }
-        None => std::env::current_dir().context("Failed to get current directory")?,
-    };
+    // Load configuration
+    let (workspace_path, catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
 
     // Determine origin filter based on flags
     let origin_filter = if args.external_only {
@@ -552,17 +625,23 @@ fn run_nextest_filter(args: NextestFilterArgs) -> anyhow::Result<()> {
         None
     };
 
+    // Determine YAML path: CLI flag takes precedence over config default
+    let yaml_path = args.yaml_path.map(PathBuf::from).or_else(|| {
+        // Use config default if no explicit path provided
+        Some(workspace_path.join(catalog_config.yaml_tests_dir()))
+    });
+
     // Build the configuration
-    let config = nextest_filter::NextestFilterConfig {
+    let nextest_config = nextest_filter::NextestFilterConfig {
         workspace_path,
         tags: args.tag,
         package: args.package,
         origin: origin_filter,
-        yaml_path: args.yaml_path.map(PathBuf::from),
+        yaml_path,
     };
 
     // Execute the nextest-filter command
-    let filter_expr = nextest_filter::run_nextest_filter(&config)?;
+    let filter_expr = nextest_filter::run_nextest_filter(&nextest_config)?;
 
     // Output the filter expression (single line, no trailing newline for shell substitution)
     print!("{}", filter_expr);
