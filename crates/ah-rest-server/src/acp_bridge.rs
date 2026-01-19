@@ -1,0 +1,1311 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! ACP Bridge for spawning and managing agent processes.
+//!
+//! This module enables the REST Server to spawn real ACP-compatible agents
+//! (like mock-agent) when `acp_stdio_launch_command` is provided in the
+//! task request, instead of using ScenarioPlayback mode.
+//!
+//! # Architecture
+//!
+//! When a session is created with `acp_stdio_launch_command`:
+//!
+//! 1. The bridge spawns the agent process with piped stdin/stdout
+//! 2. Sets up JSON-RPC over stdio communication using line-delimited JSON
+//! 3. Sends the ACP `initialize` request to establish the session
+//! 4. Routes agent requests (file read/write, terminal, permissions) to `RestAcpClient`
+//! 5. Forwards agent notifications to the session store for SSE broadcast
+//!
+//! # Protocol Flow
+//!
+//! ```text
+//! REST Server                              Agent Process
+//!     │                                         │
+//!     │──────── initialize request ────────────▶│
+//!     │◀─────── initialize response ────────────│
+//!     │                                         │
+//!     │──────── session/new notification ──────▶│
+//!     │                                         │
+//!     │◀─────── session/update (tool calls) ───│
+//!     │◀─────── file read/write requests ──────│
+//!     │──────── file read/write responses ────▶│
+//!     │                                         │
+//!     │◀─────── session/update (complete) ─────│
+//! ```
+//!
+//! # References
+//!
+//! - ACP Protocol: `resources/acp-specs/docs/protocol/overview.mdx`
+//! - Agent initialization: `crates/ah-agents/src/agent_init.rs`
+//! - TestAcpClient patterns: `tests/e2e-tests/acp-client-runs-scenario/src/client.rs`
+
+use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationHandler};
+use crate::models::SessionStore;
+use agent_client_protocol as acp;
+use ah_domain_types::AcpLaunchCommand;
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use anyhow::{Context, Result};
+use futures::SinkExt;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio_util::codec::{FramedWrite, LinesCodec};
+use tracing::{debug, error, info, warn};
+
+/// Configuration for spawning an ACP agent.
+#[derive(Debug, Clone)]
+pub struct AcpAgentSpawnConfig {
+    /// The command to spawn (binary + args)
+    pub launch_command: AcpLaunchCommand,
+
+    /// Working directory for the agent
+    pub working_dir: PathBuf,
+
+    /// Session ID for tracking
+    pub session_id: String,
+
+    /// Initial prompt to send to the agent
+    pub prompt: String,
+
+    /// Protocol version to use (typically 1)
+    pub protocol_version: u32,
+}
+
+impl Default for AcpAgentSpawnConfig {
+    fn default() -> Self {
+        Self {
+            launch_command: AcpLaunchCommand {
+                binary: PathBuf::from("mock-agent"),
+                args: Vec::new(),
+            },
+            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            session_id: String::new(),
+            prompt: String::new(),
+            protocol_version: 1,
+        }
+    }
+}
+
+/// Handle to a running ACP agent process.
+///
+/// Provides methods to send messages to the agent and receive notifications.
+/// The process is automatically killed when this handle is dropped.
+pub struct AcpAgentHandle {
+    /// The session ID for this agent
+    session_id: String,
+
+    /// Channel to send JSON-RPC requests/responses to the agent
+    request_tx: mpsc::Sender<Value>,
+
+    /// Channel to receive when the agent process exits (wrapped in Option for take)
+    exit_rx: Mutex<Option<oneshot::Receiver<i32>>>,
+
+    /// Shutdown signal sender
+    shutdown_tx: Mutex<Option<broadcast::Sender<()>>>,
+
+    /// Join handle for the IO task
+    io_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+
+    /// The underlying child process (kept for kill on drop)
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl AcpAgentHandle {
+    /// Get the session ID for this agent
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Send a JSON-RPC message to the agent
+    pub async fn send(&self, message: Value) -> Result<()> {
+        self.request_tx.send(message).await.context("Failed to send message to agent")
+    }
+
+    /// Wait for the agent process to exit and return its exit code
+    pub async fn wait_for_exit(&self) -> Result<i32> {
+        // Signal shutdown
+        if let Some(tx) = self.shutdown_tx.lock().await.take() {
+            let _ = tx.send(());
+        }
+
+        // Take the exit receiver
+        let exit_rx = self.exit_rx.lock().await.take().context("Exit receiver already taken")?;
+
+        // Wait for exit
+        exit_rx.await.context("Agent process did not exit cleanly")
+    }
+
+    /// Kill the agent process
+    pub async fn kill(&self) -> Result<()> {
+        let mut child_guard = self.child.lock().await;
+        if let Some(ref mut child) = *child_guard {
+            child.kill().await.context("Failed to kill agent process")?;
+        }
+        Ok(())
+    }
+
+    /// Check if the agent process is still running
+    pub async fn is_running(&self) -> bool {
+        let mut child_guard = self.child.lock().await;
+        if let Some(ref mut child) = *child_guard {
+            matches!(child.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for AcpAgentHandle {
+    fn drop(&mut self) {
+        // Signal shutdown - use try_lock since we're in sync drop context
+        if let Ok(mut guard) = self.shutdown_tx.try_lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+
+        // Abort IO task
+        if let Ok(mut guard) = self.io_task.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Bridge between REST Server and ACP agents.
+///
+/// This struct manages the lifecycle of spawned agent processes and
+/// handles the ACP protocol communication.
+pub struct AcpBridge {
+    /// The ACP client that handles agent requests
+    client: Arc<RestAcpClient>,
+
+    /// Session store for broadcasting notifications
+    session_store: Arc<dyn SessionStore>,
+
+    /// Active agent handles keyed by session ID
+    agents: Arc<Mutex<std::collections::HashMap<String, Arc<AcpAgentHandle>>>>,
+}
+
+impl AcpBridge {
+    /// Create a new ACP bridge with the given client and session store.
+    pub fn new(session_store: Arc<dyn SessionStore>) -> Self {
+        let client = RestAcpClient::with_config(RestAcpClientConfig {
+            auto_approve_permissions: true,
+            ..Default::default()
+        });
+
+        Self {
+            client,
+            session_store,
+            agents: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// Create a new ACP bridge with a custom client.
+    pub fn with_client(client: Arc<RestAcpClient>, session_store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            client,
+            session_store,
+            agents: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// Get the ACP client for this bridge.
+    pub fn client(&self) -> Arc<RestAcpClient> {
+        Arc::clone(&self.client)
+    }
+
+    /// Spawn an ACP agent process and return a handle to it.
+    ///
+    /// This performs the full initialization sequence:
+    /// 1. Spawn the process with piped stdin/stdout
+    /// 2. Send the initialize request
+    /// 3. Start the IO tasks for reading/writing
+    /// 4. Register the session working directory with the client
+    pub async fn spawn_agent(&self, config: AcpAgentSpawnConfig) -> Result<Arc<AcpAgentHandle>> {
+        info!(
+            session_id = %config.session_id,
+            command = %config.launch_command.to_command_string(),
+            working_dir = %config.working_dir.display(),
+            "Spawning ACP agent process"
+        );
+
+        // Spawn the process
+        let mut child = Command::new(&config.launch_command.binary)
+            .args(&config.launch_command.args)
+            .current_dir(&config.working_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Failed to spawn agent process: {}",
+                    config.launch_command.to_command_string()
+                )
+            })?;
+
+        // Extract stdin/stdout
+        let stdin = child.stdin.take().context("Failed to get agent stdin")?;
+        let stdout = child.stdout.take().context("Failed to get agent stdout")?;
+
+        // Register session working directory with the client
+        self.client
+            .register_session_working_dir(&config.session_id, config.working_dir.clone())
+            .await?;
+
+        // Create channels for communication
+        let (request_tx, request_rx) = mpsc::channel::<Value>(64);
+        let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+        let (shutdown_tx, _) = broadcast::channel::<()>(1);
+
+        // Wrap child in Arc<Mutex> for sharing
+        let child = Arc::new(Mutex::new(Some(child)));
+
+        // Create the handle
+        let handle = Arc::new(AcpAgentHandle {
+            session_id: config.session_id.clone(),
+            request_tx,
+            exit_rx: Mutex::new(Some(exit_rx)),
+            shutdown_tx: Mutex::new(Some(shutdown_tx.clone())),
+            io_task: Mutex::new(None),
+            child: Arc::clone(&child),
+        });
+
+        // Start the IO task
+        let io_handle = self.start_io_task(
+            config.clone(),
+            stdin,
+            stdout,
+            request_rx,
+            exit_tx,
+            shutdown_tx.subscribe(),
+            Arc::clone(&child),
+        );
+
+        // Store the handle
+        let mut agents = self.agents.lock().await;
+        agents.insert(config.session_id.clone(), Arc::clone(&handle));
+
+        // Update the handle with the IO task (we need to work around the Arc)
+        // For now, we'll spawn it separately and not track it directly
+        tokio::spawn(io_handle);
+
+        Ok(handle)
+    }
+
+    /// Start the IO task that handles communication with the agent.
+    #[allow(clippy::too_many_arguments)]
+    fn start_io_task(
+        &self,
+        config: AcpAgentSpawnConfig,
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+        mut request_rx: mpsc::Receiver<Value>,
+        exit_tx: oneshot::Sender<i32>,
+        mut shutdown_rx: broadcast::Receiver<()>,
+        child: Arc<Mutex<Option<Child>>>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let session_store = Arc::clone(&self.session_store);
+        let client = Arc::clone(&self.client);
+        let session_id = config.session_id.clone();
+        let working_dir = config.working_dir.clone();
+
+        async move {
+            // Create framed writer for stdin
+            let mut stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
+
+            // Create reader for stdout
+            let stdout_reader = BufReader::new(stdout);
+            let mut lines = stdout_reader.lines();
+
+            // Send initialize request
+            let init_request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": config.protocol_version,
+                    "clientCapabilities": {
+                        "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+                        "mcpCapabilities": {"http": false, "sse": false},
+                        "loadSession": false
+                    }
+                }
+            });
+
+            if let Err(e) = stdin_writer.send(init_request.to_string()).await {
+                error!(session_id = %session_id, error = %e, "Failed to send initialize request");
+                let _ = exit_tx.send(-1);
+                return;
+            }
+
+            debug!(session_id = %session_id, "Sent initialize request");
+
+            // Read initialize response
+            let init_response = match lines.next_line().await {
+                Ok(Some(line)) => {
+                    debug!(session_id = %session_id, response = %line, "Received initialize response");
+                    match serde_json::from_str::<Value>(&line) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!(session_id = %session_id, error = %e, "Failed to parse initialize response");
+                            let _ = exit_tx.send(-1);
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    error!(session_id = %session_id, "Agent closed before initialize response");
+                    let _ = exit_tx.send(-1);
+                    return;
+                }
+                Err(e) => {
+                    error!(session_id = %session_id, error = %e, "Error reading initialize response");
+                    let _ = exit_tx.send(-1);
+                    return;
+                }
+            };
+
+            // Check for error in response
+            if init_response.get("error").is_some() {
+                error!(
+                    session_id = %session_id,
+                    error = %init_response,
+                    "Agent returned error on initialize"
+                );
+                let _ = exit_tx.send(-1);
+                return;
+            }
+
+            info!(session_id = %session_id, "Agent initialized successfully");
+
+            // Send session/new notification to start the session
+            let session_new = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/new",
+                "params": {
+                    "sessionId": &session_id,
+                    "prompt": config.prompt
+                }
+            });
+
+            if let Err(e) = stdin_writer.send(session_new.to_string()).await {
+                error!(session_id = %session_id, error = %e, "Failed to send session/new");
+                let _ = exit_tx.send(-1);
+                return;
+            }
+
+            debug!(session_id = %session_id, "Sent session/new notification");
+
+            // Emit status event
+            let _ = session_store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::status(
+                        SessionStatus::Running,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+
+            // Main IO loop
+            let mut next_id: i64 = 100;
+            let mut pending_requests: std::collections::HashMap<i64, String> =
+                std::collections::HashMap::new();
+
+            loop {
+                tokio::select! {
+                    // Handle outgoing requests from the handle
+                    Some(msg) = request_rx.recv() => {
+                        if let Err(e) = stdin_writer.send(msg.to_string()).await {
+                            error!(session_id = %session_id, error = %e, "Failed to send message to agent");
+                            break;
+                        }
+                    }
+
+                    // Handle incoming messages from the agent
+                    line_result = lines.next_line() => {
+                        match line_result {
+                            Ok(Some(line)) => {
+                                if let Err(e) = Self::handle_agent_message(
+                                    &line,
+                                    &session_id,
+                                    &working_dir,
+                                    &session_store,
+                                    &mut stdin_writer,
+                                    &mut next_id,
+                                    &mut pending_requests,
+                                ).await {
+                                    warn!(session_id = %session_id, error = %e, "Error handling agent message");
+                                }
+                            }
+                            Ok(None) => {
+                                info!(session_id = %session_id, "Agent closed stdout (EOF)");
+                                break;
+                            }
+                            Err(e) => {
+                                error!(session_id = %session_id, error = %e, "Error reading from agent");
+                                break;
+                            }
+                        }
+                    }
+
+                    // Handle shutdown signal
+                    _ = shutdown_rx.recv() => {
+                        info!(session_id = %session_id, "Received shutdown signal");
+                        break;
+                    }
+                }
+            }
+
+            // Clean up and get exit code
+            let exit_code = {
+                let mut child_guard = child.lock().await;
+                if let Some(ref mut c) = *child_guard {
+                    // Try to wait for exit, or kill if needed
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), c.wait()).await {
+                        Ok(Ok(status)) => status.code().unwrap_or(-1),
+                        Ok(Err(e)) => {
+                            warn!(session_id = %session_id, error = %e, "Error waiting for agent");
+                            -1
+                        }
+                        Err(_) => {
+                            warn!(session_id = %session_id, "Timeout waiting for agent, killing");
+                            let _ = c.kill().await;
+                            -1
+                        }
+                    }
+                } else {
+                    0
+                }
+            };
+
+            // Unregister session
+            client.unregister_session(&session_id).await;
+
+            // Emit completion event
+            let final_status = if exit_code == 0 {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Failed
+            };
+
+            let _ = session_store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::status(
+                        final_status,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+
+            let _ = exit_tx.send(exit_code);
+            info!(session_id = %session_id, exit_code, "Agent process exited");
+        }
+    }
+
+    /// Handle an incoming JSON-RPC message from the agent.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_agent_message(
+        line: &str,
+        session_id: &str,
+        working_dir: &PathBuf,
+        session_store: &Arc<dyn SessionStore>,
+        stdin_writer: &mut FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+        next_id: &mut i64,
+        pending_requests: &mut std::collections::HashMap<i64, String>,
+    ) -> Result<()> {
+        let msg: Value = serde_json::from_str(line).context("Failed to parse JSON-RPC message")?;
+
+        debug!(session_id = %session_id, msg = %msg, "Received message from agent");
+
+        // Check if this is a response to a pending request
+        if let Some(id) = msg.get("id") {
+            if let Some(id_num) = id.as_i64() {
+                if let Some(_method) = pending_requests.remove(&id_num) {
+                    // This is a response to a request we sent
+                    // For now we just log it - responses would need to be routed
+                    // back to wherever the request originated
+                    debug!(session_id = %session_id, id = id_num, "Received response");
+                    return Ok(());
+                }
+            }
+        }
+
+        // Check if this is a request (has method and id)
+        if let (Some(method), Some(id)) =
+            (msg.get("method").and_then(|m| m.as_str()), msg.get("id"))
+        {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+            // Handle the request based on method
+            let response =
+                Self::handle_agent_request(session_id, method, params, working_dir).await;
+
+            // Send response back to agent
+            let response_msg = match response {
+                Ok(result) => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                }),
+                Err(e) => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32603,
+                        "message": e.to_string()
+                    }
+                }),
+            };
+
+            stdin_writer
+                .send(response_msg.to_string())
+                .await
+                .context("Failed to send response to agent")?;
+
+            return Ok(());
+        }
+
+        // Check if this is a notification (has method but no id)
+        if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            Self::handle_agent_notification(session_id, method, params, session_store, next_id)
+                .await?;
+            return Ok(());
+        }
+
+        debug!(session_id = %session_id, "Ignoring unrecognized message format");
+        Ok(())
+    }
+
+    /// Handle a request from the agent (method with id).
+    ///
+    /// This method handles file and permission requests directly rather than going
+    /// through the RestAcpClient trait, because the trait methods return !Send futures
+    /// which cannot be used in tokio::spawn contexts.
+    async fn handle_agent_request(
+        session_id: &str,
+        method: &str,
+        params: Value,
+        working_dir: &PathBuf,
+    ) -> Result<Value> {
+        debug!(session_id = %session_id, method = %method, "Handling agent request");
+
+        match method {
+            "readTextFile" => {
+                let path_str = params
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing path in readTextFile"))?;
+
+                let path = PathBuf::from(path_str);
+                let resolved = if path.is_absolute() {
+                    path
+                } else {
+                    working_dir.join(path)
+                };
+
+                // Validate path is within working directory
+                let canonical = resolved.canonicalize().with_context(|| {
+                    format!("Failed to canonicalize path: {}", resolved.display())
+                })?;
+                let canonical_working_dir = working_dir.canonicalize()?;
+                if !canonical.starts_with(&canonical_working_dir) {
+                    return Err(anyhow::anyhow!("Path traversal attempt detected"));
+                }
+
+                let content = tokio::fs::read_to_string(&canonical)
+                    .await
+                    .with_context(|| format!("Failed to read file: {}", canonical.display()))?;
+
+                // Apply line offset and limit if specified
+                let content = if params.get("line").is_some() || params.get("limit").is_some() {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let start = params
+                        .get("line")
+                        .and_then(|l| l.as_u64())
+                        .map(|l| l as usize)
+                        .unwrap_or(0);
+                    let end = params
+                        .get("limit")
+                        .and_then(|l| l.as_u64())
+                        .map(|l| start + l as usize)
+                        .unwrap_or(lines.len());
+
+                    lines
+                        .get(start..end.min(lines.len()))
+                        .map(|slice| slice.join("\n"))
+                        .unwrap_or_default()
+                } else {
+                    content
+                };
+
+                Ok(serde_json::json!({
+                    "content": content
+                }))
+            }
+
+            "writeTextFile" => {
+                let path_str = params
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing path in writeTextFile"))?;
+                let content = params
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing content in writeTextFile"))?;
+
+                let path = PathBuf::from(path_str);
+                let resolved = if path.is_absolute() {
+                    path
+                } else {
+                    working_dir.join(path)
+                };
+
+                // Ensure parent directory exists
+                if let Some(parent) = resolved.parent() {
+                    if !parent.exists() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                }
+
+                // Validate path is within working directory
+                let parent = resolved.parent().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
+                let canonical_parent = parent.canonicalize()?;
+                let canonical_working_dir = working_dir.canonicalize()?;
+                if !canonical_parent.starts_with(&canonical_working_dir) {
+                    return Err(anyhow::anyhow!("Path traversal attempt detected"));
+                }
+
+                tokio::fs::write(&resolved, content)
+                    .await
+                    .with_context(|| format!("Failed to write file: {}", resolved.display()))?;
+
+                Ok(serde_json::json!({}))
+            }
+
+            "createTerminal" => {
+                let command = params
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing command in createTerminal"))?;
+                let args: Vec<String> = params
+                    .get("args")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+                    })
+                    .unwrap_or_default();
+
+                // For now, we'll execute the command and return output directly
+                // A full implementation would manage terminal IDs and async output
+                let output = tokio::process::Command::new(command)
+                    .args(&args)
+                    .current_dir(working_dir)
+                    .output()
+                    .await
+                    .with_context(|| format!("Failed to execute command: {}", command))?;
+
+                // Generate a simple terminal ID
+                let terminal_id = format!(
+                    "{}-term-{}",
+                    session_id,
+                    chrono::Utc::now().timestamp_millis()
+                );
+
+                info!(
+                    session_id = %session_id,
+                    terminal_id = %terminal_id,
+                    command = %command,
+                    exit_code = ?output.status.code(),
+                    "Terminal command executed"
+                );
+
+                Ok(serde_json::json!({
+                    "terminalId": terminal_id,
+                    // Include output directly for simple commands
+                    "output": String::from_utf8_lossy(&output.stdout).to_string() +
+                              String::from_utf8_lossy(&output.stderr).as_ref(),
+                    "exitStatus": {
+                        "exitCode": output.status.code()
+                    }
+                }))
+            }
+
+            "terminalOutput" => {
+                // For simplified implementation, terminal output is returned at creation time
+                // A full implementation would track terminals by ID
+                let _terminal_id = params
+                    .get("terminalId")
+                    .and_then(|t| t.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing terminalId in terminalOutput"))?;
+
+                Ok(serde_json::json!({
+                    "output": "",
+                    "truncated": false,
+                    "exitStatus": null
+                }))
+            }
+
+            "waitForTerminalExit" => {
+                // For simplified implementation, commands complete synchronously
+                let _terminal_id = params
+                    .get("terminalId")
+                    .and_then(|t| t.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing terminalId in waitForTerminalExit"))?;
+
+                Ok(serde_json::json!({
+                    "exitStatus": {
+                        "exitCode": 0,
+                        "signal": null
+                    }
+                }))
+            }
+
+            "killTerminalCommand" | "releaseTerminal" => {
+                // For simplified implementation, these are no-ops
+                // Commands complete synchronously at creation time
+                Ok(serde_json::json!({}))
+            }
+
+            "requestPermission" => {
+                // For now, auto-approve all permissions by returning the first option
+                let options = params.get("options").and_then(|o| o.as_array());
+
+                if let Some(options) = options {
+                    if let Some(first_option) = options.first() {
+                        if let Some(option_id) = first_option.get("id").and_then(|id| id.as_str()) {
+                            return Ok(serde_json::json!({
+                                "outcome": {
+                                    "selected": {
+                                        "optionId": option_id
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                }
+
+                Ok(serde_json::json!({
+                    "outcome": {
+                        "cancelled": {}
+                    }
+                }))
+            }
+
+            _ => {
+                warn!(session_id = %session_id, method = %method, "Unknown agent request method");
+                Err(anyhow::anyhow!("Method not found: {}", method))
+            }
+        }
+    }
+
+    /// Handle a notification from the agent (method without id).
+    async fn handle_agent_notification(
+        session_id: &str,
+        method: &str,
+        params: Value,
+        session_store: &Arc<dyn SessionStore>,
+        _next_id: &mut i64,
+    ) -> Result<()> {
+        debug!(session_id = %session_id, method = %method, "Handling agent notification");
+
+        match method {
+            "session/update" | "sessionUpdate" => {
+                // Extract the update type and content
+                let update = params.get("update").unwrap_or(&params);
+
+                // Convert to session event and broadcast
+                let event =
+                    Self::session_update_to_event(session_id, update).unwrap_or_else(|| {
+                        SessionEvent::log(
+                            SessionLogLevel::Debug,
+                            format!("session/update: {}", update),
+                            None,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        )
+                    });
+
+                session_store.add_session_event(session_id, event).await?;
+            }
+
+            "$/progress" | "progress" => {
+                // Progress notifications - convert to log events
+                let message =
+                    params.get("message").and_then(|m| m.as_str()).unwrap_or("Progress update");
+
+                let event = SessionEvent::log(
+                    SessionLogLevel::Info,
+                    message.to_string(),
+                    None,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                );
+
+                session_store.add_session_event(session_id, event).await?;
+            }
+
+            _ => {
+                debug!(session_id = %session_id, method = %method, "Ignoring unknown notification");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Convert a session/update notification to a SessionEvent.
+    fn session_update_to_event(session_id: &str, update: &Value) -> Option<SessionEvent> {
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+
+        // Check for various update types
+        if let Some(session_update) = update.get("sessionUpdate").and_then(|u| u.as_str()) {
+            match session_update {
+                "agent_message_chunk" => {
+                    // Extract text content
+                    if let Some(text) =
+                        update.get("content").and_then(|c| c.get("text")).and_then(|t| t.as_str())
+                    {
+                        return Some(SessionEvent::log(
+                            SessionLogLevel::Info,
+                            format!("assistant: {}", text),
+                            None,
+                            ts,
+                        ));
+                    }
+                }
+
+                "tool_call_start" | "tool_call_update" | "tool_call_end" => {
+                    // Extract tool call info
+                    let tool_name = update
+                        .get("toolCall")
+                        .and_then(|tc| tc.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("unknown");
+
+                    let tool_call_id = update
+                        .get("toolCall")
+                        .and_then(|tc| tc.get("id"))
+                        .and_then(|id| id.as_str())
+                        .map(|s| s.to_string());
+
+                    return Some(SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("tool: {} ({})", tool_name, session_update),
+                        tool_call_id,
+                        ts,
+                    ));
+                }
+
+                "session_complete" => {
+                    return Some(SessionEvent::status(SessionStatus::Completed, ts));
+                }
+
+                "session_error" => {
+                    let error_msg =
+                        update.get("error").and_then(|e| e.as_str()).unwrap_or("Unknown error");
+
+                    return Some(SessionEvent::log(
+                        SessionLogLevel::Error,
+                        error_msg.to_string(),
+                        None,
+                        ts,
+                    ));
+                }
+
+                _ => {
+                    debug!(session_id = %session_id, update = %session_update, "Unknown session update type");
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Get the handle for an active agent session.
+    pub async fn get_agent(&self, session_id: &str) -> Option<Arc<AcpAgentHandle>> {
+        let agents = self.agents.lock().await;
+        agents.get(session_id).cloned()
+    }
+
+    /// Stop an agent by session ID.
+    pub async fn stop_agent(&self, session_id: &str) -> Result<()> {
+        let agent = {
+            let mut agents = self.agents.lock().await;
+            agents.remove(session_id)
+        };
+
+        if let Some(agent) = agent {
+            agent.kill().await?;
+        }
+
+        // Unregister session from client
+        self.client.unregister_session(session_id).await;
+
+        Ok(())
+    }
+}
+
+/// Notification handler that broadcasts to the session store.
+pub struct SessionStoreNotificationHandler {
+    session_id: String,
+    session_store: Arc<dyn SessionStore>,
+}
+
+impl SessionStoreNotificationHandler {
+    pub fn new(session_id: String, session_store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            session_id,
+            session_store,
+        }
+    }
+}
+
+impl SessionNotificationHandler for SessionStoreNotificationHandler {
+    fn handle_notification(&self, notification: &acp::SessionNotification) {
+        let session_id = self.session_id.clone();
+        let session_store = Arc::clone(&self.session_store);
+        let update = notification.update.clone();
+
+        // Spawn a task to handle the notification asynchronously
+        tokio::spawn(async move {
+            let ts = chrono::Utc::now().timestamp_millis() as u64;
+
+            let event = match update {
+                acp::SessionUpdate::AgentMessageChunk { content } => {
+                    let text = match content {
+                        acp::ContentBlock::Text(t) => t.text,
+                        _ => format!("{:?}", content),
+                    };
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("assistant: {}", text),
+                        None,
+                        ts,
+                    )
+                }
+                acp::SessionUpdate::ToolCall(tool_call) => SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!("tool_call: {:?}", tool_call.kind),
+                    Some(tool_call.id.0.to_string()),
+                    ts,
+                ),
+                acp::SessionUpdate::ToolCallUpdate(update) => SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!("tool_call_update: {:?}", update.fields.status),
+                    Some(update.id.0.to_string()),
+                    ts,
+                ),
+                _ => SessionEvent::log(
+                    SessionLogLevel::Debug,
+                    format!("session_update: {:?}", update),
+                    None,
+                    ts,
+                ),
+            };
+
+            let _ = session_store.add_session_event(&session_id, event).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::InMemorySessionStore;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+    use tempfile::TempDir;
+
+    /// Helper to create a test session store with a session.
+    async fn create_test_session() -> (Arc<InMemorySessionStore>, String, TempDir) {
+        let store = Arc::new(InMemorySessionStore::new());
+        let temp_dir = TempDir::new().unwrap();
+
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "Test prompt".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            labels: std::collections::HashMap::new(),
+            webhooks: vec![],
+        };
+
+        let session_ids = store.create_session(&request).await.unwrap();
+        let session_id = session_ids.first().unwrap().clone();
+
+        (store, session_id, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn test_acp_bridge_creation() {
+        let (store, _session_id, _temp_dir) = create_test_session().await;
+        let bridge = AcpBridge::new(store as Arc<dyn SessionStore>);
+
+        // Verify bridge was created with a client
+        assert!(Arc::strong_count(&bridge.client) >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_session_update_to_event_agent_message() {
+        let update = serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "text": "Hello, world!"
+            }
+        });
+
+        let event = AcpBridge::session_update_to_event("test-session", &update);
+        assert!(event.is_some());
+
+        if let Some(SessionEvent::Log(log)) = event {
+            let message = String::from_utf8_lossy(&log.message);
+            assert!(message.contains("Hello, world!"));
+        } else {
+            panic!("Expected Log event");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_update_to_event_tool_call() {
+        let update = serde_json::json!({
+            "sessionUpdate": "tool_call_start",
+            "toolCall": {
+                "id": "tc-123",
+                "name": "readTextFile"
+            }
+        });
+
+        let event = AcpBridge::session_update_to_event("test-session", &update);
+        assert!(event.is_some());
+
+        if let Some(SessionEvent::Log(log)) = event {
+            let message = String::from_utf8_lossy(&log.message);
+            assert!(message.contains("readTextFile"));
+            assert!(message.contains("tool_call_start"));
+        } else {
+            panic!("Expected Log event");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_update_to_event_session_complete() {
+        let update = serde_json::json!({
+            "sessionUpdate": "session_complete"
+        });
+
+        let event = AcpBridge::session_update_to_event("test-session", &update);
+        assert!(event.is_some());
+
+        if let Some(SessionEvent::Status(status_event)) = event {
+            assert_eq!(status_event.status, SessionStatus::Completed);
+        } else {
+            panic!("Expected Status event");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_read_text_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file = temp_dir.path().join("test.txt");
+        std::fs::write(&test_file, "Hello, world!").unwrap();
+
+        let params = serde_json::json!({
+            "path": test_file.to_str().unwrap()
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "readTextFile",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response["content"], "Hello, world!");
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_read_text_file_relative_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file = temp_dir.path().join("subdir/test.txt");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::write(&test_file, "Relative path content").unwrap();
+
+        let params = serde_json::json!({
+            "path": "subdir/test.txt"
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "readTextFile",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+        assert_eq!(response["content"], "Relative path content");
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_write_text_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file = temp_dir.path().join("output.txt");
+
+        let params = serde_json::json!({
+            "path": test_file.to_str().unwrap(),
+            "content": "Written content"
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "writeTextFile",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+
+        // Verify file was created
+        let content = std::fs::read_to_string(&test_file).unwrap();
+        assert_eq!(content, "Written content");
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_write_text_file_creates_parent_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let params = serde_json::json!({
+            "path": "new_dir/nested/output.txt",
+            "content": "Nested content"
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "writeTextFile",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+
+        // Verify file was created with parent directories
+        let full_path = temp_dir.path().join("new_dir/nested/output.txt");
+        let content = std::fs::read_to_string(&full_path).unwrap();
+        assert_eq!(content, "Nested content");
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_create_terminal() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let params = serde_json::json!({
+            "command": "echo",
+            "args": ["Hello from terminal"]
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "createTerminal",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+
+        // Verify terminal ID was generated
+        assert!(response["terminalId"].as_str().is_some());
+        assert!(response["terminalId"].as_str().unwrap().starts_with("test-session-term-"));
+
+        // Verify output contains the echo content
+        let output = response["output"].as_str().unwrap_or("");
+        assert!(output.contains("Hello from terminal"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_permission() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let params = serde_json::json!({
+            "options": [
+                {"id": "allow", "label": "Allow"},
+                {"id": "deny", "label": "Deny"}
+            ]
+        });
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "requestPermission",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        let response = result.unwrap();
+
+        // Should auto-approve with first option
+        assert_eq!(response["outcome"]["selected"]["optionId"], "allow");
+    }
+
+    #[tokio::test]
+    async fn test_handle_agent_request_unknown_method() {
+        let temp_dir = TempDir::new().unwrap();
+
+        let params = serde_json::json!({});
+
+        let result = AcpBridge::handle_agent_request(
+            "test-session",
+            "unknownMethod",
+            params,
+            &temp_dir.path().to_path_buf(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Method not found"));
+    }
+}
