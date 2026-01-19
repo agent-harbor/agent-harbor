@@ -1,0 +1,922 @@
+# Multi-Repository Support — Implementation Status
+
+**Spec**: [Multi-Repository-Support.md](Multi-Repository-Support.md)  
+**Status**: 🔴 Not Started  
+**Target**: R3 (Release 3)  
+**Owner**: TBD
+
+---
+
+## Overview
+
+This status document tracks the implementation of multi-repository support in Agent Harbor, enabling users to seamlessly discover, catalog, and switch between multiple repositories across the TUI, WebUI, and CLI.
+
+---
+
+## Implementation Phases
+
+### Phase 1: Core Infrastructure ⬜ Not Started
+**Timeline**: Weeks 1-2  
+**Dependencies**: None  
+
+#### Milestone 1.1: Data Models and Core Types
+**Status**: ⬜ Not Started
+
+- [ ] Create `RepositoryInfo` struct in `ah-core`
+  - [ ] Add all required fields (id, name, path, remote_url, branch, vcs_type, etc.)
+  - [ ] Implement `Hash`, `Eq`, `PartialEq` for deduplication
+  - [ ] Add serialization/deserialization support
+  - [ ] Write unit tests for data model
+- [ ] Create `RepositoryState` enum (Healthy, Inaccessible, Dirty, Unknown)
+- [ ] Create `RepositoryProvider` trait
+  - [ ] Define async trait methods
+  - [ ] Add error types specific to repository operations
+  - [ ] Document trait contracts and expectations
+- [ ] Create new crate: `ah-repo-providers`
+  - [ ] Set up directory structure
+  - [ ] Add to workspace `Cargo.toml`
+  - [ ] Configure dependencies
+  - [ ] Add basic README
+
+**Verification**:
+- [ ] All unit tests pass
+- [ ] Documentation compiles without warnings
+- [ ] `cargo clippy` passes with no warnings
+
+#### Milestone 1.2: Database Schema
+**Status**: ⬜ Not Started
+
+- [ ] Design `repos` table schema
+  ```sql
+  CREATE TABLE repos (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,
+      remote_url TEXT,
+      current_branch TEXT,
+      vcs_type TEXT NOT NULL,
+      last_accessed INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      metadata TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+  );
+  ```
+- [ ] Design `repo_metadata` table for extensible key-value storage
+  ```sql
+  CREATE TABLE repo_metadata (
+      repo_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT NOT NULL,
+      PRIMARY KEY (repo_id, key),
+      FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE
+  );
+  ```
+- [ ] Create migration scripts in `ah-local-db`
+- [ ] Add indexes for common query patterns
+  - [ ] Index on `path` for quick lookups
+  - [ ] Index on `last_accessed` for sorting
+  - [ ] Index on `remote_url` for remote resolution
+- [ ] Implement CRUD operations in `ah-local-db`
+- [ ] Write integration tests for database operations
+
+**Verification**:
+- [ ] Migrations run successfully on fresh database
+- [ ] CRUD operations work correctly
+- [ ] Indexes improve query performance (benchmark)
+- [ ] Foreign key constraints are enforced
+
+#### Milestone 1.3: Repository Registry
+**Status**: ⬜ Not Started
+
+- [ ] Implement `RepositoryRegistry` struct in `ah-core`
+  - [ ] Add in-memory cache (`HashMap<String, Arc<RepositoryInfo>>`)
+  - [ ] Add VcsRepo cache (`HashMap<PathBuf, Arc<VcsRepo>>`)
+  - [ ] Implement registry configuration
+  - [ ] Add provider management
+- [ ] Implement core registry methods
+  - [ ] `list_all() -> Vec<RepositoryInfo>`
+  - [ ] `get_by_id(id: &str) -> Option<RepositoryInfo>`
+  - [ ] `get_by_path(path: &Path) -> Option<RepositoryInfo>`
+  - [ ] `add(repo: RepositoryInfo) -> Result<()>`
+  - [ ] `remove(id: &str) -> Result<()>`
+  - [ ] `update(repo: RepositoryInfo) -> Result<()>`
+- [ ] Implement cache management
+  - [ ] TTL-based expiration
+  - [ ] LRU eviction for memory bounds
+  - [ ] Manual invalidation API
+  - [ ] Background refresh task
+- [ ] Integrate with `LocalDb` for persistence
+- [ ] Add thread-safe access (Arc<RwLock<>>)
+- [ ] Write comprehensive unit tests
+
+**Verification**:
+- [ ] Registry correctly caches and retrieves repositories
+- [ ] TTL expiration works as expected
+- [ ] Persistence survives process restarts
+- [ ] Thread-safe under concurrent access
+- [ ] Memory usage stays within bounds (test with 10k repos)
+
+#### Milestone 1.4: Configuration Support
+**Status**: ⬜ Not Started
+
+- [ ] Extend `ah-config-types` with repository settings
+  - [ ] Add `[repositories]` section to schema
+  - [ ] Add `[repositories.local]` section
+  - [ ] Add `[repositories.github]` section
+  - [ ] Add `[repositories.gitlab]` section
+- [ ] Update configuration validation
+- [ ] Add default configuration values
+- [ ] Update JSON schema generation
+- [ ] Document configuration options
+- [ ] Add config migration if needed
+
+**Verification**:
+- [ ] Configuration parses correctly
+- [ ] Schema validation works
+- [ ] Default values are sensible
+- [ ] Documentation is complete
+
+---
+
+### Phase 2: Local Discovery ⬜ Not Started
+**Timeline**: Week 3  
+**Dependencies**: Phase 1 complete
+
+#### Milestone 2.1: LocalProvider Implementation
+**Status**: ⬜ Not Started
+
+- [ ] Implement `LocalProvider` struct in `ah-repo-providers`
+  - [ ] Add configuration (scan_paths, max_depth, exclude_patterns)
+  - [ ] Implement `RepositoryProvider` trait
+- [ ] Implement filesystem scanning
+  - [ ] Recursive directory walking
+  - [ ] VCS root detection (`.git`, `.hg`, `.bzr`, `_FOSSIL_`)
+  - [ ] Respect max_depth configuration
+  - [ ] Handle symbolic links safely
+  - [ ] Skip excluded patterns
+- [ ] Implement metadata extraction
+  - [ ] Get remote URL via `VcsRepo::default_remote_http_url()`
+  - [ ] Get current branch via `VcsRepo::current_branch()`
+  - [ ] Get last commit info (timestamp, message)
+  - [ ] Detect repository state (dirty, clean)
+- [ ] Add error handling and logging
+- [ ] Implement performance optimizations
+  - [ ] Parallel scanning (rayon)
+  - [ ] Early termination for excluded paths
+  - [ ] Caching of VCS operations
+- [ ] Write comprehensive tests
+  - [ ] Test with nested repositories
+  - [ ] Test with various VCS types
+  - [ ] Test exclusion patterns
+  - [ ] Test error conditions (permission denied, etc.)
+
+**Verification**:
+- [ ] Scans complete in < 5 seconds for 100 repos
+- [ ] Correctly handles all supported VCS types
+- [ ] Respects exclusion patterns
+- [ ] Handles permission errors gracefully
+- [ ] Works on Linux, macOS, and Windows
+
+#### Milestone 2.2: Integration with RepositoryRegistry
+**Status**: ⬜ Not Started
+
+- [ ] Integrate `LocalProvider` into registry
+  - [ ] Add provider registration
+  - [ ] Implement provider lifecycle
+  - [ ] Add provider-specific configuration
+- [ ] Implement repository discovery workflow
+  - [ ] Initial scan on first launch
+  - [ ] Periodic background scans
+  - [ ] Manual refresh trigger
+  - [ ] Incremental updates
+- [ ] Add conflict resolution
+  - [ ] Handle duplicate repositories
+  - [ ] Merge metadata from multiple sources
+  - [ ] Prefer local over remote data
+- [ ] Implement progress reporting
+  - [ ] Emit scan progress events
+  - [ ] Support cancellation
+- [ ] Write integration tests
+  - [ ] Test full discovery workflow
+  - [ ] Test background refresh
+  - [ ] Test conflict resolution
+
+**Verification**:
+- [ ] Discovery finds all expected repositories
+- [ ] Background refresh doesn't block UI
+- [ ] Conflicts are resolved correctly
+- [ ] Progress reporting works in TUI/WebUI
+
+---
+
+### Phase 3: CLI Integration ⬜ Not Started
+**Timeline**: Week 4  
+**Dependencies**: Phase 2 complete
+
+#### Milestone 3.1: `ah repo` Subcommands
+**Status**: ⬜ Not Started
+
+- [ ] Implement `ah repo list` command
+  - [ ] Add flags: `--local`, `--remote`, `--provider`, `--json`
+  - [ ] Implement table formatting
+  - [ ] Add filtering and sorting
+  - [ ] Support pagination for large lists
+- [ ] Implement `ah repo add` command
+  - [ ] Support local paths
+  - [ ] Support remote URLs
+  - [ ] Add `--name` flag for custom naming
+  - [ ] Validate repository before adding
+- [ ] Implement `ah repo remove` command
+  - [ ] Support by path or ID
+  - [ ] Add confirmation prompt
+  - [ ] Clean up metadata
+- [ ] Implement `ah repo scan` command
+  - [ ] Add `--path` flag for custom scan root
+  - [ ] Add `--refresh` flag to clear cache
+  - [ ] Show progress bar
+  - [ ] Display summary of found repositories
+- [ ] Implement `ah repo show` command
+  - [ ] Display detailed repository info
+  - [ ] Show branches, remotes, last commits
+  - [ ] Support `--json` output
+- [ ] Implement `ah repo switch` command
+  - [ ] For interactive TUI sessions
+  - [ ] Validate target repository
+  - [ ] Update current context
+
+**Verification**:
+- [ ] All commands work as specified
+- [ ] Help text is clear and accurate
+- [ ] JSON output is well-formed
+- [ ] Error messages are helpful
+
+#### Milestone 3.2: Shell Completions
+**Status**: ⬜ Not Started
+
+- [ ] Add completions for `ah repo` subcommands
+  - [ ] Bash completions
+  - [ ] Zsh completions
+  - [ ] Fish completions
+- [ ] Add dynamic completions for repository names
+  - [ ] Complete from cached repository list
+  - [ ] Complete paths for `--repo` flag
+- [ ] Update completion scripts
+- [ ] Test completions in various shells
+
+**Verification**:
+- [ ] Completions work in bash, zsh, fish
+- [ ] Repository names complete correctly
+- [ ] Paths complete with proper escaping
+
+#### Milestone 3.3: Update Existing Commands
+**Status**: ⬜ Not Started
+
+- [ ] Update `ah task` to use repository registry
+  - [ ] Resolve `--repo` via registry first
+  - [ ] Fall back to filesystem resolution
+  - [ ] Maintain backward compatibility
+- [ ] Update `ah tui` to initialize registry
+  - [ ] Load repositories on startup
+  - [ ] Support `--repo` flag with registry lookup
+- [ ] Update `ah agent` commands
+  - [ ] Use registry for repository resolution
+  - [ ] Support repository IDs in addition to paths
+
+**Verification**:
+- [ ] Existing workflows work unchanged
+- [ ] Registry lookups are fast (< 10ms)
+- [ ] Backward compatibility maintained
+
+---
+
+### Phase 4: TUI Integration ⬜ Not Started
+**Timeline**: Weeks 5-6  
+**Dependencies**: Phase 3 complete
+
+#### Milestone 4.1: Repository Selector Widget
+**Status**: ⬜ Not Started
+
+- [ ] Design repository selector UI layout
+  - [ ] Create mockups
+  - [ ] Define keyboard shortcuts
+  - [ ] Plan accessibility features
+- [ ] Implement repository list rendering
+  - [ ] Display name, branch, path
+  - [ ] Add icons (📁 local, 🌐 remote, ⚠️ error)
+  - [ ] Implement virtual scrolling for large lists
+  - [ ] Support syntax highlighting
+- [ ] Implement fuzzy search
+  - [ ] Search by name, path, URL
+  - [ ] Highlight matches
+  - [ ] Sort by relevance
+- [ ] Implement keyboard navigation
+  - [ ] Up/Down to navigate
+  - [ ] Enter to select
+  - [ ] Esc to cancel
+  - [ ] F5 to refresh
+  - [ ] Vim-style bindings (j/k)
+- [ ] Add repository actions
+  - [ ] Pin/unpin favorites
+  - [ ] Open in file manager
+  - [ ] Copy path to clipboard
+- [ ] Implement the selector view in `ah-tui/src/view/repository_selector.rs`
+- [ ] Add view model in `ah-tui/src/view_model/repository_selector_model.rs`
+- [ ] Write comprehensive tests
+
+**Verification**:
+- [ ] UI renders correctly in various terminal sizes
+- [ ] Fuzzy search finds expected results
+- [ ] Keyboard navigation is smooth
+- [ ] Virtual scrolling handles 1000+ repos
+- [ ] Colors work in 256-color and truecolor terminals
+
+#### Milestone 4.2: Global Repository Switcher
+**Status**: ⬜ Not Started
+
+- [ ] Add global keyboard shortcut (Ctrl+P)
+  - [ ] Register in keyboard handler
+  - [ ] Handle from any view
+  - [ ] Don't interfere with text input
+- [ ] Implement modal overlay
+  - [ ] Blur background content
+  - [ ] Center selector
+  - [ ] Handle window resize
+- [ ] Implement repository switching logic
+  - [ ] Update current context
+  - [ ] Reload repository-specific data
+  - [ ] Update UI state
+  - [ ] Show loading indicator if needed
+- [ ] Add error handling
+  - [ ] Show error if repository inaccessible
+  - [ ] Offer to remove invalid repository
+  - [ ] Provide retry option
+- [ ] Write integration tests
+  - [ ] Test switching between repositories
+  - [ ] Test error conditions
+  - [ ] Test keyboard shortcuts
+
+**Verification**:
+- [ ] Shortcut works from any view
+- [ ] Switching is fast (< 100ms)
+- [ ] UI updates correctly after switch
+- [ ] Errors are handled gracefully
+
+#### Milestone 4.3: Draft Card Repository Selector
+**Status**: ⬜ Not Started
+
+- [ ] Update draft card layout
+  - [ ] Add repository selector button
+  - [ ] Show current repository name
+  - [ ] Add dropdown indicator
+- [ ] Implement inline repository picker
+  - [ ] Compact list view
+  - [ ] Quick filter input
+  - [ ] Recently used at top
+- [ ] Update view model
+  - [ ] Add repository selection state
+  - [ ] Handle repository change events
+  - [ ] Persist selection per draft
+- [ ] Update draft persistence
+  - [ ] Store repository ID with draft
+  - [ ] Resolve repository on load
+  - [ ] Handle missing repositories
+- [ ] Write tests
+  - [ ] Test repository selection
+  - [ ] Test persistence
+  - [ ] Test UI updates
+
+**Verification**:
+- [ ] Selector appears in draft card
+- [ ] Selection persists across restarts
+- [ ] UI updates when repository changes
+- [ ] Works with keyboard navigation
+
+#### Milestone 4.4: Status Bar Integration
+**Status**: ⬜ Not Started
+
+- [ ] Add current repository to status bar
+  - [ ] Show name and branch
+  - [ ] Truncate if too long
+  - [ ] Add tooltip with full path
+- [ ] Add click handler
+  - [ ] Open repository selector
+  - [ ] Show repository menu
+- [ ] Add keyboard hint
+  - [ ] "Ctrl+P: Switch Repo"
+  - [ ] Context-sensitive display
+- [ ] Write tests
+
+**Verification**:
+- [ ] Status bar shows current repository
+- [ ] Click opens selector
+- [ ] Keyboard hint is visible
+
+---
+
+### Phase 5: WebUI Integration ⬜ Not Started
+**Timeline**: Week 7  
+**Dependencies**: Phase 4 complete
+
+#### Milestone 5.1: Repository API Endpoints
+**Status**: ⬜ Not Started
+
+- [ ] Implement `GET /api/v1/repositories`
+  - [ ] Support query parameters (provider, search, limit, offset)
+  - [ ] Return paginated results
+  - [ ] Add ETag support for caching
+- [ ] Implement `POST /api/v1/repositories`
+  - [ ] Validate input
+  - [ ] Add repository to registry
+  - [ ] Return created resource
+- [ ] Implement `GET /api/v1/repositories/{id}`
+  - [ ] Return detailed repository info
+  - [ ] Include branches and metadata
+- [ ] Implement `PATCH /api/v1/repositories/{id}`
+  - [ ] Update repository metadata
+  - [ ] Validate changes
+- [ ] Implement `DELETE /api/v1/repositories/{id}`
+  - [ ] Remove from registry
+  - [ ] Clean up metadata
+- [ ] Implement `GET /api/v1/repositories/{id}/branches`
+  - [ ] Return list of branches
+  - [ ] Support pagination
+- [ ] Implement `POST /api/v1/repositories/scan`
+  - [ ] Trigger repository scan
+  - [ ] Return task ID for progress tracking
+- [ ] Add OpenAPI documentation
+- [ ] Write integration tests
+
+**Verification**:
+- [ ] All endpoints return correct status codes
+- [ ] Response schemas match documentation
+- [ ] Error handling works correctly
+- [ ] Performance is acceptable (< 100ms p95)
+
+#### Milestone 5.2: Repository Dropdown Component
+**Status**: ⬜ Not Started
+
+- [ ] Create `RepositorySelect` component
+  - [ ] Based on TomSelect
+  - [ ] Lazy loading
+  - [ ] Search with debouncing
+  - [ ] Recent repositories at top
+- [ ] Implement repository search
+  - [ ] Client-side filtering for small lists
+  - [ ] Server-side search for large catalogs
+  - [ ] Show search loading indicator
+- [ ] Add visual indicators
+  - [ ] Icons for local/remote
+  - [ ] Status badges (inaccessible, etc.)
+  - [ ] Branch display
+- [ ] Implement selection handling
+  - [ ] Emit selection events
+  - [ ] Update draft state
+  - [ ] Validate selection
+- [ ] Add accessibility
+  - [ ] ARIA labels
+  - [ ] Keyboard navigation
+  - [ ] Screen reader support
+- [ ] Write component tests
+
+**Verification**:
+- [ ] Component renders correctly
+- [ ] Search works smoothly
+- [ ] Selection updates state
+- [ ] Accessibility requirements met
+
+#### Milestone 5.3: Repository Management Page
+**Status**: ⬜ Not Started
+
+- [ ] Create `/settings/repositories` route
+  - [ ] Add to navigation
+  - [ ] Set up page layout
+- [ ] Implement repository list view
+  - [ ] Show all repositories
+  - [ ] Support search and filtering
+  - [ ] Add pagination
+  - [ ] Show last used time
+- [ ] Implement repository actions
+  - [ ] Edit (name, metadata)
+  - [ ] Remove (with confirmation)
+  - [ ] Refresh
+  - [ ] Open in file manager
+- [ ] Implement scan configuration
+  - [ ] Edit scan paths
+  - [ ] Configure max depth
+  - [ ] Manage exclusions
+  - [ ] Trigger manual scan
+- [ ] Add provider configuration
+  - [ ] GitHub settings
+  - [ ] GitLab settings
+  - [ ] Enable/disable providers
+- [ ] Write page tests
+
+**Verification**:
+- [ ] Page renders correctly
+- [ ] CRUD operations work
+- [ ] Configuration saves properly
+- [ ] Manual scan works
+
+#### Milestone 5.4: Auto-refresh and Lazy Loading
+**Status**: ⬜ Not Started
+
+- [ ] Implement background refresh
+  - [ ] Periodic polling
+  - [ ] SSE updates from server
+  - [ ] Incremental updates
+- [ ] Implement lazy loading
+  - [ ] Load on scroll
+  - [ ] Virtualized list
+  - [ ] Placeholder skeletons
+- [ ] Add refresh indicators
+  - [ ] Subtle loading state
+  - [ ] Last updated timestamp
+  - [ ] Manual refresh button
+- [ ] Optimize performance
+  - [ ] Debounce search
+  - [ ] Cache results
+  - [ ] Minimize re-renders
+
+**Verification**:
+- [ ] Auto-refresh doesn't disrupt user
+- [ ] Lazy loading feels smooth
+- [ ] Performance is good with 1000+ repos
+
+---
+
+### Phase 6: Remote Providers ⬜ Not Started
+**Timeline**: Weeks 8-9  
+**Dependencies**: Phase 5 complete
+
+#### Milestone 6.1: GitHub Provider
+**Status**: ⬜ Not Started
+
+- [ ] Implement `GitHubProvider`
+  - [ ] Use octocrab crate
+  - [ ] Support personal access tokens
+  - [ ] Support OAuth tokens
+- [ ] Implement repository listing
+  - [ ] List user repositories
+  - [ ] List organization repositories
+  - [ ] Apply filters (visibility, affiliation)
+  - [ ] Handle pagination
+- [ ] Implement repository search
+  - [ ] Use GitHub search API
+  - [ ] Support query syntax
+  - [ ] Handle rate limits
+- [ ] Implement branch listing
+  - [ ] Get branches for repository
+  - [ ] Cache results
+- [ ] Add error handling
+  - [ ] Handle authentication errors
+  - [ ] Handle rate limit errors
+  - [ ] Handle network errors
+- [ ] Add tests (requires mock server or fixtures)
+
+**Verification**:
+- [ ] Lists repositories correctly
+- [ ] Search works as expected
+- [ ] Rate limiting is handled
+- [ ] Errors are user-friendly
+
+#### Milestone 6.2: GitLab Provider
+**Status**: ⬜ Not Started
+
+- [ ] Implement `GitLabProvider`
+  - [ ] Use gitlab crate or REST client
+  - [ ] Support personal access tokens
+  - [ ] Support OAuth tokens
+  - [ ] Support self-hosted GitLab
+- [ ] Implement repository listing
+  - [ ] List user projects
+  - [ ] List group projects
+  - [ ] Handle pagination
+- [ ] Implement repository search
+- [ ] Implement branch listing
+- [ ] Add error handling
+- [ ] Add tests
+
+**Verification**:
+- [ ] Works with GitLab.com
+- [ ] Works with self-hosted instances
+- [ ] Error handling is robust
+
+#### Milestone 6.3: OAuth Authentication Flow
+**Status**: ⬜ Not Started
+
+- [ ] Design OAuth flow
+  - [ ] Authorization URL generation
+  - [ ] Token exchange
+  - [ ] Token refresh
+- [ ] Implement OAuth server in `ah-cli`
+  - [ ] Local callback server
+  - [ ] Handle redirect
+  - [ ] Extract authorization code
+- [ ] Implement token storage
+  - [ ] Use platform keychain (see Credentials-Management.md)
+  - [ ] Support token refresh
+  - [ ] Handle token expiration
+- [ ] Add CLI commands
+  - [ ] `ah auth login github`
+  - [ ] `ah auth login gitlab`
+  - [ ] `ah auth logout`
+  - [ ] `ah auth status`
+- [ ] Add WebUI integration
+  - [ ] OAuth login button
+  - [ ] Redirect handling
+  - [ ] Token management UI
+- [ ] Write tests (with mock OAuth server)
+
+**Verification**:
+- [ ] OAuth flow works end-to-end
+- [ ] Tokens are stored securely
+- [ ] Refresh works automatically
+- [ ] UI provides clear feedback
+
+#### Milestone 6.4: Repository Cloning
+**Status**: ⬜ Not Started
+
+- [ ] Implement clone functionality
+  - [ ] Support HTTPS cloning
+  - [ ] Support SSH cloning
+  - [ ] Use git2-rs or CLI
+- [ ] Add clone progress reporting
+  - [ ] Progress bar in CLI
+  - [ ] Progress updates in WebUI
+  - [ ] Support cancellation
+- [ ] Implement post-clone setup
+  - [ ] Add to repository registry
+  - [ ] Detect VCS type
+  - [ ] Extract metadata
+- [ ] Add clone command
+  - [ ] `ah repo clone <URL> [--path <dest>]`
+  - [ ] Support authentication
+  - [ ] Handle errors
+- [ ] Add WebUI clone feature
+  - [ ] Clone button in repository browser
+  - [ ] Destination path selector
+  - [ ] Clone progress UI
+- [ ] Write tests
+
+**Verification**:
+- [ ] Cloning works with various URLs
+- [ ] Progress reporting is accurate
+- [ ] Cloned repos appear in registry
+- [ ] Authentication works
+
+---
+
+### Phase 7: Polish & Documentation ⬜ Not Started
+**Timeline**: Week 10  
+**Dependencies**: Phase 6 complete
+
+#### Milestone 7.1: Performance Optimization
+**Status**: ⬜ Not Started
+
+- [ ] Profile critical paths
+  - [ ] Repository scanning
+  - [ ] Search performance
+  - [ ] UI rendering
+- [ ] Optimize hot spots
+  - [ ] Parallelize where possible
+  - [ ] Reduce allocations
+  - [ ] Improve cache hit rates
+- [ ] Add performance benchmarks
+  - [ ] Benchmark repository scanning
+  - [ ] Benchmark search
+  - [ ] Benchmark switching
+- [ ] Set performance goals
+  - [ ] Scan 1000 repos in < 30 seconds
+  - [ ] Search in < 50ms
+  - [ ] Switch in < 100ms
+
+**Verification**:
+- [ ] Performance goals are met
+- [ ] No performance regressions
+- [ ] Benchmarks are reproducible
+
+#### Milestone 7.2: Comprehensive Testing
+**Status**: ⬜ Not Started
+
+- [ ] Add unit tests
+  - [ ] Cover all core logic
+  - [ ] Test edge cases
+  - [ ] Test error paths
+- [ ] Add integration tests
+  - [ ] End-to-end workflows
+  - [ ] Cross-component interactions
+  - [ ] Error recovery
+- [ ] Add property-based tests
+  - [ ] Use proptest or quickcheck
+  - [ ] Test invariants
+- [ ] Add UI tests
+  - [ ] TUI rendering tests
+  - [ ] WebUI component tests
+- [ ] Add manual test scenarios
+  - [ ] Create test checklist
+  - [ ] Test on various platforms
+  - [ ] Test with real VCS repositories
+
+**Verification**:
+- [ ] Test coverage > 80%
+- [ ] All critical paths tested
+- [ ] Manual tests documented
+
+#### Milestone 7.3: Documentation
+**Status**: ⬜ Not Started
+
+- [ ] Write user guide
+  - [ ] Getting started
+  - [ ] Configuration guide
+  - [ ] Common workflows
+  - [ ] Troubleshooting
+- [ ] Update CLI help text
+  - [ ] `ah repo --help`
+  - [ ] Subcommand help
+  - [ ] Examples
+- [ ] Update WebUI help
+  - [ ] In-app tooltips
+  - [ ] Help panel content
+- [ ] Write developer documentation
+  - [ ] Architecture overview
+  - [ ] API documentation
+  - [ ] Extension points
+- [ ] Create video tutorials (optional)
+- [ ] Update main README
+
+**Verification**:
+- [ ] Documentation is accurate
+- [ ] Examples work as written
+- [ ] Help text is clear
+
+#### Milestone 7.4: Migration Guide
+**Status**: ⬜ Not Started
+
+- [ ] Document breaking changes (if any)
+- [ ] Provide migration scripts
+- [ ] Update changelog
+- [ ] Test migration path
+  - [ ] Fresh install
+  - [ ] Upgrade from previous version
+
+**Verification**:
+- [ ] Migration works smoothly
+- [ ] No data loss
+- [ ] Clear upgrade path
+
+---
+
+## Testing Summary
+
+### Unit Tests
+- [ ] Repository data models
+- [ ] Provider implementations
+- [ ] Cache management
+- [ ] Database operations
+- [ ] Configuration parsing
+
+### Integration Tests
+- [ ] Repository discovery end-to-end
+- [ ] CLI commands
+- [ ] TUI interactions
+- [ ] WebUI workflows
+- [ ] REST API endpoints
+
+### Performance Tests
+- [ ] Scan 1000+ repositories (< 30s)
+- [ ] Search 1000+ repositories (< 50ms)
+- [ ] Switch repositories (< 100ms)
+- [ ] Memory usage (< 100MB for 10k repos)
+
+### Manual Tests
+- [ ] Linux compatibility
+- [ ] macOS compatibility
+- [ ] Windows compatibility
+- [ ] Various VCS types (Git, Hg, Bzr, Fossil)
+- [ ] Network resilience
+- [ ] Large repository catalogs
+
+---
+
+## Risks and Mitigation
+
+### Technical Risks
+
+1. **Performance at Scale**
+   - *Risk*: Scanning 1000+ repositories may be too slow
+   - *Mitigation*: Implement parallel scanning, caching, incremental updates
+   - *Fallback*: Limit initial scan scope, add manual discovery
+
+2. **Cross-platform Compatibility**
+   - *Risk*: Path handling differs across OS
+   - *Mitigation*: Extensive cross-platform testing, use `std::path` correctly
+   - *Fallback*: Document platform-specific limitations
+
+3. **Remote API Rate Limits**
+   - *Risk*: GitHub/GitLab APIs have rate limits
+   - *Mitigation*: Implement caching, respect rate limits, add exponential backoff
+   - *Fallback*: Graceful degradation, manual refresh
+
+4. **Memory Usage**
+   - *Risk*: Large catalogs may consume too much memory
+   - *Mitigation*: Implement LRU cache, lazy loading, pagination
+   - *Fallback*: Add memory limits, periodic cache cleanup
+
+### Product Risks
+
+1. **User Adoption**
+   - *Risk*: Users may not understand new features
+   - *Mitigation*: Clear onboarding, good documentation, tutorial videos
+   - *Fallback*: Make feature optional, provide traditional workflow
+
+2. **Backward Compatibility**
+   - *Risk*: Breaking existing workflows
+   - *Mitigation*: Maintain full backward compatibility, extensive testing
+   - *Fallback*: Provide migration tools, deprecation warnings
+
+3. **Scope Creep**
+   - *Risk*: Feature expansion beyond plan
+   - *Mitigation*: Stick to defined milestones, defer enhancements to future releases
+   - *Fallback*: Cut low-priority features if needed
+
+---
+
+## Dependencies
+
+### Internal Dependencies
+- `ah-core`: Core types and registry
+- `ah-repo`: VCS operations
+- `ah-local-db`: Persistence
+- `ah-config-types`: Configuration
+- `ah-cli`: CLI commands
+- `ah-tui`: TUI integration
+- `ah-rest-server`: REST API
+- `ah-credentials`: Token storage
+
+### External Dependencies
+- `octocrab`: GitHub API client
+- `gitlab`: GitLab API client (or custom REST client)
+- `rayon`: Parallel scanning
+- `notify`: Filesystem watching (for auto-refresh)
+
+---
+
+## Success Metrics
+
+### Quantitative
+- [ ] Support for 10,000+ repositories without performance degradation
+- [ ] Repository switching in < 100ms
+- [ ] Repository search in < 50ms
+- [ ] Initial scan of 100 repos in < 5 seconds
+- [ ] Memory usage < 100MB for 10k repositories
+
+### Qualitative
+- [ ] User feedback is positive
+- [ ] Feature is discoverable and intuitive
+- [ ] Documentation is clear and helpful
+- [ ] No major bugs reported in first month
+
+---
+
+## Release Checklist
+
+- [ ] All phases complete
+- [ ] All tests passing
+- [ ] Documentation complete
+- [ ] Performance benchmarks met
+- [ ] Security review passed
+- [ ] Cross-platform testing complete
+- [ ] Migration guide written
+- [ ] Changelog updated
+- [ ] Release notes prepared
+- [ ] Demo video created (optional)
+
+---
+
+## Notes
+
+### Open Questions
+- Should we support Perforce, SVN, or other legacy VCS?
+  - *Decision*: No, focus on Git/Hg/Bzr/Fossil for now
+- Should we cache repository file trees for search?
+  - *Decision*: Defer to future release, focus on metadata first
+- Should we support workspace-level repository groups?
+  - *Decision*: Yes, but defer to Phase 8 (future)
+
+### Future Enhancements (Post-Phase 7)
+- Multi-repository tasks (execute across multiple repos)
+- Repository templates and quick-start
+- ML-based repository recommendations
+- Repository health scoring
+- Dependency graph visualization
+- Custom provider plugins
+
+---
+
+## Change Log
+
+| Date | Change | Author |
+|------|--------|--------|
+| 2026-01-19 | Initial status document created | AI Assistant |
+
