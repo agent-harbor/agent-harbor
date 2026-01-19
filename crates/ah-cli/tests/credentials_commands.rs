@@ -7,7 +7,7 @@
 use ah_credentials::{
     config::CredentialsConfig,
     storage::save_registry,
-    types::{Account, AccountRegistry, AgentType},
+    types::{Account, AccountRegistry, AgentSoftware},
 };
 use assert_cmd::prelude::*;
 use std::process::Command;
@@ -30,8 +30,11 @@ fn list_compact_outputs_accounts() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config_for(&home);
     let mut registry = AccountRegistry::new();
 
-    registry.add_account(Account::new("codex-work".to_string(), AgentType::Codex));
-    registry.add_account(Account::new("cursor-old".to_string(), AgentType::Cursor));
+    registry.add_account(Account::new("codex-work".to_string(), AgentSoftware::Codex));
+    registry.add_account(Account::new(
+        "cursor-cli-old".to_string(),
+        AgentSoftware::CursorCli,
+    ));
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
@@ -45,7 +48,7 @@ fn list_compact_outputs_accounts() -> Result<(), Box<dyn std::error::Error>> {
 
     let rendered = String::from_utf8_lossy(&output);
     assert!(rendered.contains("codex-work"));
-    assert!(rendered.contains("cursor-old"));
+    assert!(rendered.contains("cursor-cli-old"));
     Ok(())
 }
 
@@ -55,7 +58,10 @@ fn encrypt_then_decrypt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config_for(&home);
     let mut registry = AccountRegistry::new();
 
-    registry.add_account(Account::new("codex-secure".to_string(), AgentType::Codex));
+    registry.add_account(Account::new(
+        "codex-secure".to_string(),
+        AgentSoftware::Codex,
+    ));
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });

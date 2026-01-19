@@ -1228,7 +1228,7 @@ impl ViewModel {
             let agent_type = if use_acp_mode {
                 AgentSoftware::Acp
             } else {
-                selected_agent.agent.software.clone()
+                selected_agent.agent.software
             };
             let _ = selected_agent.model.clone();
 
@@ -1337,7 +1337,7 @@ impl ViewModel {
                         .working_copy_mode(*base_params.working_copy_mode())
                         .description(base_params.description().to_string())
                         .agents(vec![single_instance_agent]) // Only this agent with count=1
-                        .agent_type(base_params.agent_type().clone())
+                        .agent_type(*base_params.agent_type())
                         .split_mode(*base_params.split_mode())
                         .focus(base_params.focus())
                         .record(base_params.record())

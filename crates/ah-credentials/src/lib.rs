@@ -25,7 +25,7 @@ pub use crypto::{
 };
 pub use error::{Error, Result};
 pub use registry::AccountRegistry;
-pub use types::{Account, AccountStatus, AgentType};
+pub use types::{Account, AccountStatus, AgentSoftware};
 
 /// Test utilities for logging and fixtures
 pub mod test_utils {

@@ -9,24 +9,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Supported coding agents
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum AgentType {
-    #[serde(rename = "codex")]
-    Codex,
-    #[serde(rename = "claude")]
-    Claude,
-    #[serde(rename = "gemini")]
-    Gemini,
-    #[serde(rename = "opencode")]
-    Opencode,
-    #[serde(rename = "qwen")]
-    Qwen,
-    #[serde(rename = "cursor-cli")]
-    CursorCli,
-    #[serde(rename = "goose")]
-    Goose,
-}
+// Re-export AgentSoftware as the agent type for tool profiles
+pub use ah_domain_types::AgentSoftware;
 
 /// Tool mapping entry for a specific scenario tool event
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,9 +29,9 @@ pub struct ToolMapping {
 #[derive(Debug)]
 pub struct ToolProfiles {
     /// Valid tool names for each agent
-    pub valid_tools: HashMap<AgentType, std::collections::HashSet<String>>,
+    pub valid_tools: HashMap<AgentSoftware, std::collections::HashSet<String>>,
     /// Tool mappings from scenario event types to agent-specific implementations
-    pub tool_mappings: HashMap<AgentType, HashMap<String, ToolMapping>>,
+    pub tool_mappings: HashMap<AgentSoftware, HashMap<String, ToolMapping>>,
 }
 
 impl Default for ToolProfiles {
@@ -72,21 +56,24 @@ impl ToolProfiles {
     }
 
     /// Get valid tools for an agent
-    pub fn get_valid_tools(&self, agent: AgentType) -> Option<&std::collections::HashSet<String>> {
+    pub fn get_valid_tools(
+        &self,
+        agent: AgentSoftware,
+    ) -> Option<&std::collections::HashSet<String>> {
         self.valid_tools.get(&agent)
     }
 
     /// Get tool mapping for an agent and scenario event type
     pub fn get_tool_mapping(
         &self,
-        agent: AgentType,
+        agent: AgentSoftware,
         scenario_event_type: &str,
     ) -> Option<&ToolMapping> {
         self.tool_mappings.get(&agent)?.get(scenario_event_type)
     }
 
     /// Validate if a tool name is valid for the given agent
-    pub fn is_valid_tool(&self, agent: AgentType, tool_name: &str) -> bool {
+    pub fn is_valid_tool(&self, agent: AgentSoftware, tool_name: &str) -> bool {
         self.valid_tools
             .get(&agent)
             .map(|tools| tools.contains(tool_name))
@@ -96,7 +83,7 @@ impl ToolProfiles {
     /// Get valid tools for an agent (returns empty set if agent not found)
     pub fn valid_tools_for_agent_type(
         &self,
-        agent: AgentType,
+        agent: AgentSoftware,
     ) -> std::collections::HashSet<String> {
         self.valid_tools.get(&agent).cloned().unwrap_or_default()
     }
@@ -104,7 +91,7 @@ impl ToolProfiles {
     /// Map scenario tool event to agent-specific tool call
     pub fn map_tool_call(
         &self,
-        agent: AgentType,
+        agent: AgentSoftware,
         scenario_event_type: &str,
         scenario_args: &HashMap<String, serde_yaml::Value>,
     ) -> Option<super::ToolCall> {
@@ -193,7 +180,7 @@ impl ToolProfiles {
         codex_tools.insert("append_file".to_string());
         codex_tools.insert("replace_in_file".to_string());
 
-        self.valid_tools.insert(AgentType::Codex, codex_tools);
+        self.valid_tools.insert(AgentSoftware::Codex, codex_tools);
 
         let mut codex_mappings = HashMap::new();
 
@@ -310,7 +297,7 @@ impl ToolProfiles {
             },
         );
 
-        self.tool_mappings.insert(AgentType::Codex, codex_mappings);
+        self.tool_mappings.insert(AgentSoftware::Codex, codex_mappings);
     }
 
     /// Initialize Claude tool mappings (comprehensive)
@@ -333,7 +320,7 @@ impl ToolProfiles {
         claude_tools.insert("KillShell".to_string());
         claude_tools.insert("SlashCommand".to_string());
 
-        self.valid_tools.insert(AgentType::Claude, claude_tools);
+        self.valid_tools.insert(AgentSoftware::Claude, claude_tools);
 
         let mut claude_mappings = HashMap::new();
 
@@ -741,29 +728,31 @@ impl ToolProfiles {
             },
         );
 
-        self.tool_mappings.insert(AgentType::Claude, claude_mappings);
+        self.tool_mappings.insert(AgentSoftware::Claude, claude_mappings);
     }
 
     /// Initialize other agents (placeholder implementations)
     fn initialize_other_agents(&mut self) {
         // Gemini - placeholder
-        self.valid_tools.insert(AgentType::Gemini, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentType::Gemini, HashMap::new());
+        self.valid_tools.insert(AgentSoftware::Gemini, std::collections::HashSet::new());
+        self.tool_mappings.insert(AgentSoftware::Gemini, HashMap::new());
 
         // OpenCode - placeholder
-        self.valid_tools.insert(AgentType::Opencode, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentType::Opencode, HashMap::new());
+        self.valid_tools
+            .insert(AgentSoftware::Opencode, std::collections::HashSet::new());
+        self.tool_mappings.insert(AgentSoftware::Opencode, HashMap::new());
 
         // Qwen - placeholder
-        self.valid_tools.insert(AgentType::Qwen, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentType::Qwen, HashMap::new());
+        self.valid_tools.insert(AgentSoftware::Qwen, std::collections::HashSet::new());
+        self.tool_mappings.insert(AgentSoftware::Qwen, HashMap::new());
 
         // Cursor CLI - placeholder
-        self.valid_tools.insert(AgentType::CursorCli, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentType::CursorCli, HashMap::new());
+        self.valid_tools
+            .insert(AgentSoftware::CursorCli, std::collections::HashSet::new());
+        self.tool_mappings.insert(AgentSoftware::CursorCli, HashMap::new());
 
         // Goose - placeholder
-        self.valid_tools.insert(AgentType::Goose, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentType::Goose, HashMap::new());
+        self.valid_tools.insert(AgentSoftware::Goose, std::collections::HashSet::new());
+        self.tool_mappings.insert(AgentSoftware::Goose, HashMap::new());
     }
 }

@@ -37,6 +37,7 @@
 //! ```
 
 use agent_client_protocol::StopReason;
+use ah_domain_types::AgentSoftware;
 
 /// Declarative capabilities for each agent type
 ///
@@ -129,6 +130,48 @@ pub enum AgentType {
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
     /// itself. It follows all ACP spec requirements exactly.
     MockAgent,
+}
+
+impl From<AgentSoftware> for AgentType {
+    /// Convert from the canonical AgentSoftware type to the test-specific AgentType.
+    ///
+    /// Note: AgentSoftware variants that don't have test implementations (like Copilot,
+    /// Gemini, Qwen, CursorCli, Acp) will map to OpenCode as a fallback since we
+    /// don't have specific test implementations for them yet.
+    fn from(software: AgentSoftware) -> Self {
+        match software {
+            AgentSoftware::Opencode => AgentType::OpenCode,
+            AgentSoftware::Codex => AgentType::Codex,
+            AgentSoftware::Claude => AgentType::ClaudeCode,
+            AgentSoftware::Goose => AgentType::Goose,
+            // Agents without specific test implementations fallback to OpenCode
+            AgentSoftware::Copilot
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Acp => AgentType::OpenCode,
+        }
+    }
+}
+
+impl TryFrom<AgentType> for AgentSoftware {
+    type Error = &'static str;
+
+    /// Try to convert from the test-specific AgentType to the canonical AgentSoftware.
+    ///
+    /// Note: MockAgent doesn't have a corresponding AgentSoftware variant since it's
+    /// a test-only implementation.
+    fn try_from(agent: AgentType) -> Result<Self, Self::Error> {
+        match agent {
+            AgentType::OpenCode => Ok(AgentSoftware::Opencode),
+            AgentType::Codex => Ok(AgentSoftware::Codex),
+            AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
+            AgentType::Goose => Ok(AgentSoftware::Goose),
+            AgentType::MockAgent => {
+                Err("MockAgent is test-only and has no AgentSoftware equivalent")
+            }
+        }
+    }
 }
 
 impl AgentType {

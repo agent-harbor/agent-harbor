@@ -1377,7 +1377,7 @@ impl MockEventState {
 mod tests {
     use super::*;
     use ah_core::RestApiClient;
-    use ah_domain_types::AgentSoftware as AgentType;
+    use ah_domain_types::AgentSoftware;
 
     #[tokio::test]
     async fn mock_client_launches_successful_task() {
@@ -1399,7 +1399,7 @@ mod tests {
             }])
             .split_mode(SplitMode::None)
             .focus(false)
-            .agent_type(AgentType::Claude)
+            .agent_type(AgentSoftware::Claude)
             .record(true)
             .task_id("test-task-id".to_string())
             .build()
@@ -1430,7 +1430,7 @@ mod tests {
             }])
             .split_mode(SplitMode::None)
             .focus(false)
-            .agent_type(AgentType::Claude)
+            .agent_type(AgentSoftware::Claude)
             .record(true)
             .task_id("test-task-id".to_string())
             .build();
@@ -1448,7 +1448,7 @@ mod tests {
             .agents(vec![])
             .split_mode(SplitMode::None)
             .focus(false)
-            .agent_type(AgentType::Claude)
+            .agent_type(AgentSoftware::Claude)
             .record(true)
             .task_id("test-task-id".to_string())
             .build();
@@ -1477,7 +1477,7 @@ mod tests {
             }])
             .split_mode(SplitMode::None)
             .focus(false)
-            .agent_type(AgentType::Claude)
+            .agent_type(AgentSoftware::Claude)
             .record(true)
             .task_id("test-task-id".to_string())
             .build()

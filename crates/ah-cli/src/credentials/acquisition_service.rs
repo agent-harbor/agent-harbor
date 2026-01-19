@@ -3,7 +3,7 @@
 
 use ah_agents::{AcquisitionOptions, AcquisitionResult, CredentialAcquirer, run_acquisition};
 use ah_credentials::{
-    Account, AccountRegistry, AccountStatus, AgentType, CredentialsConfig,
+    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
     storage::write_account_credentials,
 };
 use anyhow::{Result, anyhow};
@@ -73,13 +73,24 @@ impl AcquisitionService {
     }
 }
 
-fn map_agent_type(kind: &str) -> Result<AgentType> {
-    match kind {
-        "codex" => Ok(AgentType::Codex),
-        "claude" => Ok(AgentType::Claude),
-        "cursor" => Ok(AgentType::Cursor),
-        other => Err(anyhow!("Unsupported agent '{}'", other)),
+fn map_agent_type(kind: &str) -> Result<AgentSoftware> {
+    // Use centralized FromStr parsing
+    let software: AgentSoftware = kind.parse().map_err(|e| anyhow!("{}", e))?;
+
+    // Validate that this agent supports credential acquisition
+    if !software.supports_credentials() {
+        return Err(anyhow!(
+            "Agent '{}' does not support credential acquisition. Supported agents: {}",
+            kind,
+            AgentSoftware::credential_capable_variants()
+                .iter()
+                .map(|a| a.cli_arg())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
+
+    Ok(software)
 }
 
 /// Summary of a persisted acquisition.

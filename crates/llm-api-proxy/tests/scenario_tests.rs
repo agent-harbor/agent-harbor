@@ -16,7 +16,7 @@ use llm_api_proxy::{
     routing::DynamicRouter,
     scenario::{
         ScenarioPlayer,
-        tool_profiles::{AgentType, ToolProfiles},
+        tool_profiles::{AgentSoftware, ToolProfiles},
     },
 };
 
@@ -25,10 +25,10 @@ async fn test_tool_profiles_claude_mapping() {
     let profiles = ToolProfiles::new();
 
     // Test that Claude tools are properly mapped
-    assert!(profiles.is_valid_tool(AgentType::Claude, "Bash"));
-    assert!(profiles.is_valid_tool(AgentType::Claude, "Read"));
-    assert!(profiles.is_valid_tool(AgentType::Claude, "Write"));
-    assert!(!profiles.is_valid_tool(AgentType::Claude, "invalid_tool"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Claude, "Bash"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Claude, "Read"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Claude, "Write"));
+    assert!(!profiles.is_valid_tool(AgentSoftware::Claude, "invalid_tool"));
 
     // Test tool mapping for runCmd -> Bash
     let args = vec![("cmd", "ls -la"), ("cwd", "/tmp")]
@@ -36,7 +36,7 @@ async fn test_tool_profiles_claude_mapping() {
         .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
         .collect::<HashMap<_, _>>();
 
-    let tool_call = profiles.map_tool_call(AgentType::Claude, "runCmd", &args);
+    let tool_call = profiles.map_tool_call(AgentSoftware::Claude, "runCmd", &args);
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
     assert_eq!(call.name, "Bash");
@@ -55,9 +55,9 @@ async fn test_tool_profiles_codex_mapping() {
     let profiles = ToolProfiles::new();
 
     // Test that Codex tools are properly mapped
-    assert!(profiles.is_valid_tool(AgentType::Codex, "write_file"));
-    assert!(profiles.is_valid_tool(AgentType::Codex, "read_file"));
-    assert!(!profiles.is_valid_tool(AgentType::Codex, "invalid_tool"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "write_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "read_file"));
+    assert!(!profiles.is_valid_tool(AgentSoftware::Codex, "invalid_tool"));
 
     // Test tool mapping for writeFile -> write_file
     let args = vec![("path", "test.txt"), ("content", "hello")]
@@ -65,7 +65,7 @@ async fn test_tool_profiles_codex_mapping() {
         .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
         .collect::<HashMap<_, _>>();
 
-    let tool_call = profiles.map_tool_call(AgentType::Codex, "writeFile", &args);
+    let tool_call = profiles.map_tool_call(AgentSoftware::Codex, "writeFile", &args);
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
     assert_eq!(call.name, "write_file");

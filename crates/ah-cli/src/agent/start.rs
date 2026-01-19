@@ -6,7 +6,9 @@
 use ah_agents::mcp_config::load_mcp_config_file;
 use ah_agents::{AgentExecutor, AgentLaunchConfig};
 use ah_core::agent_executor::ah_full_path;
-use ah_domain_types::AgentSoftware as AgentType;
+use ah_domain_types::{
+    AcpLaunchCommand, AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat,
+};
 use anyhow::Context;
 use clap::Args;
 use reqwest::Client;
@@ -20,8 +22,6 @@ use uuid;
 
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
-use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::{AgentOutputConfig, AgentSoftware, AgentUiStyle, OutputFormat};
 use ah_fs_snapshots::WorkingCopyMode;
 
 /// Agent start command arguments
@@ -235,7 +235,7 @@ impl AgentStartArgs {
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
         // Convert CLI agent type to core agent type
-        let agent_type: AgentType = self.agent.clone();
+        let agent_type: AgentSoftware = self.agent;
 
         tracing::info!(
             agent = ?agent_type,
@@ -248,14 +248,14 @@ impl AgentStartArgs {
 
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_type {
-            AgentType::Claude => Box::new(ah_agents::claude()),
-            AgentType::Codex => Box::new(ah_agents::codex()),
-            AgentType::Copilot => Box::new(ah_agents::copilot_cli()),
-            AgentType::CursorCli => Box::new(ah_agents::cursor_cli()),
-            AgentType::Gemini => Box::new(ah_agents::gemini()),
-            AgentType::Acp => Box::new(ah_agents::acp()),
+            AgentSoftware::Claude => Box::new(ah_agents::claude()),
+            AgentSoftware::Codex => Box::new(ah_agents::codex()),
+            AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
+            AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
+            AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
+            AgentSoftware::Acp => Box::new(ah_agents::acp()),
             // For agents not yet implemented in ah-agents, fall back to old logic
-            AgentType::Opencode | AgentType::Qwen | AgentType::Goose => {
+            AgentSoftware::Opencode | AgentSoftware::Qwen | AgentSoftware::Goose => {
                 return self.run_legacy_agent(agent_type).await;
             }
         };
@@ -263,13 +263,13 @@ impl AgentStartArgs {
         // Check if we need to run an ACP agent with task manager socket forwarding.
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        let is_acp_with_socket = agent_type == AgentType::Acp && self.task_manager_socket.is_some();
+        let is_acp_with_socket =
+            agent_type == AgentSoftware::Acp && self.task_manager_socket.is_some();
 
         // Handle LLM API proxy configuration
         let config = if let Some(proxy_url) = &self.llm_api_proxy_url {
-            let session_api_key = self
-                .prepare_proxy_session(proxy_url, agent.as_ref(), agent_type.clone())
-                .await?;
+            let session_api_key =
+                self.prepare_proxy_session(proxy_url, agent.as_ref(), agent_type).await?;
             let mut config = self.build_agent_config(agent_type)?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
@@ -428,7 +428,7 @@ impl AgentStartArgs {
         &self,
         proxy_url: &str,
         agent: &dyn AgentExecutor,
-        agent_type: AgentType,
+        agent_type: AgentSoftware,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -448,7 +448,7 @@ impl AgentStartArgs {
 
         // Determine provider configuration based on agent type
         let (provider_name, base_url, model_mappings) = match agent_type {
-            AgentType::Codex => (
+            AgentSoftware::Codex => (
                 "openai",
                 "https://api.openai.com/v1",
                 vec![
@@ -456,7 +456,7 @@ impl AgentStartArgs {
                     serde_json::json!({"source_pattern": "gpt-3.5", "provider": "openai", "model": "gpt-3.5-turbo"}),
                 ],
             ),
-            AgentType::Claude => (
+            AgentSoftware::Claude => (
                 "anthropic",
                 "https://api.anthropic.com",
                 vec![
@@ -466,14 +466,14 @@ impl AgentStartArgs {
                     serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
                 ],
             ),
-            AgentType::Copilot => (
+            AgentSoftware::Copilot => (
                 "github",
                 "https://api.github.com",
                 vec![
                     serde_json::json!({"source_pattern": "copilot", "provider": "github", "model": "claude-sonnet-4-5-20250929"}),
                 ],
             ),
-            AgentType::Gemini => (
+            AgentSoftware::Gemini => (
                 "google",
                 "https://generativelanguage.googleapis.com/v1beta",
                 vec![
@@ -552,8 +552,8 @@ impl AgentStartArgs {
     }
 
     /// Build AgentLaunchConfig from command line arguments
-    fn build_agent_config(&self, agent_type: AgentType) -> anyhow::Result<AgentLaunchConfig> {
-        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_type.clone())?);
+    fn build_agent_config(&self, agent_type: AgentSoftware) -> anyhow::Result<AgentLaunchConfig> {
+        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_type)?);
 
         // Set prompt if provided
         if let Some(prompt) = &self.prompt {
@@ -659,21 +659,21 @@ impl AgentStartArgs {
 
         // Set model based on agent type and precedence rules
         let model = match agent_type {
-            AgentType::Codex => {
+            AgentSoftware::Codex => {
                 // codex-model takes precedence over model
                 self.codex_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "gpt-5-codex".to_string())
             }
-            AgentType::Claude => {
+            AgentSoftware::Claude => {
                 // claude-model takes precedence over model
                 self.claude_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "sonnet".to_string())
             }
-            AgentType::Copilot => {
+            AgentSoftware::Copilot => {
                 // copilot-model takes precedence over model
                 self.copilot_model
                     .clone()
@@ -681,14 +681,14 @@ impl AgentStartArgs {
                     .unwrap_or_else(|| "claude-sonnet-4.5".to_string())
             }
 
-            AgentType::Gemini => {
+            AgentSoftware::Gemini => {
                 // gemini-model takes precedence over model
                 self.gemini_model
                     .clone()
                     .or_else(|| self.model.clone())
                     .unwrap_or_else(|| "gemini-2.5-pro".to_string())
             }
-            AgentType::Acp => self.model.clone().unwrap_or_default(),
+            AgentSoftware::Acp => self.model.clone().unwrap_or_default(),
             // For other agents, use the general model flag or None
             _ => self.model.clone().unwrap_or_default(),
         };
@@ -749,18 +749,18 @@ impl AgentStartArgs {
     }
 
     /// Build the home directory path for the agent
-    fn build_home_dir(&self, agent_type: AgentType) -> anyhow::Result<PathBuf> {
+    fn build_home_dir(&self, agent_type: AgentSoftware) -> anyhow::Result<PathBuf> {
         let base_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".agent-harbor")
         });
 
         let agent_name = match agent_type {
-            AgentType::Claude => "claude",
-            AgentType::Codex => "codex",
-            AgentType::CursorCli => "cursor-cli",
-            AgentType::Copilot => "copilot",
-            AgentType::Gemini => "gemini",
-            AgentType::Acp => "acp",
+            AgentSoftware::Claude => "claude",
+            AgentSoftware::Codex => "codex",
+            AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Copilot => "copilot",
+            AgentSoftware::Gemini => "gemini",
+            AgentSoftware::Acp => "acp",
             _ => "unknown",
         };
 
@@ -890,11 +890,11 @@ impl AgentStartArgs {
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents)
-    async fn run_legacy_agent(&self, agent_type: AgentType) -> anyhow::Result<()> {
+    async fn run_legacy_agent(&self, agent_type: AgentSoftware) -> anyhow::Result<()> {
         match agent_type {
-            AgentType::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
-            AgentType::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
-            AgentType::Goose => anyhow::bail!("Goose agent is not yet implemented"),
+            AgentSoftware::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
+            AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
+            AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
         }
     }
@@ -1232,7 +1232,7 @@ mod tests {
 
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
-            agent: AgentType::Claude,
+            agent: AgentSoftware::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -1267,7 +1267,7 @@ mod tests {
             session_id: None,
         };
 
-        let result = args.build_agent_config(AgentType::Claude);
+        let result = args.build_agent_config(AgentSoftware::Claude);
 
         // Clean up
         std::fs::remove_file(&test_file).ok();
@@ -1312,7 +1312,7 @@ mod tests {
 
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
-            agent: AgentType::Claude,
+            agent: AgentSoftware::Claude,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -1347,7 +1347,7 @@ mod tests {
             session_id: None,
         };
 
-        let result = args.build_agent_config(AgentType::Claude);
+        let result = args.build_agent_config(AgentSoftware::Claude);
 
         // Verify the config loaded successfully
         assert!(

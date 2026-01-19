@@ -6,7 +6,7 @@
 use ah_credentials::{
     config::CredentialsConfig,
     registry::AccountRegistry,
-    types::{Account, AgentType},
+    types::{Account, AgentSoftware},
 };
 use std::collections::HashMap;
 
@@ -35,9 +35,9 @@ async fn test_registry_full_lifecycle() {
     assert_eq!(registry.count().await, 0);
 
     // Add some accounts
-    let account1 = Account::new("work-codex".to_string(), AgentType::Codex);
-    let account2 = Account::new("personal-claude".to_string(), AgentType::Claude);
-    let account3 = Account::new("team-cursor".to_string(), AgentType::Cursor);
+    let account1 = Account::new("work-codex".to_string(), AgentSoftware::Codex);
+    let account2 = Account::new("personal-claude".to_string(), AgentSoftware::Claude);
+    let account3 = Account::new("team-cursor".to_string(), AgentSoftware::CursorCli);
 
     registry.add_account(account1.clone()).await.unwrap();
     registry.add_account(account2.clone()).await.unwrap();
@@ -48,22 +48,22 @@ async fn test_registry_full_lifecycle() {
     // Test finding accounts
     let found1 = registry.find_account("work-codex").await.unwrap();
     assert_eq!(found1.name, "work-codex");
-    assert_eq!(found1.agent, AgentType::Codex);
+    assert_eq!(found1.agent, AgentSoftware::Codex);
 
     let found2 = registry.find_account("personal-claude").await.unwrap();
     assert_eq!(found2.name, "personal-claude");
-    assert_eq!(found2.agent, AgentType::Claude);
+    assert_eq!(found2.agent, AgentSoftware::Claude);
 
     // Test accounts for agent
-    let codex_accounts = registry.accounts_for_agent(&AgentType::Codex).await;
+    let codex_accounts = registry.accounts_for_agent(&AgentSoftware::Codex).await;
     assert_eq!(codex_accounts.len(), 1);
     assert_eq!(codex_accounts[0].name, "work-codex");
 
-    let claude_accounts = registry.accounts_for_agent(&AgentType::Claude).await;
+    let claude_accounts = registry.accounts_for_agent(&AgentSoftware::Claude).await;
     assert_eq!(claude_accounts.len(), 1);
     assert_eq!(claude_accounts[0].name, "personal-claude");
 
-    let cursor_accounts = registry.accounts_for_agent(&AgentType::Cursor).await;
+    let cursor_accounts = registry.accounts_for_agent(&AgentSoftware::CursorCli).await;
     assert_eq!(cursor_accounts.len(), 1);
     assert_eq!(cursor_accounts[0].name, "team-cursor");
 
@@ -104,7 +104,7 @@ async fn test_registry_full_lifecycle() {
 
     let reloaded_codex = new_registry.find_account("work-codex").await.unwrap();
     assert_eq!(reloaded_codex.name, "work-codex");
-    assert_eq!(reloaded_codex.agent, AgentType::Codex);
+    assert_eq!(reloaded_codex.agent, AgentSoftware::Codex);
 
     if let Err(e) = std::fs::write(&log_path, "Registry full lifecycle test completed\n") {
         panic!("Failed to write to test log {}: {}", log_path.display(), e);
@@ -184,7 +184,7 @@ async fn test_registry_with_aliases() {
     let registry = AccountRegistry::new(config);
 
     // Create account with aliases
-    let mut account = Account::new("primary".to_string(), AgentType::Codex);
+    let mut account = Account::new("primary".to_string(), AgentSoftware::Codex);
     account.add_alias("secondary".to_string());
     account.add_alias("tertiary".to_string());
 

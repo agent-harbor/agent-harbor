@@ -275,27 +275,21 @@ impl ScenarioPlayer {
     }
 
     /// Determine agent type from request or configuration
-    fn determine_agent_type(&self, request: &ProxyRequest) -> tool_profiles::AgentType {
+    fn determine_agent_type(&self, request: &ProxyRequest) -> tool_profiles::AgentSoftware {
         // First try to determine from config
         if let Ok(config_guard) = self.config.try_read() {
             if let Some(agent_type_str) = &config_guard.scenario.agent_type {
-                return match agent_type_str.as_str() {
-                    "claude" => tool_profiles::AgentType::Claude,
-                    "codex" => tool_profiles::AgentType::Codex,
-                    "gemini" => tool_profiles::AgentType::Gemini,
-                    "opencode" => tool_profiles::AgentType::Opencode,
-                    "qwen" => tool_profiles::AgentType::Qwen,
-                    "cursor-cli" => tool_profiles::AgentType::CursorCli,
-                    "goose" => tool_profiles::AgentType::Goose,
-                    _ => tool_profiles::AgentType::Claude, // Default to Claude
-                };
+                // Use centralized FromStr parsing with fallback to Claude
+                return agent_type_str
+                    .parse::<tool_profiles::AgentSoftware>()
+                    .unwrap_or(tool_profiles::AgentSoftware::Claude);
             }
         }
 
         // Fall back to API format detection
         match request.client_format {
-            ApiFormat::Anthropic => tool_profiles::AgentType::Claude,
-            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => tool_profiles::AgentType::Codex,
+            ApiFormat::Anthropic => tool_profiles::AgentSoftware::Claude,
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => tool_profiles::AgentSoftware::Codex,
         }
     }
 
@@ -358,9 +352,9 @@ impl ScenarioPlayer {
         let agent_version = config_guard.scenario.agent_version.as_deref().unwrap_or("unknown");
 
         let agent_type_enum = match agent_type {
-            "claude" => tool_profiles::AgentType::Claude,
-            "codex" => tool_profiles::AgentType::Codex,
-            _ => tool_profiles::AgentType::Claude, // Default to Claude
+            "claude" => tool_profiles::AgentSoftware::Claude,
+            "codex" => tool_profiles::AgentSoftware::Codex,
+            _ => tool_profiles::AgentSoftware::Claude, // Default to Claude
         };
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
@@ -610,9 +604,9 @@ impl ScenarioPlayer {
         let agent_version = config_guard.scenario.agent_version.as_deref().unwrap_or("unknown");
 
         let agent_type_enum = match agent_type {
-            "claude" => tool_profiles::AgentType::Claude,
-            "codex" => tool_profiles::AgentType::Codex,
-            _ => tool_profiles::AgentType::Claude, // Default to Claude
+            "claude" => tool_profiles::AgentSoftware::Claude,
+            "codex" => tool_profiles::AgentSoftware::Codex,
+            _ => tool_profiles::AgentSoftware::Claude, // Default to Claude
         };
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
@@ -812,7 +806,7 @@ pub struct ScenarioSession {
     pub current_event_index: usize,
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
-    pub agent_type: tool_profiles::AgentType,
+    pub agent_type: tool_profiles::AgentSoftware,
     pub scenario_started: bool,
     /// Track if this session was loaded (vs newly created)
     /// When true, skip historical events before sessionStart boundary
@@ -827,7 +821,7 @@ impl ScenarioSession {
     pub fn new(
         session_id: String,
         tool_profiles: Arc<tool_profiles::ToolProfiles>,
-        agent_type: tool_profiles::AgentType,
+        agent_type: tool_profiles::AgentSoftware,
         backend_style: Option<crate::converters::ApiFormat>,
     ) -> Self {
         Self {

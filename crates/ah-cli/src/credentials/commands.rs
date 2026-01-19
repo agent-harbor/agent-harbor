@@ -10,7 +10,7 @@ use ah_agents::{
     cursor::CursorAgent,
 };
 use ah_credentials::{
-    AccountRegistry, AccountStatus, AgentType, CredentialsConfig,
+    AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
     storage::{
         cleanup_temp_dirs, credential_file_path, read_account_credentials,
         write_account_credentials,
@@ -419,7 +419,7 @@ async fn reauth_account(
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
     let acq = match existing.agent {
-        AgentType::Codex => {
+        AgentSoftware::Codex => {
             acquire(
                 &CodexAgent::new(),
                 &existing.name,
@@ -429,7 +429,7 @@ async fn reauth_account(
             )
             .await?
         }
-        AgentType::Claude => {
+        AgentSoftware::Claude => {
             acquire(
                 &ClaudeAgent::new(),
                 &existing.name,
@@ -439,7 +439,7 @@ async fn reauth_account(
             )
             .await?
         }
-        AgentType::Cursor => {
+        AgentSoftware::CursorCli => {
             acquire(
                 &CursorAgent::new(),
                 &existing.name,
@@ -448,6 +448,12 @@ async fn reauth_account(
                 config,
             )
             .await?
+        }
+        _ => {
+            anyhow::bail!(
+                "Agent '{}' does not support credential re-authentication",
+                existing.agent.cli_arg()
+            );
         }
     };
 

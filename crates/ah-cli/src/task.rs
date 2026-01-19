@@ -646,7 +646,7 @@ impl TaskCreateArgs {
                 .working_copy_mode(working_copy_mode)
                 .description(processed_prompt.clone())
                 .agents(agent_choices.clone())
-                .agent_type(primary_agent.agent.software.clone())
+                .agent_type(primary_agent.agent.software)
                 .record(true)
                 .task_id(session_id.clone())
                 .delivery_method(delivery.clone())
@@ -1101,22 +1101,16 @@ impl TaskCreateArgs {
 
     /// Map CLI agent string to enum, rejecting cloud aliases.
     fn agent_software_from_str(name: &str) -> Result<AgentSoftware> {
-        match name.to_ascii_lowercase().as_str() {
-            "codex" => Ok(AgentSoftware::Codex),
-            "claude" => Ok(AgentSoftware::Claude),
-            "copilot" => Ok(AgentSoftware::Copilot),
-            "gemini" => Ok(AgentSoftware::Gemini),
-            "opencode" => Ok(AgentSoftware::Opencode),
-            "qwen" => Ok(AgentSoftware::Qwen),
-            "cursor-cli" | "cursor" => Ok(AgentSoftware::CursorCli),
-            "goose" => Ok(AgentSoftware::Goose),
-            "acp" => Ok(AgentSoftware::Acp),
-            other if other.starts_with("cloud-") => anyhow::bail!(
+        // CLI-specific policy: reject cloud-prefixed agents
+        if name.to_ascii_lowercase().starts_with("cloud-") {
+            anyhow::bail!(
                 "Cloud agents are disabled for this release (requested '{}')",
                 name
-            ),
-            other => anyhow::bail!("Unknown agent '{}'", other),
+            );
         }
+
+        // Use the centralized FromStr implementation
+        name.parse::<AgentSoftware>().map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     #[allow(clippy::disallowed_methods)]

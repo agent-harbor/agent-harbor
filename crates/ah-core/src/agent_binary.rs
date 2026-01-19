@@ -65,7 +65,7 @@ impl AgentBinary {
 
         Some(AgentBinary {
             path,
-            agent_type: agent_type.clone(),
+            agent_type: *agent_type,
             version,
         })
     }

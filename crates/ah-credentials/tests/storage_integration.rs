@@ -11,7 +11,7 @@ use ah_credentials::{
         validate_permissions, write_account_credentials, write_credential_file,
     },
     test_utils,
-    types::{Account, AccountRegistry, AgentType},
+    types::{Account, AccountRegistry, AgentSoftware},
 };
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -145,11 +145,11 @@ async fn test_registry_save_load() {
 
     // Create a registry with some accounts
     let mut registry = AccountRegistry::new();
-    let mut account1 = Account::new("test-codex".to_string(), AgentType::Codex);
+    let mut account1 = Account::new("test-codex".to_string(), AgentSoftware::Codex);
     account1.add_alias("work".to_string());
     account1.encrypted = true;
 
-    let account2 = Account::new("test-claude".to_string(), AgentType::Claude);
+    let account2 = Account::new("test-claude".to_string(), AgentSoftware::Claude);
 
     registry.add_account(account1);
     registry.add_account(account2);
@@ -165,13 +165,13 @@ async fn test_registry_save_load() {
 
     let loaded_account1 = loaded_registry.find_account("test-codex").unwrap();
     assert_eq!(loaded_account1.name, "test-codex");
-    assert_eq!(loaded_account1.agent, AgentType::Codex);
+    assert_eq!(loaded_account1.agent, AgentSoftware::Codex);
     assert_eq!(loaded_account1.aliases, vec!["work"]);
     assert!(loaded_account1.encrypted);
 
     let loaded_account2 = loaded_registry.find_account("test-claude").unwrap();
     assert_eq!(loaded_account2.name, "test-claude");
-    assert_eq!(loaded_account2.agent, AgentType::Claude);
+    assert_eq!(loaded_account2.agent, AgentSoftware::Claude);
     assert!(!loaded_account2.encrypted);
 }
 
@@ -227,9 +227,9 @@ async fn test_plain_and_encrypted_credentials_coexist() {
         ah_home_override: None,
     };
 
-    let mut plain = Account::new("plain".into(), AgentType::Codex);
+    let mut plain = Account::new("plain".into(), AgentSoftware::Codex);
     plain.encrypted = false;
-    let mut enc = Account::new("enc".into(), AgentType::Claude);
+    let mut enc = Account::new("enc".into(), AgentSoftware::Claude);
     enc.encrypted = true;
 
     let plain_data = serde_json::json!({"token": "plain-token"});
@@ -341,7 +341,7 @@ async fn test_file_permissions_accounts_toml() {
 
     // Create a registry and save it
     let mut registry = AccountRegistry::new();
-    let account = Account::new("test-account".to_string(), AgentType::Codex);
+    let account = Account::new("test-account".to_string(), AgentSoftware::Codex);
     registry.add_account(account);
 
     save_registry(&config, &registry).await.unwrap();
@@ -413,7 +413,7 @@ async fn test_stale_metadata_cleanup_on_load() {
 
     // Build registry with a stale error account
     let mut registry = AccountRegistry::new();
-    let mut account = Account::new("stale-account".to_string(), AgentType::Codex);
+    let mut account = Account::new("stale-account".to_string(), AgentSoftware::Codex);
     account.status = ah_credentials::types::AccountStatus::Error;
     account.last_used = Utc::now() - Duration::days(120);
     registry.add_account(account);

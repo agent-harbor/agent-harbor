@@ -7,15 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Supported agent types for credential storage
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentType {
-    Codex,
-    Claude,
-    Cursor,
-    // Future agents can be added here
-}
+// Re-export AgentSoftware as the canonical agent type for credentials
+pub use ah_domain_types::AgentSoftware;
 
 /// Status of an account
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
@@ -34,7 +27,8 @@ pub struct Account {
     pub name: String,
 
     /// Type of agent this account is for
-    pub agent: AgentType,
+    #[serde(alias = "agent_type")]
+    pub agent: AgentSoftware,
 
     /// Alternative names/identifiers for this account
     #[serde(default)]
@@ -58,7 +52,7 @@ pub struct Account {
 
 impl Account {
     /// Create a new account with the given parameters
-    pub fn new(name: String, agent: AgentType) -> Self {
+    pub fn new(name: String, agent: AgentSoftware) -> Self {
         let now = Utc::now();
         Self {
             name,
@@ -142,8 +136,8 @@ impl AccountRegistry {
             .find(|account| account.name == identifier || account.has_alias(identifier))
     }
 
-    /// Get all accounts for a specific agent type
-    pub fn accounts_for_agent(&self, agent: &AgentType) -> Vec<&Account> {
+    /// Get all accounts for a specific agent software type
+    pub fn accounts_for_agent(&self, agent: &AgentSoftware) -> Vec<&Account> {
         self.accounts.iter().filter(|account| account.agent == *agent).collect()
     }
 
@@ -171,9 +165,9 @@ mod tests {
 
     #[test]
     fn test_account_creation() {
-        let account = Account::new("test-account".to_string(), AgentType::Codex);
+        let account = Account::new("test-account".to_string(), AgentSoftware::Codex);
         assert_eq!(account.name, "test-account");
-        assert_eq!(account.agent, AgentType::Codex);
+        assert_eq!(account.agent, AgentSoftware::Codex);
         assert!(account.aliases.is_empty());
         assert!(!account.encrypted);
         assert_eq!(account.status, AccountStatus::Active);
@@ -181,7 +175,7 @@ mod tests {
 
     #[test]
     fn test_account_aliases() {
-        let mut account = Account::new("test-account".to_string(), AgentType::Codex);
+        let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
         account.add_alias("alias1".to_string());
         account.add_alias("alias2".to_string());
 
@@ -197,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_account_mark_used() {
-        let mut account = Account::new("test-account".to_string(), AgentType::Codex);
+        let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
         let original_time = account.last_used;
 
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -215,8 +209,8 @@ mod tests {
         assert_eq!(registry.len(), 0);
 
         // Add accounts
-        let account1 = Account::new("codex-work".to_string(), AgentType::Codex);
-        let account2 = Account::new("claude-personal".to_string(), AgentType::Claude);
+        let account1 = Account::new("codex-work".to_string(), AgentSoftware::Codex);
+        let account2 = Account::new("claude-personal".to_string(), AgentSoftware::Claude);
 
         registry.add_account(account1.clone());
         registry.add_account(account2.clone());
@@ -230,7 +224,7 @@ mod tests {
         assert_eq!(registry.find_account("nonexistent"), None);
 
         // Test accounts for agent
-        let codex_accounts = registry.accounts_for_agent(&AgentType::Codex);
+        let codex_accounts = registry.accounts_for_agent(&AgentSoftware::Codex);
         assert_eq!(codex_accounts.len(), 1);
         assert_eq!(codex_accounts[0].name, "codex-work");
 
@@ -249,7 +243,7 @@ mod tests {
     #[test]
     fn test_toml_round_trip() {
         let mut registry = AccountRegistry::new();
-        let mut account = Account::new("test-account".to_string(), AgentType::Codex);
+        let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
         account.add_alias("alias1".to_string());
         account.encrypted = true;
         account.status = AccountStatus::Active;
@@ -265,7 +259,7 @@ mod tests {
         assert_eq!(deserialized.len(), 1);
         let deserialized_account = deserialized.find_account("test-account").unwrap();
         assert_eq!(deserialized_account.name, "test-account");
-        assert_eq!(deserialized_account.agent, AgentType::Codex);
+        assert_eq!(deserialized_account.agent, AgentSoftware::Codex);
         assert_eq!(deserialized_account.aliases, vec!["alias1"]);
         assert!(deserialized_account.encrypted);
         assert_eq!(deserialized_account.status, AccountStatus::Active);
