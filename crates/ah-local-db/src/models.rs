@@ -3804,3 +3804,369 @@ mod tests {
         );
     }
 }
+
+// =============================================================================
+// Repository Catalog Types
+// =============================================================================
+
+/// Database model for repository catalog entries.
+///
+/// Represents a discovered repository in the catalog with metadata.
+/// This is the database representation - convert to/from ah_core::RepositoryInfo
+/// for external use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryCatalogRecord {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub remote_url: Option<String>,
+    pub current_branch: Option<String>,
+    pub vcs_type: String,
+    pub last_accessed: i64,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Database model for repository metadata entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryMetadataRecord {
+    pub repo_id: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// Store for repository catalog operations.
+///
+/// Provides CRUD operations for the repository catalog and metadata tables.
+/// All operations are automatically scoped to the tenant specified in TenantContext.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_local_db::connection::Database;
+/// use ah_local_db::models::RepositoryCatalogStore;
+/// use ah_local_db::tenant::TenantContext;
+///
+/// # async fn example() -> ah_local_db::Result<()> {
+/// let db = Database::open_in_memory().await?;
+/// let tenant = TenantContext::default();
+/// let store = RepositoryCatalogStore::new(db.pool(), &tenant);
+///
+/// // Insert a repository
+/// let repo = ah_local_db::models::RepositoryCatalogRecord {
+///     id: "repo-123".to_string(),
+///     name: "My Repo".to_string(),
+///     path: "/path/to/repo".to_string(),
+///     remote_url: Some("https://github.com/user/repo.git".to_string()),
+///     current_branch: Some("main".to_string()),
+///     vcs_type: "git".to_string(),
+///     last_accessed: 1234567890,
+///     state: "healthy".to_string(),
+///     created_at: 1234567890,
+///     updated_at: 1234567890,
+/// };
+/// store.insert(&repo).await?;
+///
+/// // Query by path
+/// let found = store.get_by_path("/path/to/repo").await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct RepositoryCatalogStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> RepositoryCatalogStore<'a> {
+    /// Create a new RepositoryCatalogStore with the given pool and tenant context.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// Helper to map a row to RepositoryCatalogRecord
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<RepositoryCatalogRecord> {
+        Ok(RepositoryCatalogRecord {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            path: row.try_get("path")?,
+            remote_url: row.try_get("remote_url")?,
+            current_branch: row.try_get("current_branch")?,
+            vcs_type: row.try_get("vcs_type")?,
+            last_accessed: row.try_get("last_accessed")?,
+            state: row.try_get("state")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    /// Insert a new repository into the catalog.
+    pub async fn insert(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO repository_catalog (
+                id, tenant_id, name, path, remote_url, current_branch, vcs_type,
+                last_accessed, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&record.id)
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&record.name)
+        .bind(&record.path)
+        .bind(&record.remote_url)
+        .bind(&record.current_branch)
+        .bind(&record.vcs_type)
+        .bind(record.last_accessed)
+        .bind(&record.state)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Update an existing repository in the catalog.
+    pub async fn update(&self, record: &RepositoryCatalogRecord) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE repository_catalog
+            SET name = ?, path = ?, remote_url = ?, current_branch = ?,
+                vcs_type = ?, last_accessed = ?, state = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&record.name)
+        .bind(&record.path)
+        .bind(&record.remote_url)
+        .bind(&record.current_branch)
+        .bind(&record.vcs_type)
+        .bind(record.last_accessed)
+        .bind(&record.state)
+        .bind(record.updated_at)
+        .bind(&record.id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Get a repository by ID.
+    pub async fn get(&self, id: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Get a repository by path.
+    pub async fn get_by_path(&self, path: &str) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE path = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(path)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List all repositories in the catalog for the current tenant.
+    pub async fn list(&self) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE tenant_id = ?
+            ORDER BY last_accessed DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Search repositories by query string (searches name, path, and remote_url).
+    pub async fn search(&self, query: &str) -> crate::Result<Vec<RepositoryCatalogRecord>> {
+        let pattern = format!("%{}%", query);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, path, remote_url, current_branch, vcs_type,
+                   last_accessed, state, created_at, updated_at
+            FROM repository_catalog
+            WHERE tenant_id = ? AND (name LIKE ? OR path LIKE ? OR remote_url LIKE ?)
+            ORDER BY last_accessed DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_all(self.pool)
+        .await?;
+
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Delete a repository from the catalog.
+    ///
+    /// This will cascade delete all associated metadata entries.
+    pub async fn delete(&self, id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM repository_catalog WHERE id = ? AND tenant_id = ?")
+            .bind(id)
+            .bind(self.tenant.tenant_id().as_str())
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Update the last_accessed timestamp for a repository.
+    pub async fn touch(&self, id: &str, timestamp: i64) -> crate::Result<()> {
+        sqlx::query(
+            "UPDATE repository_catalog SET last_accessed = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
+        )
+        .bind(timestamp)
+        .bind(timestamp)
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Set metadata for a repository.
+    pub async fn set_metadata(&self, repo_id: &str, key: &str, value: &str) -> crate::Result<()> {
+        // First verify the repository belongs to this tenant
+        let exists = sqlx::query(
+            "SELECT 1 FROM repository_catalog WHERE id = ? AND tenant_id = ?",
+        )
+        .bind(repo_id)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        if exists.is_none() {
+            return Err(crate::Error::generic("Repository not found or access denied"));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO repository_metadata (repo_id, key, value)
+            VALUES (?, ?, ?)
+            ON CONFLICT(repo_id, key) DO UPDATE SET value = excluded.value
+            "#,
+        )
+        .bind(repo_id)
+        .bind(key)
+        .bind(value)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Get metadata value for a repository.
+    pub async fn get_metadata(&self, repo_id: &str, key: &str) -> crate::Result<Option<String>> {
+        let row = sqlx::query(
+            r#"
+            SELECT m.value FROM repository_metadata m
+            JOIN repository_catalog r ON m.repo_id = r.id
+            WHERE m.repo_id = ? AND m.key = ? AND r.tenant_id = ?
+            "#,
+        )
+        .bind(repo_id)
+        .bind(key)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(row.try_get("value")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Get all metadata for a repository.
+    pub async fn get_all_metadata(
+        &self,
+        repo_id: &str,
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT m.key, m.value FROM repository_metadata m
+            JOIN repository_catalog r ON m.repo_id = r.id
+            WHERE m.repo_id = ? AND r.tenant_id = ?
+            "#,
+        )
+        .bind(repo_id)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut metadata = std::collections::HashMap::new();
+        for row in rows {
+            let key: String = row.try_get("key")?;
+            let value: String = row.try_get("value")?;
+            metadata.insert(key, value);
+        }
+        Ok(metadata)
+    }
+
+    /// Delete metadata entry for a repository.
+    pub async fn delete_metadata(&self, repo_id: &str, key: &str) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            DELETE FROM repository_metadata
+            WHERE repo_id = ? AND key = ?
+            AND repo_id IN (SELECT id FROM repository_catalog WHERE tenant_id = ?)
+            "#,
+        )
+        .bind(repo_id)
+        .bind(key)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Delete all metadata for a repository.
+    pub async fn delete_all_metadata(&self, repo_id: &str) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            DELETE FROM repository_metadata
+            WHERE repo_id = ?
+            AND repo_id IN (SELECT id FROM repository_catalog WHERE tenant_id = ?)
+            "#,
+        )
+        .bind(repo_id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+}
+

@@ -86,6 +86,10 @@ pub use models::{
     KvStore,
     RepoRecord,
     RepoStore,
+    // Repository catalog types (multi-repository support)
+    RepositoryCatalogRecord,
+    RepositoryCatalogStore,
+    RepositoryMetadataRecord,
     RuntimeRecord,
     RuntimeStore,
     SessionRecord,
