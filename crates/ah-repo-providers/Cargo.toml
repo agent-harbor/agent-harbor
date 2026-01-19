@@ -8,6 +8,7 @@ license = "Apache-2.0"
 # Core dependencies
 ah-core = { path = "../ah-core" }
 ah-repo = { path = "../ah-repo" }
+ah-local-db = { path = "../ah-local-db" }
 
 # Async runtime
 async-trait = "0.1"
