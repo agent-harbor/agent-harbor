@@ -188,6 +188,10 @@ impl LoopDriver {
                 agent_command: self.config.implementation_agent_command.clone(),
                 timeout_secs: self.config.implementation_timeout_secs,
                 session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+                // Sandbox configuration is passed via CLI to session.rs;
+                // loop_driver.rs doesn't currently propagate sandbox config
+                // (could be added via LoopConfig in future if needed)
+                sandbox_config: None,
             };
 
             let mut session_runner = SessionRunner::new(session_config, evidence.clone());

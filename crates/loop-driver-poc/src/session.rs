@@ -10,6 +10,7 @@ use crate::evidence::{CompletionReason, EvidenceCollector, ExitStatus};
 use crate::status_file::StatusFile;
 use crate::verification::{self, VerificationResults};
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
+use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_manager::TaskEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use anyhow::{Context, Result};
@@ -34,6 +35,9 @@ pub struct SessionConfig {
 
     /// Session socket directory
     pub session_socket_dir: PathBuf,
+
+    /// Sandbox configuration for terminal commands (None = no sandbox)
+    pub sandbox_config: Option<SandboxConfig>,
 }
 
 impl Default for SessionConfig {
@@ -43,6 +47,7 @@ impl Default for SessionConfig {
             agent_command: "opencode-local acp".to_string(),
             timeout_secs: 600,
             session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            sandbox_config: None,
         }
     }
 }
@@ -203,7 +208,7 @@ impl SessionRunner {
             session_socket_grace_period_ms: 5000,
             backlog_size: 0,
             event_cache_size: 0,
-            sandbox_config: None,
+            sandbox_config: self.config.sandbox_config.clone(),
             task_manager_socket: None,
         };
 
