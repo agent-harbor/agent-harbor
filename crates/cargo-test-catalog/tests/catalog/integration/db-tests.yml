@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Database integration test definitions (stub for testing discovery).
+# These tests demonstrate nested directory discovery and more complex test configurations.
+
+schema_version: 1
+tests:
+  - id: db_migration
+    description: Verify database migrations run successfully
+    command: echo
+    args: ['would run db migration test']
+    tags:
+      - database
+      - slow
+      - integration
+    timeout: 5m
+    expected_exit: 0
+    owner: platform-team
+    requires:
+      - docker
+      - postgres
+    serial_group: database
+
+  - id: db_connection_pool
+    description: Test database connection pool configuration
+    command: echo
+    args: ['would test connection pool']
+    tags:
+      - database
+      - integration
+    timeout: 2m
+    expected_exit: 0
+    env:
+      DATABASE_URL: postgres://localhost/test
+      POOL_SIZE: '10'
