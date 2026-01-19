@@ -1106,8 +1106,9 @@ impl AgentStartArgs {
     }
 
     /// Run legacy agent implementations (not yet migrated to ah-agents)
-    async fn run_legacy_agent(&self, agent_type: AgentSoftware) -> anyhow::Result<()> {
-        match agent_type {
+    #[allow(dead_code)]
+    async fn run_legacy_agent(&self, agent_software: AgentSoftware) -> anyhow::Result<()> {
+        match agent_software {
             AgentSoftware::Opencode => anyhow::bail!("OpenCode agent is not yet implemented"),
             AgentSoftware::Qwen => anyhow::bail!("Qwen agent is not yet implemented"),
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
@@ -1223,6 +1224,7 @@ fn task_event_to_session_event(
             ts.timestamp_millis() as u64,
         )),
         CoreSessionEvent::RawAcpMessage { .. } => None,
+        &CoreSessionEvent::WorkspacePrepared { .. } => todo!(),
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }
