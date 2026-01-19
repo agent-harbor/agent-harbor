@@ -19,6 +19,7 @@
 //! - [`build`] - Build command implementation (cargo rustdoc invocation)
 //! - [`export`] - Export command implementation (catalog JSON generation)
 //! - [`lint`] - Linter infrastructure for test catalog validation
+//! - [`yaml`] - YAML schema for external test definitions
 //!
 //! # Usage
 //!
@@ -88,3 +89,4 @@ pub mod lint;
 pub mod list;
 pub mod parse;
 pub mod test_discovery;
+pub mod yaml;
