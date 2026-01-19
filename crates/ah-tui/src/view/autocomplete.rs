@@ -171,13 +171,30 @@ pub fn render_autocomplete_ghost(
         return;
     }
 
+    let (shared_text, extra_text) = match ghost.source {
+        crate::view_model::autocomplete::GhostSource::Terms => {
+            // Workspace-terms ghost should show only the remainder of the selected completion
+            // after the already-typed prefix, keeping the user's typed text as the visible base.
+            let remainder: String =
+                ghost.completion_extension().chars().skip(ghost.typed_len()).collect();
+            if remainder.is_empty() {
+                return;
+            }
+            (remainder, String::new())
+        }
+        crate::view_model::autocomplete::GhostSource::Menu => (
+            ghost.shared_extension().to_string(),
+            ghost.extra_completion().to_string(),
+        ),
+    };
+
     let mut remaining_width = available_width;
-    let shared_segment = truncate_by_width(ghost.shared_extension(), remaining_width);
+    let shared_segment = truncate_by_width(shared_text.as_str(), remaining_width);
     let shared_width = UnicodeWidthStr::width(shared_segment.as_str()) as u16;
     remaining_width = remaining_width.saturating_sub(shared_width);
 
     let extra_segment = if remaining_width > 0 {
-        truncate_by_width(ghost.extra_completion(), remaining_width)
+        truncate_by_width(extra_text.as_str(), remaining_width)
     } else {
         String::new()
     };

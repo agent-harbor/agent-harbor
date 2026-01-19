@@ -713,33 +713,25 @@ impl InlineAutocomplete {
         match ghost.source {
             GhostSource::Menu => self.commit_current_selection(textarea, needs_redraw),
             GhostSource::Terms => {
-                let extension = if full_completion {
-                    // Full completion: insert the full shortest completion
-                    ghost.completion_extension().to_string()
-                } else {
-                    // Two-step completion for TAB
-                    if !ghost.shared_extension().is_empty() {
-                        // First TAB: insert shared extension
-                        let ext = ghost.shared_extension().to_string();
-                        // After inserting, update ghost state to clear shared_extension
-                        // so next TAB will insert extra completion
-                        if let Some(ref mut current_ghost) = self.ghost {
-                            if let GhostSource::Terms = current_ghost.source {
-                                current_ghost.clear_shared_extension();
-                            }
-                        }
-                        ext
-                    } else {
-                        // Second TAB: insert extra completion
-                        ghost.extra_completion().to_string()
-                    }
-                };
-
-                if extension.is_empty() {
+                // Workspace-term completion replaces the entire current token (single-step).
+                // This allows case-only fixes (e.g. `agentf` -> `AgentFS`) and avoids partial
+                // suffix insertion.
+                let _ = full_completion;
+                let replacement = ghost.completion_extension().to_string();
+                if replacement.is_empty() {
                     return false;
                 }
 
-                for ch in extension.chars() {
+                let steps_back = ghost.typed_len();
+                for _ in 0..steps_back {
+                    textarea.move_cursor(tui_textarea::CursorMove::Back);
+                }
+                textarea.start_selection();
+                for _ in 0..steps_back {
+                    textarea.move_cursor(tui_textarea::CursorMove::Forward);
+                }
+                let _ = textarea.cut();
+                for ch in replacement.chars() {
                     textarea.insert_char(ch);
                 }
                 *needs_redraw = true;
@@ -778,7 +770,10 @@ impl InlineAutocomplete {
             }
             MenuContext::WorkspaceTerms => self.vm.query.clone(),
         };
-        if let Some(remainder) = compute_remainder(&item.item.replacement, &typed_prefix) {
+        let case_sensitive = false;
+        if let Some(remainder) =
+            compute_remainder(&item.item.replacement, &typed_prefix, case_sensitive)
+        {
             if remainder.is_empty() {
                 return self.set_ghost_state(None);
             }
@@ -836,11 +831,18 @@ impl InlineAutocomplete {
             .collect();
 
         results.sort_by(|a, b| {
-            let len_cmp = a.item.replacement.len().cmp(&b.item.replacement.len());
-            if len_cmp == Ordering::Equal {
-                a.item.replacement.cmp(&b.item.replacement)
-            } else {
-                len_cmp
+            let a_exact = a.item.replacement.starts_with(&prefix);
+            let b_exact = b.item.replacement.starts_with(&prefix);
+            match b_exact.cmp(&a_exact) {
+                Ordering::Equal => {
+                    let len_cmp = a.item.replacement.len().cmp(&b.item.replacement.len());
+                    if len_cmp == Ordering::Equal {
+                        a.item.replacement.cmp(&b.item.replacement)
+                    } else {
+                        len_cmp
+                    }
+                }
+                other => other,
             }
         });
 
@@ -909,17 +911,17 @@ impl InlineAutocomplete {
             return self.set_ghost_state(None);
         }
 
-        let completion_extension = if shortest_completion.is_empty() {
-            shared_extension.clone()
-        } else {
-            shortest_completion
+        // Workspace-term completion replaces the entire current token (single-step).
+        // When the dropdown is disabled, we still offer a single best candidate for TAB to accept.
+        let Some(best) = entries.first().map(|entry| entry.term.clone()) else {
+            return self.set_ghost_state(None);
         };
 
         let ghost = GhostState {
             token: token.clone(),
             typed_len: prefix.chars().count(),
-            shared_extension,
-            completion_extension,
+            shared_extension: String::new(),
+            completion_extension: best,
             source: GhostSource::Terms,
         };
         self.set_ghost_state(Some(ghost))
@@ -1143,23 +1145,48 @@ impl InlineAutocomplete {
 
         if let Some(ref token) = self.vm.token {
             if let Some(result) = self.vm.results.get(self.vm.selected) {
+                let context = result.item.context;
                 if textarea.cursor().0 == token.row {
                     let current_col = textarea.cursor().1;
                     if current_col >= token.start_col {
-                        let steps_back = current_col - token.start_col;
-                        for _ in 0..steps_back {
-                            textarea.move_cursor(tui_textarea::CursorMove::Back);
-                        }
-                        textarea.start_selection();
-                        for _ in 0..steps_back {
-                            textarea.move_cursor(tui_textarea::CursorMove::Forward);
-                        }
-                        if textarea.cut() {
-                            changed = true;
-                        }
-                        for ch in result.item.replacement.chars() {
-                            textarea.insert_char(ch);
-                            changed = true;
+                        match context {
+                            MenuContext::WorkspaceTerms => {
+                                // Workspace term completion: replace the whole current token.
+                                let steps_back = current_col - token.start_col;
+                                for _ in 0..steps_back {
+                                    textarea.move_cursor(tui_textarea::CursorMove::Back);
+                                }
+                                textarea.start_selection();
+                                for _ in 0..steps_back {
+                                    textarea.move_cursor(tui_textarea::CursorMove::Forward);
+                                }
+                                if textarea.cut() {
+                                    changed = true;
+                                }
+                                for ch in result.item.replacement.chars() {
+                                    textarea.insert_char(ch);
+                                    changed = true;
+                                }
+                            }
+                            MenuContext::Trigger(_) => {
+                                // Trigger completions: replace the whole token (including the
+                                // leading trigger).
+                                let steps_back = current_col - token.start_col;
+                                for _ in 0..steps_back {
+                                    textarea.move_cursor(tui_textarea::CursorMove::Back);
+                                }
+                                textarea.start_selection();
+                                for _ in 0..steps_back {
+                                    textarea.move_cursor(tui_textarea::CursorMove::Forward);
+                                }
+                                if textarea.cut() {
+                                    changed = true;
+                                }
+                                for ch in result.item.replacement.chars() {
+                                    textarea.insert_char(ch);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1281,6 +1308,16 @@ fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, Strin
         cursor_byte = positions[col].1;
     }
 
+    // Only offer workspace-term completion when the cursor is at the end of the current token.
+    // If the cursor is in the middle of a token (next character is not whitespace), do not
+    // activate.
+    if col < char_count {
+        let (_, _, next_ch) = positions[col];
+        if !is_token_boundary(next_ch) {
+            return None;
+        }
+    }
+
     let mut start_char = col.min(char_count);
     let mut start_byte = cursor_byte;
 
@@ -1317,19 +1354,23 @@ fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, Strin
     ))
 }
 
-fn compute_remainder(candidate: &str, typed_prefix: &str) -> Option<String> {
+fn compute_remainder(candidate: &str, typed_prefix: &str, case_sensitive: bool) -> Option<String> {
     if candidate.starts_with(typed_prefix) {
+        let skip = typed_prefix.chars().count();
+        return Some(candidate.chars().skip(skip).collect());
+    }
+
+    if case_sensitive {
+        return None;
+    }
+
+    let candidate_lower = candidate.to_lowercase();
+    let typed_lower = typed_prefix.to_lowercase();
+    if candidate_lower.starts_with(&typed_lower) {
         let skip = typed_prefix.chars().count();
         Some(candidate.chars().skip(skip).collect())
     } else {
-        let candidate_lower = candidate.to_lowercase();
-        let typed_lower = typed_prefix.to_lowercase();
-        if candidate_lower.starts_with(&typed_lower) {
-            let skip = typed_prefix.chars().count();
-            Some(candidate.chars().skip(skip).collect())
-        } else {
-            None
-        }
+        None
     }
 }
 
