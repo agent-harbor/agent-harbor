@@ -1371,3 +1371,440 @@ fn test_lint_entries_with_tag_issues() -> Result<()> {
 
     Ok(())
 }
+
+// =============================================================================
+// R005: Unknown Tag Rule Integration Tests
+// =============================================================================
+
+/// Test R005 fires for unknown tag.
+///
+/// Verifies that tags not in the configured taxonomy are flagged as errors.
+#[test]
+fn test_r005_unknown_tag_fires() -> Result<()> {
+    use cargo_test_catalog::lint::rules::UnknownTagRule;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r005-unknown-tag-fires");
+
+    append_to_log(&log, "Testing R005 fires for unknown tag...")?;
+
+    let rule = UnknownTagRule::new(vec![
+        "unit".to_string(),
+        "integration".to_string(),
+        "smoke".to_string(),
+    ]);
+
+    // Entry with unknown tag
+    let entry = create_entry_with_tags(
+        "test_unknown",
+        Some("Test with unknown tag"),
+        None,
+        Some(("src/test.rs", 10)),
+        vec!["unit", "unknown-tag"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R005 should fire for unknown tag", &log);
+    }
+
+    if diagnostics[0].rule_id != "R005" {
+        append_to_log(
+            &log,
+            &format!("Expected rule_id R005, got {}", diagnostics[0].rule_id),
+        )?;
+        panic_with_log("Wrong rule_id in diagnostic", &log);
+    }
+
+    if diagnostics[0].severity != LintSeverity::Error {
+        append_to_log(&log, "Expected Error severity")?;
+        panic_with_log("R005 should have Error severity", &log);
+    }
+
+    if !diagnostics[0].message.contains("unknown-tag") {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R005 message should include the unknown tag", &log);
+    }
+
+    append_to_log(&log, "test_r005_unknown_tag_fires: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R005 does not fire for known tags.
+///
+/// Verifies that tags in the configured taxonomy pass validation.
+#[test]
+fn test_r005_known_tags_pass() -> Result<()> {
+    use cargo_test_catalog::lint::rules::UnknownTagRule;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r005-known-tags-pass");
+
+    append_to_log(&log, "Testing R005 does not fire for known tags...")?;
+
+    let rule = UnknownTagRule::new(vec![
+        "unit".to_string(),
+        "integration".to_string(),
+        "smoke".to_string(),
+        "database".to_string(),
+    ]);
+
+    // Entry with all known tags
+    let entry = create_entry_with_tags(
+        "test_known",
+        Some("Test with known tags"),
+        None,
+        None,
+        vec!["unit", "integration", "smoke"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        for d in &diagnostics {
+            append_to_log(&log, &format!("Unexpected diagnostic: {}", d.message))?;
+        }
+        panic_with_log("R005 should not fire for known tags", &log);
+    }
+
+    append_to_log(&log, "test_r005_known_tags_pass: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R005 is skipped when no taxonomy is configured.
+///
+/// Verifies that R005 is not included in rules when taxonomy is not configured.
+#[test]
+fn test_r005_skipped_when_no_taxonomy() -> Result<()> {
+    use cargo_test_catalog::config::TestCatalogConfig;
+    use cargo_test_catalog::lint::rules_from_config;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r005-skipped-no-taxonomy");
+
+    append_to_log(&log, "Testing R005 is skipped when no taxonomy...")?;
+
+    // Default config has no taxonomy
+    let config = TestCatalogConfig::default();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    append_to_log(&log, &format!("Rule IDs: {:?}", rule_ids))?;
+
+    if rule_ids.contains(&"R005") {
+        panic_with_log("R005 should not be included without taxonomy", &log);
+    }
+
+    // Config with require_known_tags but no taxonomy
+    let toml = r#"
+[defaults]
+require_known_tags = true
+"#;
+    let config = TestCatalogConfig::from_toml(toml).unwrap();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    if rule_ids.contains(&"R005") {
+        panic_with_log("R005 should not be included without taxonomy tags", &log);
+    }
+
+    // Config with taxonomy but require_known_tags false
+    let toml = r#"
+[taxonomy]
+tags = ["unit", "integration"]
+
+[defaults]
+require_known_tags = false
+"#;
+    let config = TestCatalogConfig::from_toml(toml).unwrap();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    if rule_ids.contains(&"R005") {
+        panic_with_log(
+            "R005 should not be included when require_known_tags is false",
+            &log,
+        );
+    }
+
+    append_to_log(&log, "test_r005_skipped_when_no_taxonomy: PASSED")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// R006: Missing Tags Rule Integration Tests
+// =============================================================================
+
+/// Test R006 fires for missing tags.
+///
+/// Verifies that tests with no tags are flagged when require_tags is enabled.
+#[test]
+fn test_r006_missing_tags_fires() -> Result<()> {
+    use cargo_test_catalog::lint::rules::MissingTagsRule;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r006-missing-tags-fires");
+
+    append_to_log(&log, "Testing R006 fires for missing tags...")?;
+
+    let rule = MissingTagsRule::new();
+
+    // Entry with no tags
+    let entry = create_entry(
+        "test_no_tags",
+        Some("Test without tags"),
+        None,
+        Some(("src/test.rs", 20)),
+    );
+    let diagnostics = rule.check(&entry);
+
+    append_to_log(&log, &format!("Diagnostic count: {}", diagnostics.len()))?;
+
+    if diagnostics.len() != 1 {
+        append_to_log(
+            &log,
+            &format!("Expected 1 diagnostic, got {}", diagnostics.len()),
+        )?;
+        panic_with_log("R006 should fire for missing tags", &log);
+    }
+
+    if diagnostics[0].rule_id != "R006" {
+        append_to_log(
+            &log,
+            &format!("Expected rule_id R006, got {}", diagnostics[0].rule_id),
+        )?;
+        panic_with_log("Wrong rule_id in diagnostic", &log);
+    }
+
+    if diagnostics[0].severity != LintSeverity::Warning {
+        append_to_log(&log, "Expected Warning severity")?;
+        panic_with_log("R006 should have Warning severity", &log);
+    }
+
+    if !diagnostics[0].message.contains("no tags") {
+        append_to_log(&log, &format!("Message: {}", diagnostics[0].message))?;
+        panic_with_log("R006 message should mention 'no tags'", &log);
+    }
+
+    append_to_log(&log, "test_r006_missing_tags_fires: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R006 does not fire when tags are present.
+///
+/// Verifies that tests with at least one tag pass validation.
+#[test]
+fn test_r006_has_tags_passes() -> Result<()> {
+    use cargo_test_catalog::lint::rules::MissingTagsRule;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r006-has-tags-passes");
+
+    append_to_log(&log, "Testing R006 does not fire when tags present...")?;
+
+    let rule = MissingTagsRule::new();
+
+    // Entry with tags
+    let entry = create_entry_with_tags(
+        "test_with_tags",
+        Some("Test with tags"),
+        None,
+        None,
+        vec!["unit"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        for d in &diagnostics {
+            append_to_log(&log, &format!("Unexpected diagnostic: {}", d.message))?;
+        }
+        panic_with_log("R006 should not fire when tags are present", &log);
+    }
+
+    // Entry with multiple tags
+    let entry = create_entry_with_tags(
+        "test_multiple_tags",
+        Some("Test with multiple tags"),
+        None,
+        None,
+        vec!["unit", "integration", "smoke"],
+    );
+    let diagnostics = rule.check(&entry);
+
+    if !diagnostics.is_empty() {
+        panic_with_log("R006 should not fire for multiple tags", &log);
+    }
+
+    append_to_log(&log, "test_r006_has_tags_passes: PASSED")?;
+
+    Ok(())
+}
+
+/// Test R006 is skipped when not required.
+///
+/// Verifies that R006 is not included in rules when require_tags is false.
+#[test]
+fn test_r006_skipped_when_not_required() -> Result<()> {
+    use cargo_test_catalog::config::TestCatalogConfig;
+    use cargo_test_catalog::lint::rules_from_config;
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "r006-skipped-not-required");
+
+    append_to_log(&log, "Testing R006 is skipped when not required...")?;
+
+    // Default config has require_tags = false
+    let config = TestCatalogConfig::default();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    append_to_log(&log, &format!("Rule IDs: {:?}", rule_ids))?;
+
+    if rule_ids.contains(&"R006") {
+        panic_with_log(
+            "R006 should not be included when require_tags is false",
+            &log,
+        );
+    }
+
+    // Config with require_tags = false explicitly
+    let toml = r#"
+[defaults]
+require_tags = false
+"#;
+    let config = TestCatalogConfig::from_toml(toml).unwrap();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    if rule_ids.contains(&"R006") {
+        panic_with_log(
+            "R006 should not be included when require_tags is false",
+            &log,
+        );
+    }
+
+    append_to_log(&log, "test_r006_skipped_when_not_required: PASSED")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// rules_from_config Integration Tests
+// =============================================================================
+
+/// Test rules_from_config with full taxonomy configuration.
+///
+/// Verifies that R005 and R006 are both included when fully configured.
+#[test]
+fn test_rules_from_config_full_taxonomy() -> Result<()> {
+    use cargo_test_catalog::config::TestCatalogConfig;
+    use cargo_test_catalog::lint::{Linter, rules_from_config};
+
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "rules-from-config-full");
+
+    append_to_log(
+        &log,
+        "Testing rules_from_config with full taxonomy config...",
+    )?;
+
+    let toml = r#"
+[taxonomy]
+tags = ["unit", "integration", "smoke", "slow", "database"]
+
+[defaults]
+require_known_tags = true
+require_tags = true
+"#;
+    let config = TestCatalogConfig::from_toml(toml).unwrap();
+    let rules = rules_from_config(&config);
+
+    let rule_ids: Vec<_> = rules.iter().map(|r| r.id()).collect();
+    append_to_log(&log, &format!("Rule IDs: {:?}", rule_ids))?;
+
+    // Should have 6 rules: R001, R002, R003, R004, R005, R006
+    if rules.len() != 6 {
+        panic_with_log(&format!("Expected 6 rules, got {}", rules.len()), &log);
+    }
+
+    for expected in &["R001", "R002", "R003", "R004", "R005", "R006"] {
+        if !rule_ids.contains(expected) {
+            panic_with_log(&format!("Missing expected rule: {}", expected), &log);
+        }
+    }
+
+    // Test with linter
+    let mut linter = Linter::new();
+    linter.add_rules(rules);
+
+    // Entry with unknown tag and no valid tags
+    let entry_unknown = create_entry_with_tags(
+        "test_unknown",
+        Some("Test"),
+        None,
+        None,
+        vec!["unknown-tag"],
+    );
+    let result = linter.run(&[entry_unknown]);
+
+    // Should have R005 error for unknown tag
+    let r005_diags: Vec<_> = result.diagnostics.iter().filter(|d| d.rule_id == "R005").collect();
+    if r005_diags.len() != 1 {
+        panic_with_log(
+            &format!("Expected 1 R005 diagnostic, got {}", r005_diags.len()),
+            &log,
+        );
+    }
+
+    // Entry with no tags
+    let entry_no_tags = create_entry("test_no_tags", Some("Test"), None, None);
+    let result = linter.run(&[entry_no_tags]);
+
+    // Should have R006 warning for missing tags
+    let r006_diags: Vec<_> = result.diagnostics.iter().filter(|d| d.rule_id == "R006").collect();
+    if r006_diags.len() != 1 {
+        panic_with_log(
+            &format!("Expected 1 R006 diagnostic, got {}", r006_diags.len()),
+            &log,
+        );
+    }
+
+    // Entry with known tags - should pass
+    let entry_valid = create_entry_with_tags(
+        "test_valid",
+        Some("Test"),
+        None,
+        None,
+        vec!["unit", "integration"],
+    );
+    let result = linter.run(&[entry_valid]);
+
+    // Should have no R005 or R006 diagnostics
+    let taxonomy_diags: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule_id == "R005" || d.rule_id == "R006")
+        .collect();
+    if !taxonomy_diags.is_empty() {
+        for d in &taxonomy_diags {
+            append_to_log(
+                &log,
+                &format!("Unexpected diagnostic: {} - {}", d.rule_id, d.message),
+            )?;
+        }
+        panic_with_log("Valid entry should have no taxonomy diagnostics", &log);
+    }
+
+    append_to_log(&log, "test_rules_from_config_full_taxonomy: PASSED")?;
+
+    Ok(())
+}

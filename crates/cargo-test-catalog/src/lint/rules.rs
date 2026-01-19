@@ -14,6 +14,8 @@
 //! | R002 | Doc comment exists but missing summary line      | Warning  |
 //! | R003 | Invalid tag slug format                          | Error    |
 //! | R004 | Duplicate tag in test                            | Warning  |
+//! | R005 | Unknown tag - tag not in configured taxonomy     | Error    |
+//! | R006 | Missing tags - no tags present                   | Warning  |
 //!
 //! # Usage
 //!
@@ -554,6 +556,270 @@ impl LintRule for DuplicateTagsRule {
                 )
             })
             .collect()
+    }
+}
+
+// =============================================================================
+// R005: Unknown Tag Rule
+// =============================================================================
+
+/// Rule R005: Unknown tag - tag not in configured taxonomy.
+///
+/// This rule ensures that all tags used in tests are from a known vocabulary.
+/// This helps maintain consistency in tag usage across the project and prevents
+/// typos or ad-hoc tags from being used.
+///
+/// # Configuration
+///
+/// This rule is only active when:
+/// 1. A `[taxonomy]` section is configured with a non-empty `tags` list
+/// 2. `require_known_tags = true` is set in the `[defaults]` section
+///
+/// # Fires When
+///
+/// For each tag in `entry.tags` that is not present in the configured
+/// taxonomy tags list.
+///
+/// # Severity
+///
+/// Error - unknown tags should be added to the taxonomy or corrected to
+/// match existing tags.
+///
+/// # Example Configuration
+///
+/// ```toml
+/// [taxonomy]
+/// tags = ["unit", "integration", "smoke", "slow", "database"]
+///
+/// [defaults]
+/// require_known_tags = true
+/// ```
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::rules::UnknownTagRule;
+/// use cargo_test_catalog::lint::{LintRule, LintSeverity};
+/// use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
+///
+/// // Create rule with allowed tags
+/// let rule = UnknownTagRule::new(vec!["unit".to_string(), "integration".to_string()]);
+///
+/// // Verify rule properties
+/// assert_eq!(rule.id(), "R005");
+/// assert_eq!(rule.severity(), LintSeverity::Error);
+///
+/// // Entry with unknown tag will trigger the rule
+/// let entry = CatalogEntry {
+///     id: "pkg/lib:pkg::test_unknown_tag".to_string(),
+///     package: "pkg".to_string(),
+///     target_kind: "lib".to_string(),
+///     target_name: "pkg".to_string(),
+///     path: "test_unknown_tag".to_string(),
+///     summary: Some("Test with unknown tag".to_string()),
+///     details_markdown: None,
+///     tags: vec!["unknown-tag".to_string()],
+///     owner: None,
+///     ticket: None,
+///     timeout: None,
+///     attrs: TestAttrs::default(),
+///     source: None,
+///     origin: Origin::Rustdoc,
+///     origin_ref: None,
+/// };
+///
+/// let diagnostics = rule.check(&entry);
+/// assert_eq!(diagnostics.len(), 1);
+/// assert_eq!(diagnostics[0].rule_id, "R005");
+/// ```
+#[derive(Debug, Clone)]
+pub struct UnknownTagRule {
+    /// Set of allowed tag slugs from the configured taxonomy.
+    allowed_tags: HashSet<String>,
+}
+
+impl UnknownTagRule {
+    /// Create a new UnknownTagRule with the specified allowed tags.
+    ///
+    /// # Arguments
+    ///
+    /// * `allowed_tags` - List of tags that are allowed in the taxonomy.
+    pub fn new(allowed_tags: Vec<String>) -> Self {
+        Self {
+            allowed_tags: allowed_tags.into_iter().collect(),
+        }
+    }
+
+    /// Create an UnknownTagRule from configuration if taxonomy validation is enabled.
+    ///
+    /// Returns `Some(rule)` if:
+    /// - The taxonomy section has non-empty tags
+    /// - `require_known_tags` is `true` in defaults
+    ///
+    /// Returns `None` if taxonomy validation is not enabled.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The test catalog configuration.
+    pub fn from_config(config: &crate::config::TestCatalogConfig) -> Option<Self> {
+        // Only create the rule if:
+        // 1. Taxonomy has tags defined
+        // 2. require_known_tags is true
+        if config.has_taxonomy() && config.require_known_tags() {
+            Some(Self::new(config.taxonomy.tags.clone()))
+        } else {
+            None
+        }
+    }
+}
+
+impl LintRule for UnknownTagRule {
+    fn id(&self) -> &'static str {
+        "R005"
+    }
+
+    fn description(&self) -> &'static str {
+        "Unknown tag - tag not in configured taxonomy"
+    }
+
+    fn severity(&self) -> LintSeverity {
+        LintSeverity::Error
+    }
+
+    fn check(&self, entry: &CatalogEntry) -> Vec<LintDiagnostic> {
+        entry
+            .tags
+            .iter()
+            .filter(|tag| !self.allowed_tags.contains(*tag))
+            .map(|tag| {
+                LintDiagnostic::new(
+                    self.id(),
+                    &format!("Unknown tag '{}' not in taxonomy", tag),
+                    self.severity(),
+                    entry,
+                )
+            })
+            .collect()
+    }
+}
+
+// =============================================================================
+// R006: Missing Tags Rule
+// =============================================================================
+
+/// Rule R006: Missing tags - no tags present when required.
+///
+/// This rule ensures that all tests have at least one classification tag.
+/// Tags are useful for filtering tests, generating reports, and understanding
+/// test coverage across different categories.
+///
+/// # Configuration
+///
+/// This rule is only active when `require_tags = true` is set in the
+/// `[defaults]` section of the configuration.
+///
+/// # Fires When
+///
+/// The `entry.tags` list is empty.
+///
+/// # Severity
+///
+/// Warning - missing tags don't prevent tests from running but reduce
+/// the ability to filter and categorize tests.
+///
+/// # Example Configuration
+///
+/// ```toml
+/// [defaults]
+/// require_tags = true
+/// ```
+///
+/// # Example
+///
+/// ```rust
+/// use cargo_test_catalog::lint::rules::MissingTagsRule;
+/// use cargo_test_catalog::lint::{LintRule, LintSeverity};
+/// use cargo_test_catalog::catalog::{CatalogEntry, Origin, TestAttrs};
+///
+/// let rule = MissingTagsRule;
+///
+/// // Verify rule properties
+/// assert_eq!(rule.id(), "R006");
+/// assert_eq!(rule.severity(), LintSeverity::Warning);
+///
+/// // Entry with no tags will trigger the rule
+/// let entry = CatalogEntry {
+///     id: "pkg/lib:pkg::test_no_tags".to_string(),
+///     package: "pkg".to_string(),
+///     target_kind: "lib".to_string(),
+///     target_name: "pkg".to_string(),
+///     path: "test_no_tags".to_string(),
+///     summary: Some("Test with no tags".to_string()),
+///     details_markdown: None,
+///     tags: vec![],
+///     owner: None,
+///     ticket: None,
+///     timeout: None,
+///     attrs: TestAttrs::default(),
+///     source: None,
+///     origin: Origin::Rustdoc,
+///     origin_ref: None,
+/// };
+///
+/// let diagnostics = rule.check(&entry);
+/// assert_eq!(diagnostics.len(), 1);
+/// assert_eq!(diagnostics[0].rule_id, "R006");
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MissingTagsRule;
+
+impl MissingTagsRule {
+    /// Create a new instance of the MissingTagsRule.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Create a MissingTagsRule from configuration if tag requirement is enabled.
+    ///
+    /// Returns `Some(rule)` if `require_tags` is `true` in defaults.
+    /// Returns `None` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The test catalog configuration.
+    pub fn from_config(config: &crate::config::TestCatalogConfig) -> Option<Self> {
+        if config.require_tags() {
+            Some(Self::new())
+        } else {
+            None
+        }
+    }
+}
+
+impl LintRule for MissingTagsRule {
+    fn id(&self) -> &'static str {
+        "R006"
+    }
+
+    fn description(&self) -> &'static str {
+        "Missing tags - no tags present"
+    }
+
+    fn severity(&self) -> LintSeverity {
+        LintSeverity::Warning
+    }
+
+    fn check(&self, entry: &CatalogEntry) -> Vec<LintDiagnostic> {
+        if entry.tags.is_empty() {
+            vec![LintDiagnostic::new(
+                self.id(),
+                "Test has no tags",
+                self.severity(),
+                entry,
+            )]
+        } else {
+            vec![]
+        }
     }
 }
 
@@ -1256,5 +1522,218 @@ mod tests {
         assert_eq!(r003_diags.len(), 2);
         // R004 should fire once for the duplicate "Invalid"
         assert_eq!(r004_diags.len(), 1);
+    }
+
+    // =========================================================================
+    // R005: UnknownTagRule Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r005_rule_properties() {
+        let rule = UnknownTagRule::new(vec!["unit".to_string()]);
+
+        assert_eq!(rule.id(), "R005");
+        assert_eq!(
+            rule.description(),
+            "Unknown tag - tag not in configured taxonomy"
+        );
+        assert_eq!(rule.severity(), LintSeverity::Error);
+    }
+
+    #[test]
+    fn test_r005_fires_for_unknown_tag() {
+        let rule = UnknownTagRule::new(vec!["unit".to_string(), "integration".to_string()]);
+        let entry = create_entry_with_tags(
+            "test_unknown",
+            Some("Test"),
+            None,
+            None,
+            vec!["unknown-tag"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R005");
+        assert_eq!(diagnostics[0].severity, LintSeverity::Error);
+        assert!(diagnostics[0].message.contains("unknown-tag"));
+    }
+
+    #[test]
+    fn test_r005_fires_for_multiple_unknown_tags() {
+        let rule = UnknownTagRule::new(vec!["unit".to_string(), "integration".to_string()]);
+        let entry = create_entry_with_tags(
+            "test_multiple_unknown",
+            Some("Test"),
+            None,
+            None,
+            vec!["unit", "unknown1", "unknown2"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 2);
+        for diag in &diagnostics {
+            assert_eq!(diag.rule_id, "R005");
+        }
+    }
+
+    #[test]
+    fn test_r005_does_not_fire_for_known_tags() {
+        let rule = UnknownTagRule::new(vec![
+            "unit".to_string(),
+            "integration".to_string(),
+            "smoke".to_string(),
+        ]);
+        let entry = create_entry_with_tags(
+            "test_known",
+            Some("Test"),
+            None,
+            None,
+            vec!["unit", "integration"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r005_does_not_fire_for_no_tags() {
+        let rule = UnknownTagRule::new(vec!["unit".to_string()]);
+        let entry = create_entry("test_no_tags", Some("Test"), None, None);
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r005_with_empty_taxonomy() {
+        // Edge case: if allowed_tags is empty, all tags are unknown
+        let rule = UnknownTagRule::new(vec![]);
+        let entry = create_entry_with_tags(
+            "test_empty_taxonomy",
+            Some("Test"),
+            None,
+            None,
+            vec!["unit"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("unit"));
+    }
+
+    #[test]
+    fn test_r005_includes_source_location() {
+        let rule = UnknownTagRule::new(vec!["unit".to_string()]);
+        let entry = create_entry_with_tags(
+            "test_source",
+            Some("Test"),
+            None,
+            Some(("src/test.rs", 42)),
+            vec!["unknown"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file, Some("src/test.rs".to_string()));
+        assert_eq!(diagnostics[0].line, Some(42));
+    }
+
+    // =========================================================================
+    // R006: MissingTagsRule Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r006_rule_properties() {
+        let rule = MissingTagsRule::new();
+
+        assert_eq!(rule.id(), "R006");
+        assert_eq!(rule.description(), "Missing tags - no tags present");
+        assert_eq!(rule.severity(), LintSeverity::Warning);
+    }
+
+    #[test]
+    fn test_r006_fires_for_no_tags() {
+        let rule = MissingTagsRule;
+        let entry = create_entry("test_no_tags", Some("Test"), None, None);
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].rule_id, "R006");
+        assert_eq!(diagnostics[0].severity, LintSeverity::Warning);
+        assert!(diagnostics[0].message.contains("no tags"));
+    }
+
+    #[test]
+    fn test_r006_does_not_fire_for_tags_present() {
+        let rule = MissingTagsRule;
+        let entry =
+            create_entry_with_tags("test_with_tags", Some("Test"), None, None, vec!["unit"]);
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r006_does_not_fire_for_multiple_tags() {
+        let rule = MissingTagsRule;
+        let entry = create_entry_with_tags(
+            "test_multiple_tags",
+            Some("Test"),
+            None,
+            None,
+            vec!["unit", "integration", "smoke"],
+        );
+
+        let diagnostics = rule.check(&entry);
+
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_r006_includes_source_location() {
+        let rule = MissingTagsRule;
+        let entry = create_entry("test_source", Some("Test"), None, Some(("src/test.rs", 50)));
+
+        let diagnostics = rule.check(&entry);
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file, Some("src/test.rs".to_string()));
+        assert_eq!(diagnostics[0].line, Some(50));
+    }
+
+    // =========================================================================
+    // R005 and R006 Interaction Tests
+    // =========================================================================
+
+    #[test]
+    fn test_r005_and_r006_are_independent() {
+        // R005 checks for unknown tags, R006 checks for missing tags
+        // They shouldn't interfere with each other
+        let r005 = UnknownTagRule::new(vec!["unit".to_string()]);
+        let r006 = MissingTagsRule;
+
+        // Entry with no tags - only R006 should fire
+        let entry_no_tags = create_entry("no_tags", Some("Test"), None, None);
+        assert!(r005.check(&entry_no_tags).is_empty());
+        assert_eq!(r006.check(&entry_no_tags).len(), 1);
+
+        // Entry with unknown tag - only R005 should fire
+        let entry_unknown =
+            create_entry_with_tags("unknown", Some("Test"), None, None, vec!["unknown"]);
+        assert_eq!(r005.check(&entry_unknown).len(), 1);
+        assert!(r006.check(&entry_unknown).is_empty());
+
+        // Entry with known tag - neither should fire
+        let entry_known = create_entry_with_tags("known", Some("Test"), None, None, vec!["unit"]);
+        assert!(r005.check(&entry_known).is_empty());
+        assert!(r006.check(&entry_known).is_empty());
     }
 }

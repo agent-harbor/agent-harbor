@@ -15,11 +15,12 @@
 //!
 //! # Configuration Sections
 //!
-//! The configuration file supports three sections:
+//! The configuration file supports four sections:
 //!
 //! - `[toolchain]` - Rust toolchain settings (e.g., nightly channel)
 //! - `[paths]` - Directory and pattern settings for YAML test discovery
 //! - `[defaults]` - Default values for command-line options
+//! - `[taxonomy]` - Tag taxonomy settings for validation
 //!
 //! # Example Configuration
 //!
@@ -36,6 +37,11 @@
 //! [defaults]
 //! warnings_as_errors = false
 //! output_format = "table"
+//! require_known_tags = true
+//! require_tags = true
+//!
+//! [taxonomy]
+//! tags = ["unit", "integration", "smoke", "slow", "database"]
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -78,6 +84,10 @@ pub struct TestCatalogConfig {
     /// Default settings for command-line options.
     #[serde(default)]
     pub defaults: DefaultsConfig,
+
+    /// Taxonomy configuration for tag validation.
+    #[serde(default)]
+    pub taxonomy: TaxonomyConfig,
 }
 
 /// Toolchain configuration section.
@@ -144,6 +154,8 @@ pub struct PathsConfig {
 /// [defaults]
 /// warnings_as_errors = false
 /// output_format = "table"
+/// require_known_tags = true
+/// require_tags = true
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +172,39 @@ pub struct DefaultsConfig {
     /// - `list`: `"table"`, `"json"`, `"md"`
     /// - `export`: `"json"`
     pub output_format: Option<String>,
+
+    /// Require all tags to be in the taxonomy list.
+    ///
+    /// When set to `true` and a `[taxonomy]` section is configured,
+    /// lint rule R005 will fire for any tag not in the allowed list.
+    pub require_known_tags: Option<bool>,
+
+    /// Require at least one tag on every test.
+    ///
+    /// When set to `true`, lint rule R006 will fire for tests with no tags.
+    pub require_tags: Option<bool>,
+}
+
+/// Taxonomy configuration section.
+///
+/// Controls the allowed tag vocabulary for test categorization. When a taxonomy
+/// is configured, tests can be validated against the allowed tag list.
+///
+/// # Example
+///
+/// ```toml
+/// [taxonomy]
+/// tags = ["unit", "integration", "smoke", "slow", "database"]
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaxonomyConfig {
+    /// List of allowed tag slugs.
+    ///
+    /// When this list is non-empty and `require_known_tags` is `true` in
+    /// `[defaults]`, the linter will validate that all tags are in this list.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl TestCatalogConfig {
@@ -226,6 +271,34 @@ impl TestCatalogConfig {
     /// Returns None if not specified (auto-detect nightly).
     pub fn toolchain_channel(&self) -> Option<&str> {
         self.toolchain.channel.as_deref()
+    }
+
+    /// Get the effective require_known_tags setting.
+    ///
+    /// Returns the configured value or the default (false) if not specified.
+    pub fn require_known_tags(&self) -> bool {
+        self.defaults.require_known_tags.unwrap_or(false)
+    }
+
+    /// Get the effective require_tags setting.
+    ///
+    /// Returns the configured value or the default (false) if not specified.
+    pub fn require_tags(&self) -> bool {
+        self.defaults.require_tags.unwrap_or(false)
+    }
+
+    /// Check if taxonomy validation is enabled.
+    ///
+    /// Returns `true` if taxonomy tags are configured and `require_known_tags` is `true`.
+    pub fn has_taxonomy(&self) -> bool {
+        !self.taxonomy.tags.is_empty()
+    }
+
+    /// Get the allowed tags from the taxonomy.
+    ///
+    /// Returns an empty slice if no taxonomy is configured.
+    pub fn taxonomy_tags(&self) -> &[String] {
+        &self.taxonomy.tags
     }
 }
 
@@ -391,6 +464,9 @@ mod tests {
         assert!(config.paths.yaml_patterns.is_none());
         assert!(config.defaults.warnings_as_errors.is_none());
         assert!(config.defaults.output_format.is_none());
+        assert!(config.defaults.require_known_tags.is_none());
+        assert!(config.defaults.require_tags.is_none());
+        assert!(config.taxonomy.tags.is_empty());
     }
 
     #[test]
@@ -535,6 +611,142 @@ yaml_patterns = ["**/*.yml", "**/*.yaml"]
 [defaults]
 warnings_as_errors = true
 output_format = "json"
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        let serialized = config.to_toml().unwrap();
+        let reparsed = TestCatalogConfig::from_toml(&serialized).unwrap();
+        assert_eq!(config, reparsed);
+    }
+
+    // =========================================================================
+    // Taxonomy Configuration Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_taxonomy_config() {
+        let toml = r#"
+[taxonomy]
+tags = ["unit", "integration", "smoke", "slow", "database"]
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        assert_eq!(
+            config.taxonomy.tags,
+            vec!["unit", "integration", "smoke", "slow", "database"]
+        );
+    }
+
+    #[test]
+    fn test_parse_taxonomy_empty_tags() {
+        let toml = r#"
+[taxonomy]
+tags = []
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+        assert!(config.taxonomy.tags.is_empty());
+    }
+
+    #[test]
+    fn test_has_taxonomy_with_tags() {
+        let mut config = TestCatalogConfig::default();
+        config.taxonomy.tags = vec!["unit".to_string(), "integration".to_string()];
+        assert!(config.has_taxonomy());
+    }
+
+    #[test]
+    fn test_has_taxonomy_without_tags() {
+        let config = TestCatalogConfig::default();
+        assert!(!config.has_taxonomy());
+    }
+
+    #[test]
+    fn test_taxonomy_tags_accessor() {
+        let mut config = TestCatalogConfig::default();
+        config.taxonomy.tags = vec!["unit".to_string(), "smoke".to_string()];
+        assert_eq!(config.taxonomy_tags(), &["unit", "smoke"]);
+    }
+
+    #[test]
+    fn test_require_known_tags_default() {
+        let config = TestCatalogConfig::default();
+        assert!(!config.require_known_tags());
+    }
+
+    #[test]
+    fn test_require_known_tags_configured() {
+        let mut config = TestCatalogConfig::default();
+        config.defaults.require_known_tags = Some(true);
+        assert!(config.require_known_tags());
+    }
+
+    #[test]
+    fn test_require_tags_default() {
+        let config = TestCatalogConfig::default();
+        assert!(!config.require_tags());
+    }
+
+    #[test]
+    fn test_require_tags_configured() {
+        let mut config = TestCatalogConfig::default();
+        config.defaults.require_tags = Some(true);
+        assert!(config.require_tags());
+    }
+
+    #[test]
+    fn test_parse_full_config_with_taxonomy() {
+        let toml = r#"
+[toolchain]
+channel = "nightly-2024-01-01"
+
+[paths]
+yaml_tests = "tests/catalog"
+yaml_patterns = ["**/*.yml"]
+
+[defaults]
+warnings_as_errors = true
+output_format = "json"
+require_known_tags = true
+require_tags = true
+
+[taxonomy]
+tags = ["unit", "integration", "smoke"]
+"#;
+        let config = TestCatalogConfig::from_toml(toml).unwrap();
+
+        assert_eq!(
+            config.toolchain.channel,
+            Some("nightly-2024-01-01".to_string())
+        );
+        assert_eq!(config.defaults.require_known_tags, Some(true));
+        assert_eq!(config.defaults.require_tags, Some(true));
+        assert_eq!(config.taxonomy.tags, vec!["unit", "integration", "smoke"]);
+        assert!(config.require_known_tags());
+        assert!(config.require_tags());
+        assert!(config.has_taxonomy());
+    }
+
+    #[test]
+    fn test_taxonomy_unknown_field_rejected() {
+        let toml = r#"
+[taxonomy]
+tags = ["unit"]
+unknown_field = "value"
+"#;
+        let result = TestCatalogConfig::from_toml(toml);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_to_toml_roundtrip_with_taxonomy() {
+        let toml = r#"
+[toolchain]
+channel = "nightly-2024-01-01"
+
+[defaults]
+require_known_tags = true
+require_tags = true
+
+[taxonomy]
+tags = ["unit", "integration", "smoke"]
 "#;
         let config = TestCatalogConfig::from_toml(toml).unwrap();
         let serialized = config.to_toml().unwrap();
