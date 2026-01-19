@@ -78,9 +78,8 @@
 
       imports = [
         ./nix/pre-commit.nix
-        ./nix/rust-toolchain.nix
         ./nix/ah-status-lint.nix
-        ./nix/package-sets.nix
+        ./nix/package-sets
         ./nix/packages.nix
         ./nix/devshell.nix
       ];
