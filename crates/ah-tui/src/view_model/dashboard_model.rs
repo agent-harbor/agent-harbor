@@ -1276,6 +1276,7 @@ impl ViewModel {
                         timestamp: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                         activity: vec![],
                         delivery_status: vec![],
+                        working_dir: None, // Will be set when workspace is prepared
                     };
 
                     // Create and add a task card for this agent instance
@@ -1430,10 +1431,24 @@ impl ViewModel {
 
                         // Launch synchronously (await) to ensure each task gets its own tab
                         match task_manager_clone.launch_task(agent_params).await {
-                            ah_core::task_manager::TaskLaunchResult::Success { session_ids } => {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                working_dirs,
+                            } => {
                                 debug!("Agent task launched successfully: {:?}", session_ids);
                                 // Each launch should return exactly one session_id since we're launching one agent
                                 if let Some(session_id) = session_ids.first() {
+                                    // Set the working directory on the task card immediately
+                                    if let Some(working_dir) = working_dirs.first() {
+                                        if let Ok(mut task_card) = task_card_arc.lock() {
+                                            task_card.task.working_dir = Some(working_dir.clone());
+                                            debug!(
+                                                "Set working directory for task {}: {:?}",
+                                                session_id, working_dir
+                                            );
+                                        }
+                                    }
+
                                     let task_manager_for_session = Arc::clone(&task_manager_clone);
                                     let task_card_for_session = Arc::clone(&task_card_arc);
                                     let settings_for_session = settings_clone.clone();
@@ -5368,21 +5383,54 @@ impl ViewModel {
                 );
 
                 // The index is directly into task_cards (view only generates CopyTaskInfo for task cards)
-                let task_id = self
-                    .task_cards
-                    .get(index)
-                    .and_then(|card_arc| card_arc.lock().ok().map(|card| card.task.id.clone()));
+                // Try to get working directory first, fall back to task ID
+                let card_data = self.task_cards.get(index).and_then(|card_arc| {
+                    card_arc
+                        .lock()
+                        .ok()
+                        .map(|card| (card.task.working_dir.clone(), card.task.id.clone()))
+                });
 
-                if let Some(id) = task_id {
-                    match self.copy_to_clipboard(&id) {
-                        Ok(()) => {
-                            debug!("Successfully copied task ID to clipboard: {}", id);
+                if let Some((working_dir, task_id)) = card_data {
+                    if let Some(dir) = working_dir {
+                        let dir_str = dir.to_string_lossy().to_string();
+                        match self.copy_to_clipboard(&dir_str) {
+                            Ok(()) => {
+                                self.status_bar.status_message =
+                                    Some(format!("Copied working directory: {}", dir_str));
+                                debug!(
+                                    "Successfully copied working directory to clipboard: {}",
+                                    dir_str
+                                );
+                            }
+                            Err(e) => {
+                                self.status_bar.error_message =
+                                    Some(format!("Failed to copy working directory: {}", e));
+                                debug!("Failed to copy working directory to clipboard: {}", e);
+                            }
                         }
-                        Err(e) => {
-                            debug!("Failed to copy to clipboard: {}", e);
+                    } else {
+                        // Fallback to task ID if working_dir not available
+                        match self.copy_to_clipboard(&task_id) {
+                            Ok(()) => {
+                                self.status_bar.status_message = Some(format!(
+                                    "Copied task ID (working dir not ready): {}",
+                                    task_id
+                                ));
+                                debug!(
+                                    "Working directory not available, copied task ID instead: {}",
+                                    task_id
+                                );
+                            }
+                            Err(e) => {
+                                self.status_bar.error_message =
+                                    Some(format!("Failed to copy to clipboard: {}", e));
+                                debug!("Failed to copy to clipboard: {}", e);
+                            }
                         }
                     }
                 } else {
+                    self.status_bar.error_message = Some("No task found to copy".to_string());
                     debug!(
                         "No task found at task_cards index {} (total tasks: {})",
                         index,

@@ -774,8 +774,11 @@ impl Default for TaskLaunchParamsBuilder {
 /// Result of a task launch operation
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskLaunchResult {
-    /// Task launched successfully with the assigned session ID(s)
-    Success { session_ids: Vec<String> },
+    /// Task launched successfully with the assigned session ID(s) and their working directories
+    Success {
+        session_ids: Vec<String>,
+        working_dirs: Vec<std::path::PathBuf>,
+    },
     /// Task launch failed with an error message
     Failure { error: String },
 }
@@ -789,7 +792,7 @@ impl TaskLaunchResult {
     /// Get all session IDs if successful
     pub fn session_ids(&self) -> Option<&[String]> {
         match self {
-            TaskLaunchResult::Success { session_ids } => Some(session_ids),
+            TaskLaunchResult::Success { session_ids, .. } => Some(session_ids),
             TaskLaunchResult::Failure { .. } => None,
         }
     }
@@ -806,7 +809,7 @@ impl TaskLaunchResult {
 impl fmt::Display for TaskLaunchResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TaskLaunchResult::Success { session_ids } => {
+            TaskLaunchResult::Success { session_ids, .. } => {
                 if session_ids.len() == 1 {
                     write!(f, "Session launched successfully: {}", session_ids[0])
                 } else {
@@ -1006,6 +1009,19 @@ pub enum SessionEvent {
         exit_code: Option<i32>,
         /// Signal number if terminated by signal
         signal: Option<i32>,
+        ts: DateTime<Utc>,
+    },
+    /// Workspace prepared for task execution
+    ///
+    /// Emitted after workspace preparation completes successfully, providing
+    /// the working directory path where the agent will execute.
+    WorkspacePrepared {
+        /// The working directory where the agent executes
+        working_dir: PathBuf,
+        /// The working copy mode used (e.g., "worktree", "cow_overlay", "in_place")
+        working_copy: String,
+        /// The snapshot provider used (e.g., "git", "zfs", "btrfs", "none")
+        provider: String,
         ts: DateTime<Utc>,
     },
 }

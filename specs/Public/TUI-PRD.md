@@ -81,7 +81,7 @@ The initially focused element is the top draft task card.
 ##### Completed/Merged Cards (2 lines)
 
 ```
-✓ Task title in card border
+✓ Task title in card border • Copy Button
 Repository • Branch • Agent • Timestamp • Delivery indicators • Summary of changes
 ```
 
@@ -117,7 +117,7 @@ The **summary of changes** shows the total impact across all modified files in V
 ##### Active Cards (5 lines)
 
 ```
-● Task title • Action buttons
+● Task title • Copy Button • Action buttons
 Repository • Branch • Agent • Timestamp • Pause Button • Delete Button
 [Activity Row 1 - fixed height]
 [Activity Row 2 - fixed height]
@@ -125,6 +125,8 @@ Repository • Branch • Agent • Timestamp • Pause Button • Delete Button
 ```
 
 **Pause/Delete Buttons Placement**: In the right-most position of the task metadata line. Reachable by pressing the right arrow key when an active task is focused.
+
+**Copy Button**: A clickable button (represented by the 📋 clipboard icon or similar) appears in the title line of completed, merged, and active task cards. Clicking the copy button copies the task's working directory path to the system clipboard. If no working directory is available, it falls back to copying the task ID. The copy button provides quick access to task workspace paths for use in terminal commands or other applications.
 
 ##### Draft Cards (Variable height)
 
