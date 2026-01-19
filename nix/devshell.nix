@@ -1,0 +1,351 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Flake-parts module for the Agent Harbor development shell.
+#
+# This module defines the devShell using perSystem, following flake-parts conventions.
+# It references packages from nix/packages.nix via self'.packages and self'.legacyPackages.
+
+{ ... }:
+{
+  perSystem =
+    {
+      pkgs,
+      self',
+      config,
+      ...
+    }:
+    let
+      hostIsDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+      hostIsLinux = pkgs.stdenv.hostPlatform.isLinux;
+
+      # AI coding agents from packages.nix
+      aiCodingAgents = self'.legacyPackages.aiCodingAgents;
+
+      # CodeTracer Python recorder from packages.nix
+      codetracerPythonRecorder = self'.legacyPackages.codetracerPythonRecorder;
+
+      # Yarn plugins
+      yarnOutdated = pkgs.fetchurl {
+        # mskelton's redirect for Yarn v4 bundle
+        url = "https://go.mskelton.dev/yarn-outdated/v4";
+        sha256 = "1bhcl1sb8y7x29iy40v2gs23jkw6hyhqc3a3wbcq559jzmfqh49y";
+      };
+
+      # Common packages for all systems
+      commonPackages = aiCodingAgents ++ [
+        config.legacyPackages.rustToolchain
+        config.legacyPackages.rustToolchainNightly # For rustdoc JSON generation (cargo-test-catalog)
+        pkgs.just
+        (pkgs.python3.withPackages (ps: [
+          ps.pyyaml
+          ps.pexpect
+          ps.ptyprocess
+          ps.pytest
+          ps.pyzmq
+          codetracerPythonRecorder
+        ]))
+        pkgs.git
+        pkgs.lazygit
+        pkgs.fossil
+        pkgs.mercurial
+        pkgs.jujutsu
+        pkgs.nodejs # for npx-based docson helper
+        pkgs.yarn-berry # Yarn PnP package manager
+        # Mermaid validation (diagram syntax)
+        (pkgs.nodePackages."@mermaid-js/mermaid-cli")
+        pkgs.noto-fonts
+
+        # Markdown linting & link/prose checking
+        pkgs.nodePackages.markdownlint-cli2
+        pkgs.lychee
+        pkgs.vale
+        pkgs.nodePackages.cspell
+        pkgs.nodePackages.prettier
+        # Commit message linting
+        pkgs.nodePackages."@commitlint/cli"
+        pkgs.shfmt
+        pkgs.taplo
+        pkgs.addlicense
+
+        # Autotools for building C projects (pjdfstest, etc.)
+        pkgs.autoconf
+        pkgs.automake
+        pkgs.libtool
+
+        # pkgs.nodePackages."ajv-cli" # JSON Schema validator
+
+        # WebUI testing
+        # Playwright driver and browsers (bundled system libs for headless testing)
+        pkgs.playwright-driver # The driver itself
+        pkgs.playwright-driver.browsers # Bundled browsers with required libs
+        # Server management utilities for test orchestration
+        pkgs.netcat # For port checking (nc command)
+        pkgs.procps # For process management (pgrep, kill, etc.)
+        pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
+        pkgs.process-compose # Process orchestration for API testing
+
+        # Terminal recording and sharing
+        pkgs.asciinema # Terminal session recorder
+        pkgs.fzf
+        pkgs.sqlite # For examining the databases of Cursor and VS Code
+
+        # ASCII art tools for logo conversion
+        pkgs.chafa
+
+        # Cargo tools
+        pkgs.cargo-outdated
+        pkgs.cargo-nextest
+        pkgs.cargo-insta
+
+        # Pre-commit tool for manual hook execution
+        pkgs.pre-commit
+
+        # OpenSSL for Rust crates that require it
+        pkgs.openssl
+
+        # Network utilities for proxy setup
+        pkgs.netcat
+        # Additional compression libraries for mitmproxy addon
+        pkgs.python3Packages.brotli
+        pkgs.python3Packages.zstandard
+
+        # Filesystem testing
+        self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
+
+        # Native build tooling for Rust crates needing system libs
+        pkgs.pkg-config
+        pkgs.openssl.dev
+        pkgs.zlib.dev
+
+        # CodeTracer Python recorder
+        codetracerPythonRecorder
+
+        # Python package manager for benchmark harnesses
+        pkgs.uv # Fast Python package installer (used by Terminal-Bench, Harbor)
+      ];
+
+      ah-mux-test-tools = [
+        pkgs.ncurses
+        pkgs.tmux
+        pkgs.screen
+        pkgs.zellij
+        pkgs.kitty
+        pkgs.wezterm
+        pkgs.neovim
+        pkgs.vim
+        pkgs.emacs
+      ]
+      ++ pkgs.lib.optionals hostIsLinux [
+        pkgs.tilix
+        pkgs.ghostty
+      ]
+      ++ pkgs.lib.optionals hostIsDarwin [
+        pkgs.iterm2
+      ];
+
+      # Patched wf-recorder for headless Wayland recording
+      # The upstream wf-recorder has a bug where headless wlroots compositors produce
+      # frames with inconsistent colorspace metadata, causing FFmpeg's buffersrc filter
+      # to reject frames after the first one. This patch normalizes colorspace metadata
+      # on every frame before passing to FFmpeg.
+      # See: nix/patches/wf-recorder-headless-colorspace.patch
+      wf-recorder-patched = pkgs.wf-recorder.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          ./patches/wf-recorder-headless-colorspace.patch
+        ];
+      });
+
+      # Cross-platform video tools for testing and recording
+      videoTools = [
+        pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
+        pkgs.mpv # Video player for live streaming
+      ];
+
+      # GUI testing tools for headless environments (Linux-only)
+      # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
+      gui-test-tools = pkgs.lib.optionals hostIsLinux [
+        pkgs.xorg.xorgserver # Xvfb for virtual display
+        pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+        pkgs.weston # Wayland compositor for headless testing
+        # Sway: full-featured wlroots compositor with proper headless output management
+        # (has an active render loop, unlike cage which sleeps when no window is mapped)
+        pkgs.sway
+        pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
+        # (Note: cage sleeps when no window is mapped, making video recording timing-sensitive)
+        pkgs.wayland-utils # wayland-info for verifying Wayland is working
+        wf-recorder-patched # Patched Wayland video recording (fixes headless colorspace bug)
+        pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)
+        # VAAPI support for hardware-accelerated video encoding (required for wl-screenrec)
+        pkgs.libva # VA-API library
+        pkgs.libva-utils # vainfo and other VA-API utilities
+        pkgs.intel-media-driver # Intel VAAPI driver for newer Intel GPUs (Broadwell+)
+      ];
+
+      # Linux-specific packages
+      linuxPackages = (
+        pkgs.lib.optionals hostIsLinux [
+          # Use Chromium on Linux for mermaid-cli's Puppeteer
+          pkgs.chromium
+          # Linux-only filesystem utilities for snapshot functionality
+          pkgs.btrfs-progs # Btrfs utilities for subvolume snapshots
+          # Container runtimes for testing container workloads in sandbox
+          pkgs.docker
+          pkgs.podman
+          pkgs.docker-compose
+          pkgs.incus
+          # System monitoring tools for performance tests
+          pkgs.procps # ps, top, etc. for memory monitoring
+          # TODO: it should be possible to enable mitmproxy on macOS, but there
+          #       is a wrong definition in the upstream derivations at the moment
+          #      (this was broken in a flake update in December 2025; Recheck on the next update)
+          # MITM proxy for inspecting HTTPS traffic
+          pkgs.mitmproxy
+          # Seccomp library for sandboxing functionality
+          pkgs.libseccomp # Required for seccomp-based sandboxing
+          pkgs.pkg-config # Required for libseccomp-sys to find libseccomp
+          # User-mode networking for sandboxed processes
+          pkgs.slirp4netns # Required for --allow-network in sandbox
+        ]
+      );
+
+      # macOS-specific packages
+      #
+      # EXTERNAL DEPENDENCY: macFUSE (not nix-managed)
+      # For FUSE host builds on macOS, macFUSE must be installed separately:
+      #   - Install from: https://osxfuse.github.io/
+      #   - Or via Homebrew: brew install macfuse
+      # macFUSE requires a kernel extension which cannot be managed through nix
+      # due to macOS security requirements (kext approval in System Settings).
+      #
+      darwinPackages = pkgs.lib.optionals hostIsDarwin [
+        # Xcode environment wrapper
+        (pkgs.xcodeenv.composeXcodeWrapper {
+          versions = [ "16.0" ]; # Match your installed Xcode version
+        })
+        # Apple SDK frameworks
+        # pkgs.darwin.apple_sdk.frameworks.CoreFoundation
+        # pkgs.darwin.apple_sdk.frameworks.Security
+        # macOS-specific tools
+        pkgs.lima # Linux virtual machines on macOS
+        # Xcode project generation
+        pkgs.xcodegen
+        # Provide a reproducible Chrome for Puppeteer on macOS (unfree)
+        pkgs.google-chrome
+      ];
+
+      # All packages combined
+      allPackages =
+        commonPackages
+        ++ linuxPackages
+        ++ darwinPackages
+        ++ config.pre-commit.settings.enabledPackages
+        ++ ah-mux-test-tools
+        ++ videoTools
+        ++ gui-test-tools;
+
+      # Platform-specific shell hook additions
+      exportLinuxEnvVars =
+        if hostIsLinux then
+          ''
+            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-linux/chrome"
+            export PUPPETEER_EXECUTABLE_PATH="${pkgs.chromium}/bin/chromium"
+            # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
+            export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
+          ''
+        else
+          "";
+
+      exportDarwinEnvVars =
+        if hostIsDarwin then
+          ''
+            # Clean up environment variables that might point to wrong tools
+            unset DEVELOPER_DIR
+            unset SDKROOT
+            export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE="${pkgs.playwright-driver.browsers}/chromium-1181/chrome-mac/Chromium.app/Contents/MacOS/Chromium"
+            export PUPPETEER_EXECUTABLE_PATH="${pkgs.google-chrome}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+            # SIP-safe sandbox tools for DYLD_INSERT_LIBRARIES injection
+            # macOS SIP (System Integrity Protection) strips DYLD_INSERT_LIBRARIES from
+            # binaries under /bin, /usr/bin, etc. This directory provides Nix-compiled
+            # equivalents that don't have this limitation.
+            export AH_SANDBOX_TOOLS_DIR="${self'.packages.sandbox-tools}"
+
+            # Include macFUSE's pkg-config path for FUSE host builds
+            # macFUSE is an external dependency (kernel extension) that can't be nix-managed
+            # Note: nix's pkg-config wrapper uses PKG_CONFIG_PATH_FOR_TARGET, not PKG_CONFIG_PATH
+            export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            export PKG_CONFIG_PATH_FOR_TARGET="/usr/local/lib/pkgconfig''${PKG_CONFIG_PATH_FOR_TARGET:+:$PKG_CONFIG_PATH_FOR_TARGET}"
+          ''
+        else
+          "";
+
+    in
+    {
+      devShells.default = pkgs.mkShell {
+        buildInputs = allPackages;
+
+        shellHook = ''
+          export PATH="$PATH:$PWD/target/debug"
+
+          # Make GCC runtime libraries available for pip-installed packages with native extensions
+          # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
+          # to be available in standard FHS paths, but NixOS doesn't use FHS.
+          export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+          # Install git pre-commit hook invoking our Nix-defined hooks
+          ${config.pre-commit.settings.installationScript}
+
+          # Set default license for addlicense tool
+          export ADDLICENSE_LICENSE="AGPL-3.0-only"
+
+          # Load Yarn plugins
+          export YARN_PLUGINS="${yarnOutdated}"
+          echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
+
+          echo "Agent harbor development environment loaded${
+            if hostIsDarwin then
+              " (macOS)"
+            else if hostIsLinux then
+              " (Linux)"
+            else
+              ""
+          }"
+
+          # Playwright setup (use Nix-provided browsers, skip runtime downloads)
+          export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+          export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+          export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+          export PLAYWRIGHT_NODEJS_PATH="${pkgs.nodejs}/bin/node"
+
+          ${exportLinuxEnvVars}
+          ${exportDarwinEnvVars}
+
+          export PUPPETEER_PRODUCT=chrome
+          # Use the Nix-provided browser path (fully reproducible)
+
+          # Convenience function for Docson
+          docson () {
+            if command -v docson >/dev/null 2>&1; then
+              command docson "$@"
+              return
+            fi
+            if [ -n "''${IN_NIX_SHELL:-}" ]; then
+              echo "Docson is not available in this Nix dev shell. Add it to flake.nix (or choose an alternative) — no fallbacks allowed." >&2
+              return 127
+            fi
+            if command -v npx >/dev/null 2>&1; then
+              npx -y docson "$@"
+            else
+              echo "Docson not found and npx unavailable. Install Docson or enter nix develop with it provisioned." >&2
+              return 127
+            fi
+          }
+          echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
+          echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
+          echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
+        '';
+      };
+    };
+}
