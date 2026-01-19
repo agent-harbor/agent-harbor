@@ -86,6 +86,7 @@ fn create_fully_populated_entry() -> CatalogEntry {
             line: 42,
         }),
         origin: Origin::Rustdoc,
+        origin_ref: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn create_minimal_entry() -> CatalogEntry {
         attrs: TestAttrs::default(),
         source: None,
         origin: Origin::Rustdoc,
+        origin_ref: None,
     }
 }
 
@@ -876,6 +878,7 @@ fn test_full_catalog_roundtrip() -> Result<()> {
             },
             source: None,
             origin: Origin::Rustdoc,
+            origin_ref: None,
         },
     ];
 

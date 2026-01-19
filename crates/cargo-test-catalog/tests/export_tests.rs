@@ -282,6 +282,7 @@ fn test_export_produces_valid_json() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let result = match execute_export(&config) {
@@ -380,6 +381,7 @@ fn test_export_includes_all_tests() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let result = execute_export(&config)?;
@@ -507,6 +509,7 @@ fn test_export_includes_metadata() -> Result<()> {
         format: "json".to_string(),
         toolchain: Some(toolchain.clone()),
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     execute_export(&config)?;
@@ -600,6 +603,7 @@ fn test_export_without_toolchain() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     execute_export(&config)?;
@@ -726,6 +730,7 @@ fn test_export_multiple_crates() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let result = execute_export(&config)?;
@@ -785,6 +790,7 @@ fn test_export_empty_workspace() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let result = execute_export(&config)?;
@@ -829,6 +835,7 @@ fn test_export_output_determinism() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let config_2 = ExportConfig {
@@ -837,6 +844,7 @@ fn test_export_output_determinism() -> Result<()> {
         format: "json".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     execute_export(&config_1)?;
@@ -895,6 +903,7 @@ fn test_export_unsupported_format() -> Result<()> {
         format: "yaml".to_string(),
         toolchain: None,
         filter_config: FilterConfig::default(),
+        yaml_path: None,
     };
 
     let result = execute_export(&config);
