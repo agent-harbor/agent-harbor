@@ -488,12 +488,17 @@
                   ];
                 });
 
-                # GUI testing tools for headless environments
-                gui-test-tools = [
-                  pkgs.xorg.xorgserver # Xvfb for virtual display
-                  pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+                # Cross-platform video tools for testing and recording
+                videoTools = [
                   pkgs.ffmpeg-full # Video recording/streaming (includes x11grab for X11 capture)
                   pkgs.mpv # Video player for live streaming
+                ];
+
+                # GUI testing tools for headless environments (Linux-only)
+                # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
+                gui-test-tools = pkgs.lib.optionals hostIsLinux [
+                  pkgs.xorg.xorgserver # Xvfb for virtual display
+                  pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
                   pkgs.weston # Wayland compositor for headless testing
                   pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
                   pkgs.wayland-utils # wayland-info for verifying Wayland is working
@@ -564,6 +569,7 @@
                   ++ darwinPackages
                   ++ config.allSystems.${system}.pre-commit.settings.enabledPackages
                   ++ ah-mux-test-tools
+                  ++ videoTools
                   ++ gui-test-tools;
 
                 # Platform-specific shell hook additions
