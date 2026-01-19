@@ -861,6 +861,7 @@ mod tests {
     #[test]
     fn test_format_table_long_mode() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "pkg/lib:pkg::test".to_string(),
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
@@ -913,6 +914,7 @@ mod tests {
     #[test]
     fn test_format_json_long_includes_details() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "pkg/lib:pkg::test".to_string(),
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
@@ -975,6 +977,7 @@ mod tests {
     #[test]
     fn test_format_markdown_escapes_pipe() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "pkg/lib:pkg::test".to_string(),
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
@@ -1002,6 +1005,7 @@ mod tests {
     #[test]
     fn test_format_markdown_long_mode() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "pkg/lib:pkg::test".to_string(),
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
@@ -1035,6 +1039,7 @@ mod tests {
     fn create_test_entry(path: &str, tags: Vec<&str>, summary: Option<&str>) -> CatalogEntry {
         CatalogEntry {
             id: format!("pkg/lib:pkg::{}", path),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),

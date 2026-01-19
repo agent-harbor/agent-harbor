@@ -364,8 +364,10 @@ pub fn extract_catalog_entries(parsed_crates: &[ParsedCrate]) -> Result<Vec<Cata
 
         // Convert each test to a catalog entry
         for test in tests {
-            let entry =
+            let mut entry =
                 CatalogEntry::from_test_function(test, &package_name, &target_kind, &target_name);
+            // Compute and populate the id_hash for deterministic sharding
+            entry.id_hash = Some(entry.compute_id_hash());
             entries.push(entry);
         }
     }
@@ -421,7 +423,9 @@ pub fn extract_yaml_catalog_entries(yaml_path: &Path) -> Result<Vec<CatalogEntry
             .cloned()
             .unwrap_or_else(|| yaml_path.to_path_buf());
 
-        let entry = CatalogEntry::from_external_test(test, &yaml_file);
+        let mut entry = CatalogEntry::from_external_test(test, &yaml_file);
+        // Compute and populate the id_hash for deterministic sharding
+        entry.id_hash = Some(entry.compute_id_hash());
         entries.push(entry);
     }
 
@@ -785,6 +789,7 @@ mod tests {
         let rustdoc_entries = vec![
             CatalogEntry {
                 id: "pkg/lib:pkg::test_a".to_string(),
+                id_hash: None,
                 package: "pkg".to_string(),
                 target_kind: "lib".to_string(),
                 target_name: "pkg".to_string(),
@@ -802,6 +807,7 @@ mod tests {
             },
             CatalogEntry {
                 id: "pkg/lib:pkg::test_b".to_string(),
+                id_hash: None,
                 package: "pkg".to_string(),
                 target_kind: "lib".to_string(),
                 target_name: "pkg".to_string(),
@@ -834,6 +840,7 @@ mod tests {
 
         let yaml_entries = vec![CatalogEntry {
             id: "ext/api_smoke".to_string(),
+            id_hash: None,
             package: "external".to_string(),
             target_kind: "external".to_string(),
             target_name: "api_smoke".to_string(),
@@ -866,6 +873,7 @@ mod tests {
 
         let rustdoc_entries = vec![CatalogEntry {
             id: "pkg/lib:pkg::test_rust".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -884,6 +892,7 @@ mod tests {
 
         let yaml_entries = vec![CatalogEntry {
             id: "ext/test_external".to_string(),
+            id_hash: None,
             package: "external".to_string(),
             target_kind: "external".to_string(),
             target_name: "test_external".to_string(),
@@ -922,6 +931,7 @@ mod tests {
         // because YAML IDs are prefixed with ext/, but we test the detection)
         let rustdoc_entries = vec![CatalogEntry {
             id: "duplicate_id".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -940,6 +950,7 @@ mod tests {
 
         let yaml_entries = vec![CatalogEntry {
             id: "duplicate_id".to_string(),
+            id_hash: None,
             package: "external".to_string(),
             target_kind: "external".to_string(),
             target_name: "test".to_string(),
@@ -970,6 +981,7 @@ mod tests {
         // Verify that YAML tests with ext/ prefix don't collide with rustdoc tests
         let rustdoc_entries = vec![CatalogEntry {
             id: "my_crate/lib:my_crate::api_smoke".to_string(), // Rustdoc ID format
+            id_hash: None,
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
             target_name: "my_crate".to_string(),
@@ -988,6 +1000,7 @@ mod tests {
 
         let yaml_entries = vec![CatalogEntry {
             id: "ext/api_smoke".to_string(), // YAML ID format with ext/ prefix
+            id_hash: None,
             package: "external".to_string(),
             target_kind: "external".to_string(),
             target_name: "api_smoke".to_string(),
@@ -1024,6 +1037,7 @@ mod tests {
 
         let rustdoc_entries = vec![CatalogEntry {
             id: "pkg/lib:pkg::test_rust".to_string(),
+            id_hash: None,
             package: "pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "pkg".to_string(),
@@ -1045,6 +1059,7 @@ mod tests {
 
         let yaml_entries = vec![CatalogEntry {
             id: "ext/test_yaml".to_string(),
+            id_hash: None,
             package: "external".to_string(),
             target_kind: "external".to_string(),
             target_name: "test_yaml".to_string(),

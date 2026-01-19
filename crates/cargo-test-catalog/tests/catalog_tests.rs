@@ -60,6 +60,7 @@ fn panic_with_log(prefix: &str, log: &Path) -> ! {
 fn create_fully_populated_entry() -> CatalogEntry {
     CatalogEntry {
         id: "my_crate/test:integration_tests::auth::test_login_success".to_string(),
+        id_hash: None,
         package: "my_crate".to_string(),
         target_kind: "test".to_string(),
         target_name: "integration_tests".to_string(),
@@ -94,6 +95,7 @@ fn create_fully_populated_entry() -> CatalogEntry {
 fn create_minimal_entry() -> CatalogEntry {
     CatalogEntry {
         id: "pkg/lib:pkg::test_basic".to_string(),
+        id_hash: None,
         package: "pkg".to_string(),
         target_kind: "lib".to_string(),
         target_name: "pkg".to_string(),
@@ -862,6 +864,7 @@ fn test_full_catalog_roundtrip() -> Result<()> {
         create_fully_populated_entry(),
         CatalogEntry {
             id: "other/test:tests::test_third".to_string(),
+            id_hash: None,
             package: "other".to_string(),
             target_kind: "test".to_string(),
             target_name: "tests".to_string(),
@@ -907,6 +910,287 @@ fn test_full_catalog_roundtrip() -> Result<()> {
     }
 
     append_to_log(&log, "Full catalog round-trip verified")?;
+
+    Ok(())
+}
+
+// =============================================================================
+// Test: id_hash Field for CI Sharding
+// =============================================================================
+
+/// Test that catalog entries include id_hash when exported.
+///
+/// Verifies that the `id_hash` field is present and is a valid u64 when
+/// the entry is serialized to JSON. This hash is used for deterministic
+/// sharding in CI pipelines.
+#[test]
+fn test_catalog_includes_id_hash() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "catalog-includes-id-hash");
+
+    append_to_log(&log, "Testing catalog includes id_hash field...")?;
+
+    let mut entry = create_minimal_entry();
+    // Compute and set the id_hash as would happen during export
+    entry.id_hash = Some(entry.compute_id_hash());
+
+    let json = serde_json::to_string_pretty(&entry)?;
+    append_to_log(&log, &format!("Serialized JSON:\n{}", json))?;
+
+    let json_value: serde_json::Value = serde_json::from_str(&json)?;
+
+    // Verify id_hash is present
+    assert!(
+        json_value.get("id_hash").is_some(),
+        "id_hash field should be present when populated"
+    );
+
+    // Verify it's a valid number
+    let id_hash = json_value["id_hash"].as_u64().expect("id_hash should be a u64");
+    assert!(id_hash > 0, "id_hash should be a non-zero value");
+
+    append_to_log(&log, &format!("id_hash value: {}", id_hash))?;
+
+    // Verify round-trip
+    let deserialized: CatalogEntry = serde_json::from_str(&json)?;
+    assert_eq!(
+        deserialized.id_hash, entry.id_hash,
+        "id_hash should round-trip correctly"
+    );
+
+    append_to_log(&log, "id_hash field verified")?;
+
+    Ok(())
+}
+
+/// Test that id_hash is deterministic - same ID produces same hash.
+///
+/// This is critical for CI sharding because tests must consistently
+/// be assigned to the same shard across different runs.
+#[test]
+fn test_id_hash_is_deterministic() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "id-hash-deterministic");
+
+    append_to_log(&log, "Testing id_hash is deterministic...")?;
+
+    let entry = create_fully_populated_entry();
+
+    // Compute hash multiple times
+    let hash1 = entry.compute_id_hash();
+    let hash2 = entry.compute_id_hash();
+    let hash3 = entry.compute_id_hash();
+
+    assert_eq!(hash1, hash2, "Hash should be identical on multiple calls");
+    assert_eq!(hash2, hash3, "Hash should be identical on multiple calls");
+
+    append_to_log(
+        &log,
+        &format!("Hash value: {} (consistent across 3 calls)", hash1),
+    )?;
+
+    // Create an identical entry and verify it produces the same hash
+    let entry_copy = create_fully_populated_entry();
+    let hash_copy = entry_copy.compute_id_hash();
+
+    assert_eq!(
+        hash1, hash_copy,
+        "Identical entries should produce identical hashes"
+    );
+
+    append_to_log(&log, "Determinism verified")?;
+
+    Ok(())
+}
+
+/// Test that different IDs produce different hashes.
+///
+/// While hash collisions are possible, different IDs should generally
+/// produce different hashes to enable proper test distribution.
+#[test]
+fn test_id_hash_differs_for_different_ids() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "id-hash-uniqueness");
+
+    append_to_log(&log, "Testing id_hash differs for different IDs...")?;
+
+    // Create entries with different IDs
+    let entry1 = CatalogEntry {
+        id: "crate_a/lib:crate_a::test_one".to_string(),
+        id_hash: None,
+        package: "crate_a".to_string(),
+        target_kind: "lib".to_string(),
+        target_name: "crate_a".to_string(),
+        path: "test_one".to_string(),
+        summary: None,
+        details_markdown: None,
+        tags: vec![],
+        owner: None,
+        ticket: None,
+        timeout: None,
+        attrs: TestAttrs::default(),
+        source: None,
+        origin: Origin::Rustdoc,
+        origin_ref: None,
+    };
+
+    let entry2 = CatalogEntry {
+        id: "crate_a/lib:crate_a::test_two".to_string(),
+        id_hash: None,
+        package: "crate_a".to_string(),
+        target_kind: "lib".to_string(),
+        target_name: "crate_a".to_string(),
+        path: "test_two".to_string(),
+        summary: None,
+        details_markdown: None,
+        tags: vec![],
+        owner: None,
+        ticket: None,
+        timeout: None,
+        attrs: TestAttrs::default(),
+        source: None,
+        origin: Origin::Rustdoc,
+        origin_ref: None,
+    };
+
+    let entry3 = CatalogEntry {
+        id: "crate_b/lib:crate_b::test_one".to_string(),
+        id_hash: None,
+        package: "crate_b".to_string(),
+        target_kind: "lib".to_string(),
+        target_name: "crate_b".to_string(),
+        path: "test_one".to_string(),
+        summary: None,
+        details_markdown: None,
+        tags: vec![],
+        owner: None,
+        ticket: None,
+        timeout: None,
+        attrs: TestAttrs::default(),
+        source: None,
+        origin: Origin::Rustdoc,
+        origin_ref: None,
+    };
+
+    let hash1 = entry1.compute_id_hash();
+    let hash2 = entry2.compute_id_hash();
+    let hash3 = entry3.compute_id_hash();
+
+    append_to_log(
+        &log,
+        &format!(
+            "Hash values:\n  entry1: {}\n  entry2: {}\n  entry3: {}",
+            hash1, hash2, hash3
+        ),
+    )?;
+
+    assert_ne!(
+        hash1, hash2,
+        "Different test paths should produce different hashes"
+    );
+    assert_ne!(
+        hash1, hash3,
+        "Different packages should produce different hashes"
+    );
+    assert_ne!(
+        hash2, hash3,
+        "Different test paths in different packages should produce different hashes"
+    );
+
+    append_to_log(&log, "Hash uniqueness verified")?;
+
+    Ok(())
+}
+
+/// Test that id_hash can be used for sharding calculations.
+///
+/// Demonstrates how the hash can distribute tests across shards.
+#[test]
+fn test_id_hash_sharding_distribution() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "id-hash-sharding");
+
+    append_to_log(&log, "Testing id_hash sharding distribution...")?;
+
+    // Create a set of test entries
+    let test_ids = vec![
+        "pkg/lib:pkg::test_1",
+        "pkg/lib:pkg::test_2",
+        "pkg/lib:pkg::test_3",
+        "pkg/lib:pkg::test_4",
+        "pkg/lib:pkg::test_5",
+        "pkg/lib:pkg::test_6",
+        "pkg/lib:pkg::test_7",
+        "pkg/lib:pkg::test_8",
+        "pkg/lib:pkg::test_9",
+        "pkg/lib:pkg::test_10",
+    ];
+
+    let entries: Vec<CatalogEntry> = test_ids
+        .iter()
+        .map(|id| CatalogEntry {
+            id: id.to_string(),
+            id_hash: None,
+            package: "pkg".to_string(),
+            target_kind: "lib".to_string(),
+            target_name: "pkg".to_string(),
+            path: id.split("::").last().unwrap().to_string(),
+            summary: None,
+            details_markdown: None,
+            tags: vec![],
+            owner: None,
+            ticket: None,
+            timeout: None,
+            attrs: TestAttrs::default(),
+            source: None,
+            origin: Origin::Rustdoc,
+            origin_ref: None,
+        })
+        .collect();
+
+    // Simulate sharding into 3 partitions
+    let num_shards = 3u64;
+    let mut shard_counts = [0usize; 3];
+
+    for entry in &entries {
+        let hash = entry.compute_id_hash();
+        let shard = (hash % num_shards) as usize;
+        shard_counts[shard] += 1;
+        append_to_log(
+            &log,
+            &format!("  {} -> hash {} -> shard {}", entry.id, hash, shard + 1),
+        )?;
+    }
+
+    append_to_log(
+        &log,
+        &format!(
+            "Shard distribution: shard1={}, shard2={}, shard3={}",
+            shard_counts[0], shard_counts[1], shard_counts[2]
+        ),
+    )?;
+
+    // Verify all tests are assigned to some shard
+    let total_assigned: usize = shard_counts.iter().sum();
+    assert_eq!(
+        total_assigned,
+        entries.len(),
+        "All tests should be assigned to a shard"
+    );
+
+    // Verify reasonable distribution (not all in one shard)
+    // With 10 tests and 3 shards, we expect roughly 3-4 tests per shard
+    // Allow some variance but not extreme imbalance
+    for (i, &count) in shard_counts.iter().enumerate() {
+        assert!(
+            count > 0,
+            "Shard {} should have at least one test (got {})",
+            i + 1,
+            count
+        );
+    }
+
+    append_to_log(&log, "Sharding distribution verified")?;
 
     Ok(())
 }

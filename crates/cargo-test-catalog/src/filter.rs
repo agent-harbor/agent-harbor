@@ -350,6 +350,7 @@ pub fn parse_origin(s: &str) -> Result<Origin> {
 /// let entries = vec![
 ///     CatalogEntry {
 ///         id: "my_crate/lib:my_crate::test_foo".to_string(),
+///         id_hash: None,
 ///         package: "my_crate".to_string(),
 ///         target_kind: "lib".to_string(),
 ///         target_name: "my_crate".to_string(),
@@ -594,6 +595,7 @@ mod tests {
     ) -> CatalogEntry {
         CatalogEntry {
             id: id.to_string(),
+            id_hash: None,
             package: package.to_string(),
             target_kind: target_kind.to_string(),
             target_name: target_name.to_string(),

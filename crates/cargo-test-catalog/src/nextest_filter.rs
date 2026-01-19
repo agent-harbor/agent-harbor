@@ -134,6 +134,7 @@ pub struct NextestFilterConfig {
 /// let entries = vec![
 ///     CatalogEntry {
 ///         id: "ext/api_smoke".to_string(),
+///         id_hash: None,
 ///         package: "external".to_string(),
 ///         target_kind: "external".to_string(),
 ///         target_name: "api_smoke".to_string(),
@@ -420,6 +421,7 @@ mod tests {
     #[test]
     fn test_entry_to_test_name_external_yaml() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "ext/api_smoke".to_string(),
             package: "external".to_string(),
             target_kind: "external".to_string(),
@@ -443,6 +445,7 @@ mod tests {
     #[test]
     fn test_entry_to_test_name_external_yaml_with_underscores() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "ext/db_migration_test".to_string(),
             package: "external".to_string(),
             target_kind: "external".to_string(),
@@ -466,6 +469,7 @@ mod tests {
     #[test]
     fn test_entry_to_test_name_rustdoc_simple() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "my_crate/lib:my_crate::test_foo".to_string(),
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
@@ -489,6 +493,7 @@ mod tests {
     #[test]
     fn test_entry_to_test_name_rustdoc_nested() {
         let entry = CatalogEntry {
+            id_hash: None,
             id: "my_crate/lib:my_crate::tests::unit::test_foo".to_string(),
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
@@ -526,6 +531,7 @@ mod tests {
     #[test]
     fn test_generate_filter_expression_single_external() {
         let entries = vec![CatalogEntry {
+            id_hash: None,
             id: "ext/api_smoke".to_string(),
             package: "external".to_string(),
             target_kind: "external".to_string(),
@@ -550,6 +556,7 @@ mod tests {
     #[test]
     fn test_generate_filter_expression_single_rustdoc() {
         let entries = vec![CatalogEntry {
+            id_hash: None,
             id: "my_crate/lib:my_crate::test_foo".to_string(),
             package: "my_crate".to_string(),
             target_kind: "lib".to_string(),
@@ -575,6 +582,7 @@ mod tests {
     fn test_generate_filter_expression_multiple() {
         let entries = vec![
             CatalogEntry {
+                id_hash: None,
                 id: "ext/api_smoke".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -592,6 +600,7 @@ mod tests {
                 origin_ref: None,
             },
             CatalogEntry {
+                id_hash: None,
                 id: "ext/db_migration".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -621,6 +630,7 @@ mod tests {
     fn test_generate_filter_expression_mixed_origins() {
         let entries = vec![
             CatalogEntry {
+                id_hash: None,
                 id: "ext/api_smoke".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -638,6 +648,7 @@ mod tests {
                 origin_ref: None,
             },
             CatalogEntry {
+                id_hash: None,
                 id: "my_crate/lib:my_crate::test_foo".to_string(),
                 package: "my_crate".to_string(),
                 target_kind: "lib".to_string(),
@@ -667,6 +678,7 @@ mod tests {
     fn test_generate_filter_expression_special_chars_in_name() {
         // Test that special regex characters in test names are properly escaped
         let entries = vec![CatalogEntry {
+            id_hash: None,
             id: "ext/test.with.dots".to_string(),
             package: "external".to_string(),
             target_kind: "external".to_string(),
@@ -738,6 +750,7 @@ mod tests {
         // Simulate filtering by tag and generating expression
         let all_entries = vec![
             CatalogEntry {
+                id_hash: None,
                 id: "ext/api_smoke".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -755,6 +768,7 @@ mod tests {
                 origin_ref: None,
             },
             CatalogEntry {
+                id_hash: None,
                 id: "ext/db_migration".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -772,6 +786,7 @@ mod tests {
                 origin_ref: None,
             },
             CatalogEntry {
+                id_hash: None,
                 id: "ext/heavy_computation".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -812,6 +827,7 @@ mod tests {
     fn test_filter_and_generate_external_only() {
         let all_entries = vec![
             CatalogEntry {
+                id_hash: None,
                 id: "ext/api_smoke".to_string(),
                 package: "external".to_string(),
                 target_kind: "external".to_string(),
@@ -829,6 +845,7 @@ mod tests {
                 origin_ref: None,
             },
             CatalogEntry {
+                id_hash: None,
                 id: "my_crate/lib:my_crate::test_foo".to_string(),
                 package: "my_crate".to_string(),
                 target_kind: "lib".to_string(),
@@ -866,6 +883,7 @@ mod tests {
     #[test]
     fn test_filter_and_generate_no_matches() {
         let all_entries = vec![CatalogEntry {
+            id_hash: None,
             id: "ext/api_smoke".to_string(),
             package: "external".to_string(),
             target_kind: "external".to_string(),

@@ -97,6 +97,7 @@ use crate::lint::{LintDiagnostic, LintRule, LintSeverity};
 /// // Entry with no docs will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_no_docs".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -206,6 +207,7 @@ impl LintRule for MissingDocsRule {
 /// // Entry with details but no summary will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_no_summary".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -336,6 +338,7 @@ pub const MAX_SLUG_LENGTH: usize = 32;
 /// // Entry with invalid tag will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_invalid_tag".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -472,6 +475,7 @@ impl LintRule for InvalidSlugRule {
 /// // Entry with duplicate tags will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_dup_tags".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -612,6 +616,7 @@ impl LintRule for DuplicateTagsRule {
 /// // Entry with unknown tag will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_unknown_tag".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -750,6 +755,7 @@ impl LintRule for UnknownTagRule {
 /// // Entry with no tags will trigger the rule
 /// let entry = CatalogEntry {
 ///     id: "pkg/lib:pkg::test_no_tags".to_string(),
+///     id_hash: None,
 ///     package: "pkg".to_string(),
 ///     target_kind: "lib".to_string(),
 ///     target_name: "pkg".to_string(),
@@ -857,6 +863,7 @@ mod tests {
     ) -> CatalogEntry {
         CatalogEntry {
             id: id.to_string(),
+            id_hash: None,
             package: "test_pkg".to_string(),
             target_kind: "lib".to_string(),
             target_name: "test_pkg".to_string(),
