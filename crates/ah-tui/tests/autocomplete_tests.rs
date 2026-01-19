@@ -50,7 +50,7 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
 
 /// Verifies autocomplete navigation wraps around at list boundaries.
 #[tokio::test]
-async fn autocomplete_navigation_wraps_for_keyboard_operations() {
+async fn autocomplete_navigation_does_not_wrap_for_keyboard_operations() {
     let mut vm = common::build_view_model();
     prepare_autocomplete(&mut vm, '/', "test").await;
 
@@ -82,26 +82,47 @@ async fn autocomplete_navigation_wraps_for_keyboard_operations() {
         "selection should move to third item"
     );
 
-    // Next move should wrap to first entry
+    // Next move should NOT wrap; it should stay on the last entry
     assert!(
         vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &dummy_key),
-        "MoveToNextLine should wrap selection"
+        "MoveToNextLine should still be consumed by autocomplete at end"
     );
     let state = vm.autocomplete.menu_state().expect("menu remains open after wrapping");
     assert_eq!(
-        state.selected_index, 0,
-        "selection should wrap to first item"
+        state.selected_index, 2,
+        "selection should not wrap past last item"
     );
 
-    // Previous movement should also wrap backwards
+    // Previous movement should move selection backwards (no wrapping)
     assert!(
         vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousField, &dummy_key),
         "MoveToPreviousField should move selection backwards"
     );
     let state = vm.autocomplete.menu_state().expect("menu remains open after previous movement");
     assert_eq!(
-        state.selected_index, 2,
-        "selection should wrap to last item"
+        state.selected_index, 1,
+        "selection should move back to second item"
+    );
+
+    // Move to first item, then ensure it doesn't wrap backwards
+    assert!(
+        vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousField, &dummy_key),
+        "MoveToPreviousField should move selection backwards again"
+    );
+    let state = vm.autocomplete.menu_state().expect("menu remains open after previous movement");
+    assert_eq!(
+        state.selected_index, 0,
+        "selection should now be first item"
+    );
+
+    assert!(
+        vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousField, &dummy_key),
+        "MoveToPreviousField should be consumed at start"
+    );
+    let state = vm.autocomplete.menu_state().expect("menu remains open after start");
+    assert_eq!(
+        state.selected_index, 0,
+        "selection should not wrap past first item"
     );
 }
 
@@ -128,6 +149,108 @@ async fn caret_movement_closes_autocomplete_menu() {
 }
 
 /// Verifies mouse click commits selected autocomplete entry.
+#[tokio::test]
+async fn autocomplete_trigger_requires_whitespace_token_boundary() {
+    let mut vm = common::build_view_model();
+
+    // Set focus to the draft card's description field
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    // Populate cache with known workflow items
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.workflows = Some(vec!["test-workflow".to_string()]);
+        cache_state.refresh_in_progress = false;
+        cache_state.last_update = Some(std::time::Instant::now());
+    }
+
+    // Type "hello/test" (no whitespace before '/'): should NOT trigger dropdown
+    for ch in "hello/test".chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "trigger should not activate unless preceded by whitespace or start of input"
+    );
+}
+
+#[test]
+fn workspace_terms_autocomplete_does_not_trigger_after_backtick() {
+    let mut vm = common::build_view_model_with_terms(vec!["helloWorld".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Typing `h would previously trigger workspace-terms completion for "helloWorld".
+    vm.handle_char_input('`');
+    vm.handle_char_input('h');
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "workspace terms dropdown should not open for tokens starting with backtick"
+    );
+    assert!(
+        vm.autocomplete.ghost_state().is_none(),
+        "workspace terms ghost text should not appear for tokens starting with backtick"
+    );
+}
+
+#[tokio::test]
+async fn esc_dismisses_dropdown_without_changing_text() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '/', "test").await;
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let before = card.description.lines().join("\n");
+    assert!(vm.autocomplete.is_open(), "menu should be open before Esc");
+
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(esc),
+        "Esc should be handled while menu is open"
+    );
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let after = card.description.lines().join("\n");
+    assert_eq!(after, before, "Esc should not modify typed text");
+    assert!(
+        !vm.autocomplete.is_open(),
+        "menu should be closed after Esc"
+    );
+}
+
+#[tokio::test]
+async fn space_closes_dropdown_and_inserts_space_without_accepting() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '/', "test").await;
+
+    assert!(
+        vm.autocomplete.is_open(),
+        "menu should be open before space"
+    );
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(space),
+        "space should be handled as character input"
+    );
+
+    assert!(
+        !vm.autocomplete.is_open(),
+        "menu should be closed after space"
+    );
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert_eq!(
+        text, "/test ",
+        "space should be inserted and no suggestion should be auto-accepted"
+    );
+}
+
 #[tokio::test]
 async fn mouse_selection_commits_autocomplete_entry() {
     // Arrange: Set up the view model with a known set of workflow items

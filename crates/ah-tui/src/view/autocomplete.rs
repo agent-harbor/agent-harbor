@@ -70,7 +70,10 @@ pub fn render_autocomplete(
     };
 
     let visible_results = &menu_state.results[start..end];
-    let menu_height = visible_results.len().max(1) as u16;
+    // When bordered, we need vertical space for the border itself, otherwise the list's inner
+    // rendering area becomes 0 and the menu appears "empty" even though results exist.
+    let border_height = if menu_state.show_border { 2 } else { 0 };
+    let menu_height = visible_results.len().max(1) as u16 + border_height;
 
     let popup_y = if caret.popup_y + menu_height <= screen.height {
         caret.popup_y
@@ -87,12 +90,24 @@ pub fn render_autocomplete(
 
     frame.render_widget(Clear, popup);
 
+    // Mouse hit-testing should align to the rendered item rows, accounting for borders.
+    let list_area = if menu_state.show_border {
+        Rect {
+            x: popup.x.saturating_add(1),
+            y: popup.y.saturating_add(1),
+            width: popup.width.saturating_sub(2),
+            height: popup.height.saturating_sub(2),
+        }
+    } else {
+        popup
+    };
+
     for (offset, _) in visible_results.iter().enumerate() {
         let global_index = start + offset;
         let item_rect = Rect {
-            x: popup.x,
-            y: popup.y + offset as u16,
-            width: popup.width,
+            x: list_area.x,
+            y: list_area.y + offset as u16,
+            width: list_area.width,
             height: 1,
         };
         hit_registry.register(item_rect, MouseAction::AutocompleteSelect(global_index));

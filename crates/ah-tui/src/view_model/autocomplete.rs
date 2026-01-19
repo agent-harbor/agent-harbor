@@ -317,6 +317,16 @@ impl InlineAutocomplete {
         self.show_border = value;
     }
 
+    /// Dismiss the autocomplete dropdown without changing textarea content.
+    ///
+    /// This is used for `Esc` behavior: close the dropdown and keep typed text intact,
+    /// while also suspending autocomplete to avoid immediate re-opening until the user
+    /// edits the text again.
+    pub fn dismiss(&mut self, needs_redraw: &mut bool) {
+        self.close(needs_redraw);
+        self.suspended = true;
+    }
+
     /// Start asynchronous cache refresh
     fn start_cache_refresh(&mut self) {
         if self.cache_state.lock().unwrap().refresh_in_progress {
@@ -630,15 +640,14 @@ impl InlineAutocomplete {
         }
 
         let previous = self.vm.selected;
-        if self.vm.results.len() > 1 {
-            self.vm.selected = (self.vm.selected + 1) % self.vm.results.len();
+        if self.vm.selected + 1 < self.vm.results.len() {
+            self.vm.selected += 1;
         }
         self.constrain_selected();
-        let changed = previous != self.vm.selected;
-        if changed {
+        if previous != self.vm.selected {
             self.update_menu_ghost();
         }
-        changed
+        true
     }
 
     /// Move the highlighted selection backward, wrapping to the last item.
@@ -649,19 +658,14 @@ impl InlineAutocomplete {
         }
 
         let previous = self.vm.selected;
-        if self.vm.results.len() > 1 {
-            if self.vm.selected == 0 {
-                self.vm.selected = self.vm.results.len() - 1;
-            } else {
-                self.vm.selected -= 1;
-            }
+        if self.vm.selected > 0 {
+            self.vm.selected -= 1;
         }
         self.constrain_selected();
-        let changed = previous != self.vm.selected;
-        if changed {
+        if previous != self.vm.selected {
             self.update_menu_ghost();
         }
-        changed
+        true
     }
 
     pub fn set_selected_index(&mut self, index: usize) -> bool {
@@ -1255,10 +1259,6 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
 
 fn is_token_boundary(ch: char) -> bool {
     ch.is_whitespace()
-        || matches!(
-            ch,
-            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '\'' | '"' | '`'
-        )
 }
 
 fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, String)> {
@@ -1299,6 +1299,12 @@ fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, Strin
 
     let prefix = line[start_byte..cursor_byte].to_string();
     if prefix.is_empty() {
+        return None;
+    }
+
+    // "Plain arguments" only: do not offer workspace-term completion when the token begins with
+    // a trigger character (`@`, `/`, or '`').
+    if matches!(prefix.chars().next(), Some('@' | '/' | '`')) {
         return None;
     }
 
