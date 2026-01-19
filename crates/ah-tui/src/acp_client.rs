@@ -362,6 +362,10 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             };
             Some(format!("[cmd:{}] {}", pid, cmd))
         }
+        CoreSessionEvent::WorkspacePrepared { .. } => {
+            // WorkspacePrepared is an internal event for TUI tracking, not shown to user
+            None
+        }
         CoreSessionEvent::CommandChunk {
             execution_id,
             data,
@@ -673,7 +677,8 @@ fn task_event_to_activity_row(
         CoreSessionEvent::Status { .. }
         | CoreSessionEvent::Log { .. }
         | CoreSessionEvent::FileRead { .. }
-        | CoreSessionEvent::RawAcpMessage { .. } => None,
+        | CoreSessionEvent::RawAcpMessage { .. }
+        | CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {
             execution_id,
@@ -808,6 +813,7 @@ fn task_event_to_session_event(
             ts.timestamp_millis() as u64,
         )),
         CoreSessionEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::WorkspacePrepared { .. } => None,
         // Fine-grained command trace events are not mapped to REST SessionEvents
         // They are internal events for local display only
         CoreSessionEvent::CommandStart { .. }
