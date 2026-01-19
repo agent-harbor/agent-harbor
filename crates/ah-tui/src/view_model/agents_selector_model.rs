@@ -1550,7 +1550,7 @@ impl ViewModel {
 
             // Determine agent type and model name
             let selected_agent = card.selected_agents.first().unwrap(); // We validated it's not empty
-            let agent_type = selected_agent.agent.software.clone();
+            let agent_type = selected_agent.agent.software;
             let _model_name = selected_agent.model.clone(); // retained for future telemetry; currently unused
 
             // Extract card data before removing it
@@ -1664,7 +1664,7 @@ impl ViewModel {
                         .working_copy_mode(*base_params.working_copy_mode())
                         .description(base_params.description().to_string())
                         .agents(vec![single_instance_agent]) // Only this agent with count=1
-                        .agent_type(base_params.agent_type().clone())
+                        .agent_type(*base_params.agent_type())
                         .split_mode(*base_params.split_mode())
                         .focus(base_params.focus())
                         .record(base_params.record())

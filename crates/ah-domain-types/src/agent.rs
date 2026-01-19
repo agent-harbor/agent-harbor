@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::experimental_features::ExperimentalFeature;
 
 /// Supported agent software types
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum AgentSoftware {
     /// OpenAI Codex CLI agent
@@ -40,6 +40,40 @@ impl std::fmt::Display for AgentSoftware {
     }
 }
 
+impl std::str::FromStr for AgentSoftware {
+    type Err = AgentSoftwareParseError;
+
+    /// Parse an agent software from a string.
+    ///
+    /// This uses flexible matching: case-insensitive and accepts multiple
+    /// common aliases (e.g., "claude", "claude-code", "ClaudeCode" all work).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_flexible(s).ok_or_else(|| AgentSoftwareParseError {
+            input: s.to_string(),
+        })
+    }
+}
+
+/// Error type for failed `AgentSoftware` parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSoftwareParseError {
+    /// The input string that failed to parse.
+    pub input: String,
+}
+
+impl std::fmt::Display for AgentSoftwareParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unknown agent '{}'. Valid agents: {}",
+            self.input,
+            AgentSoftware::all().iter().map(|a| a.cli_arg()).collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+impl std::error::Error for AgentSoftwareParseError {}
+
 impl AgentSoftware {
     /// Get the CLI argument string for this agent software (lowercase)
     pub fn cli_arg(&self) -> &'static str {
@@ -54,6 +88,159 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Acp => "acp",
         }
+    }
+
+    /// Check if this agent software supports credential acquisition.
+    ///
+    /// Only certain agents have credential acquisition flows implemented.
+    /// This is used by the credentials subsystem to validate agent types.
+    pub fn supports_credentials(&self) -> bool {
+        matches!(
+            self,
+            AgentSoftware::Codex | AgentSoftware::Claude | AgentSoftware::CursorCli
+        )
+    }
+
+    /// Get all agent software variants that support credential acquisition.
+    pub fn credential_capable_variants() -> &'static [AgentSoftware] {
+        &[
+            AgentSoftware::Codex,
+            AgentSoftware::Claude,
+            AgentSoftware::CursorCli,
+        ]
+    }
+
+    /// Get the binary name for launching this agent in ACP mode.
+    ///
+    /// Returns the executable name to spawn for this agent type.
+    pub fn acp_binary_name(&self) -> &'static str {
+        match self {
+            AgentSoftware::Codex => "codex-acp",
+            AgentSoftware::Claude => "claude-code-acp",
+            AgentSoftware::Copilot => "copilot", // Placeholder - no ACP support yet
+            AgentSoftware::Gemini => "gemini",   // Placeholder - no ACP support yet
+            AgentSoftware::Opencode => "opencode-local",
+            AgentSoftware::Qwen => "qwen", // Placeholder - no ACP support yet
+            AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Goose => "goose",
+            AgentSoftware::Acp => "acp-client", // Generic ACP client
+        }
+    }
+
+    /// Get the ACP-specific command line arguments for this agent.
+    ///
+    /// Returns arguments to pass when spawning the agent in ACP mode.
+    pub fn acp_args(&self) -> &'static [&'static str] {
+        match self {
+            AgentSoftware::Opencode => &["acp"],
+            AgentSoftware::Goose => &["acp"],
+            AgentSoftware::Codex => &[], // codex-acp launches directly in ACP mode
+            AgentSoftware::Claude => &[], // claude-code-acp launches directly in ACP mode
+            AgentSoftware::Copilot => &[], // Placeholder
+            AgentSoftware::Gemini => &[], // Placeholder
+            AgentSoftware::Qwen => &[],  // Placeholder
+            AgentSoftware::CursorCli => &[], // Placeholder
+            AgentSoftware::Acp => &["stdio"], // Generic ACP mode
+        }
+    }
+
+    /// Check if this agent has native ACP (Agent Client Protocol) support.
+    pub fn supports_acp(&self) -> bool {
+        matches!(
+            self,
+            AgentSoftware::Codex
+                | AgentSoftware::Claude
+                | AgentSoftware::Opencode
+                | AgentSoftware::Goose
+        )
+    }
+
+    /// Get the agent type identifier for the LLM API Proxy.
+    ///
+    /// The proxy uses this to understand which agent it's serving and adjust
+    /// its behavior accordingly (e.g., scenario format expectations).
+    pub fn proxy_agent_type(&self) -> &'static str {
+        match self {
+            AgentSoftware::Codex => "codex",
+            AgentSoftware::Claude => "claude",
+            AgentSoftware::Copilot => "copilot",
+            AgentSoftware::Gemini => "gemini",
+            AgentSoftware::Opencode => "opencode",
+            AgentSoftware::Qwen => "qwen",
+            AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Goose => "goose",
+            AgentSoftware::Acp => "acp",
+        }
+    }
+
+    /// Convert the ACP launch command to a shell-style command string.
+    ///
+    /// Returns a string like "opencode-local acp" or "claude-code-acp".
+    pub fn to_acp_command_string(&self) -> String {
+        let args = self.acp_args();
+        if args.is_empty() {
+            self.acp_binary_name().to_string()
+        } else {
+            format!("{} {}", self.acp_binary_name(), args.join(" "))
+        }
+    }
+
+    /// Get a human-readable display name for this agent software.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AgentSoftware::Codex => "Codex",
+            AgentSoftware::Claude => "Claude Code",
+            AgentSoftware::Copilot => "GitHub Copilot",
+            AgentSoftware::Gemini => "Gemini",
+            AgentSoftware::Opencode => "OpenCode",
+            AgentSoftware::Qwen => "Qwen",
+            AgentSoftware::CursorCli => "Cursor CLI",
+            AgentSoftware::Goose => "Goose",
+            AgentSoftware::Acp => "ACP Client",
+        }
+    }
+
+    /// Parse an agent software from a string with flexible matching.
+    ///
+    /// Accepts various formats like "claude", "claude-code", "ClaudeCode", etc.
+    pub fn from_str_flexible(s: &str) -> Option<Self> {
+        match s.to_lowercase().replace(['-', '_'], "").as_str() {
+            "codex" | "codexacp" => Some(AgentSoftware::Codex),
+            "claude" | "claudecode" | "claudecodeacp" => Some(AgentSoftware::Claude),
+            "copilot" | "githubcopilot" => Some(AgentSoftware::Copilot),
+            "gemini" | "googlegemini" => Some(AgentSoftware::Gemini),
+            "opencode" | "opencodelocal" => Some(AgentSoftware::Opencode),
+            "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
+            "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
+            "goose" => Some(AgentSoftware::Goose),
+            "acp" | "acpclient" => Some(AgentSoftware::Acp),
+            _ => None,
+        }
+    }
+
+    /// Get all available agent software variants.
+    pub fn all() -> &'static [AgentSoftware] {
+        &[
+            AgentSoftware::Codex,
+            AgentSoftware::Claude,
+            AgentSoftware::Copilot,
+            AgentSoftware::Gemini,
+            AgentSoftware::Opencode,
+            AgentSoftware::Qwen,
+            AgentSoftware::CursorCli,
+            AgentSoftware::Goose,
+            AgentSoftware::Acp,
+        ]
+    }
+
+    /// Get all agent software variants that support ACP.
+    pub fn acp_capable_variants() -> &'static [AgentSoftware] {
+        &[
+            AgentSoftware::Codex,
+            AgentSoftware::Claude,
+            AgentSoftware::Opencode,
+            AgentSoftware::Goose,
+        ]
     }
 }
 
@@ -387,20 +574,12 @@ impl AgentCatalog {
         let mut agent_map: std::collections::HashMap<(AgentSoftware, String), AgentMetadata> = self
             .agents
             .into_iter()
-            .map(|agent| {
-                (
-                    (agent.agent.software.clone(), agent.agent.version.clone()),
-                    agent,
-                )
-            })
+            .map(|agent| ((agent.agent.software, agent.agent.version.clone()), agent))
             .collect();
 
         // Add/override with agents from the other catalog
         for agent in other.agents {
-            agent_map.insert(
-                (agent.agent.software.clone(), agent.agent.version.clone()),
-                agent,
-            );
+            agent_map.insert((agent.agent.software, agent.agent.version.clone()), agent);
         }
 
         Self {

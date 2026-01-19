@@ -29,6 +29,7 @@
 //! assert_eq!(cmd, "claude-code-acp");
 //! ```
 
+use ah_domain_types::AgentSoftware;
 use clap::ValueEnum;
 use std::fmt;
 use std::str::FromStr;
@@ -73,6 +74,47 @@ pub enum AcpAgentType {
     /// Useful for testing loop driver behavior without real LLM calls.
     #[value(name = "mock-agent")]
     MockAgent,
+}
+
+impl From<AgentSoftware> for AcpAgentType {
+    /// Convert from the canonical AgentSoftware type to AcpAgentType.
+    ///
+    /// Note: AgentSoftware variants that don't have ACP support (like Copilot,
+    /// Gemini, Qwen, CursorCli, Acp) will map to OpenCode as a fallback.
+    fn from(software: AgentSoftware) -> Self {
+        match software {
+            AgentSoftware::Opencode => AcpAgentType::OpenCode,
+            AgentSoftware::Codex => AcpAgentType::Codex,
+            AgentSoftware::Claude => AcpAgentType::ClaudeCode,
+            AgentSoftware::Goose => AcpAgentType::Goose,
+            // Agents without ACP support fallback to OpenCode
+            AgentSoftware::Copilot
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Acp => AcpAgentType::OpenCode,
+        }
+    }
+}
+
+impl TryFrom<AcpAgentType> for AgentSoftware {
+    type Error = &'static str;
+
+    /// Try to convert from AcpAgentType to the canonical AgentSoftware.
+    ///
+    /// Note: MockAgent doesn't have a corresponding AgentSoftware variant since it's
+    /// a test-only implementation.
+    fn try_from(agent: AcpAgentType) -> Result<Self, Self::Error> {
+        match agent {
+            AcpAgentType::OpenCode => Ok(AgentSoftware::Opencode),
+            AcpAgentType::Codex => Ok(AgentSoftware::Codex),
+            AcpAgentType::ClaudeCode => Ok(AgentSoftware::Claude),
+            AcpAgentType::Goose => Ok(AgentSoftware::Goose),
+            AcpAgentType::MockAgent => {
+                Err("MockAgent is test-only and has no AgentSoftware equivalent")
+            }
+        }
+    }
 }
 
 impl AcpAgentType {

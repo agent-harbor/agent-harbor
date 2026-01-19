@@ -5,7 +5,7 @@
 
 use crate::{
     error::{Error, Result},
-    types::{Account, AccountRegistry, AgentType},
+    types::{Account, AccountRegistry, AgentSoftware},
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -48,12 +48,24 @@ pub fn validate_alias(alias: &str) -> Result<()> {
     validate_account_name(alias)
 }
 
-/// Validate that an agent type is supported
-pub fn validate_agent_type(_agent: &AgentType) -> Result<()> {
-    // All enum variants are currently supported
-    // This function can be extended when new agent types are added
-    // or when certain agents become deprecated
-    Ok(())
+/// Validate that an agent software type supports credential storage.
+///
+/// Not all agent software types support credential acquisition. This function
+/// validates that the given agent is capable of credential storage.
+pub fn validate_agent_type(agent: &AgentSoftware) -> Result<()> {
+    if agent.supports_credentials() {
+        Ok(())
+    } else {
+        Err(Error::InvalidAgentType(format!(
+            "Agent '{}' does not support credential storage. Supported agents: {}",
+            agent.cli_arg(),
+            AgentSoftware::credential_capable_variants()
+                .iter()
+                .map(|a| a.cli_arg())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
 }
 
 /// Validate an account before adding it to the registry
@@ -145,7 +157,7 @@ pub fn validate_registry(registry: &AccountRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Account, AccountRegistry, AgentType};
+    use crate::types::{Account, AccountRegistry, AgentSoftware};
 
     #[test]
     fn test_validate_account_name_valid() {
@@ -170,14 +182,30 @@ mod tests {
     #[test]
     fn test_validate_no_conflicts() {
         let mut registry = AccountRegistry::new();
-        let account1 = Account::new("test1".to_string(), AgentType::Codex);
+        let account1 = Account::new("test1".to_string(), AgentSoftware::Codex);
         registry.add_account(account1);
 
-        let account2 = Account::new("test2".to_string(), AgentType::Claude);
+        let account2 = Account::new("test2".to_string(), AgentSoftware::Claude);
         assert!(validate_no_conflicts(&account2, &registry).is_ok());
 
         // Try to add account with conflicting name
-        let account3 = Account::new("test1".to_string(), AgentType::Cursor);
+        let account3 = Account::new("test1".to_string(), AgentSoftware::CursorCli);
         assert!(validate_no_conflicts(&account3, &registry).is_err());
+    }
+
+    #[test]
+    fn test_validate_agent_type_supported() {
+        // Credential-capable agents should pass validation
+        assert!(validate_agent_type(&AgentSoftware::Codex).is_ok());
+        assert!(validate_agent_type(&AgentSoftware::Claude).is_ok());
+        assert!(validate_agent_type(&AgentSoftware::CursorCli).is_ok());
+    }
+
+    #[test]
+    fn test_validate_agent_type_unsupported() {
+        // Non-credential-capable agents should fail validation
+        assert!(validate_agent_type(&AgentSoftware::Opencode).is_err());
+        assert!(validate_agent_type(&AgentSoftware::Goose).is_err());
+        assert!(validate_agent_type(&AgentSoftware::Gemini).is_err());
     }
 }

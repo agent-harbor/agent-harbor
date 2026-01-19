@@ -5,7 +5,7 @@
 
 use ah_credentials::{
     config::CredentialsConfig,
-    types::{Account, AccountRegistry, AgentType},
+    types::{Account, AccountRegistry, AgentSoftware},
 };
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -42,14 +42,14 @@ impl TestCredentialsFixture {
     }
 
     /// Create a sample account for testing
-    pub fn create_sample_account(name: &str, agent: AgentType) -> Account {
+    pub fn create_sample_account(name: &str, agent: AgentSoftware) -> Account {
         let mut account = Account::new(name.to_string(), agent);
         account.add_alias(format!("{}-alias", name));
         account
     }
 
     /// Add a sample account to the registry
-    pub async fn add_sample_account(&self, name: &str, agent: AgentType) -> Account {
+    pub async fn add_sample_account(&self, name: &str, agent: AgentSoftware) -> Account {
         let account = Self::create_sample_account(name, agent);
         self.registry.add_account(account.clone()).await.unwrap();
         account
@@ -60,9 +60,9 @@ impl TestCredentialsFixture {
         let mut registry = AccountRegistry::new();
 
         // Add sample accounts for each agent type
-        let codex_account = Self::create_sample_account("codex-work", AgentType::Codex);
-        let claude_account = Self::create_sample_account("claude-personal", AgentType::Claude);
-        let cursor_account = Self::create_sample_account("cursor-team", AgentType::Cursor);
+        let codex_account = Self::create_sample_account("codex-work", AgentSoftware::Codex);
+        let claude_account = Self::create_sample_account("claude-personal", AgentSoftware::Claude);
+        let cursor_account = Self::create_sample_account("cursor-team", AgentSoftware::CursorCli);
 
         registry.add_account(codex_account);
         registry.add_account(claude_account);

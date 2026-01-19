@@ -22,7 +22,7 @@ pub mod task;
 // Re-export commonly used types
 pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
-    AgentSoftware, AgentSoftwareBuild, ModelInfo,
+    AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ModelInfo,
 };
 pub use experimental_features::ExperimentalFeature;
 pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransportType};

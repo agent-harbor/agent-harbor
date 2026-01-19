@@ -873,7 +873,7 @@ impl LocalAgentCatalog {
         if let Some(binary) = crate::agent_binary::AgentBinary::from_agent_type(software) {
             // Store the discovered binary to avoid future path searches
             let mut binaries = self.discovered_binaries.write().await;
-            binaries.insert(software.clone(), binary.clone());
+            binaries.insert(*software, binary.clone());
             Some(binary)
         } else {
             None
@@ -1144,7 +1144,7 @@ impl LocalAgentCatalog {
                 // Create separate AgentMetadata for each model
                 for model_info in models {
                     let metadata = self.create_agent_metadata_for_model(
-                        software.clone(),
+                        *software,
                         model_info,
                         launch_cmd.clone(),
                     );

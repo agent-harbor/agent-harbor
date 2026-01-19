@@ -28,6 +28,7 @@ chrono = { workspace = true }
 
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
+ah-domain-types = { path = "../ah-domain-types" }
 config-core = { path = "../config-core" }
 
 # Logging

@@ -380,7 +380,7 @@ impl ActiveAgentsTabState {
         let mut group_order: Vec<(AgentSoftware, String)> = Vec::new();
 
         for (idx, choice) in self.available_agents.iter().enumerate() {
-            let key = (choice.agent.software.clone(), choice.agent.version.clone());
+            let key = (choice.agent.software, choice.agent.version.clone());
             if !groups.contains_key(&key) {
                 group_order.push(key.clone());
             }
@@ -389,11 +389,11 @@ impl ActiveAgentsTabState {
 
         for (software, version) in &group_order {
             rows.push(ActiveAgentsRow::AgentGroup {
-                software: software.clone(),
+                software: *software,
                 version: version.clone(),
             });
 
-            if let Some(indices) = groups.get(&((*software).clone(), (*version).clone())) {
+            if let Some(indices) = groups.get(&((*software), (*version).clone())) {
                 for index in indices {
                     rows.push(ActiveAgentsRow::AgentModel { index: *index });
                 }

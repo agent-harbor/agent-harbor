@@ -3,7 +3,7 @@
 
 //! Mock agent implementations for testing credential acquisition
 
-use ah_credentials::types::AgentType;
+use ah_credentials::types::AgentSoftware;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,7 +11,7 @@ use tokio::process::Command;
 
 /// Mock agent runner for testing credential acquisition pipelines
 pub struct MockAgentRunner {
-    pub agent_type: AgentType,
+    pub agent_type: AgentSoftware,
     pub executable_path: PathBuf,
     pub expected_credentials: serde_json::Value,
 }
@@ -19,7 +19,7 @@ pub struct MockAgentRunner {
 impl MockAgentRunner {
     /// Create a new mock agent runner
     pub fn new(
-        agent_type: AgentType,
+        agent_type: AgentSoftware,
         executable_path: PathBuf,
         expected_credentials: serde_json::Value,
     ) -> Self {
@@ -71,7 +71,7 @@ impl MockAgentRunner {
         home_dir: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self.agent_type {
-            AgentType::Codex => {
+            AgentSoftware::Codex => {
                 let codex_dir = home_dir.join(".codex");
                 tokio::fs::create_dir_all(&codex_dir).await?;
                 let auth_file = codex_dir.join("auth.json");
@@ -81,7 +81,7 @@ impl MockAgentRunner {
                 )
                 .await?;
             }
-            AgentType::Claude => {
+            AgentSoftware::Claude => {
                 let config_dir = home_dir.join(".config").join("claude");
                 tokio::fs::create_dir_all(&config_dir).await?;
                 let auth_file = config_dir.join("auth.json");
@@ -91,7 +91,7 @@ impl MockAgentRunner {
                 )
                 .await?;
             }
-            AgentType::Cursor => {
+            AgentSoftware::CursorCli => {
                 let config_dir = home_dir.join(".config").join("cursor");
                 tokio::fs::create_dir_all(&config_dir).await?;
                 let auth_file = config_dir.join("auth.json");
@@ -101,6 +101,14 @@ impl MockAgentRunner {
                 )
                 .await?;
             }
+            // Other agent types don't support credential storage in mock tests
+            _ => {
+                return Err(format!(
+                    "Agent type {:?} does not support credential file setup",
+                    self.agent_type
+                )
+                .into());
+            }
         }
 
         Ok(())
@@ -109,7 +117,7 @@ impl MockAgentRunner {
 
 /// Create a simple mock agent script for testing
 pub async fn create_mock_agent_script(
-    agent_type: &AgentType,
+    agent_type: &AgentSoftware,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let script_content = format!(
         r#"#!/bin/bash

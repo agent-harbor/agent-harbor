@@ -7,7 +7,7 @@ use crate::{
     config::CredentialsConfig,
     error::{Error, Result},
     storage::{load_registry, save_registry},
-    types::{Account, AccountRegistry as Registry, AgentType},
+    types::{Account, AccountRegistry as Registry, AgentSoftware},
     validation::{validate_account, validate_account_name},
 };
 use std::sync::Arc;
@@ -110,8 +110,8 @@ impl AccountRegistry {
         }
     }
 
-    /// Get all accounts for a specific agent type
-    pub async fn accounts_for_agent(&self, agent: &AgentType) -> Vec<Account> {
+    /// Get all accounts for a specific agent software type
+    pub async fn accounts_for_agent(&self, agent: &AgentSoftware) -> Vec<Account> {
         let registry = self.registry.read().await;
         registry.accounts_for_agent(agent).into_iter().cloned().collect()
     }
