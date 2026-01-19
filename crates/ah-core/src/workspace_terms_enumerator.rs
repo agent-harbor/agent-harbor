@@ -109,25 +109,80 @@ pub trait WorkspaceTermsEnumerator: Send + Sync {
 #[derive(Debug, Clone)]
 struct TermsIndex {
     fst: Arc<fst::Set<Vec<u8>>>,
+    /// Mapping from lowercased term to its original spellings.
+    ///
+    /// We keep original spellings so the UI can insert/display the canonical term,
+    /// while doing case-insensitive prefix lookup over `fst`.
+    originals_by_lower: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl TermsIndex {
-    fn new(terms: Vec<String>) -> TermsResult<Self> {
-        let fst = fst::Set::from_iter(terms.iter())?;
-        Ok(Self { fst: Arc::new(fst) })
+    fn new(
+        originals_by_lower: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> TermsResult<Self> {
+        let fst = fst::Set::from_iter(originals_by_lower.keys())?;
+        Ok(Self {
+            fst: Arc::new(fst),
+            originals_by_lower,
+        })
     }
 
     fn lookup(&self, prefix: &str, limit: usize) -> Vec<String> {
         let limit = limit.max(1);
 
+        let normalized_prefix = prefix.to_lowercase();
+
         // Optimise empty prefix: we simply stream from the start of the set.
-        if prefix.is_empty() {
-            return collect_strings(self.fst.stream(), limit);
+        if normalized_prefix.is_empty() {
+            let lowers = collect_strings(self.fst.stream(), limit);
+            return expand_originals(&self.originals_by_lower, &lowers, limit);
         }
 
-        let automaton = fst::automaton::Str::new(prefix).starts_with();
-        collect_strings(self.fst.search(automaton).into_stream(), limit)
+        let automaton = fst::automaton::Str::new(&normalized_prefix).starts_with();
+        // Over-fetch to ensure we don't truncate away case-sensitive matches before we can
+        // re-rank the final candidate list.
+        let overfetch = limit.saturating_mul(8).clamp(limit, 4096);
+        let lowers = collect_strings(self.fst.search(automaton).into_stream(), overfetch);
+        let mut candidates = expand_originals(&self.originals_by_lower, &lowers, overfetch);
+
+        // Prioritize candidates that match the user's typed prefix case-sensitively.
+        candidates.sort_by(|a, b| {
+            let a_exact = a.starts_with(prefix);
+            let b_exact = b.starts_with(prefix);
+            match b_exact.cmp(&a_exact) {
+                std::cmp::Ordering::Equal => {
+                    let len_cmp = a.len().cmp(&b.len());
+                    if len_cmp == std::cmp::Ordering::Equal {
+                        a.cmp(b)
+                    } else {
+                        len_cmp
+                    }
+                }
+                other => other,
+            }
+        });
+        candidates.truncate(limit);
+        candidates
     }
+}
+
+fn expand_originals(
+    originals_by_lower: &std::collections::BTreeMap<String, Vec<String>>,
+    lowers: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut results = Vec::new();
+    for lower in lowers {
+        if let Some(originals) = originals_by_lower.get(lower) {
+            for original in originals {
+                results.push(original.clone());
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+    }
+    results
 }
 
 fn collect_strings<A>(mut stream: fst::set::Stream<'_, A>, limit: usize) -> Vec<String>
@@ -258,8 +313,21 @@ async fn build_index(
         }
     }
 
-    let terms: Vec<String> = vocabulary.into_iter().collect();
-    TermsIndex::new(terms)
+    let mut originals_by_lower: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for term in vocabulary.into_iter() {
+        let lower = term.to_lowercase();
+        let entry = originals_by_lower.entry(lower).or_default();
+        // Keep stable, deterministic ordering per key.
+        if !entry.contains(&term) {
+            entry.push(term);
+        }
+    }
+    for originals in originals_by_lower.values_mut() {
+        originals.sort();
+    }
+
+    TermsIndex::new(originals_by_lower)
 }
 
 fn insert_terms_for_path(set: &mut BTreeSet<String>, path: &str) {
@@ -386,7 +454,6 @@ impl WorkspaceTermsEnumerator for MockWorkspaceTermsEnumerator {
             .terms
             .iter()
             .filter(|term| term.to_lowercase().starts_with(&prefix.to_lowercase()))
-            .take(limit)
             .cloned()
             .collect();
 
@@ -394,7 +461,22 @@ impl WorkspaceTermsEnumerator for MockWorkspaceTermsEnumerator {
             return LookupOutcome::empty();
         }
 
-        filtered.sort();
+        filtered.sort_by(|a, b| {
+            let a_exact = a.starts_with(prefix);
+            let b_exact = b.starts_with(prefix);
+            match b_exact.cmp(&a_exact) {
+                std::cmp::Ordering::Equal => {
+                    let len_cmp = a.len().cmp(&b.len());
+                    if len_cmp == std::cmp::Ordering::Equal {
+                        a.cmp(b)
+                    } else {
+                        len_cmp
+                    }
+                }
+                other => other,
+            }
+        });
+        filtered.truncate(limit.max(1));
         let (shared_extension, shortest_completion) = compute_lookup_metadata(prefix, &filtered);
         let entries = filtered.into_iter().map(|term| TermEntry { term, weight: 0 }).collect();
 

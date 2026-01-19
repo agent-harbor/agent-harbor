@@ -391,7 +391,7 @@ fn workspace_terms_menu_can_be_disabled() {
         "terms menu should remain hidden when the preference is disabled"
     );
     let ghost = vm.autocomplete.ghost_state().expect("ghost text should still be available");
-    assert_eq!(ghost.completion_extension(), "loWorld");
+    assert_eq!(ghost.completion_extension(), "helloWorld");
 }
 
 /// Test that autocomplete triggers immediately after typing a single character after '/'
@@ -463,6 +463,127 @@ fn workspace_terms_autocomplete_triggers_after_single_character() {
     assert!(
         !ghost.completion_extension().is_empty(),
         "should have completion extension"
+    );
+}
+
+#[test]
+fn workspace_terms_autocomplete_requires_cursor_at_end_of_token() {
+    use tui_textarea::CursorMove;
+
+    let mut vm = common::build_view_model_with_terms(vec!["helloWorld".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Type enough to open the terms dropdown.
+    for ch in ['h', 'e', 'l'] {
+        vm.handle_char_input(ch);
+    }
+    assert!(
+        vm.autocomplete.menu_state().is_some(),
+        "terms menu should open while typing at end of token"
+    );
+
+    // Move the caret into the middle of the token.
+    let card = vm.draft_cards.get_mut(0).expect("draft card");
+    card.description.move_cursor(CursorMove::Back);
+    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "terms menu must not be active when cursor is not at end of token"
+    );
+    assert!(
+        vm.autocomplete.ghost_state().is_none(),
+        "ghost text must not be shown when cursor is not at end of token"
+    );
+}
+
+#[test]
+fn workspace_terms_autocomplete_matching_is_case_insensitive_prefix_only() {
+    // Lowercase prefix should not match.
+    let mut vm = common::build_view_model_with_terms(vec!["HelloWorld".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+    vm.handle_char_input('h');
+    assert!(
+        vm.autocomplete.menu_state().is_some(),
+        "case-insensitive prefix matching should match lowercase 'h' to 'HelloWorld'"
+    );
+
+    // Uppercase prefix should also match.
+    let mut vm = common::build_view_model_with_terms(vec!["helloWorld".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+    vm.handle_char_input('H');
+    assert!(
+        vm.autocomplete.menu_state().is_some(),
+        "case-insensitive prefix matching should match uppercase 'H' to 'helloWorld'"
+    );
+}
+
+#[test]
+fn workspace_terms_suggestions_prioritize_case_sensitive_prefix_matches() {
+    // With case-insensitive matching enabled, candidates that match the user's typed casing
+    // should sort before those that only match case-insensitively.
+    let mut vm = common::build_view_model_with_terms(vec![
+        "AgentFS".to_string(),
+        "agentfs".to_string(),
+        "AgentFile".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    // Typing uppercase 'A' should prioritize "AgentFS".
+    vm.handle_char_input('A');
+    let menu = vm.autocomplete.menu_state().expect("terms menu should open");
+    assert_eq!(
+        menu.results[0].item.label, "AgentFS",
+        "uppercase prefix should prioritize candidates that start with uppercase"
+    );
+
+    // Reset and type lowercase 'a' should prioritize lowercase candidates.
+    let mut vm = common::build_view_model_with_terms(vec![
+        "AgentFS".to_string(),
+        "agentfs".to_string(),
+        "AgentFile".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+    vm.handle_char_input('a');
+    let menu = vm.autocomplete.menu_state().expect("terms menu should open");
+    assert_eq!(
+        menu.results[0].item.label, "agentfs",
+        "lowercase prefix should prioritize candidates that start with lowercase"
+    );
+}
+
+#[tokio::test]
+async fn workspace_terms_tab_accept_replaces_entire_token_including_case() {
+    let mut vm = common::build_view_model_with_terms(vec!["AgentFS".to_string()]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    for ch in "agentf".chars() {
+        vm.handle_char_input(ch);
+    }
+
+    // Ensure the terms menu is open and we have a suggestion to accept.
+    assert!(
+        vm.autocomplete.is_open(),
+        "workspace terms dropdown should be open"
+    );
+
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(
+        vm.handle_key_event(tab),
+        "Tab should be handled by autocomplete"
+    );
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert_eq!(
+        text, "AgentFS",
+        "accepting the suggestion should replace the full token (including case)"
     );
 }
 
