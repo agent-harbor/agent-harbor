@@ -1622,6 +1622,16 @@
     "xdpyinfo",
     "xorg",
     "xorgserver",
-    "zwlr"
+    "zwlr",
+    "pipewire",
+    "subprojects",
+    "uinput",
+    "virtme",
+    "vkms",
+    "VKMS",
+    "wcap",
+    "WCAP",
+    "wtype",
+    "ydotoold"
   ]
 }
