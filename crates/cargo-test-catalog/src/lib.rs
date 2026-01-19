@@ -82,5 +82,6 @@ pub mod build;
 pub mod catalog;
 pub mod directives;
 pub mod export;
+pub mod list;
 pub mod parse;
 pub mod test_discovery;
