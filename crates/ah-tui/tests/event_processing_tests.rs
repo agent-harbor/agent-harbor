@@ -100,6 +100,7 @@ mod event_processing_tests {
             id: "test_task_1".to_string(),
             task: test_task,
             title: "Test Active Task".to_string(),
+            description: None, // Test card without specific description
             metadata: TaskMetadataViewModel {
                 repository: "test/repo".to_string(),
                 branch: "main".to_string(),

@@ -899,7 +899,100 @@ fn render_task_card(
 }
 
 /// Render active task card content (metadata and activity)
+///
+/// FOR DEMO: Now shows "working on [user's prompt]" instead of activity logs
 fn render_active_task_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    card: &TaskExecutionViewModel,
+    theme: &Theme,
+) {
+    // First line: metadata with running indicator
+    let agents_text = if card.metadata.models.is_empty() {
+        "No agents".to_string()
+    } else if card.metadata.models.len() == 1 {
+        format!(
+            "{:?} (x{})",
+            card.metadata.models[0].agent.software, card.metadata.models[0].count
+        )
+    } else {
+        let agent_strings: Vec<String> = card
+            .metadata
+            .models
+            .iter()
+            .map(|model| format!("{:?} (x{})", model.agent.software, model.count))
+            .collect();
+        agent_strings.join(", ")
+    };
+
+    let title_line = Line::from(vec![
+        Span::styled(
+            "● ",
+            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(&card.metadata.repository, Style::default().fg(theme.muted)),
+        Span::raw(" • "),
+        Span::styled(&card.metadata.branch, Style::default().fg(theme.muted)),
+        Span::raw(" • "),
+        Span::styled(&agents_text, Style::default().fg(theme.muted)),
+        Span::raw(" • "),
+        Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
+    ]);
+
+    // FOR DEMO: Show "working on [description]" instead of activity logs
+    let working_line = if let Some(description) = &card.description {
+        // Sanitize and truncate the description to fit nicely in the card
+        let clean_description = sanitize_single_line(description, Some(200));
+        Line::from(vec![
+            Span::styled("💭 ", Style::default().fg(theme.primary)),
+            Span::styled("working on: ", Style::default().fg(theme.text)),
+            Span::styled(
+                clean_description,
+                Style::default().fg(theme.text).add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("💭 ", Style::default().fg(theme.primary)),
+            Span::styled(
+                "working on task...",
+                Style::default().fg(theme.text).add_modifier(Modifier::ITALIC),
+            ),
+        ])
+    };
+
+    // Build all_lines: title + separator + working message + padding to fill inner area
+    let mut all_lines = vec![
+        title_line,
+        Line::from(""), // Empty separator line
+        working_line,
+        Line::from(""), // Spacing after working line
+    ];
+
+    // Pad with empty lines to fill the inner area (7 lines total)
+    while all_lines.len() < 7 {
+        all_lines.push(Line::from(""));
+    }
+
+    // Render all lines (7 lines to fill inner area)
+    for (i, line) in all_lines.iter().enumerate() {
+        let line_area = Rect {
+            x: area.x,
+            y: area.y + i as u16,
+            width: area.width,
+            height: 1,
+        };
+        let para = Paragraph::new(line.clone());
+        frame.render_widget(para, line_area);
+    }
+}
+
+/// Render active task card content with full activity logs (ORIGINAL VERSION - KEPT FOR REFERENCE)
+///
+/// This is the old implementation that showed agent logs and activity.
+/// Commented out for demo purposes but kept for future use.
+#[allow(dead_code)]
+fn render_active_task_card_with_logs(
     frame: &mut Frame<'_>,
     area: Rect,
     card: &TaskExecutionViewModel,

@@ -1724,6 +1724,9 @@ impl ViewModel {
                     let mut task_card =
                         create_task_card_from_execution(task_execution, &self.settings);
 
+                    // Store the user's prompt/description in the task card
+                    task_card.description = Some(description.clone());
+
                     // Enrich task info for the info modal using launch parameters
                     // and current settings.
                     //
@@ -8110,6 +8113,7 @@ fn create_task_card_from_execution(
         id: task.id.clone(),
         task: task.clone(),
         title: title.clone(),
+        description: None, // No description available from TaskExecution (not stored in domain)
         metadata,
         info,
         height: 1, // Will be calculated in the view layer
@@ -8274,6 +8278,7 @@ fn create_task_card_view_models(
                         id: task_execution.id.clone(),
                         task: task_execution.clone(),
                         title,
+                        description: None, // No description available when loading from existing tasks
                         metadata,
                         info,
                         height: calculate_card_height(&task_execution, settings),
@@ -8817,6 +8822,7 @@ impl ViewModel {
             id: task.id.clone(),
             task,
             title: String::new(),
+            description: None, // No description available in this context
             metadata,
             info,
             height: 10,
