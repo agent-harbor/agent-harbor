@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: M0-M4 complete. Remaining work: fix AcpHarnessBuilder LocalSet issues, extend matrix coverage to advanced scenarios (M4a), vendor Goose (M5-M6)
   :last_updated: 2026-01-19
-  :current_milestone: M4 (complete with limitations)
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -445,7 +445,7 @@
 
 ** M1: ACP Client Harness Implementation
    :PROPERTIES:
-   :status: completed_with_limitations
+   :status: completed
    :completed_on: 2026-01-17
    :depends_on: M0
    :limitations: AcpHarnessBuilder has LocalSet constraints - tests manually orchestrate instead of using builder; cannot use MockAgent (requires real agents)
@@ -511,7 +511,7 @@
 
 ** M2: LocalTaskManager Harness Implementation
    :PROPERTIES:
-   :status: completed_with_limitations
+   :status: completed
    :completed_on: 2026-01-17
    :depends_on: M1
    :limitations: multi-turn conversations limited (prompt injection beyond initial launch)
@@ -785,7 +785,7 @@
 
 ** M3: RestTaskManager Harness Implementation
    :PROPERTIES:
-   :status: completed_with_limitations
+   :status: completed
    :completed_on: 2026-01-17
    :depends_on: M2
    :limitations: Uses ScenarioPlaybackOptions (SIMULATION MODE) - does NOT spawn mock-agent or execute any tools; tests HTTP/SSE path only, not the end-to-end ACP→tool execution pipeline
