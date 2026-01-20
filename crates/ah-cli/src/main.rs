@@ -176,5 +176,6 @@ async fn main() -> Result<()> {
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
+        Commands::Repo(args) => args.run(cli.config.as_deref()).await,
     }
 }

@@ -714,29 +714,121 @@ Remote sessions:
 #### ah repo list
 
 ```text
-ah repo list
+ah repo list [OPTIONS]
 
 DESCRIPTION
-  List repositories. Local mode reads recent usage; remote mode returns workspaces from the server.
+  List repositories from the local catalog. Shows repository name, path, current branch,
+  state (dirty/healthy), and VCS type in a formatted table.
+
+OPTIONS
+  --local               Only show repositories discovered via local filesystem scanning
+  --provider <NAME>     Filter by provider name (e.g., 'local')
+  --search <QUERY>      Filter by repository name or path (case-insensitive substring match)
+  --sort <FIELD>        Sort by: name, path, or last-accessed (default: name)
+  --compact             Compact output format (less visual spacing)
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo list
+  ah repo list --search harbor --sort last-accessed
+  ah repo list --json | jq '.repositories[].name'
 ```
+
+The list shows repositories with visual indicators:
+
+- 🔄 (dirty) - Repository has uncommitted changes
+- 🌐 (healthy) - Repository is clean
+
+#### ah repo scan
+
+```text
+ah repo scan --path <PATH> [OPTIONS]
+
+DESCRIPTION
+  Scan a directory tree to discover all VCS repositories and add them to the catalog.
+  Discovers Git, Mercurial, Bazaar, and Fossil repositories automatically.
+
+OPTIONS
+  --path <PATH>         Directory path to scan (required)
+  --refresh             Re-scan even if repositories are already in catalog
+  --max-depth <N>       Maximum directory depth to scan (default: no limit)
+  --exclude <PATTERN>   Glob pattern to exclude (can be specified multiple times)
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo scan --path ~/code
+  ah repo scan --path ~/projects --max-depth 3
+  ah repo scan --path ~/work --exclude '**/archive/*' --refresh
+```
+
+Default exclusions: `node_modules`, `.git`, `target`, `build`, `dist`, `vendor`, `.cache`
+
+#### ah repo show
+
+```text
+ah repo show <PATH> [OPTIONS]
+
+DESCRIPTION
+  Display detailed information about a specific repository.
+
+OPTIONS
+  --branches            Include list of all branches
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative)
+
+EXAMPLES
+  ah repo show .
+  ah repo show ~/code/myproject --branches
+  ah repo show /home/user/repo --json
+```
+
+Shows: ID, path, VCS type, state, remote URL, current branch, and optionally all branches.
 
 #### ah repo add
 
 ```text
-ah repo add <PATH|URL>
+ah repo add <PATH> [OPTIONS]
 
 DESCRIPTION
-  Add a repository path or URL to the workspace (local only by default).
+  Manually add a repository to the catalog. Validates that the path contains a valid
+  VCS repository before adding.
+
+OPTIONS
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative)
+
+EXAMPLES
+  ah repo add ~/code/newproject
+  ah repo add /path/to/repo
 ```
+
+Generates a unique ID from the repository's path hash and adds metadata to the catalog.
 
 #### ah repo remove
 
 ```text
-ah repo remove <PATH|URL>
+ah repo remove <PATH> [OPTIONS]
 
 DESCRIPTION
-  Remove a repository path or URL from the workspace (local; prompts for confirmation).
+  Remove a repository from the catalog. Requires confirmation unless --yes is specified.
+
+OPTIONS
+  --yes                 Skip confirmation prompt
+  --json                Output as JSON for automation
+
+ARGUMENTS
+  PATH                  Repository path (absolute or relative)
+
+EXAMPLES
+  ah repo remove ~/code/oldproject
+  ah repo remove /path/to/repo --yes
 ```
+
+Only removes the catalog entry; does not delete the repository from disk.
 
 #### ah workspace list
 

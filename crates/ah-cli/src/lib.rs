@@ -14,6 +14,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod health;
+pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
 pub mod task;
@@ -91,6 +92,8 @@ pub enum Commands {
     Webui(webui::WebuiArgs),
     /// Generate shell completions for the ah CLI
     Completions(completions::CompletionsArgs),
+    /// Repository management commands
+    Repo(repo::RepoArgs),
 }
 
 #[derive(Subcommand)]
@@ -188,6 +191,7 @@ impl Cli {
             Commands::Credentials(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
+            Commands::Repo(_) => {}
         }
     }
 
