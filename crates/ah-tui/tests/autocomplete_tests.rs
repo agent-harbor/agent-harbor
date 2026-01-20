@@ -29,12 +29,16 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
                 "test-command".to_string(),
             ];
             cache_state.workflows = Some(workflows);
+            cache_state.workflows_refresh_in_progress = false;
+            cache_state.workflows_last_update = Some(std::time::Instant::now());
         } else if trigger_char == '@' {
             let files = vec!["src/main.rs".to_string(), "Cargo.toml".to_string()];
-            cache_state.files = Some(files);
+            cache_state.files_index = Some(std::sync::Arc::new(
+                ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(files),
+            ));
+            cache_state.files_refresh_in_progress = false;
+            cache_state.files_last_update = Some(std::time::Instant::now());
         }
-        cache_state.refresh_in_progress = false;
-        cache_state.last_update = Some(std::time::Instant::now());
     }
 
     // Input the trigger character and query
@@ -164,8 +168,8 @@ async fn autocomplete_trigger_requires_whitespace_token_boundary() {
     {
         let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
         cache_state.workflows = Some(vec!["test-workflow".to_string()]);
-        cache_state.refresh_in_progress = false;
-        cache_state.last_update = Some(std::time::Instant::now());
+        cache_state.workflows_refresh_in_progress = false;
+        cache_state.workflows_last_update = Some(std::time::Instant::now());
     }
 
     // Type "hello/test" (no whitespace before '/'): should NOT trigger dropdown
@@ -273,8 +277,8 @@ async fn mouse_selection_commits_autocomplete_entry() {
             "test-deploy".to_string(),
             "test-integration".to_string(),
         ]);
-        cache_state.refresh_in_progress = false;
-        cache_state.last_update = Some(std::time::Instant::now());
+        cache_state.workflows_refresh_in_progress = false;
+        cache_state.workflows_last_update = Some(std::time::Instant::now());
     }
 
     // Type the trigger character '/' followed by query "test" to open autocomplete
@@ -428,6 +432,199 @@ async fn autocomplete_triggers_after_single_character_at() {
 
     // Verify the query is just "s"
     assert_eq!(vm.autocomplete.get_query(), "s");
+}
+
+#[tokio::test]
+async fn at_autocomplete_does_not_open_without_any_query_characters() {
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = Some(std::sync::Arc::new(
+            ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
+                "src/main.rs".to_string(),
+                "src/".to_string(),
+            ]),
+        ));
+        cache_state.files_refresh_in_progress = false;
+        cache_state.files_last_update = Some(std::time::Instant::now());
+    }
+
+    // Type only '@' — dropdown should not appear until at least 1 char is typed after it.
+    card.description.insert_char('@');
+    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "dropdown must not show until at least 1 character is typed after '@'"
+    );
+}
+
+#[tokio::test]
+async fn at_mode_treats_slash_as_query_character_not_a_new_trigger() {
+    let mut vm = common::build_view_model();
+    prepare_autocomplete(&mut vm, '@', "sr/ma").await;
+
+    let state = vm.autocomplete.menu_state().expect("menu should open after typing query");
+    assert_eq!(
+        state.context,
+        MenuContext::Trigger(Trigger::At),
+        "typing '/' inside an '@' query must not switch providers"
+    );
+}
+
+#[tokio::test]
+async fn at_directory_completion_inserts_trailing_slash_and_does_not_add_space() {
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    // Seed file candidates, including a directory entry with a trailing slash.
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = Some(std::sync::Arc::new(
+            ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
+                "src/".to_string(),
+                "src/main.rs".to_string(),
+            ]),
+        ));
+        cache_state.files_refresh_in_progress = false;
+        cache_state.files_last_update = Some(std::time::Instant::now());
+    }
+
+    // Type "@sr" to open `@` menu and prefer "src/".
+    for ch in "@sr".chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    assert!(vm.autocomplete.is_open(), "menu should be open");
+
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+    assert!(vm.handle_key_event(tab), "Tab should accept selection");
+
+    let card = vm.draft_cards.first().expect("draft card should exist");
+    let text = card.description.lines().join("\n");
+    assert_eq!(
+        text, "@src/",
+        "directory selection must insert trailing slash"
+    );
+}
+
+#[tokio::test]
+async fn at_autocomplete_appears_after_first_character_even_if_index_build_completes_later() {
+    use std::sync::Arc;
+
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    // Start with no index available.
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = None;
+        cache_state.files_refresh_in_progress = true;
+        cache_state.files_last_update = None;
+    }
+
+    // Type "@s" (first symbol after '@').
+    for ch in "@s".chars() {
+        card.description.insert_char(ch);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
+
+    assert!(
+        vm.autocomplete.menu_state().is_none(),
+        "menu should not show until the index is ready"
+    );
+
+    // Now "index build completes".
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = Some(Arc::new(
+            ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
+                "src/main.rs".to_string(),
+                "src/".to_string(),
+            ]),
+        ));
+        cache_state.files_refresh_in_progress = false;
+        cache_state.files_last_update = Some(std::time::Instant::now());
+    }
+
+    // Tick should refresh and open the dropdown without requiring another keystroke.
+    assert!(vm.autocomplete.tick(), "tick should trigger a redraw");
+    assert!(
+        vm.autocomplete.menu_state().is_some(),
+        "menu should appear once the index becomes available"
+    );
+}
+
+#[tokio::test]
+async fn typing_more_characters_resets_autocomplete_selection_to_first_item() {
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card must exist");
+    card.description = tui_textarea::TextArea::default();
+
+    {
+        let mut cache_state = vm.autocomplete.cache_state.lock().unwrap();
+        cache_state.files_index = Some(std::sync::Arc::new(
+            ah_tui::view_model::autocomplete::WorkspaceIndex::build_for_test(vec![
+                "src/main.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/".to_string(),
+            ]),
+        ));
+        cache_state.files_refresh_in_progress = false;
+        cache_state.files_last_update = Some(std::time::Instant::now());
+    }
+
+    // Type "@s" to open the menu.
+    for ch in "@s".chars() {
+        vm.handle_char_input(ch);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let state = vm.autocomplete.menu_state().expect("menu should be open");
+    assert_eq!(state.selected_index, 0);
+    assert!(
+        state.results.len() >= 2,
+        "need multiple results to validate selection reset"
+    );
+
+    // Move selection down.
+    let down_key = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    assert!(
+        vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down_key),
+        "Down should be handled by autocomplete"
+    );
+    let state = vm.autocomplete.menu_state().expect("menu should still be open");
+    assert_eq!(state.selected_index, 1, "selection should have moved down");
+
+    // Type another character; selection should reset to the top ranked item.
+    vm.handle_char_input('r'); // "@sr"
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    let state = vm.autocomplete.menu_state().expect("menu should still be open");
+    assert_eq!(
+        state.selected_index, 0,
+        "selection should reset to the first item after query changes"
+    );
 }
 
 /// Test that workspace terms autocomplete triggers immediately after typing a single character
