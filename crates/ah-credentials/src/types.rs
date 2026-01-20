@@ -163,6 +163,7 @@ impl AccountRegistry {
 mod tests {
     use super::*;
 
+    /// Verifies new Account has correct defaults for name, agent, and status.
     #[test]
     fn test_account_creation() {
         let account = Account::new("test-account".to_string(), AgentSoftware::Codex);
@@ -173,6 +174,7 @@ mod tests {
         assert_eq!(account.status, AccountStatus::Active);
     }
 
+    /// Tests adding aliases and retrieving all identifiers for an account.
     #[test]
     fn test_account_aliases() {
         let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
@@ -189,6 +191,7 @@ mod tests {
         assert!(identifiers.contains(&"alias2"));
     }
 
+    /// Verifies mark_used updates the last_used timestamp.
     #[test]
     fn test_account_mark_used() {
         let mut account = Account::new("test-account".to_string(), AgentSoftware::Codex);
@@ -200,6 +203,7 @@ mod tests {
         assert!(account.last_used > original_time);
     }
 
+    /// Tests AccountRegistry add, find, remove, and agent filtering operations.
     #[test]
     fn test_registry_operations() {
         let mut registry = AccountRegistry::new();
@@ -240,6 +244,7 @@ mod tests {
         assert_eq!(registry.find_account("codex-work"), None);
     }
 
+    /// Verifies AccountRegistry serializes to TOML and deserializes correctly.
     #[test]
     fn test_toml_round_trip() {
         let mut registry = AccountRegistry::new();

@@ -260,6 +260,7 @@ mod tests {
         ))
     }
 
+    /// Verifies new pool is empty with correct idle timeout.
     #[tokio::test]
     async fn test_pool_creation() {
         let pool: ProcessPool<String, SharedAgentProcess> =
@@ -269,6 +270,7 @@ mod tests {
         assert_eq!(pool.idle_timeout(), Duration::from_secs(300));
     }
 
+    /// Verifies process insertion and retrieval by key.
     #[tokio::test]
     async fn test_insert_and_get() {
         let pool: ProcessPool<String, SharedAgentProcess> =
@@ -291,6 +293,7 @@ mod tests {
         assert!(Arc::ptr_eq(&process, &retrieved.unwrap()));
     }
 
+    /// Verifies process removal returns process and updates count.
     #[tokio::test]
     async fn test_remove() {
         let pool: ProcessPool<String, SharedAgentProcess> =
@@ -311,6 +314,7 @@ mod tests {
         assert!(pool.remove(&"nonexistent".to_string()).await.is_none());
     }
 
+    /// Verifies pool can manage multiple processes with different keys.
     #[tokio::test]
     async fn test_multiple_processes() {
         let pool: ProcessPool<String, SharedAgentProcess> =
@@ -329,6 +333,7 @@ mod tests {
         assert!(pool.get(&"proc3".to_string()).await.is_none());
     }
 
+    /// Verifies inserting with same key replaces the process.
     #[tokio::test]
     async fn test_replace_process() {
         let pool: ProcessPool<String, SharedAgentProcess> =
@@ -351,6 +356,7 @@ mod tests {
         assert_eq!(pool.len().await, 1);
     }
 
+    /// Verifies cloned pool shares state with original.
     #[tokio::test]
     async fn test_clone_shares_state() {
         let pool1: ProcessPool<String, SharedAgentProcess> =
@@ -375,6 +381,7 @@ mod tests {
         assert!(pool1.is_empty().await);
     }
 
+    /// Verifies pool works with various key types (int, tuple).
     #[tokio::test]
     async fn test_different_key_types() {
         // Test with integer keys

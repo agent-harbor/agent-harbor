@@ -681,6 +681,7 @@ impl AcpExtensionClient {
 mod tests {
     use super::*;
 
+    /// Verifies full HarborCapabilities parsing from ACP init response with all features.
     #[test]
     fn test_capability_detection_full() {
         let init_response = serde_json::json!({
@@ -725,6 +726,7 @@ mod tests {
         assert!(snap_caps.supports_branching);
     }
 
+    /// Verifies HarborCapabilities parsing with minimal/partial features enabled.
     #[test]
     fn test_capability_detection_minimal() {
         let init_response = serde_json::json!({
@@ -757,6 +759,7 @@ mod tests {
         assert!(snap_caps.supports_branching);
     }
 
+    /// Verifies Snapshot struct deserialization including anchor metadata.
     #[test]
     fn test_snapshot_metadata_parsing() {
         let snapshot_json = serde_json::json!({
@@ -788,6 +791,7 @@ mod tests {
         assert_eq!(anchor.timeline_ts, 123.45);
     }
 
+    /// Verifies Branch struct deserialization from JSON.
     #[test]
     fn test_branch_metadata_parsing() {
         let branch_json = serde_json::json!({
@@ -807,6 +811,7 @@ mod tests {
         assert_eq!(branch.status, "running");
     }
 
+    /// Verifies AgentConfig serialization with model, delivery, and start options.
     #[test]
     fn test_agent_config_serialization() {
         let config = AgentConfig {

@@ -295,6 +295,7 @@ file {}
 mod tests {
     use super::*;
 
+    /// Verifies that version() returns a valid version string when Vim is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when vim is available

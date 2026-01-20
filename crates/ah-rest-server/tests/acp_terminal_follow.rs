@@ -27,6 +27,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
+/// Verifies terminal follow and write round-trip via ACP protocol.
 #[tokio::test]
 async fn terminal_follow_and_write_roundtrip() {
     let (acp_url, handle) = spawn_acp_server_basic().await;

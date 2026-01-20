@@ -809,12 +809,14 @@ impl FsSnapshotProvider for GitProvider {
 mod tests {
     use super::*;
 
+    /// Verifies that GitProvider is created with correct kind.
     #[test]
     fn test_git_provider_creation() {
         let provider = GitProvider::new();
         assert_eq!(provider.kind(), SnapshotProviderKind::Git);
     }
 
+    /// Verifies that non-git paths report zero capability score.
     #[test]
     fn test_git_capabilities_on_non_git_path() {
         let provider = GitProvider::new();
@@ -826,6 +828,7 @@ mod tests {
         assert!(!capabilities.supports_cow_overlay);
     }
 
+    /// Verifies that InPlace workspace mode succeeds without a real git repo.
     #[test]
     fn test_git_inplace_workspace_creation() {
         let provider = GitProvider::new();
@@ -841,6 +844,7 @@ mod tests {
         assert!(ws.cleanup_token.starts_with("git:inplace:"));
     }
 
+    /// Verifies that Worktree mode fails without a real git repo.
     #[test]
     fn test_git_worktree_mode_not_implemented() {
         let provider = GitProvider::new();
@@ -852,6 +856,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that Auto mode falls back to Worktree and fails without a repo.
     #[test]
     fn test_git_auto_mode_falls_back_to_worktree() {
         let provider = GitProvider::new();
@@ -863,6 +868,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that cleanup rejects tokens with invalid format.
     #[test]
     fn test_cleanup_invalid_token() {
         let provider = GitProvider::new();
@@ -872,6 +878,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Invalid Git cleanup token"));
     }
 
+    /// Verifies that cleanup succeeds for inplace tokens (no-op).
     #[test]
     fn test_cleanup_inplace_token() {
         let provider = GitProvider::new();
@@ -881,6 +888,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies that generated unique IDs are distinct and contain process ID.
     #[test]
     fn test_generate_unique_id() {
         let id1 = ah_fs_snapshots_traits::generate_unique_id();
@@ -894,6 +902,7 @@ mod tests {
         assert!(id1.contains(&pid));
     }
 
+    /// Verifies that shadow_repo_path returns deterministic results for same input.
     #[test]
     fn test_shadow_repo_path_deterministic() {
         let provider = GitProvider::new();

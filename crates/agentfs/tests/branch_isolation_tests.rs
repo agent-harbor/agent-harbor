@@ -53,6 +53,8 @@ fn create_test_agentfs_structure() -> std::io::Result<TempDir> {
     Ok(temp_dir)
 }
 
+/// Verifies that a sandboxed process sees its branch directory as the working root
+/// and can execute scripts within the branch's namespace isolation.
 #[test]
 #[cfg(target_os = "linux")]
 fn test_sandbox_branch_root() {
@@ -168,6 +170,8 @@ echo "SANDBOX_TEST_SUCCESS"
     info!("test_sandbox_branch_root completed");
 }
 
+/// Verifies that symlinks within a sandboxed branch cannot escape to access
+/// files in other branches or the host filesystem.
 #[test]
 #[cfg(target_os = "linux")]
 fn test_sandbox_symlink_contained() {
@@ -326,6 +330,8 @@ fn check_user_namespace_available() -> bool {
     }
 }
 
+/// Verifies that the sandbox branch root test is skipped on non-Linux platforms
+/// since Linux user namespaces are required for sandbox isolation.
 #[test]
 #[cfg(not(target_os = "linux"))]
 fn test_sandbox_branch_root_non_linux() {
@@ -333,6 +339,8 @@ fn test_sandbox_branch_root_non_linux() {
     warn!("test_sandbox_branch_root is only supported on Linux, skipping");
 }
 
+/// Verifies that the sandbox symlink containment test is skipped on non-Linux platforms
+/// since Linux user namespaces are required for sandbox isolation.
 #[test]
 #[cfg(not(target_os = "linux"))]
 fn test_sandbox_symlink_contained_non_linux() {

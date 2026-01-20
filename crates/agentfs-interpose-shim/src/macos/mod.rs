@@ -1804,6 +1804,7 @@ fn attempt_handshake(
 mod tests {
     use super::*;
 
+    /// Verifies that all executables are allowed when the allowlist environment variable is not set.
     #[test]
     fn allowlist_allows_when_not_set() {
         let _lock = ENV_GUARD.lock().unwrap();
@@ -1814,6 +1815,7 @@ mod tests {
         assert!(decision.matched_entry.is_none());
     }
 
+    /// Verifies that an executable is allowed when its basename matches an entry in the allowlist.
     #[test]
     fn allowlist_matches_basename() {
         let _lock = ENV_GUARD.lock().unwrap();
@@ -1824,6 +1826,7 @@ mod tests {
         assert_eq!(decision.matched_entry.as_deref(), Some("MyApp"));
     }
 
+    /// Verifies that an executable is rejected when its basename does not match any allowlist entry.
     #[test]
     fn allowlist_rejects_non_match() {
         let _lock = ENV_GUARD.lock().unwrap();
@@ -1834,8 +1837,8 @@ mod tests {
         assert!(decision.matched_entry.is_none());
     }
 
+    /// Verifies that the FSEvents path translation stub returns an empty vector for null input.
     #[test]
-
     fn fsevents_translate_paths_stub_implementation() {
         // Test that the translate_fsevent_paths function returns an empty vec
         // indicating that CoreFoundation array manipulation is not yet implemented
@@ -1845,8 +1848,8 @@ mod tests {
         assert!(result.unwrap().is_empty());
     }
 
+    /// Verifies that FSEvents hook functions are properly defined and compile successfully.
     #[test]
-
     fn fsevents_hooks_are_defined() {
         // Test that the FSEvents hooks are compiled and available
         // This is a compile-time test - if the hooks don't exist, this won't compile

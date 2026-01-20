@@ -222,6 +222,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies basic HostLowerFs operations: stat, open_ro, and readdir.
     #[test]
     fn test_host_lower_fs_basic() {
         let temp_dir = TempDir::new().unwrap();
@@ -249,6 +250,7 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "test.txt"));
     }
 
+    /// Verifies path normalization resolves `.` and `..` components correctly.
     #[test]
     fn test_normalize_path() {
         // Basic path should remain unchanged
@@ -292,6 +294,7 @@ mod tests {
         );
     }
 
+    /// Tests that paths with `..` inside the root resolve correctly.
     #[test]
     fn test_to_host_path_with_parent_dirs() {
         let temp_dir = TempDir::new().unwrap();

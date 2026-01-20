@@ -294,6 +294,7 @@ mod tests {
     use crate::format::{RecData, RecResize};
     use tempfile::NamedTempFile;
 
+    /// Verifies AhrWriter creates files and writes records successfully.
     #[test]
     fn test_writer_basic() -> Result<()> {
         let temp = NamedTempFile::new()?;
@@ -316,6 +317,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies AhrWriter flushes multiple blocks when data exceeds block size.
     #[test]
     fn test_writer_large_block() -> Result<()> {
         let temp = NamedTempFile::new()?;
@@ -345,6 +347,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies AhrWriter tracks global byte offset correctly across writes.
     #[test]
     fn test_writer_byte_offset_tracking() -> Result<()> {
         let temp = NamedTempFile::new()?;

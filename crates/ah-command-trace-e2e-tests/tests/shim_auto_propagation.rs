@@ -22,6 +22,7 @@ fn chunk_contains(requests: &[Request], needle: &str) -> bool {
     })
 }
 
+/// Verifies that shim propagates to grandchild processes automatically.
 #[cfg_attr(
     target_os = "macos",
     ignore = "shim dylib arch mismatch on macOS CI/local (arm64e)"

@@ -8,6 +8,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
+/// Verifies prompt handling under backpressure from slow clients.
 #[tokio::test]
 async fn acp_prompt_backpressure() {
     let (acp_url, handle) = spawn_acp_server_basic().await;

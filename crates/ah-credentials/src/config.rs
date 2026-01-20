@@ -193,6 +193,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// Verifies storage_dir returns custom path when set, or default path otherwise.
     #[test]
     fn test_credentials_config_storage_dir() {
         // Test with custom storage path
@@ -218,6 +219,7 @@ mod tests {
         assert!(storage_dir.to_string_lossy().ends_with("credentials"));
     }
 
+    /// Tests default account lookup returns correct agent mappings or None.
     #[test]
     fn test_credentials_config_default_accounts() {
         let mut default_accounts = HashMap::new();
@@ -244,6 +246,7 @@ mod tests {
         assert_eq!(config.default_account_for_agent("cursor"), None);
     }
 
+    /// Verifies AutoVerifyConfig defaults to disabled with no interval.
     #[test]
     fn test_auto_verify_config_defaults() {
         let config = AutoVerifyConfig::default();

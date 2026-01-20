@@ -737,6 +737,7 @@ mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
 
+    /// Verifies version parsing from "codex X.Y.Z" format.
     #[test]
     fn test_parse_version() {
         let output = "codex 0.46.0";
@@ -746,6 +747,7 @@ mod tests {
         assert_eq!(version.version, "0.46.0");
     }
 
+    /// Verifies version parsing from bare version number string.
     #[test]
     fn test_parse_version_simple() {
         let output = "0.46.0";
@@ -755,12 +757,14 @@ mod tests {
         assert_eq!(version.version, "0.46.0");
     }
 
+    /// Verifies agent name returns "codex".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = CodexAgent::new();
         assert_eq!(agent.name(), "codex");
     }
 
+    /// Verifies config directory is ~/.config/codex under home.
     #[tokio::test]
     async fn test_config_dir() {
         let agent = CodexAgent::new();
@@ -769,6 +773,7 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.config/codex"));
     }
 
+    /// Verifies MCP server TOML config generated with env vars and features.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
@@ -988,6 +993,7 @@ mod tests {
         );
     }
 
+    /// Verifies status reports unavailable when Codex CLI is not found.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_codex_status_agent_not_found() {
@@ -1014,6 +1020,7 @@ mod tests {
         assert!(status.error.unwrap().contains("not found in PATH"));
     }
 
+    /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
     async fn test_get_codex_status_timeout() {
         use std::time::Duration;
@@ -1071,6 +1078,7 @@ mod tests {
         assert!(status.error.unwrap().contains("timed out"));
     }
 
+    /// Verifies OPENAI_API_KEY detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
@@ -1089,6 +1097,7 @@ mod tests {
         assert_eq!(auth_method, "OPENAI_API_KEY environment variable");
     }
 
+    /// Verifies OPENAI_API_KEY_FILE detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
@@ -1107,6 +1116,7 @@ mod tests {
         assert_eq!(auth_method, "OPENAI_API_KEY_FILE");
     }
 
+    /// Verifies CODEX_API_KEY detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
@@ -1125,6 +1135,7 @@ mod tests {
         assert_eq!(auth_method, "CODEX_API_KEY environment variable");
     }
 
+    /// Verifies OAuth token exchange detected from auth.json file.
     #[tokio::test]
     async fn test_detect_auth_method_oauth_token() {
         use std::fs;
@@ -1182,6 +1193,7 @@ mod tests {
         assert_eq!(auth_method, "OAuth Token Exchange from Codex auth file");
     }
 
+    /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no environment variables or auth files
@@ -1200,6 +1212,7 @@ mod tests {
         assert_eq!(auth_method, "Unknown");
     }
 
+    /// Verifies OPENAI_API_KEY detected as auth source.
     #[tokio::test]
     async fn test_detect_auth_source_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
@@ -1218,6 +1231,7 @@ mod tests {
         assert_eq!(auth_source, "OPENAI_API_KEY");
     }
 
+    /// Verifies file path detected as OPENAI_API_KEY_FILE auth source.
     #[tokio::test]
     async fn test_detect_auth_source_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
@@ -1236,6 +1250,7 @@ mod tests {
         assert_eq!(auth_source, "File: /path/to/api-key-file");
     }
 
+    /// Verifies CODEX_API_KEY detected as auth source.
     #[tokio::test]
     async fn test_detect_auth_source_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
@@ -1254,6 +1269,7 @@ mod tests {
         assert_eq!(auth_source, "CODEX_API_KEY");
     }
 
+    /// Verifies OAuth credentials file path detected as auth source.
     #[tokio::test]
     async fn test_detect_auth_source_oauth_credentials() {
         use std::fs;
@@ -1306,6 +1322,7 @@ mod tests {
         assert!(auth_source.contains(".codex/auth.json"));
     }
 
+    /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no environment variables and no auth file
@@ -1325,6 +1342,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies successful status with version and authentication details.
     #[tokio::test]
     async fn test_get_codex_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
@@ -1411,6 +1429,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
     async fn test_get_codex_status_no_auth() {
         struct TestCodexAgentNoAuth;

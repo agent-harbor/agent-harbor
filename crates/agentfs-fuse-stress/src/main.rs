@@ -1033,6 +1033,8 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
+    /// Verifies that compute_tree_fingerprint produces identical digests when
+    /// called multiple times on a directory with unchanged file contents.
     #[test]
     fn fingerprint_stable_for_same_contents() {
         let dir = tempdir().unwrap();
@@ -1047,6 +1049,8 @@ mod tests {
         assert_eq!(fp1.file_count, 1);
     }
 
+    /// Verifies that compute_tree_fingerprint produces different digests when
+    /// file contents are modified, ensuring content changes are detected.
     #[test]
     fn fingerprint_changes_with_content() {
         let dir = tempdir().unwrap();

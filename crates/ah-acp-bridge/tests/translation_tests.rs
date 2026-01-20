@@ -10,6 +10,7 @@ use ah_domain_types::task::LogLevel;
 use chrono::Utc;
 use std::path::PathBuf;
 
+/// Verifies that AgentThoughtChunk translates to Thought TaskEvent.
 #[test]
 fn test_translate_thought_chunk() {
     let notification = SessionNotification {
@@ -39,6 +40,7 @@ fn test_translate_thought_chunk() {
     }
 }
 
+/// Verifies that AgentMessageChunk translates to Log TaskEvent.
 #[test]
 fn test_translate_message_chunk() {
     let notification = SessionNotification {
@@ -66,6 +68,7 @@ fn test_translate_message_chunk() {
     }
 }
 
+/// Verifies that SandboxCommandStarted produces notification with all metadata.
 #[test]
 fn test_sandbox_command_started_translation() {
     // Test that SandboxCommandStarted events are correctly translated to SessionNotifications
@@ -112,6 +115,7 @@ fn test_sandbox_command_started_translation() {
     assert!(meta.get("timestamp").is_some());
 }
 
+/// Verifies that SandboxCommandStarted handles missing optional fields.
 #[test]
 fn test_sandbox_command_started_without_optional_fields() {
     // Test that SandboxCommandStarted works without optional fields
@@ -140,6 +144,7 @@ fn test_sandbox_command_started_without_optional_fields() {
     assert!(meta.get("sessionSocketPath").and_then(|v| v.as_str()).is_none());
 }
 
+/// Verifies that SandboxCommandCompleted includes exit code and stats.
 #[test]
 fn test_sandbox_command_completed_translation() {
     // Test that SandboxCommandCompleted events are correctly translated
@@ -232,6 +237,7 @@ fn test_sandbox_command_completed_translation() {
     );
 }
 
+/// Verifies that SandboxCommandCompleted handles signal termination.
 #[test]
 fn test_sandbox_command_completed_with_signal() {
     // Test that SandboxCommandCompleted handles signal termination

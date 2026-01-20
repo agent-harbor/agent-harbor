@@ -147,12 +147,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies temporary directory paths are accepted as valid test paths.
     #[test]
     fn test_tmp_path_allowed() {
         let tmp = TempDir::new().unwrap();
         assert!(validate_test_filesystem_path(tmp.path()).is_ok());
     }
 
+    /// Ensures home directory paths are rejected for safety.
     #[test]
     fn test_home_path_rejected() {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".to_string());
@@ -160,16 +162,19 @@ mod tests {
         assert!(validate_test_filesystem_path(&home_path).is_err());
     }
 
+    /// Ensures root filesystem path is rejected for safety.
     #[test]
     fn test_root_path_rejected() {
         assert!(validate_test_filesystem_path(Path::new("/")).is_err());
     }
 
+    /// Ensures /var system path is rejected for safety.
     #[test]
     fn test_var_path_rejected() {
         assert!(validate_test_filesystem_path(Path::new("/var")).is_err());
     }
 
+    /// Ensures /usr system path is rejected for safety.
     #[test]
     fn test_usr_path_rejected() {
         assert!(validate_test_filesystem_path(Path::new("/usr")).is_err());

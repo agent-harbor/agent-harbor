@@ -127,6 +127,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    /// Verifies filter bar renders correctly in default unfocused state.
     #[test]
     fn test_filter_bar_default_rendering() {
         let backend = TestBackend::new(80, 1);
@@ -148,6 +149,7 @@ mod tests {
         assert!(!content.is_empty());
     }
 
+    /// Verifies filter bar renders with focused styling when active.
     #[test]
     fn test_filter_bar_focused_rendering() {
         let backend = TestBackend::new(80, 1);
@@ -172,6 +174,7 @@ mod tests {
         assert!(!content.is_empty());
     }
 
+    /// Verifies individual filter control renders with focus styling.
     #[test]
     fn test_filter_control_focused_rendering() {
         let backend = TestBackend::new(80, 1);

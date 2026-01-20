@@ -283,12 +283,14 @@ fn prop_deterministic_replay() {
 mod tests {
     use super::*;
 
+    /// Verifies that daemon availability check does not panic.
     #[test]
     fn test_daemon_available_check() {
         // This test just verifies the helper functions don't panic
         let _available = daemon_binaries_available();
     }
 
+    /// Verifies that quick_proptest_config returns expected test parameters.
     #[test]
     fn test_quick_proptest_config() {
         let config = quick_proptest_config();

@@ -82,6 +82,7 @@ fn scenario_with_acp_caps(
 // Core ACP Message Round-trip Tests
 // ===========================================================================
 
+/// Verifies scenario initialize events map to ACP initialize requests/responses.
 #[test]
 fn test_initialize_request_response_mapping() {
     // Verifies scenario `initialize` events properly map to ACP `initialize` requests and responses
@@ -139,6 +140,7 @@ fn test_initialize_request_response_mapping() {
     assert!(transcript.initialize_response.meta.is_none());
 }
 
+/// Verifies scenario config maps to ACP session/new method calls and responses.
 #[test]
 fn test_session_new_request_response_mapping() {
     // Verifies scenario configuration properly maps to ACP `session/new` method calls and responses
@@ -172,6 +174,7 @@ fn test_session_new_request_response_mapping() {
     );
 }
 
+/// Verifies sessionStart boundary separates historical and live events for session/load.
 #[test]
 fn test_session_load_optional_mapping() {
     // Verifies `sessionStart` boundary markers and historical/live event separation for ACP `session/load`
@@ -255,6 +258,7 @@ fn test_session_load_optional_mapping() {
     )));
 }
 
+/// Verifies userInputs events map correctly to ACP session/prompt method calls.
 #[test]
 fn test_session_prompt_content_mapping() {
     // Verifies `userInputs` scenario events map correctly to ACP `session/prompt` method calls
@@ -313,6 +317,7 @@ fn test_session_prompt_content_mapping() {
     assert!(upd.meta.is_some(), "Expected meta to be preserved");
 }
 
+/// Verifies llmResponse and agentToolUse events map to session/update notifications.
 #[test]
 fn test_session_update_all_types_mapping() {
     // Verifies `llmResponse` and `agentToolUse` scenario events properly map to ACP `session/update` notifications
@@ -407,6 +412,7 @@ fn test_session_update_all_types_mapping() {
     assert!(has_plan, "Expected Plan update");
 }
 
+/// Verifies userCancelSession events map to ACP session/cancel notifications.
 #[test]
 fn test_session_cancel_mapping() {
     // Verifies `userCancelSession` scenario events map to ACP `session/cancel` notifications
@@ -439,6 +445,7 @@ fn test_session_cancel_mapping() {
 // ACP Content Handling Tests
 // ===========================================================================
 
+/// Verifies Text content blocks are parsed and delivered as ACP messages.
 #[test]
 fn test_content_block_text_parsing() {
     // Verifies Text content blocks are properly parsed from scenarios and delivered as ACP messages
@@ -494,6 +501,7 @@ fn test_content_block_text_parsing() {
     );
 }
 
+/// Verifies Image content blocks with mimeType/data map to ACP protocol.
 #[test]
 fn test_content_block_image_delivery() {
     // Verifies Image content blocks with mimeType/data are correctly mapped to ACP protocol
@@ -555,6 +563,7 @@ fn test_content_block_image_delivery() {
     assert_eq!(image_blocks[0].mime_type, "image/png");
 }
 
+/// Verifies Audio content blocks are handled in ACP message flow.
 #[test]
 fn test_content_block_audio_delivery() {
     // Verifies Audio content blocks are properly handled in ACP message flow
@@ -617,6 +626,7 @@ fn test_content_block_audio_delivery() {
     assert_eq!(audio_blocks[0].mime_type, "audio/wav");
 }
 
+/// Verifies Resource content blocks map to ACP resource blocks.
 #[test]
 fn test_content_block_resource_embedding() {
     // Verifies Resource content blocks (file references, embedded code) map to ACP resource blocks
@@ -682,6 +692,7 @@ fn test_content_block_resource_embedding() {
     // Note: Embedded resource structure differs between ACP and scenario format
 }
 
+/// Verifies diff content blocks for file modifications are handled correctly.
 #[test]
 fn test_content_block_diff_representation() {
     // Verifies diff content blocks for file modifications are correctly handled
@@ -732,6 +743,7 @@ fn test_content_block_diff_representation() {
     assert!(!diff_blocks.is_empty(), "Expected content blocks");
 }
 
+/// Verifies prompts with multiple content block types are correctly sequenced.
 #[test]
 fn test_content_block_mixed_prompts() {
     // Verifies prompts containing multiple content block types are correctly sequenced
@@ -808,6 +820,7 @@ fn test_content_block_mixed_prompts() {
 // ACP Session Lifecycle Tests
 // ===========================================================================
 
+/// Verifies full session lifecycle from new to prompt to updates to completion.
 #[test]
 fn test_session_lifecycle_complete_flow() {
     // Verifies full session lifecycle (new → prompt → updates → completion) mapping
@@ -869,6 +882,7 @@ fn test_session_lifecycle_complete_flow() {
     assert!(!playbook.live.is_empty(), "Expected live events");
 }
 
+/// Verifies multiple sessions can operate concurrently without interference.
 #[test]
 fn test_session_concurrent_operations() {
     // Verifies multiple sessions can operate concurrently without interference
@@ -904,6 +918,7 @@ fn test_session_concurrent_operations() {
     assert_ne!(transcript1.session_id, transcript2.session_id);
 }
 
+/// Verifies error responses for invalid session IDs and malformed requests.
 #[test]
 fn test_session_error_conditions() {
     // Verifies error responses for invalid session IDs, malformed requests, etc.
@@ -943,6 +958,7 @@ fn test_session_error_conditions() {
     );
 }
 
+/// Verifies MCP server configurations are passed to session creation.
 #[test]
 fn test_session_mcp_server_integration() {
     // Verifies MCP server configurations are properly passed to session creation
@@ -1010,6 +1026,7 @@ fn test_session_mcp_server_integration() {
 // ACP Protocol Extension Tests
 // ===========================================================================
 
+/// Verifies custom ACP methods with underscore prefix are handled via extensions.
 #[test]
 fn test_acp_extension_methods_mapping() {
     // Verifies custom ACP methods (prefixed with `_`) are properly handled via scenario extensions
@@ -1043,6 +1060,7 @@ fn test_acp_extension_methods_mapping() {
     assert!(transcript.session_id.0.as_ref() == "ext-session");
 }
 
+/// Verifies _meta fields in ACP messages are preserved and accessible.
 #[test]
 fn test_acp_meta_fields_preservation() {
     // Verifies `_meta` fields in ACP messages are preserved and accessible in scenarios
@@ -1074,6 +1092,7 @@ fn test_acp_meta_fields_preservation() {
     assert!(has_meta, "Expected meta fields to be preserved");
 }
 
+/// Verifies _meta fields in initialize requests/responses are handled.
 #[test]
 fn test_acp_meta_fields_initialization() {
     // Verifies `_meta` fields in initialize requests/responses are correctly handled
@@ -1116,6 +1135,7 @@ fn test_acp_meta_fields_initialization() {
     );
 }
 
+/// Verifies _meta fields in session/prompt and session/update are preserved.
 #[test]
 fn test_acp_meta_fields_session_messages() {
     // Verifies `_meta` fields in session/prompt and session/update are preserved
@@ -1163,6 +1183,7 @@ fn test_acp_meta_fields_session_messages() {
     assert!(has_update_meta, "Expected meta in session updates");
 }
 
+/// Verifies setMode events map to session/set_mode ACP method calls.
 #[test]
 fn test_acp_session_mode_switching() {
     // Verifies `setMode` scenario events map to `session/set_mode` ACP method calls
@@ -1196,6 +1217,7 @@ fn test_acp_session_mode_switching() {
     assert!(has_mode_change, "Expected SetMode event in live timeline");
 }
 
+/// Verifies setModel events map to session/set_model ACP method calls.
 #[test]
 fn test_acp_session_model_switching() {
     // Verifies `setModel` scenario events map to `session/set_model` ACP method calls
@@ -1252,6 +1274,7 @@ fn test_acp_session_model_switching() {
     assert!(has_model_change, "Expected SetModel event in live timeline");
 }
 
+/// Verifies custom capabilities can be advertised and negotiated.
 #[test]
 fn test_acp_custom_capabilities() {
     // Verifies custom capabilities can be advertised and negotiated
@@ -1308,6 +1331,7 @@ fn test_acp_custom_capabilities() {
 // Scenario Format Completeness Tests
 // ===========================================================================
 
+/// Verifies every ACP protocol message type has scenario format representation.
 #[test]
 fn test_scenario_format_exhaustive_coverage() {
     // Verifies every ACP protocol message type has corresponding scenario format representation
@@ -1460,6 +1484,7 @@ fn test_scenario_format_exhaustive_coverage() {
     assert!(scenario.validate_acp_requirements().is_ok());
 }
 
+/// Verifies rules construct maps different ACP behaviors based on conditions.
 #[test]
 fn test_scenario_rules_conditional_mapping() {
     // Verifies `rules` construct properly maps different ACP behaviors based on conditions
@@ -1505,6 +1530,7 @@ fn test_scenario_rules_conditional_mapping() {
     assert!(config.is_mapping(), "Expected mapping result");
 }
 
+/// Verifies initialPrompt supports all ACP content block types.
 #[test]
 fn test_scenario_initialprompt_rich_content() {
     // Verifies `initialPrompt` supports all ACP content block types for initial session prompts
@@ -1555,6 +1581,7 @@ fn test_scenario_initialprompt_rich_content() {
     );
 }
 
+/// Verifies timeline supports all ACP message flows and notification types.
 #[test]
 fn test_scenario_timeline_comprehensive_events() {
     // Verifies timeline supports all ACP message flows and notification types
@@ -1710,6 +1737,7 @@ fn test_scenario_timeline_comprehensive_events() {
 // ACP Transport and Framing Tests
 // ===========================================================================
 
+/// Verifies ACP notifications are delivered properly over stdio transport.
 #[tokio::test]
 async fn test_stdio_notification_delivery() {
     // Verifies ACP notifications are properly delivered over stdio transport
@@ -1799,6 +1827,7 @@ async fn test_stdio_notification_delivery() {
 // Library and Configuration Tests
 // ===========================================================================
 
+/// Verifies library API executes scenarios and generates ACP message sequences.
 #[test]
 fn test_library_scenario_driven_execution() {
     // Verifies library API can execute complete scenarios and generate ACP message sequences
@@ -1850,6 +1879,7 @@ fn test_library_scenario_driven_execution() {
     );
 }
 
+/// Verifies symbols can be specified for conditional scenario execution.
 #[test]
 fn test_configuration_symbol_injection() {
     // Verifies symbols can be specified for conditional scenario execution
@@ -1891,6 +1921,7 @@ fn test_configuration_symbol_injection() {
 // Note: Some of these tests are already in acp_integration.rs
 // We'll add the missing ones here
 
+/// Verifies readFile events map to client fs/read_text_file ACP method calls.
 #[test]
 fn test_client_fs_read_simulation() {
     // Verifies `readFile` scenario events properly map to client `fs/read_text_file` ACP method calls
@@ -1928,6 +1959,7 @@ fn test_client_fs_read_simulation() {
     );
 }
 
+/// Verifies agentEdits events map to client fs/write_text_file ACP method calls.
 #[test]
 fn test_client_fs_write_simulation() {
     // Verifies `agentEdits` and `editFile`/`writeFile` scenario events properly map to client
@@ -1963,6 +1995,7 @@ fn test_client_fs_write_simulation() {
     assert!(has_edit, "Expected AgentEdits event in playbook");
 }
 
+/// Verifies runCmd events map to client terminal ACP method flows.
 #[test]
 fn test_client_terminal_operations_simulation() {
     // Verifies `runCmd` scenario events properly map to client terminal ACP method flows
@@ -2020,6 +2053,7 @@ fn test_client_terminal_operations_simulation() {
     assert!(has_terminal, "Expected runCmd AgentToolUse in playbook");
 }
 
+/// Verifies permission events map to session/request_permission ACP method calls.
 #[test]
 fn test_client_permission_request_simulation() {
     // Verifies permission-required scenario events properly map to client
@@ -2083,6 +2117,7 @@ fn test_client_permission_request_simulation() {
 // ACP Error and Edge Case Tests
 // ===========================================================================
 
+/// Verifies error conditions in ACP responses are simulated via scenario events.
 #[test]
 fn test_acp_error_response_simulation() {
     // Verifies error conditions in ACP responses are properly simulated via scenario events
@@ -2121,6 +2156,7 @@ fn test_acp_error_response_simulation() {
     assert!(has_error, "Expected error response in playbook");
 }
 
+/// Verifies authenticate method flow when agent requires authentication.
 #[test]
 fn test_acp_authentication_flow() {
     // Verifies `authenticate` method flow when agent requires authentication
@@ -2182,6 +2218,7 @@ fn test_acp_authentication_flow() {
     assert!(transcript.initialize_response.meta.is_some());
 }
 
+/// Verifies session/set_mode method support for agent operating modes.
 #[test]
 fn test_acp_session_modes() {
     // Verifies `session/set_mode` method support when agent supports operating modes
@@ -2228,6 +2265,7 @@ fn test_acp_session_modes() {
     assert_eq!(mode_changes, 3, "Expected 3 mode change events");
 }
 
+/// Verifies all session/update notification variants are simulable.
 #[test]
 fn test_acp_notification_all_types() {
     // Verifies all `session/update` notification variants are simulable
@@ -2350,6 +2388,7 @@ fn test_acp_notification_all_types() {
 // ACP Comprehensive Integration Tests
 // ===========================================================================
 
+/// Executes a complex multi-feature scenario for end-to-end integration testing.
 #[test]
 fn test_acp_comprehensive_scenario_execution() {
     // Executes a complex, multi-feature scenario combining session lifecycle, rich content,
@@ -2701,6 +2740,7 @@ fn test_acp_comprehensive_scenario_execution() {
 // LoadSession Functionality Tests
 // ===========================================================================
 
+/// Verifies loadSession capability is advertised when enabled.
 #[test]
 fn test_loadsession_capability_advertisement() {
     // Verifies `loadSession` capability is properly advertised when enabled
@@ -2740,6 +2780,7 @@ fn test_loadsession_capability_advertisement() {
     );
 }
 
+/// Verifies events before sessionStart are replayed during session/load.
 #[test]
 fn test_session_load_historical_replay() {
     // Verifies events before `sessionStart` are replayed during `session/load`
@@ -2841,6 +2882,7 @@ fn test_session_load_historical_replay() {
     assert!(!transcript.live.is_empty(), "Should have live events");
 }
 
+/// Verifies events after sessionStart are streamed live after loading.
 #[test]
 fn test_session_load_live_streaming() {
     // Verifies events after `sessionStart` are streamed live after loading
@@ -2932,6 +2974,7 @@ fn test_session_load_live_streaming() {
     assert!(has_live_text, "Live events should contain live messages");
 }
 
+/// Verifies correct scenario selection for session/load by session ID matching.
 #[test]
 fn test_multiple_scenarios_session_matching() {
     // Verifies correct scenario selection for `session/load` by session ID matching
@@ -2980,6 +3023,7 @@ fn test_multiple_scenarios_session_matching() {
     assert_ne!(transcript1.session_id, transcript2.session_id);
 }
 
+/// Verifies Levenshtein distance matching for new sessions across scenarios.
 #[test]
 fn test_multiple_scenarios_new_session_matching() {
     // Verifies Levenshtein distance matching for new sessions across multiple scenarios

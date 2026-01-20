@@ -202,6 +202,7 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> Result<()> {
 // This exercises the recorder's accept loop to ensure it can handle multiple
 // concurrent connections without blocking, deadlocking, or dropping output.
 //
+/// Tests passthrough recorder handles multiple concurrent followers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn basic_multi_follower() -> Result<()> {
     LOG_INIT.call_once(|| {
@@ -413,6 +414,7 @@ async fn basic_multi_follower() -> Result<()> {
 // 5. Verify follower 2 receives backlog + remaining live output
 // 6. Verify both followers see the same complete output
 //
+/// Tests late follower receives backlog plus remaining live output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_follower_while_running() -> Result<()> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -553,6 +555,7 @@ async fn late_follower_while_running() -> Result<()> {
 // 4. Verify follower receives complete backlog
 // 5. Verify follower receives exit code
 //
+/// Tests late follower receives complete backlog after command completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_follower_after_completion() -> Result<()> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -235,6 +235,7 @@ unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Verifies that shell_escape_bytes quotes strings with spaces and escapes quotes.
     #[test]
     fn shell_escape_handles_spaces_and_quotes() {
         assert_eq!(shell_escape_bytes(b"simple"), "simple");
@@ -242,6 +243,7 @@ mod tests {
         assert_eq!(shell_escape_bytes(b"weird'quote"), "'weird'\\''quote'");
     }
 
+    /// Verifies that render_cmd_string joins command arguments with spaces.
     #[test]
     fn render_cmd_string_joins_args() {
         let cmd =
@@ -249,6 +251,7 @@ mod tests {
         assert_eq!(cmd, "python3 main.py --flag");
     }
 
+    /// Verifies that AH_SHIM_SKIP env var disables passthrough config.
     #[test]
     fn skip_guard_short_circuits() {
         std::env::set_var(ENV_SKIP, "1");
@@ -260,6 +263,7 @@ mod tests {
         std::env::remove_var(ENV_SESSION_SOCKET);
     }
 
+    /// Verifies that missing AH path falls back to default.
     #[test]
     fn missing_ah_path_fails_open() {
         std::env::set_var(ENV_PASSTHROUGH, "1");
@@ -272,6 +276,7 @@ mod tests {
         std::env::remove_var(ENV_PASSTHROUGH);
     }
 
+    /// Verifies that PassthroughConfig parses env vars correctly.
     #[test]
     fn config_parses_truthy() {
         std::env::set_var(ENV_PASSTHROUGH, "1");
@@ -285,6 +290,7 @@ mod tests {
         assert!(std::env::var(ENV_PASSTHROUGH).is_err());
     }
 
+    /// Verifies that config returns None when session socket is missing.
     #[test]
     fn config_fail_open_without_session_socket() {
         std::env::set_var(ENV_PASSTHROUGH, "1");
@@ -297,6 +303,7 @@ mod tests {
         std::env::remove_var(ENV_PASSTHROUGH);
     }
 
+    /// Verifies that argv rewrite skips when already wrapped with "ah agent record".
     #[test]
     fn rewrite_skips_when_already_wrapped() {
         // Simulate argv starting with "ah agent record" so rewrite should bail.

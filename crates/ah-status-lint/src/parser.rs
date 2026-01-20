@@ -372,6 +372,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Verifies that parser extracts #+TITLE and its line number.
     #[test]
     fn test_parse_title() {
         let content = "#+TITLE: Test Status\n\n* Introduction\n";
@@ -380,6 +381,7 @@ mod tests {
         assert_eq!(file.title_line, Some(1));
     }
 
+    /// Verifies that parser detects #+PROPERTY inline properties.
     #[test]
     fn test_detect_inline_properties() {
         let content = "#+TITLE: Test\n#+PROPERTY: next_steps Do something\n";
@@ -388,6 +390,7 @@ mod tests {
         assert_eq!(file.inline_properties[0].name, "next_steps");
     }
 
+    /// Verifies that parser ignores #+PROPERTY inside code blocks.
     #[test]
     fn test_inline_property_in_code_block_ignored() {
         let content = r#"#+TITLE: Test
@@ -400,6 +403,7 @@ mod tests {
         assert_eq!(file.inline_properties.len(), 0);
     }
 
+    /// Verifies that parser extracts section properties from :PROPERTIES: drawer.
     #[test]
     fn test_parse_section_with_properties() {
         let content = r#"#+TITLE: Test
@@ -419,6 +423,7 @@ mod tests {
         );
     }
 
+    /// Verifies that parser extracts verification entries from Verification section.
     #[test]
     fn test_parse_verification_entries() {
         let content = r#"#+TITLE: Test

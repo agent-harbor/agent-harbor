@@ -291,6 +291,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// Tests verifier handles empty workspace with no tests or files.
     #[test]
     fn test_verifier_no_workspace() {
         let tmp = TempDir::new().unwrap();
@@ -303,6 +304,7 @@ mod tests {
         assert!(results.status_file_valid);
     }
 
+    /// Tests verifier detects workspace with README and tests directory.
     #[test]
     fn test_verifier_with_readme() {
         let tmp = TempDir::new().unwrap();
@@ -315,6 +317,7 @@ mod tests {
         assert!(results.expected_files_exist);
     }
 
+    /// Verifies test command extraction from README content patterns.
     #[test]
     fn test_extract_test_command() {
         let verifier = Verifier::new(Path::new("/tmp"));

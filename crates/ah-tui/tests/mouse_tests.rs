@@ -16,6 +16,7 @@ fn new_view_model() -> ViewModel {
 mod tests {
     use super::*;
 
+    /// Verifies mouse click positions cursor correctly accounting for padding.
     #[test]
     fn test_textarea_click_positioning_with_padding() {
         let mut vm = new_view_model();
@@ -50,6 +51,7 @@ mod tests {
         }
     }
 
+    /// Verifies multi-click count increments for rapid successive clicks.
     #[test]
     fn test_multi_click_detection() {
         let mut vm = new_view_model();
@@ -85,6 +87,7 @@ mod tests {
         assert_eq!(vm.click_count, 4);
     }
 
+    /// Verifies slow clicks reset multi-click counter to 1.
     #[test]
     fn test_slow_clicks_reset_multi_click() {
         let mut vm = new_view_model();
@@ -116,6 +119,7 @@ mod tests {
         assert_eq!(vm.click_count, 1);
     }
 
+    /// Verifies model count increment/decrement actions work correctly.
     #[test]
     fn test_model_selector_actions() {
         let mut vm = new_view_model();
@@ -203,6 +207,7 @@ mod tests {
         }
     }
 
+    /// Verifies mouse scroll navigates modal selection up and down.
     #[test]
     fn test_mouse_scroll_in_modals() {
         let mut vm = crate::common::build_view_model_with_repos();
@@ -226,6 +231,7 @@ mod tests {
         assert_eq!(vm.active_modal.as_ref().unwrap().selected_index, 0);
     }
 
+    /// Verifies click position calculation handles wide Unicode characters.
     #[test]
     fn test_click_position_calculation() {
         // Test the padding calculation logic directly
@@ -253,6 +259,7 @@ mod tests {
         assert_eq!(char_index, 5); // Should be at the '世' character (after 5 ASCII chars)
     }
 
+    /// Verifies mouse_enabled setting correctly enables/disables mouse.
     #[test]
     fn test_mouse_disabled_setting() {
         let settings_disabled = ah_tui::settings::Settings {

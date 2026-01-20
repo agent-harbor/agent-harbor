@@ -11,6 +11,7 @@ use ah_tui::view_model::{DashboardFocusState, ModalState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
+/// Verifies modal navigation wraps from last to first and vice versa.
 #[test]
 fn modal_navigation_wraps_with_keyboard_operations() {
     let (mut log, log_path) = common::create_test_log("modal_navigation");
@@ -62,6 +63,7 @@ fn modal_navigation_wraps_with_keyboard_operations() {
     );
 }
 
+/// Verifies Esc dismisses overlays in priority order before arming exit.
 #[tokio::test]
 async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
     let (mut log, log_path) = common::create_test_log("dismiss_overlay");

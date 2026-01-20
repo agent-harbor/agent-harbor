@@ -503,6 +503,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Verifies default config has expected PTY size and limits.
     #[tokio::test]
     async fn test_terminal_executor_config_default() {
         let config = TerminalExecConfig::default();
@@ -512,6 +513,7 @@ mod tests {
         assert_eq!(config.output_byte_limit, Some(4 * 1024 * 1024));
     }
 
+    /// Verifies executor creation with zero active count.
     #[tokio::test]
     async fn test_terminal_executor_creation() {
         let config = TerminalExecConfig {
@@ -526,6 +528,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config.session_socket_dir);
     }
 
+    /// Verifies terminal handle running state tracking.
     #[tokio::test]
     async fn test_terminal_handle_running_state() {
         let running = Arc::new(Mutex::new(true));
@@ -545,6 +548,7 @@ mod tests {
         assert!(!handle.is_running().await);
     }
 
+    /// Verifies exit code 0 captured correctly.
     #[tokio::test]
     async fn test_terminal_executor_exit_code_capture() {
         use std::fs;
@@ -592,6 +596,7 @@ mod tests {
         let _ = fs::remove_dir_all(&session_socket_dir);
     }
 
+    /// Verifies non-zero exit code captured correctly.
     #[tokio::test]
     async fn test_terminal_executor_get_exit_status() {
         use std::fs;

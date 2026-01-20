@@ -325,6 +325,7 @@ impl MessageRewriter {
 mod tests {
     use super::*;
 
+    /// Verifies MessageRewriter creation with session ID.
     #[test]
     fn test_new() {
         let rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -334,6 +335,7 @@ mod tests {
         assert!(rewriter.request_to_session.is_empty());
     }
 
+    /// Verifies MessageRewriter creation with both session IDs.
     #[test]
     fn test_new_with_agent_session_id() {
         let rewriter = MessageRewriter::new(
@@ -347,6 +349,7 @@ mod tests {
         );
     }
 
+    /// Verifies client request ID rewriting to UUID.
     #[test]
     fn test_rewrite_client_request() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -366,6 +369,7 @@ mod tests {
         assert_eq!(new_id, uuid.unwrap());
     }
 
+    /// Verifies response messages are not rewritten (no method).
     #[test]
     fn test_rewrite_client_request_no_method() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -381,6 +385,7 @@ mod tests {
         assert_eq!(response.get("id").unwrap().as_i64().unwrap(), 42);
     }
 
+    /// Verifies agent session ID replaced with our session ID.
     #[test]
     fn test_rewrite_agent_message_session_id() {
         let mut rewriter =
@@ -403,6 +408,7 @@ mod tests {
         );
     }
 
+    /// Verifies agent request ID rewritten and restorable.
     #[test]
     fn test_rewrite_agent_message_request_id() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -426,6 +432,7 @@ mod tests {
         assert_eq!(restored, original_id);
     }
 
+    /// Verifies request ID registration and single-use restoration.
     #[test]
     fn test_register_and_restore_request_id() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -443,6 +450,7 @@ mod tests {
         assert_eq!(not_found, json!(uuid));
     }
 
+    /// Verifies request-to-session mapping retrieval and removal.
     #[test]
     fn test_take_request_session() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
@@ -455,6 +463,7 @@ mod tests {
         assert_eq!(rewriter.take_request_session(&uuid), None);
     }
 
+    /// Verifies terminal/create method detection.
     #[test]
     fn test_is_terminal_create() {
         let message = json!({
@@ -477,6 +486,7 @@ mod tests {
         assert!(!MessageRewriter::is_terminal_create(&not_terminal));
     }
 
+    /// Verifies terminal/create param extraction with all fields.
     #[test]
     fn test_extract_terminal_create_params() {
         let message = json!({
@@ -500,6 +510,7 @@ mod tests {
         assert_eq!(params.env.len(), 2);
     }
 
+    /// Verifies terminal/create param extraction with minimal fields.
     #[test]
     fn test_extract_terminal_create_params_minimal() {
         let message = json!({
@@ -517,6 +528,7 @@ mod tests {
         assert!(params.env.is_empty());
     }
 
+    /// Verifies None returned for non-terminal/create messages.
     #[test]
     fn test_extract_terminal_create_params_invalid() {
         let message = json!({

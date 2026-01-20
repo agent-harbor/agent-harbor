@@ -10,6 +10,7 @@ use ah_credentials::{
 };
 use std::collections::HashMap;
 
+/// Tests complete registry lifecycle: add, find, alias, mark used, save, reload.
 #[tokio::test]
 async fn test_registry_full_lifecycle() {
     let log_path = ah_credentials::test_utils::setup_test_logging("test_registry_full_lifecycle");
@@ -117,6 +118,7 @@ async fn test_registry_full_lifecycle() {
     );
 }
 
+/// Verifies registry returns appropriate errors for non-existent accounts.
 #[tokio::test]
 async fn test_registry_error_cases() {
     let log_path = ah_credentials::test_utils::setup_test_logging("test_registry_error_cases");
@@ -163,6 +165,7 @@ async fn test_registry_error_cases() {
     );
 }
 
+/// Tests finding accounts by alias and preventing duplicate aliases.
 #[tokio::test]
 async fn test_registry_with_aliases() {
     let log_path = ah_credentials::test_utils::setup_test_logging("test_registry_with_aliases");
@@ -219,6 +222,7 @@ async fn test_registry_with_aliases() {
     );
 }
 
+/// Tests retrieving default account mappings per agent type from config.
 #[tokio::test]
 async fn test_default_account_for_agent() {
     let log_path = ah_credentials::test_utils::setup_test_logging("test_default_account_for_agent");

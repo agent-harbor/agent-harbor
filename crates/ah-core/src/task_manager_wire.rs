@@ -135,6 +135,7 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
     async fn task_manager_message_round_trip() {
         use tokio::io::duplex;

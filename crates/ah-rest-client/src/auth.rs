@@ -109,6 +109,8 @@ impl AuthConfig {
 mod tests {
     use super::*;
 
+    /// Verifies that API key authentication correctly formats the Authorization header
+    /// as "ApiKey <token>".
     #[test]
     fn test_api_key_auth_headers() {
         let auth = AuthMethod::api_key("test-token");
@@ -118,6 +120,8 @@ mod tests {
         assert_eq!(headers.get("authorization").unwrap(), "ApiKey test-token");
     }
 
+    /// Verifies that bearer token authentication correctly formats the Authorization header
+    /// as "Bearer <token>".
     #[test]
     fn test_bearer_auth_headers() {
         let auth = AuthMethod::bearer("jwt-token");
@@ -127,6 +131,8 @@ mod tests {
         assert_eq!(headers.get("authorization").unwrap(), "Bearer jwt-token");
     }
 
+    /// Verifies that AuthConfig correctly combines API key authentication with a tenant ID,
+    /// producing both Authorization and X-Tenant-Id headers.
     #[test]
     fn test_auth_config_with_tenant() {
         let config = AuthConfig::with_api_key("token").with_tenant_id("acme");

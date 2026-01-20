@@ -551,6 +551,7 @@ mod tests {
     use super::*;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 
+    /// Verifies TaskLaunchParams validation rejects invalid inputs.
     #[tokio::test]
     async fn rest_task_manager_validates_parameters() {
         // Test that TaskLaunchParams validation works correctly
@@ -658,6 +659,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies the RestApiClient trait compiles correctly.
     #[tokio::test]
     async fn rest_task_manager_has_correct_description() {
         // Test that the trait compiles correctly

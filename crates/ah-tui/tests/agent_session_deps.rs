@@ -14,6 +14,7 @@ use ah_tui::{
     viewer::ViewerConfig,
 };
 
+/// Verifies AgentSessionDependencies correctly captures activity entries.
 #[test]
 fn agent_activity_dependencies_capture_activity_entries() {
     let recording = Rc::new(RefCell::new(TerminalState::new(24, 80)));
@@ -57,6 +58,7 @@ fn agent_activity_dependencies_capture_activity_entries() {
     assert_eq!(deps.viewer_config.terminal_rows, 16);
 }
 
+/// Verifies activity view model viewport rows match configuration.
 #[test]
 fn build_activity_view_model_respects_viewport_rows() {
     let viewer_config = ViewerConfig {

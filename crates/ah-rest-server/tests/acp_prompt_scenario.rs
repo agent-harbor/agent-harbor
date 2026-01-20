@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
+/// Verifies prompt scenario streams running, log, and completed events.
 #[tokio::test]
 async fn acp_prompt_scenario_streams_events() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -117,6 +118,7 @@ async fn acp_prompt_scenario_streams_events() {
     handle.abort();
 }
 
+/// Verifies terminal-only scenario streams stdout and stderr data.
 #[tokio::test]
 #[ignore = "scenario playback closes socket early until timeline linger support is extended"]
 async fn acp_terminal_only_scenario() {

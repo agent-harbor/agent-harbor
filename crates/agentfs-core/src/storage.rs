@@ -998,6 +998,7 @@ pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> 
 mod tests {
     use super::*;
 
+    /// Tests InMemoryBackend allocate, read, write, and truncate operations.
     #[test]
     fn test_in_memory_backend_basic() {
         let backend = InMemoryBackend::new();
@@ -1033,6 +1034,7 @@ mod tests {
         assert_eq!(&buf[..5], b"hello");
     }
 
+    /// Verifies copy-on-write cloning produces independent content copies.
     #[test]
     fn test_clone_cow() {
         let backend = InMemoryBackend::new();
@@ -1059,6 +1061,7 @@ mod tests {
         assert_eq!(&buf2, b"modified");
     }
 
+    /// Tests that seal marks content as immutable.
     #[test]
     fn test_seal() {
         let backend = InMemoryBackend::new();
@@ -1074,6 +1077,7 @@ mod tests {
         assert!(*backend.sealed.lock().unwrap().get(&id).unwrap());
     }
 
+    /// Verifies reading beyond EOF returns zero bytes.
     #[test]
     fn test_read_beyond_eof() {
         let backend = InMemoryBackend::new();

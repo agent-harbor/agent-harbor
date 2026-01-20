@@ -107,6 +107,7 @@ mod tests {
     use std::fs::{self, write};
     use tempfile::TempDir;
 
+    /// Verifies directory export/import preserves files and structure.
     #[tokio::test]
     async fn test_export_import_roundtrip() {
         let temp = TempDir::new().unwrap();

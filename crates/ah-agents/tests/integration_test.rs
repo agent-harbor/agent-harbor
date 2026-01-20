@@ -9,6 +9,7 @@ use ah_agents::{AgentExecutor, AgentLaunchConfig};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Verifies that the Claude agent can detect its version when installed in PATH.
 #[cfg(feature = "claude")]
 #[tokio::test]
 async fn test_claude_version_detection() {
@@ -26,6 +27,7 @@ async fn test_claude_version_detection() {
     }
 }
 
+/// Verifies that the Codex agent can detect its version when installed in PATH.
 #[cfg(feature = "codex")]
 #[tokio::test]
 async fn test_codex_version_detection() {
@@ -41,6 +43,7 @@ async fn test_codex_version_detection() {
     }
 }
 
+/// Verifies that Claude's config directory is correctly resolved relative to the home directory.
 #[cfg(feature = "claude")]
 #[tokio::test]
 async fn test_claude_config_dir() {
@@ -51,6 +54,7 @@ async fn test_claude_config_dir() {
     assert_eq!(config_dir, PathBuf::from("/tmp/test-home/.claude"));
 }
 
+/// Verifies that Codex's config directory is correctly resolved relative to the home directory.
 #[cfg(feature = "codex")]
 #[tokio::test]
 async fn test_codex_config_dir() {
@@ -61,6 +65,7 @@ async fn test_codex_config_dir() {
     assert_eq!(config_dir, PathBuf::from("/tmp/test-home/.config/codex"));
 }
 
+/// Verifies that session directories can be exported to tar.gz archives and imported back with content preserved.
 #[tokio::test]
 async fn test_session_export_import() {
     use ah_agents::session::{export_directory, import_directory};
@@ -88,6 +93,7 @@ async fn test_session_export_import() {
     assert_eq!(content, r#"{"key": "value"}"#);
 }
 
+/// Verifies that credential files can be copied between home directories with proper directory structure.
 #[tokio::test]
 async fn test_credential_copying() {
     use ah_agents::credentials::copy_files;
@@ -108,6 +114,7 @@ async fn test_credential_copying() {
     assert!(dst_home.join(".claude/config.json").exists());
 }
 
+/// Verifies that AgentLaunchConfig builder correctly stores all configuration options including MCP servers and environment variables.
 #[tokio::test]
 async fn test_launch_config_builder() {
     use ah_agents::mcp_config::{McpServerConfig, McpTransportType};
@@ -158,6 +165,7 @@ async fn test_launch_config_builder() {
     assert_eq!(config.working_dir, PathBuf::from("/tmp/work"));
 }
 
+/// Verifies that the available_agents function returns a non-empty list of supported agents.
 #[test]
 fn test_available_agents() {
     let agents = ah_agents::available_agents();
@@ -165,6 +173,7 @@ fn test_available_agents() {
     tracing::info!(agents = ?agents, "available agents list");
 }
 
+/// Verifies that the Claude agent can be retrieved by name using agent_by_name lookup.
 #[cfg(feature = "claude")]
 #[test]
 fn test_agent_by_name_claude() {
@@ -173,6 +182,7 @@ fn test_agent_by_name_claude() {
     assert_eq!(agent.unwrap().name(), "claude");
 }
 
+/// Verifies that the Codex agent can be retrieved by name using agent_by_name lookup.
 #[cfg(feature = "codex")]
 #[test]
 fn test_agent_by_name_codex() {
@@ -181,6 +191,7 @@ fn test_agent_by_name_codex() {
     assert_eq!(agent.unwrap().name(), "codex");
 }
 
+/// Verifies that agent_by_name returns None for unknown agent names.
 #[test]
 fn test_agent_by_name_unknown() {
     let agent = ah_agents::agent_by_name("nonexistent");

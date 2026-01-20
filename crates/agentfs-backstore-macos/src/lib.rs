@@ -853,9 +853,11 @@ mod tests {
         }
     }
 
+    /// Verifies that the test module compiles and runs on CI.
     #[test]
     fn ci_gate() {}
 
+    /// Verifies that mock reflink creates a copy with identical content.
     #[test]
     fn mock_reflink_same_inode_until_write() {
         let backstore = MockApfsBackstore::new().unwrap();
@@ -884,6 +886,7 @@ mod tests {
         // This test primarily ensures the reflink operation succeeds and preserves content
     }
 
+    /// Verifies that mock reflink preserves file content across copies.
     #[test]
     fn mock_reflink_preserves_xattrs() {
         // Note: On macOS, we would need to test extended attributes preservation
@@ -907,6 +910,7 @@ mod tests {
         );
     }
 
+    /// Verifies that mock backstore returns Unsupported for snapshot operations.
     #[test]
     fn mock_snapshot_unsupported_error_code() {
         let backstore = MockApfsBackstore::new().unwrap();
@@ -918,6 +922,7 @@ mod tests {
         ));
     }
 
+    /// Verifies that repeated reflink operations do not leak memory.
     #[test]
     fn memory_leak_test_reflink_loop() {
         // Test creating a complex reflink scenario to ensure no memory leaks
@@ -961,6 +966,7 @@ mod tests {
         // (TempDir will be dropped, cleaning up all files)
     }
 
+    /// Verifies that probe_fs_type returns a valid type for the root filesystem.
     #[test]
     fn probe_apfs_volume() {
         // Test probing the root filesystem (should be APFS on macOS CI)
@@ -974,6 +980,7 @@ mod tests {
         }
     }
 
+    /// Verifies that probe_fs_type returns a valid type for temp directories.
     #[test]
     fn probe_tmpfs() {
         // Test probing a temp directory (should be on the same filesystem as root)
@@ -987,6 +994,7 @@ mod tests {
         }
     }
 
+    /// Verifies that RealBackstore initializes correctly on test APFS or temp dir.
     #[test]
     fn real_backstore_new_succeeds() {
         // Test creating a RealBackstore on test APFS filesystem if available, otherwise on temp dir
@@ -1057,6 +1065,7 @@ mod tests {
         }
     }
 
+    /// Verifies that probe_fs_type works on standard system paths like /, /tmp, /var.
     #[test]
     fn probe_filesystem_types_on_system_paths() {
         // Test that probe_fs_type works on various system paths
@@ -1078,6 +1087,7 @@ mod tests {
         }
     }
 
+    /// Verifies that RealBackstore reflink creates copy with identical content.
     #[test]
     fn hostfs_backstore_reflink_capability() {
         // Test that reflink capability is reported correctly
@@ -1100,6 +1110,7 @@ mod tests {
         assert_eq!(source_content, target_content);
     }
 
+    /// Verifies that APFS clonefile shares disk blocks with minimal overhead.
     #[test]
     fn clonefile_creates_no_new_blocks() {
         use std::process::Command;
@@ -1201,6 +1212,7 @@ mod tests {
         assert_eq!(source_content, content);
     }
 
+    /// Verifies that APFS clonefile preserves file creation timestamp.
     #[test]
     fn clonefile_preserves_birth_time() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1244,6 +1256,7 @@ mod tests {
         );
     }
 
+    /// Verifies that clonefile preserves file content for xattr testing.
     #[test]
     fn clonefile_preserves_xattr_user_test() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1273,6 +1286,7 @@ mod tests {
         // Note: xattr checks removed to avoid requiring external crates.
     }
 
+    /// Verifies that reflink succeeds under normal conditions for ENOSPC fallback.
     #[test]
     fn clonefile_enospc_fallback() {
         // This test would require fault injection to simulate ENOSPC
@@ -1300,6 +1314,7 @@ mod tests {
         // to verify that the fallback logic is correctly implemented.
     }
 
+    /// Verifies that RealBackstore creation succeeds on test APFS volume.
     #[test]
     fn real_backstore_new_test_apfs_succeeds() {
         // Test RealBackstore creation on test APFS filesystem if available
@@ -1328,6 +1343,7 @@ mod tests {
         }
     }
 
+    /// Verifies that RealBackstore creation succeeds on root filesystem.
     #[test]
     fn real_backstore_new_root_succeeds() {
         // Integration test: RealBackstore::new("/") succeeds on real filesystem
@@ -1355,6 +1371,7 @@ mod tests {
         assert_eq!(backstore.root_path(), std::path::Path::new("/"));
     }
 
+    /// Verifies that snapshot creation returns Unsupported on HFS filesystems.
     #[test]
     fn create_snapshot_fails_on_hfs() {
         // Test that snapshot creation fails on HFS (non-APFS) filesystems
@@ -1376,6 +1393,7 @@ mod tests {
         ));
     }
 
+    /// Documents that APFS snapshot creation requires private APIs on macOS.
     #[test]
     fn snapshot_creation_not_supported_on_apfs() {
         // Test that documents the current limitation: APFS snapshot creation is not
@@ -1415,6 +1433,7 @@ mod tests {
         }
     }
 
+    /// Verifies that various snapshot name formats are handled correctly.
     #[test]
     fn snapshot_name_sanitization() {
         // Test that snapshot names are handled correctly
@@ -1446,6 +1465,7 @@ mod tests {
         }
     }
 
+    /// Verifies that snapshot mapping is removed after delete, even if diskutil fails.
     #[test]
     fn snapshot_create_then_delete() {
         // Test snapshot creation and deletion with mock data
@@ -1481,6 +1501,7 @@ mod tests {
         assert_eq!(snapshots_after.len(), 0);
     }
 
+    /// Verifies that deleting a nonexistent snapshot returns NotFound error.
     #[test]
     fn delete_nonexistent_snapshot() {
         // Test deleting a snapshot that doesn't exist
@@ -1501,6 +1522,7 @@ mod tests {
         ));
     }
 
+    /// Verifies that concurrent snapshot creation attempts do not panic.
     #[test]
     fn concurrent_snapshot_create() {
         // Test concurrent snapshot creation attempts
@@ -1542,6 +1564,7 @@ mod tests {
         assert!(completed_count > 0);
     }
 
+    /// Verifies UUID parsing logic for diskutil snapshot creation output.
     #[test]
     fn apfs_create_snapshot_parsing() {
         // Test the UUID parsing logic from diskutil output
@@ -1563,6 +1586,7 @@ mod tests {
         );
     }
 
+    /// Verifies that RAM disk creation and destruction cycle completes correctly.
     #[test]
     fn ramdisk_create_destroy_cycle() {
         // Test creating and destroying a RAM disk
@@ -1620,6 +1644,7 @@ mod tests {
         }
     }
 
+    /// Verifies that created RAM disks are formatted as APFS.
     #[test]
     fn ramdisk_is_apfs() {
         // Test that created ramdisks report as APFS
@@ -1639,6 +1664,7 @@ mod tests {
         }
     }
 
+    /// Verifies that RAM disk handles 1000 snapshot attempts without crashing.
     #[test]
     fn ramdisk_survives_1000_snapshots() {
         // Test that ramdisk can handle many snapshot attempts
@@ -1667,6 +1693,7 @@ mod tests {
         }
     }
 
+    /// Verifies that create_backstore with RamDisk mode initializes correctly.
     #[test]
     fn create_backstore_ramdisk_mode() {
         // Test the integration: create_backstore with RamDisk mode
@@ -1692,6 +1719,7 @@ mod tests {
         }
     }
 
+    /// Verifies that ApfsRamDisk properly cleans up resources on drop.
     #[test]
     fn apfs_ramdisk_raii_drop() {
         // Test that ApfsRamDisk properly cleans up on drop
@@ -1720,6 +1748,7 @@ mod tests {
         // We can't easily verify complete cleanup, but the drop shouldn't panic
     }
 
+    /// Verifies parsing of container disk identifier from diskutil output.
     #[test]
     fn parse_container_disk_from_output() {
         // Test parsing container disk from diskutil output
@@ -1736,6 +1765,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Documents expected behavior for snapshot creation and read-only mounting.
     #[test]
     #[ignore] // APFS snapshot creation is not supported via standard macOS tools
     fn integration_snapshot_create_then_mount_ro() {
@@ -2380,6 +2410,7 @@ mod benches {
         });
     }
 
+    /// Verifies that clonefile-based snapshot materialization preserves file content.
     #[test]
     #[cfg(target_os = "macos")]
     fn test_clonefile_snapshot_materialization() -> Result<(), Box<dyn std::error::Error>> {
@@ -2522,6 +2553,7 @@ mod benches {
         Ok(())
     }
 
+    /// Verifies that empty snapshot creates an empty directory in backstore.
     #[test]
     #[cfg(target_os = "macos")]
     fn test_empty_snapshot_materialization() -> Result<(), Box<dyn std::error::Error>> {

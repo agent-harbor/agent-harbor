@@ -28,6 +28,7 @@ fn make_settings() -> insta::Settings {
     settings
 }
 
+/// Verifies interleaved agent events and user input render correctly.
 #[test]
 fn renders_interleaved_events_and_user_input() {
     let _guard = make_settings().bind_to_scope();

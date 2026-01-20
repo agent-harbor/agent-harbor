@@ -228,6 +228,8 @@ impl NamespaceManager {
 mod tests {
     use super::*;
 
+    /// Verifies that NamespaceManager can be created with a custom configuration
+    /// and correctly stores all enabled namespace flags.
     #[test]
     fn test_namespace_manager_creation() {
         let config = NamespaceConfig {

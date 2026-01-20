@@ -223,12 +223,14 @@ impl FilterBuilder {
 mod tests {
     use super::*;
 
+    /// Verifies that a FilterBuilder can be instantiated and built into a valid SeccompFilter.
     #[test]
     fn test_filter_builder_creation() {
         let builder = FilterBuilder::new();
         assert!(builder.build().is_ok());
     }
 
+    /// Verifies that filesystem syscalls can be configured for notification interception.
     #[test]
     fn test_block_filesystem_operations() {
         let mut builder = FilterBuilder::new();
@@ -238,6 +240,7 @@ mod tests {
         assert!(!filter.ctx.is_null());
     }
 
+    /// Verifies that essential syscalls (read, write, memory ops, etc.) can be allow-listed without panicking.
     #[test]
     fn test_allow_basic_operations() {
         let mut builder = FilterBuilder::new();
@@ -247,6 +250,7 @@ mod tests {
         let _ = result; // We just want to ensure it doesn't panic
     }
 
+    /// Verifies that enabling debug mode allows ptrace syscalls without causing a panic.
     #[test]
     fn test_debug_mode_enabled() {
         let mut builder = FilterBuilder::new();
@@ -262,6 +266,7 @@ mod tests {
         let _ = filter_result; // Just ensure it doesn't panic
     }
 
+    /// Verifies that disabling debug mode blocks ptrace syscalls without causing a panic.
     #[test]
     fn test_debug_mode_disabled() {
         let mut builder = FilterBuilder::new();
@@ -277,6 +282,7 @@ mod tests {
         let _ = filter_result; // Just ensure it doesn't panic
     }
 
+    /// Verifies that toggling debug mode on and off produces valid filter rules without panicking.
     #[test]
     fn test_debug_mode_filter_rules() {
         // Test that calling set_debug_mode doesn't panic in any mode

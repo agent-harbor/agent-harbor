@@ -705,12 +705,14 @@ mod tests {
     // Unit tests (no filesystem operations)
     // =========================================================================
 
+    /// Verifies that FuseMode returns the correct mode name "fuse".
     #[test]
     fn test_fuse_mode_name() {
         let mode = FuseMode::new();
         assert_eq!(mode.name(), "fuse");
     }
 
+    /// Verifies that querying ioctl capability support does not panic.
     #[test]
     fn test_fuse_mode_ioctl_support() {
         let mode = FuseMode::new();
@@ -725,6 +727,7 @@ mod tests {
         }
     }
 
+    /// Verifies that macFUSE detection logic executes without panicking.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_macfuse_detection() {
@@ -734,6 +737,7 @@ mod tests {
         // On Linux, should always return true (libfuse supports ioctl)
     }
 
+    /// Verifies that the agentfs-fuse-host binary path lookup returns an existing file when built.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_find_fuse_host_binary() {

@@ -43,6 +43,7 @@ fn test_binary_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Verifies that parent and exec'd child both log to same shared file.
 #[test]
 fn test_exec_logging_both_processes_log_to_same_file() {
     ensure_test_binaries_built();

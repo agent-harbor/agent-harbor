@@ -8,6 +8,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
+/// Verifies session/cancel RPC streams cancellation status update.
 #[tokio::test]
 async fn acp_session_cancel_streams_update() {
     let (acp_url, handle) = spawn_acp_server_basic().await;

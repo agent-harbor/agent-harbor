@@ -718,6 +718,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Verifies version parsing from "copilot version X.Y.Z" format.
     #[test]
     fn test_parse_version() {
         let output = "copilot version 1.2.3";
@@ -727,6 +728,7 @@ mod tests {
         assert_eq!(version.version, "1.2.3");
     }
 
+    /// Verifies version parsing from bare version number string.
     #[test]
     fn test_parse_version_simple() {
         let output = "1.2.3";
@@ -737,6 +739,7 @@ mod tests {
         assert_eq!(version.commit, None);
     }
 
+    /// Verifies version parsing with commit hash on second line.
     #[test]
     fn test_parse_version_with_commit() {
         let output = "0.0.341\nCommit: 5725358";
@@ -747,12 +750,14 @@ mod tests {
         assert_eq!(version.commit, Some("5725358".to_string()));
     }
 
+    /// Verifies agent name returns "copilot-cli".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = CopilotAgent::new();
         assert_eq!(agent.name(), "copilot-cli");
     }
 
+    /// Verifies config directory is ~/.copilot under home.
     #[tokio::test]
     async fn test_config_dir() {
         let agent = CopilotAgent::new();
@@ -761,6 +766,7 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.copilot"));
     }
 
+    /// Verifies credential_paths includes gh hosts.yml path.
     #[tokio::test]
     async fn test_credential_paths() {
         let agent = CopilotAgent::new();
@@ -772,6 +778,7 @@ mod tests {
         );
     }
 
+    /// Verifies onboarding skip config file created with trusted folders.
     #[tokio::test]
     async fn test_setup_skip_onboarding_config_creates_file() {
         let agent = CopilotAgent::new();
@@ -799,6 +806,7 @@ mod tests {
         assert!(items.iter().any(|s| *s == wd_s));
     }
 
+    /// Verifies API key retrieval priority from env vars and config files.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_user_api_key_sources() {
@@ -884,6 +892,7 @@ mod tests {
         assert_eq!(token.as_deref(), Some("token_bob"));
     }
 
+    /// Verifies status reports unavailable when Copilot CLI is not found.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_copilot_status_agent_not_found() {
@@ -911,6 +920,7 @@ mod tests {
         assert!(status.error.unwrap().contains("Copilot CLI not found"));
     }
 
+    /// Verifies successful status with version and authentication details.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_copilot_status_successful_with_auth() {
@@ -1003,6 +1013,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies status shows available but not authenticated without token.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_copilot_status_no_auth() {
@@ -1077,6 +1088,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies GH_TOKEN detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_gh_token() {
@@ -1097,6 +1109,7 @@ mod tests {
         assert_eq!(auth_method, "GH_TOKEN environment variable");
     }
 
+    /// Verifies GITHUB_TOKEN detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_github_token() {
@@ -1117,6 +1130,7 @@ mod tests {
         assert_eq!(auth_method, "GITHUB_TOKEN environment variable");
     }
 
+    /// Verifies GH_TOKEN_FILE detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_gh_token_file() {
@@ -1139,6 +1153,7 @@ mod tests {
         assert_eq!(auth_method, "GH_TOKEN_FILE");
     }
 
+    /// Verifies GITHUB_TOKEN_FILE detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_github_token_file() {
@@ -1161,6 +1176,7 @@ mod tests {
         assert_eq!(auth_method, "GITHUB_TOKEN_FILE");
     }
 
+    /// Verifies GitHub CLI hosts.yml detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_gh_hosts_yml() {
@@ -1187,6 +1203,7 @@ mod tests {
         assert_eq!(auth_method, "GitHub CLI hosts.yml");
     }
 
+    /// Verifies Copilot CLI config.json detected as auth method.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_copilot_config() {
@@ -1218,6 +1235,7 @@ mod tests {
         assert_eq!(auth_method, "Copilot CLI config.json");
     }
 
+    /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_unknown() {
@@ -1237,6 +1255,7 @@ mod tests {
         assert_eq!(auth_method, "Unknown");
     }
 
+    /// Verifies GH_TOKEN detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_gh_token() {
@@ -1257,6 +1276,7 @@ mod tests {
         assert_eq!(auth_source, "GH_TOKEN");
     }
 
+    /// Verifies GITHUB_TOKEN detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_github_token() {
@@ -1277,6 +1297,7 @@ mod tests {
         assert_eq!(auth_source, "GITHUB_TOKEN");
     }
 
+    /// Verifies GH_TOKEN_FILE path detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_gh_token_file() {
@@ -1300,6 +1321,7 @@ mod tests {
         assert!(auth_source.contains("token.txt"));
     }
 
+    /// Verifies GITHUB_TOKEN_FILE path detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_github_token_file() {
@@ -1323,6 +1345,7 @@ mod tests {
         assert!(auth_source.contains("token.txt"));
     }
 
+    /// Verifies gh hosts.yml path detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_gh_hosts_yml() {
@@ -1349,6 +1372,7 @@ mod tests {
         assert!(auth_source.contains(".config/gh/hosts.yml"));
     }
 
+    /// Verifies Copilot config.json path detected as auth source.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_copilot_config() {
@@ -1380,6 +1404,7 @@ mod tests {
         assert!(auth_source.contains(".copilot/config.json"));
     }
 
+    /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_source_unknown() {
@@ -1399,6 +1424,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies MCP config JSON generated with default tools wildcard.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
@@ -1526,6 +1552,7 @@ mod tests {
         );
     }
 
+    /// Verifies custom tools field preserved in MCP config.
     #[tokio::test]
     async fn test_prepare_launch_with_custom_tools_field() {
         use crate::mcp_config::McpServerConfig;
@@ -1592,6 +1619,7 @@ mod tests {
         );
     }
 
+    /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
     async fn test_prepare_launch_without_mcp_servers() {
         use crate::traits::AgentLaunchConfig;

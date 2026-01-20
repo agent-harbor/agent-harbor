@@ -8,6 +8,7 @@ use tokio_tungstenite::tungstenite::Error as WsError;
 
 mod common;
 
+/// Verifies basic ACP WebSocket transport ping/echo round-trip.
 #[tokio::test]
 async fn acp_transport_smoke() {
     let (acp_url, handle) = spawn_acp_server_with_limit(4).await;
@@ -31,6 +32,7 @@ async fn acp_transport_smoke() {
     handle.abort();
 }
 
+/// Verifies ACP rate limiting rejects connections exceeding limit.
 #[tokio::test]
 async fn acp_rate_limit() {
     let (acp_url, handle) = spawn_acp_server_with_limit(1).await;

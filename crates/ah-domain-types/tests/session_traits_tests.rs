@@ -133,6 +133,8 @@ impl AgentActivitySink<TestEvent> for MockSink {
     }
 }
 
+/// Verifies that all `SessionState` enum variants are distinct from each other
+/// and that equality comparison works correctly.
 #[test]
 fn session_state_values() {
     // Test that all session states are distinct
@@ -160,6 +162,8 @@ fn session_state_values() {
     }
 }
 
+/// Verifies that `AgentActivitySource` buffers events in pull mode and allows
+/// consumers to retrieve them via `poll_event()` in FIFO order.
 #[test]
 fn source_pull_mode_basic() {
     let mut source = MockSource::new("test-session".to_string());
@@ -186,6 +190,8 @@ fn source_pull_mode_basic() {
     assert_eq!(source.poll_event(), None);
 }
 
+/// Verifies that `AgentActivitySource` forwards events directly to attached sinks
+/// in push mode instead of buffering them.
 #[test]
 fn source_push_mode_basic() {
     let mut source = MockSource::new("test-session".to_string());
@@ -209,6 +215,8 @@ fn source_push_mode_basic() {
     assert!(source.is_ended());
 }
 
+/// Verifies that `AgentActivitySink` receives events and session-ended notifications
+/// through its callback methods with correct session IDs and event data.
 #[test]
 fn sink_receives_events() {
     let _source = MockSource::new("test-session".to_string());
@@ -235,6 +243,8 @@ fn sink_receives_events() {
     assert_eq!(sink.ended_sessions[0].1, Some(0));
 }
 
+/// Verifies that an `AgentActivitySource` can switch between pull mode and push mode
+/// by attaching and detaching sinks, with events routed correctly in each mode.
 #[test]
 fn mode_switching() {
     let mut source = MockSource::new("test-session".to_string());

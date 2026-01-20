@@ -22,6 +22,7 @@ fn init_tracing() {
     });
 }
 
+/// Tests sandbox with git snapshot provider on macOS.
 #[test]
 fn test_sandbox_workspace_git() {
     init_tracing();
@@ -116,6 +117,7 @@ fn test_sandbox_workspace_git() {
     info!("Validation points: 1. git flag accepted 2. disable works 3. provider routing correct");
 }
 
+/// Tests sandbox git provider provides filesystem isolation.
 #[test]
 fn test_sandbox_git_snapshot_isolation() {
     init_tracing();
@@ -195,6 +197,7 @@ echo "GIT_SANDBOX_SCRIPT_EXECUTED"
     );
 }
 
+/// Tests macOS sandbox integration with Seatbelt profiles.
 #[test]
 fn test_macos_sandbox_integration() {
     init_tracing();
@@ -415,6 +418,7 @@ echo "FILESYSTEM_RESTRICTION_TEST_PASSED"
     );
 }
 
+/// Tests ah-macos-launcher binary wrapper functionality.
 #[test]
 fn test_ah_macos_launcher_binary_wrapper() {
     init_tracing();
@@ -578,6 +582,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
     );
 }
 
+/// Tests sandbox reuses existing AgentFS daemon instance.
 #[test]
 #[ignore = "New sandbox design requires root privileges for chroot; manually started agentfs-daemon cannot fulfill this requirement"]
 fn test_sandbox_agentfs_daemon_reuse() {
@@ -918,6 +923,7 @@ fn test_sandbox_agentfs_daemon_reuse() {
     }
 }
 
+/// Tests sandbox with AgentFS managed daemon lifecycle.
 #[test]
 fn test_sandbox_workspace_agentfs_managed() {
     init_tracing();

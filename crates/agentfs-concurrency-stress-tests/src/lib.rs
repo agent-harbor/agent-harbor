@@ -423,6 +423,7 @@ impl FileState {
 mod tests {
     use super::*;
 
+    /// Verifies that StressTestConfig default values are correct.
     #[test]
     fn test_config_default() {
         let config = StressTestConfig::default();
@@ -431,6 +432,7 @@ mod tests {
         assert_eq!(config.ops_per_worker, 100);
     }
 
+    /// Verifies that StressTestConfig validation rejects invalid parameters.
     #[test]
     fn test_config_validation() {
         let mut config = StressTestConfig::default();
@@ -455,6 +457,7 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// Verifies that StressTestResult calculates throughput correctly.
     #[test]
     fn test_stress_test_result_throughput() {
         let mut result = StressTestResult::new();
@@ -466,6 +469,7 @@ mod tests {
         assert!((throughput - 10.0).abs() < 0.001);
     }
 
+    /// Verifies that ExpectedState tracks file and directory operations correctly.
     #[test]
     fn test_expected_state_operations() {
         let mut state = ExpectedState::new();

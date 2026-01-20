@@ -32,6 +32,7 @@ fn find_helper(name: &str) -> PathBuf {
     );
 }
 
+/// Verifies that shim forwards forked child output to server.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[allow(clippy::disallowed_methods)] // println! used for explicit skip messaging
 #[tokio::test]

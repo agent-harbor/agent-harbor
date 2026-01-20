@@ -601,6 +601,7 @@ mod tests {
         .to_string()
     }
 
+    /// Verifies discover returns empty when no target/doc exists.
     #[test]
     fn test_discover_json_files_empty_dir() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -615,6 +616,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies discover finds JSON files and ignores non-JSON.
     #[test]
     fn test_discover_json_files_with_json_files() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -643,6 +645,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies minimal rustdoc JSON parses correctly.
     #[test]
     fn test_parse_rustdoc_json_minimal() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -665,6 +668,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies rustdoc JSON with test functions parses items.
     #[test]
     fn test_parse_rustdoc_json_with_items() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -698,6 +702,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies invalid JSON returns parse error.
     #[test]
     fn test_parse_rustdoc_json_invalid_json() {
         let tmp = TempDir::new().unwrap();
@@ -714,6 +719,7 @@ mod tests {
         assert!(err_string.contains("parse JSON") || err_string.contains("JSON"));
     }
 
+    /// Verifies incomplete rustdoc JSON fails parsing.
     #[test]
     fn test_parse_rustdoc_json_missing_fields() {
         let tmp = TempDir::new().unwrap();
@@ -726,6 +732,7 @@ mod tests {
         assert!(result.is_err(), "Should fail on incomplete rustdoc JSON");
     }
 
+    /// Verifies nonexistent file returns read error.
     #[test]
     fn test_parse_rustdoc_json_nonexistent_file() {
         let result = parse_rustdoc_json(Path::new("/nonexistent/path/to/file.json"));
@@ -736,6 +743,7 @@ mod tests {
         assert!(err_string.contains("read file") || err_string.contains("Failed"));
     }
 
+    /// Verifies parse_all_workspace_json parses multiple crates.
     #[test]
     fn test_parse_all_workspace_json() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -761,6 +769,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies empty workspace returns empty crate list.
     #[test]
     fn test_parse_all_workspace_json_empty() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -774,6 +783,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies valid rustdoc JSON returns format version.
     #[test]
     fn test_validate_rustdoc_json_valid() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -787,6 +797,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies non-rustdoc JSON returns None.
     #[test]
     fn test_validate_rustdoc_json_not_rustdoc() -> Result<()> {
         let tmp = TempDir::new()?;
@@ -801,6 +812,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies has_attribute detects test attribute presence.
     #[test]
     fn test_has_attribute() {
         // Create a mock item with test attribute
@@ -822,6 +834,7 @@ mod tests {
         assert!(!has_attribute(test_fn, "should_panic"));
     }
 
+    /// Verifies iter_all_items returns all index items.
     #[test]
     fn test_iter_all_items_yields_correct_count() -> Result<()> {
         let tmp = TempDir::new()?;

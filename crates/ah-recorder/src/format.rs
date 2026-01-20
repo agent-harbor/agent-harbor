@@ -467,6 +467,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Verifies AhrBlockHeader serialization and deserialization preserves all fields.
     #[test]
     fn test_block_header_roundtrip() {
         let mut header = AhrBlockHeader::new(1234567890, 5000);
@@ -485,6 +486,7 @@ mod tests {
         assert!(decoded.is_last_block());
     }
 
+    /// Verifies RecData serialization and deserialization preserves payload bytes.
     #[test]
     fn test_rec_data_roundtrip() {
         let data = RecData::new(9876543210, 1000, b"hello world".to_vec());
@@ -500,6 +502,7 @@ mod tests {
         assert_eq!(decoded.bytes, b"hello world");
     }
 
+    /// Verifies RecResize serialization and deserialization preserves dimensions.
     #[test]
     fn test_rec_resize_roundtrip() {
         let resize = RecResize::new(1111111111, 120, 40);
@@ -516,6 +519,7 @@ mod tests {
         assert_eq!(decoded.rows, 40);
     }
 
+    /// Verifies RecSnapshot serialization and deserialization preserves id, anchor, and label.
     #[test]
     fn test_rec_snapshot_roundtrip() {
         let snapshot = RecSnapshot::new(1234567890, 42, 1000, "checkpoint-after-build".to_string());
@@ -533,6 +537,7 @@ mod tests {
         assert_eq!(decoded.label, "checkpoint-after-build");
     }
 
+    /// Verifies RecSnapshot handles empty label strings correctly.
     #[test]
     fn test_rec_snapshot_empty_label() {
         let snapshot = RecSnapshot::new(1111111111, 99, 5000, String::new());
@@ -548,6 +553,7 @@ mod tests {
         assert_eq!(decoded.label, "");
     }
 
+    /// Verifies all Record variants serialize and deserialize correctly.
     #[test]
     fn test_record_enum_roundtrip() {
         let records = vec![

@@ -5,6 +5,7 @@
 
 use assert_cmd::assert::OutputAssertExt;
 
+/// Tests task help output includes expected flags like --agent, --delivery.
 #[test]
 fn task_help_snapshot() {
     let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");

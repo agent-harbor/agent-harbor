@@ -6,6 +6,7 @@ use crate::{
     config::{BackstoreMode, InterposeConfig, OverlayConfig},
 };
 
+/// Verifies snapshot export includes lower filesystem files.
 #[test]
 fn test_export_snapshot_overlay() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -76,6 +77,7 @@ fn test_export_snapshot_overlay() {
     assert_eq!(content, "marker content");
 }
 
+/// Tests snapshot export includes upper layer files created via FsCore.
 #[test]
 fn test_export_snapshot_upper_layer() {
     let temp_dir = tempfile::TempDir::new().unwrap();

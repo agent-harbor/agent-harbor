@@ -27,6 +27,7 @@ fn find_mixed_output_path() -> PathBuf {
     helper_path
 }
 
+/// Verifies that shim captures interleaved stdout and stderr.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]

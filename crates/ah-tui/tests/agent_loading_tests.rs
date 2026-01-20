@@ -106,6 +106,7 @@ fn create_test_catalog() -> AgentCatalog {
     }
 }
 
+/// Verifies agents are loaded asynchronously in the background.
 #[tokio::test]
 async fn test_agent_background_loading() {
     let catalog = create_test_catalog();

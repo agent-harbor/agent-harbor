@@ -166,6 +166,7 @@ mod tests {
     use super::*;
     use tracing_test::traced_test;
 
+    /// Verifies unknown capability flags emit warnings while preserving known fields.
     #[traced_test]
     #[test]
     fn unknown_capabilities_emit_warnings_and_preserve_known_fields() {
@@ -214,6 +215,7 @@ mod tests {
         });
     }
 
+    /// Verifies UDS config advertises stdio transport in negotiated capabilities.
     #[test]
     fn uds_transport_advertises_stdio() {
         let cfg = AcpConfig {

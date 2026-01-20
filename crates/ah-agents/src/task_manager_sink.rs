@@ -190,6 +190,7 @@ mod tests {
     use ah_domain_types::TaskState;
     use chrono::Utc;
 
+    /// Verifies sink creation with task ID.
     #[test]
     fn test_task_manager_sink_creation() {
         let (sender, _receiver) = broadcast::channel(10);
@@ -200,6 +201,7 @@ mod tests {
         assert_eq!(sink.task_id(), "test-task-123");
     }
 
+    /// Verifies events forwarded to broadcast channel receivers.
     #[test]
     fn test_task_manager_sink_forwards_events() {
         let (sender, mut receiver) = broadcast::channel(10);
@@ -224,6 +226,7 @@ mod tests {
         assert_eq!(received.unwrap(), event);
     }
 
+    /// Verifies sink continues when no receivers subscribed.
     #[test]
     fn test_task_manager_sink_no_receivers() {
         let (sender, _receiver) = broadcast::channel(10);
@@ -244,6 +247,7 @@ mod tests {
         assert!(should_continue);
     }
 
+    /// Verifies session ended callback does not panic.
     #[test]
     fn test_task_manager_sink_session_ended() {
         let (sender, _receiver) = broadcast::channel(10);

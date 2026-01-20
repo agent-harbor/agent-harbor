@@ -81,6 +81,7 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
+/// Verifies REST client can list sessions from mock server.
 #[tokio::test]
 async fn rest_client_lists_mock_sessions() {
     let (base_url, handle) = spawn_mock_server().await;
@@ -99,6 +100,7 @@ async fn rest_client_lists_mock_sessions() {
     handle.abort();
 }
 
+/// Verifies task manager can launch task against mock server.
 #[tokio::test]
 async fn remote_task_manager_launches_task_against_mock_server() {
     let (base_url, handle) = spawn_mock_server().await;
@@ -148,6 +150,7 @@ async fn remote_task_manager_launches_task_against_mock_server() {
     handle.abort();
 }
 
+/// Verifies REST client streams scenario events via SSE.
 #[tokio::test]
 async fn rest_client_streams_scenario_events() {
     let playback = ScenarioPlaybackOptions {
@@ -179,6 +182,7 @@ async fn rest_client_streams_scenario_events() {
     handle.abort();
 }
 
+/// Verifies task manager replays scenario at accelerated speed.
 #[tokio::test]
 async fn remote_task_manager_replays_scenario_fast() {
     let playback = ScenarioPlaybackOptions {

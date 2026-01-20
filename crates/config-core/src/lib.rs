@@ -163,6 +163,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies that TOML configuration files are correctly parsed into JSON,
+    /// including nested tables and their key-value pairs.
     #[test]
     fn test_toml_parsing() {
         let toml = r#"
@@ -176,6 +178,7 @@ mod tests {
         assert_eq!(json["repo"]["task-runner"], "just");
     }
 
+    /// Verifies that valid configuration values pass schema validation.
     #[test]
     fn test_schema_validation() {
         let valid_toml = r#"
@@ -190,6 +193,7 @@ mod tests {
         assert!(loader::validate_against_schema(&json).is_ok());
     }
 
+    /// Verifies that invalid configuration values (e.g., unrecognized enum variants) fail schema validation.
     #[test]
     fn test_invalid_schema_validation() {
         let invalid_toml = r#"
@@ -200,6 +204,8 @@ mod tests {
         assert!(loader::validate_against_schema(&json).is_err());
     }
 
+    /// Verifies that nested objects are merged recursively, preserving existing keys
+    /// while adding new ones from the overlay layer.
     #[test]
     fn test_merge_deep_objects() {
         let mut base = serde_json::json!({"a": {"b": 1}});
@@ -210,6 +216,7 @@ mod tests {
         assert_eq!(base["a"]["c"], 2);
     }
 
+    /// Verifies that arrays are replaced entirely during merge rather than being combined.
     #[test]
     fn test_merge_arrays_replace() {
         let mut base = serde_json::json!({"arr": [1, 2]});
@@ -219,6 +226,8 @@ mod tests {
         assert_eq!(base["arr"], serde_json::json!([3, 4]));
     }
 
+    /// Verifies that dotted key paths (e.g., "repo.task-runner") are correctly expanded
+    /// into nested JSON objects.
     #[test]
     fn test_insert_dotted() {
         let mut root = serde_json::json!({});
@@ -226,6 +235,8 @@ mod tests {
         assert_eq!(root["repo"]["task-runner"], "just");
     }
 
+    /// Verifies that enforced keys from the system layer are removed from user-provided
+    /// configuration layers, preventing users from overriding system-enforced settings.
     #[test]
     fn test_enforcement_masking() {
         let mut layer = serde_json::json!({"remote-server": "user-value", "ui": "tui"});
@@ -238,6 +249,8 @@ mod tests {
         assert_eq!(layer["ui"], "tui");
     }
 
+    /// Verifies that provenance tracking correctly records which configuration scope
+    /// (e.g., User, Repo) provided the winning value for each key.
     #[test]
     fn test_provenance_tracking() {
         let before = serde_json::json!({"key": "old"});
@@ -253,6 +266,8 @@ mod tests {
         );
     }
 
+    /// Verifies that configuration file paths are correctly discovered for system, user,
+    /// repo, and repo-user scopes based on a given repository root.
     #[test]
     fn test_paths_discovery() {
         let temp_dir = TempDir::new().unwrap();
@@ -267,6 +282,8 @@ mod tests {
         assert!(paths.repo_user.unwrap().starts_with(&repo_root));
     }
 
+    /// Verifies that environment variables with the AH_ prefix are correctly parsed
+    /// and converted into a configuration overlay with non-empty keys.
     #[test]
     fn test_env_overlay() {
         // Test that env overlay handles AH_ prefix correctly
@@ -287,6 +304,8 @@ mod tests {
         }
     }
 
+    /// Verifies that CLI flag key-value pairs are correctly converted into a nested
+    /// JSON configuration overlay with proper dotted-path expansion.
     #[test]
     fn test_flags_overlay() {
         let flags = vec![("repo.task-runner", "just"), ("ui", "tui")];
@@ -296,6 +315,8 @@ mod tests {
         assert_eq!(overlay["ui"], "tui");
     }
 
+    /// Verifies that typed configuration structs can be correctly extracted from
+    /// merged JSON configuration using both root-level and path-based extraction.
     #[test]
     fn test_typed_extraction() {
         let json = serde_json::json!({
@@ -323,6 +344,8 @@ mod tests {
         assert_eq!(repo_config.init.task_runner, Some("just".to_string()));
     }
 
+    /// Verifies the complete configuration loading pipeline: merging multiple layers
+    /// (user, repo) with correct precedence and tracking provenance for each value.
     #[test]
     fn test_load_all_integration() {
         let temp_dir = TempDir::new().unwrap();

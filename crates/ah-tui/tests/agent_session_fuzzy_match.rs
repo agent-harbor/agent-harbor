@@ -13,6 +13,7 @@ fn make_settings() -> insta::Settings {
     settings
 }
 
+/// Verifies fuzzy matching confirms user input with slightly different content.
 #[test]
 fn renders_fuzzy_matched_user_input() {
     let _guard = make_settings().bind_to_scope();

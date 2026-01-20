@@ -17,6 +17,7 @@ fn has_binary(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Verifies that the runtime returns an error when Docker is not installed.
 #[test]
 fn runtime_detects_missing_docker() {
     if has_binary("docker") {
@@ -38,6 +39,7 @@ fn runtime_detects_missing_docker() {
     );
 }
 
+/// Verifies that NetworkSpec can be serialized to JSON and deserialized back correctly.
 #[test]
 fn network_spec_round_trip_type_checks() {
     let spec = NetworkSpec {
@@ -53,6 +55,7 @@ fn network_spec_round_trip_type_checks() {
     assert_eq!(round.name, spec.name);
 }
 
+/// Verifies that ContainerHarness::new() succeeds without actually launching containers.
 #[test]
 fn harness_new_constructs_without_launch() {
     let follower = ImageSpec {

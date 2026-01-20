@@ -473,6 +473,7 @@ pub enum DaemonError {
 mod tests {
     use super::*;
 
+    /// Verifies that DaemonClient uses default and overridden socket paths correctly.
     #[test]
     fn test_client_creation() {
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
@@ -496,6 +497,7 @@ mod tests {
         assert_eq!(custom_client.socket_path, custom_path);
     }
 
+    /// Verifies that Request constructors create correct variant types.
     #[test]
     fn test_request_construction() {
         let ping_req = Request::ping();

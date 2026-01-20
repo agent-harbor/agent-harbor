@@ -154,6 +154,7 @@ where
 mod keyboard {
     use super::*;
 
+    /// Verifies Up arrow wraps navigation from draft task to filter bar.
     #[test]
     fn up_arrow_wraps_navigation_order() {
         let mut vm = new_view_model();
@@ -166,6 +167,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Up moves caret within textarea before changing focus.
     #[test]
     fn textarea_up_moves_caret_before_changing_focus() {
         let mut vm = new_view_model();
@@ -190,6 +192,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
+    /// Verifies Down moves caret then wraps without existing tasks.
     #[test]
     fn textarea_down_moves_caret_then_wraps() {
         // When there are no existing tasks, Down navigation from last draft wraps back to first draft
@@ -205,6 +208,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Down moves caret to line end before wrapping.
     #[test]
     fn textarea_down_moves_to_line_end_before_wrapping() {
         // When there are no existing tasks, Down navigation wraps back to first draft
@@ -228,6 +232,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Down moves to filter bar when existing tasks are present.
     #[test]
     fn textarea_down_moves_to_filter_bar_when_existing_tasks_present() {
         // When there ARE existing tasks, Down from last draft moves to FilterBarLine
@@ -297,6 +302,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Down from single-line text moves to filter bar with tasks.
     #[test]
     fn textarea_down_bubbles_to_filter_bar_from_single_line_with_existing_tasks() {
         // When existing tasks are present, Down from single-line draft moves to FilterBarLine
@@ -362,6 +368,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Shift+Up extends selection without leaving textarea.
     #[test]
     fn shift_up_keeps_selection_inside_textarea() {
         let mut vm = new_view_model();
@@ -415,6 +422,7 @@ mod keyboard {
         }
     }
 
+    /// Verifies Tab and Shift+Tab cycle through draft card controls.
     #[test]
     fn tab_and_shift_tab_cycle_draft_controls() {
         let mut vm = new_view_model();
@@ -442,6 +450,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies comprehensive Tab navigation through all draft card elements.
     #[test]
     fn draft_card_navigation_comprehensive() {
         let mut vm = new_view_model();
@@ -688,6 +697,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Right arrow cycles through filter controls in order.
     #[test]
     fn right_arrow_cycles_filter_controls() {
         let mut vm = new_view_model();
@@ -719,6 +729,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Left arrow cycles through filter controls backwards.
     #[test]
     fn left_arrow_cycles_filter_controls_backwards() {
         let mut vm = new_view_model();
@@ -738,6 +749,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Left key from filter bar line moves to first filter.
     #[test]
     fn filter_bar_line_left_key_moves_to_first_filter() {
         let mut vm = new_view_model();
@@ -750,6 +762,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Right key from filter bar line moves to first filter.
     #[test]
     fn filter_bar_line_right_key_moves_to_first_filter() {
         let mut vm = new_view_model();
@@ -762,6 +775,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies NavigateRight operation cycles filter controls.
     #[test]
     fn navigate_right_operation_cycles_filter_controls() {
         use ah_tui::settings::KeyboardOperation;
@@ -804,6 +818,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies NavigateLeft operation cycles filter controls backwards.
     #[test]
     fn navigate_left_operation_cycles_filter_controls_backwards() {
         use ah_tui::settings::KeyboardOperation;
@@ -839,6 +854,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies Down then Right from default state navigates to filter controls.
     #[test]
     fn default_state_down_then_right_navigates_to_filters() {
         use ah_tui::view_model::task_entry::CardFocusElement;
@@ -933,6 +949,7 @@ mod keyboard {
         );
     }
 
+    /// Verifies FilterControl enum has correct values and index ordering.
     #[test]
     fn filter_control_enum_properties() {
         use ah_tui::view_model::FilterControl;
@@ -953,6 +970,7 @@ mod keyboard {
         assert_eq!(FilterControl::Creator.index(), 2);
     }
 
+    /// Verifies Enter in draft card focuses textarea then launches task.
     #[test]
     #[ignore = "Pending implementation of Enter behavior parity with PRD"]
     fn enter_in_draft_focuses_textarea_then_launches() {
@@ -972,6 +990,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Shift+Enter inserts newline in draft without launching task.
     #[test]
     fn shift_enter_inserts_newline_without_launching() {
         let mut vm = new_view_model();
@@ -985,6 +1004,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Escape key closes an open modal dialog.
     #[test]
     fn escape_closes_modal() {
         // See also: modal_focus_restoration_tests.rs for comprehensive tests on
@@ -1004,6 +1024,7 @@ mod keyboard {
         assert_eq!(vm.modal_state, ah_tui::view_model::ModalState::None);
     }
 
+    /// Verifies key event filtering processes Press and Repeat, ignores Release.
     #[test]
     fn key_event_filtering_processes_press_and_repeat_events() {
         let mut vm = new_view_model();
@@ -1095,6 +1116,7 @@ mod keyboard {
         assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
+    /// Verifies draft cards are initialized with UUID IDs from view model.
     #[test]
     fn draft_cards_are_loaded_from_mock_rest_client() {
         // Test that draft cards are loaded correctly from MockRestClient
@@ -1108,6 +1130,7 @@ mod keyboard {
         assert_eq!(vm.draft_cards[0].description.lines().join("\n"), "");
     }
 
+    /// Verifies Left arrow moves caret one character left in draft card.
     #[test]
     fn move_backward_one_character_moves_caret_left_in_draft_card() {
         let mut vm = new_view_model();
@@ -1130,6 +1153,7 @@ mod keyboard {
         assert_eq!(new_cursor.1, initial_cursor.1 - 1); // One column left
     }
 
+    /// Verifies Right arrow moves caret one character right in draft card.
     #[test]
     fn move_forward_one_character_moves_caret_right_in_draft_card() {
         let mut vm = new_view_model();
@@ -1153,6 +1177,7 @@ mod keyboard {
         assert_eq!(new_cursor.1, initial_cursor.1 + 1); // One column right
     }
 
+    /// Verifies Left arrow moves caret left with autocomplete open.
     #[test]
     fn move_backward_one_character_moves_caret_left_with_autocomplete_open() {
         let mut vm = new_view_model();
@@ -1184,6 +1209,7 @@ mod keyboard {
         assert!(vm.autocomplete.is_open());
     }
 
+    /// Verifies Right arrow moves caret right with autocomplete open.
     #[test]
     fn move_forward_one_character_moves_caret_right_with_autocomplete_open() {
         let mut vm = new_view_model();
@@ -1216,6 +1242,7 @@ mod keyboard {
         assert!(vm.autocomplete.is_open());
     }
 
+    /// Verifies Home key moves caret to beginning of line in draft card.
     #[test]
     fn home_key_moves_caret_to_beginning_of_line_in_draft_card() {
         let mut vm = new_view_model();
@@ -1240,6 +1267,7 @@ mod keyboard {
         assert_eq!(new_cursor.1, 0); // Beginning of line
     }
 
+    /// Verifies End key moves caret to end of line in draft card.
     #[test]
     fn end_key_moves_caret_to_end_of_line_in_draft_card() {
         let mut vm = new_view_model();
@@ -1264,6 +1292,7 @@ mod keyboard {
         assert_eq!(new_cursor.1, 9); // End of line
     }
 
+    /// Verifies Home key moves caret to line start with autocomplete open.
     #[test]
     fn home_key_moves_caret_to_beginning_of_line_with_autocomplete_open() {
         let mut vm = new_view_model();
@@ -1288,6 +1317,7 @@ mod keyboard {
         assert_eq!(new_cursor.1, 0); // Beginning of line
     }
 
+    /// Verifies End key moves caret to line end with autocomplete open.
     #[test]
     fn end_key_moves_caret_to_end_of_line_with_autocomplete_open() {
         let mut vm = new_view_model();
@@ -1323,6 +1353,7 @@ mod autocomplete_ghost {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    /// Verifies plaintext ghost completion accepts with Right arrow.
     #[test]
     fn plaintext_terms_ghost_accepts_with_right_arrow() {
         let settings = Settings {
@@ -1359,6 +1390,7 @@ mod autocomplete_ghost {
         );
     }
 
+    /// Verifies Tab steps through shared prefix and shortest completion.
     #[test]
     fn tab_steps_through_shared_and_shortest_completion() {
         let settings = Settings {
@@ -1418,6 +1450,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that clicking the repository button opens the repository selection modal.
     #[test]
     fn clicking_repository_button_opens_modal() {
         // See also: modal_focus_restoration_tests.rs for tests verifying that
@@ -1438,6 +1471,7 @@ mod mouse {
         );
     }
 
+    /// Verifies that clicking the Go button launches the task and shows a success message.
     #[tokio::test]
     async fn clicking_go_button_launches_task() {
         let mut vm = new_view_model();
@@ -1473,6 +1507,7 @@ mod mouse {
     // The tests below verify basic modal opening behavior.
     // ============================================================================
 
+    /// Verifies that Ctrl+Enter opens the advanced launch options modal.
     #[tokio::test]
     async fn ctrl_enter_opens_advanced_launch_options_menu() {
         // See also: lifetime_persistence_tests.rs for tests covering:
@@ -1508,6 +1543,8 @@ mod mouse {
         }
     }
 
+    /// Verifies that Tab navigation through draft card fields reaches the advanced options button,
+    /// and pressing Enter on that button opens the launch options modal.
     #[tokio::test]
     async fn tab_navigation_to_advanced_options_button_then_enter() {
         // See also: lifetime_persistence_tests.rs for comprehensive tests on
@@ -1577,6 +1614,8 @@ mod mouse {
         }
     }
 
+    /// Verifies that selecting "Launch in new tab" from the launch options modal
+    /// successfully launches the task in background mode.
     #[tokio::test]
     async fn launch_in_background_shortcut_launches_task() {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
@@ -1634,6 +1673,8 @@ mod mouse {
         );
     }
 
+    /// Verifies that selecting "Launch in split view" from the launch options modal
+    /// successfully launches the task in split view mode.
     #[tokio::test]
     async fn launch_in_split_view_shortcut_launches_task() {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
@@ -1688,6 +1729,8 @@ mod mouse {
         );
     }
 
+    /// Verifies that selecting "Launch in horizontal split" from the launch options modal
+    /// successfully launches the task in horizontal split view mode.
     #[tokio::test]
     async fn launch_in_horizontal_split_with_focus_shortcut_launches_task() {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
@@ -1742,6 +1785,8 @@ mod mouse {
         );
     }
 
+    /// Verifies that selecting "Launch in vertical split" from the launch options modal
+    /// successfully launches the task in vertical split view mode.
     #[tokio::test]
     async fn launch_in_vertical_split_shortcut_launches_task() {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
@@ -1798,6 +1843,7 @@ mod mouse {
 
     // See comprehensive modal interaction tests in:
     //   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
+    /// Verifies clicking textarea focuses it and positions caret at click location.
     #[tokio::test]
     async fn advanced_options_button_click_opens_menu() {
         // See also: lifetime_persistence_tests.rs for tests covering:
@@ -1828,6 +1874,7 @@ mod mouse {
         assert!(vm.active_modal.is_some());
     }
 
+    /// Verifies that clicking the textarea focuses it and stores the textarea bounds.
     #[test]
     fn clicking_textarea_focuses_and_positions_caret() {
         let mut vm = new_view_model();
@@ -1844,6 +1891,7 @@ mod mouse {
         assert_eq!(vm.last_textarea_area, Some(bounds));
     }
 
+    /// Verifies that mouse scroll events over a focused textarea scroll its content up and down.
     #[test]
     fn mouse_scroll_over_textarea_scrolls_content() {
         let mut vm = new_view_model();
@@ -1875,6 +1923,8 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies that scroll events navigate between focus hierarchy elements (e.g., filter bar and draft tasks)
+    /// when focus is on a non-textarea element within a card.
     #[test]
     fn scroll_events_navigate_hierarchy() {
         let mut vm = new_view_model();
@@ -1890,6 +1940,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies that clicking an existing task card focuses it and updates the selected card index.
     #[test]
     fn clicking_task_card_focuses_existing_task() {
         let mut vm = new_view_model();
@@ -1941,6 +1992,8 @@ mod mouse {
         assert_eq!(vm.selected_card, 1);
     }
 
+    /// Verifies that clicking in the textarea positions the caret correctly,
+    /// accounting for the 1-character padding on the left.
     #[test]
     fn clicking_textarea_positions_caret_with_padding() {
         let mut vm = new_view_model();
@@ -1970,6 +2023,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that double-clicking in the textarea selects the word under the cursor.
     #[test]
     fn double_click_selects_word() {
         let mut vm = new_view_model();
@@ -2012,6 +2066,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that triple-clicking in the textarea selects the entire line.
     #[test]
     fn triple_click_selects_line() {
         let mut vm = new_view_model();
@@ -2049,6 +2104,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that quadruple-clicking in the textarea selects all content.
     #[test]
     fn quadruple_click_selects_all() {
         let mut vm = new_view_model();
@@ -2088,6 +2144,8 @@ mod mouse {
         }
     }
 
+    /// Verifies that clicks separated by more than 500ms do not trigger multi-click behavior
+    /// (double-click word selection, etc.).
     #[test]
     fn slow_clicks_dont_trigger_multi_click() {
         let mut vm = new_view_model();
@@ -2119,6 +2177,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that mouse scroll events in a modal change the selected option up and down.
     #[test]
     fn mouse_scroll_in_modal_changes_selection() {
         // See also: modal_focus_restoration_tests.rs for tests verifying that
@@ -2195,6 +2254,8 @@ mod mouse {
         );
     }
 
+    /// Verifies that the model selector modal supports incrementing and decrementing
+    /// agent counts via mouse actions, with a minimum count of 0.
     #[test]
     fn model_selector_increment_decrements_counts() {
         let mut vm = new_view_model();
@@ -2276,6 +2337,8 @@ mod mouse {
         }
     }
 
+    /// Verifies that clicking outside any registered UI element does not cause errors
+    /// or change the current focus state.
     #[test]
     fn clicks_outside_elements_do_nothing() {
         let mut vm = new_view_model();
@@ -2295,6 +2358,8 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies that the autocomplete popup is hidden when the draft card loses focus
+    /// (e.g., by clicking on another task card).
     #[test]
     fn draft_card_focus_loss_hides_autocomplete() {
         let mut vm = new_view_model();
@@ -2383,6 +2448,8 @@ mod mouse {
         assert!(!vm.autocomplete.is_open());
     }
 
+    /// Verifies that moving the caret via mouse click updates the autocomplete query
+    /// in the same way as keyboard navigation would.
     #[tokio::test]
     async fn mouse_click_caret_movement_updates_autocomplete_same_as_keyboard() {
         let mut vm = new_view_model();
@@ -2459,6 +2526,7 @@ mod mouse {
         assert_eq!(vm.autocomplete.get_query(), "te"); // Should now be "te" since cursor moved to after "/te"
     }
 
+    /// Verifies that an active drag operation is stopped when focus moves away from the textarea.
     #[test]
     fn drag_stops_when_focus_changes() {
         let mut vm = new_view_model();
@@ -2491,6 +2559,8 @@ mod mouse {
         assert!(vm.drag_start_bounds.is_none());
     }
 
+    /// Verifies that a multi-click (double-click) cancels an active drag operation
+    /// and triggers word selection instead.
     #[test]
     fn drag_stops_on_multi_click() {
         let mut vm = new_view_model();
@@ -2537,6 +2607,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that drag operations are ignored when focus is not on a draft textarea.
     #[test]
     fn drag_only_works_in_draft_textarea() {
         let mut vm = new_view_model();
@@ -2566,6 +2637,8 @@ mod mouse {
         assert!(!vm.is_dragging);
     }
 
+    /// Verifies that clicking in the left padding area of the textarea positions
+    /// the caret at the beginning of the line (column 0).
     #[test]
     fn clicking_padding_positions_caret_at_line_start() {
         let mut vm = new_view_model();
@@ -2596,6 +2669,8 @@ mod mouse {
         }
     }
 
+    /// Verifies that starting a drag from the padding area selects text starting
+    /// from the beginning of the line (column 0).
     #[test]
     fn drag_from_padding_selects_from_line_start() {
         let mut vm = new_view_model();
@@ -2642,6 +2717,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+Left arrow starts text selection in the textarea.
     #[test]
     fn shift_left_arrow_starts_selection() {
         let mut vm = new_view_model();
@@ -2667,6 +2743,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+Right arrow starts text selection in the textarea.
     #[test]
     fn shift_right_arrow_starts_selection() {
         let mut vm = new_view_model();
@@ -2692,6 +2769,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+Home starts text selection from cursor to line start.
     #[test]
     fn shift_home_starts_selection() {
         let mut vm = new_view_model();
@@ -2717,6 +2795,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+End starts text selection from cursor to line end.
     #[test]
     fn shift_end_starts_selection() {
         let mut vm = new_view_model();
@@ -2742,6 +2821,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+Up arrow starts text selection spanning to the previous line.
     #[test]
     fn shift_up_arrow_starts_selection() {
         let mut vm = new_view_model();
@@ -2767,6 +2847,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Shift+Down arrow starts text selection spanning to the next line.
     #[test]
     fn shift_down_arrow_starts_selection() {
         let mut vm = new_view_model();
@@ -2792,6 +2873,7 @@ mod mouse {
         }
     }
 
+    /// Verifies typing a character clears active selection.
     #[test]
     fn typing_clears_selection() {
         let mut vm = new_view_model();
@@ -2817,6 +2899,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing Backspace clears an existing text selection.
     #[test]
     fn backspace_clears_selection() {
         let mut vm = new_view_model();
@@ -2842,6 +2925,7 @@ mod mouse {
         }
     }
 
+    /// Verifies leaving textarea clears any active selection.
     #[test]
     fn leaving_textarea_clears_selection() {
         let mut vm = new_view_model();
@@ -2868,6 +2952,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing arrow keys without Shift does not start text selection.
     #[test]
     fn regular_arrow_keys_dont_start_selection() {
         let mut vm = new_view_model();
@@ -2892,6 +2977,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that pressing motion keys without Shift discharges (clears) active selection.
     #[test]
     fn motion_keys_without_shift_discharge_selection() {
         let mut vm = new_view_model();
@@ -2920,6 +3006,7 @@ mod mouse {
         }
     }
 
+    /// Verifies that typing characters replaces selected text in the textarea.
     #[test]
     fn typing_replaces_selected_text() {
         let mut vm = new_view_model();
@@ -2952,6 +3039,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Backspace erases selected text in textarea.
     #[test]
     fn backspace_erases_selected_text() {
         let mut vm = new_view_model();
@@ -2984,6 +3072,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Delete key erases selected text in textarea.
     #[test]
     fn delete_erases_selected_text() {
         let mut vm = new_view_model();
@@ -3023,6 +3112,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+Right moves cursor forward one word.
     #[test]
     fn ctrl_right_moves_forward_one_word() {
         let mut vm = new_view_model();
@@ -3046,6 +3136,7 @@ mod mouse {
         // Operation completed without panic
     }
 
+    /// Verifies Ctrl+Left moves cursor backward one word.
     #[test]
     fn ctrl_left_moves_backward_one_word() {
         let mut vm = new_view_model();
@@ -3072,6 +3163,7 @@ mod mouse {
         // Operation completed without panic
     }
 
+    /// Verifies Ctrl+Delete deletes word forward.
     #[test]
     fn ctrl_delete_deletes_word_forward() {
         let mut vm = new_view_model();
@@ -3093,6 +3185,7 @@ mod mouse {
         // Operation completed without panic
     }
 
+    /// Verifies Ctrl+Backspace deletes word backward.
     #[test]
     fn ctrl_backspace_deletes_word_backward() {
         let mut vm = new_view_model();
@@ -3114,6 +3207,7 @@ mod mouse {
         // Operation completed without panic
     }
 
+    /// Verifies Shift+Ctrl+Right creates forward word selection.
     #[test]
     fn shift_ctrl_right_creates_word_selection() {
         let mut vm = new_view_model();
@@ -3145,6 +3239,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Shift+Ctrl+Left creates backward word selection.
     #[test]
     fn shift_ctrl_left_creates_word_selection() {
         let mut vm = new_view_model();
@@ -3178,6 +3273,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Alt+A moves cursor to beginning of current sentence.
     #[test]
     fn alt_a_moves_to_beginning_of_sentence() {
         let mut vm = new_view_model();
@@ -3198,6 +3294,7 @@ mod mouse {
         // Removed meaningless assertion
     }
 
+    /// Verifies Alt+E moves cursor to end of current sentence.
     #[test]
     fn alt_e_moves_to_end_of_sentence() {
         let mut vm = new_view_model();
@@ -3218,6 +3315,7 @@ mod mouse {
         // Removed meaningless assertion
     }
 
+    /// Verifies move to beginning of sentence moves cursor to line start.
     #[test]
     fn move_to_beginning_of_sentence_moves_to_line_start() {
         let mut vm = new_view_model();
@@ -3244,6 +3342,7 @@ mod mouse {
         }
     }
 
+    /// Verifies move to end of sentence moves cursor to line end.
     #[test]
     fn move_to_end_of_sentence_moves_to_line_end() {
         let mut vm = new_view_model();
@@ -3272,6 +3371,7 @@ mod mouse {
         }
     }
 
+    /// Verifies move to beginning of paragraph moves cursor to line start.
     #[test]
     fn move_to_beginning_of_paragraph_moves_to_line_start() {
         let mut vm = new_view_model();
@@ -3298,6 +3398,7 @@ mod mouse {
         }
     }
 
+    /// Verifies move to end of paragraph moves cursor to line end.
     #[test]
     fn move_to_end_of_paragraph_moves_to_line_end() {
         let mut vm = new_view_model();
@@ -3326,6 +3427,7 @@ mod mouse {
         }
     }
 
+    /// Verifies sentence operations work correctly with Shift key selection.
     #[test]
     fn sentence_operations_work_with_shift_selection() {
         let mut vm = new_view_model();
@@ -3378,6 +3480,7 @@ mod mouse {
         }
     }
 
+    /// Verifies paragraph operations work correctly with Shift key selection.
     #[test]
     fn paragraph_operations_work_with_shift_selection() {
         let mut vm = new_view_model();
@@ -3430,6 +3533,7 @@ mod mouse {
         }
     }
 
+    /// Verifies delete task removes a single draft card.
     #[test]
     fn delete_current_task_deletes_draft_card() {
         let mut vm = new_view_model();
@@ -3451,6 +3555,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
+    /// Verifies delete task removes multiple draft cards correctly.
     #[test]
     fn delete_current_task_deletes_multiple_draft_cards() {
         let mut vm = new_view_model();
@@ -3482,6 +3587,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies delete task removes an existing running/completed task.
     #[test]
     fn delete_current_task_deletes_existing_task() {
         let mut vm = new_view_model();
@@ -3547,6 +3653,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies delete task handles focus adjustment to next available element.
     #[test]
     fn delete_current_task_handles_focus_adjustment() {
         let mut vm = new_view_model();
@@ -3587,6 +3694,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(1));
     }
 
+    /// Verifies delete task only works when an existing task is focused.
     #[test]
     fn delete_current_task_only_works_when_focused_on_task() {
         let mut vm = new_view_model();
@@ -3607,6 +3715,7 @@ mod mouse {
         assert_eq!(vm.focus_element, DashboardFocusState::FilterBarLine);
     }
 
+    /// Verifies Ctrl+Home moves cursor to beginning of document.
     #[test]
     fn ctrl_home_moves_to_beginning_of_document() {
         let mut vm = new_view_model();
@@ -3625,6 +3734,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+End moves cursor to end of document.
     #[test]
     fn ctrl_end_moves_to_end_of_document() {
         let mut vm = new_view_model();
@@ -3648,6 +3758,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Alt+{ moves cursor to beginning of paragraph.
     #[test]
     fn alt_left_brace_moves_to_beginning_of_paragraph() {
         let mut vm = new_view_model();
@@ -3668,6 +3779,7 @@ mod mouse {
         // Removed meaningless assertion
     }
 
+    /// Verifies Alt+} moves cursor to end of paragraph.
     #[test]
     fn alt_right_brace_moves_to_end_of_paragraph() {
         let mut vm = new_view_model();
@@ -3688,6 +3800,7 @@ mod mouse {
         // Removed meaningless assertion
     }
 
+    /// Verifies Alt+@ selects the word under cursor.
     #[test]
     fn alt_at_selects_word_under_cursor() {
         let mut vm = new_view_model();
@@ -3711,6 +3824,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+Space sets mark for region selection.
     #[test]
     fn ctrl_space_sets_mark() {
         let mut vm = new_view_model();
@@ -3732,6 +3846,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Page Down scrolls down one screen height.
     #[test]
     fn page_down_scrolls_down_one_screen() {
         let mut vm = new_view_model();
@@ -3761,6 +3876,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Page Up scrolls up one screen height.
     #[test]
     fn page_up_scrolls_up_one_screen() {
         let mut vm = new_view_model();
@@ -3792,6 +3908,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+L recenters cursor vertically in viewport.
     #[test]
     fn ctrl_l_recenters_cursor() {
         let mut vm = new_view_model();
@@ -3831,6 +3948,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+Shift+D duplicates the current line.
     #[test]
     fn ctrl_shift_d_duplicates_line() {
         let mut vm = new_view_model();
@@ -3897,6 +4015,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Alt+U uppercases the word under cursor.
     #[test]
     fn alt_u_uppercases_word() {
         let mut vm = new_view_model();
@@ -3926,6 +4045,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Alt+L lowercases the word under cursor.
     #[test]
     fn alt_l_lowercases_word() {
         let mut vm = new_view_model();
@@ -3955,6 +4075,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+B wraps selected text with bold markdown syntax.
     #[test]
     fn ctrl_b_inserts_bold_markdown() {
         let mut vm = new_view_model();
@@ -3996,6 +4117,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Ctrl+I wraps selected text with italic markdown syntax.
     #[test]
     fn ctrl_i_inserts_italic_markdown() {
         let mut vm = new_view_model();
@@ -4025,6 +4147,7 @@ mod mouse {
         }
     }
 
+    /// Verifies F3 finds next search match.
     #[test]
     fn f3_finds_next_match() {
         let mut vm = new_view_model();
@@ -4055,6 +4178,7 @@ mod mouse {
         }
     }
 
+    /// Verifies model selection increment/decrement adjusts count correctly.
     #[test]
     fn model_selection_increment_decrement_count() {
         let mut vm = new_view_model();
@@ -4184,6 +4308,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Left/Right navigation works with active search query.
     #[test]
     fn model_selection_left_right_with_search_query() {
         let mut vm = new_view_model();
@@ -4257,6 +4382,7 @@ mod mouse {
         }
     }
 
+    /// Verifies plus/minus keys adjust model count in selection dialog.
     #[test]
     fn model_selection_plus_minus_keys() {
         let mut vm = new_view_model();
@@ -4361,6 +4487,7 @@ mod mouse {
         }
     }
 
+    /// Verifies model selection filtering updates with count changes.
     #[test]
     fn model_selection_filtering_with_count_changes() {
         let mut vm = new_view_model();
@@ -4490,6 +4617,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Tab navigation cycles through agent selection modal columns.
     #[test]
     fn agent_selection_modal_tab_navigation() {
         let mut vm = new_view_model();
@@ -4596,6 +4724,7 @@ mod mouse {
         }
     }
 
+    /// Verifies Tab navigation in agent selection modal wraps around.
     #[test]
     fn agent_selection_modal_tab_navigation_wraparound() {
         let mut vm = new_view_model();

@@ -487,6 +487,7 @@ fn generate_coordinator_prompt(
 mod tests {
     use super::*;
 
+    /// Verifies parsing coordinator JSON output with request-reviews outcome.
     #[test]
     fn test_parse_coordinator_output_request_reviews() {
         let json = r#"{
@@ -509,6 +510,7 @@ mod tests {
         }
     }
 
+    /// Verifies parsing coordinator JSON output with deliver-expert-help outcome.
     #[test]
     fn test_parse_coordinator_output_deliver_expert_help() {
         let json = r#"{
@@ -531,6 +533,7 @@ mod tests {
         }
     }
 
+    /// Tests coordinator prompt generation includes required sections and reviewers.
     #[test]
     fn test_generate_coordinator_prompt() {
         let status = "# Test Project\nCurrent Milestone: M0\n";
@@ -547,6 +550,7 @@ mod tests {
         assert!(prompt.contains("/tmp/task_output.json"));
     }
 
+    /// Verifies default reviewers include all four required reviewer types.
     #[test]
     fn test_get_default_reviewers() {
         let reviewers = get_default_reviewers();

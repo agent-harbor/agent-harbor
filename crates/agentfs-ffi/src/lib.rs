@@ -24,6 +24,8 @@ mod tests {
         fs
     }
 
+    /// Verifies that files with non-UTF-8 names can be created via FFI using raw byte APIs,
+    /// and that node ID resolution works correctly for directory lookups.
     #[test]
     fn test_chown_and_non_utf8_create() {
         let fs = create_fs();
@@ -74,6 +76,8 @@ mod tests {
         // Set owner on path (percent-encoded internal path is not public; chown via path of parent not tested here)
     }
 
+    /// Verifies that directory listing (readdir) and file attribute retrieval (getattr)
+    /// work correctly on the root directory through the FFI layer.
     #[test]
     fn test_basic_readdir_and_attrs() {
         let fs = create_fs();
@@ -98,6 +102,8 @@ mod tests {
         assert_eq!(rc, 0);
     }
 
+    /// Verifies that file metadata operations (chmod, utimens, rename) and extended attribute
+    /// operations (set, get, list) work correctly through the FFI layer.
     #[test]
     fn test_set_mode_times_rename_and_xattr() {
         let fs = create_fs();

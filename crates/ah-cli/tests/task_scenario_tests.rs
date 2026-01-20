@@ -102,48 +102,56 @@ struct ScenarioContext {
     ah_bin: PathBuf,
 }
 
+/// Tests task create on new branch scenario.
 #[test]
 #[serial]
 fn scenario_task_create_new_branch() -> Result<()> {
     run_task_scenario("task_create_new_branch")
 }
 
+/// Tests task follow-up appends to existing task file.
 #[test]
 #[serial]
 fn scenario_task_follow_up_append() -> Result<()> {
     run_task_scenario("task_follow_up_append")
 }
 
+/// Tests task metadata-only commit scenario.
 #[test]
 #[serial]
 fn scenario_task_metadata_only_commit() -> Result<()> {
     run_task_scenario("task_metadata_only_commit")
 }
 
+/// Tests task push behavior scenarios.
 #[test]
 #[serial]
 fn scenario_task_push_behaviors() -> Result<()> {
     run_task_scenario("task_push_behaviors")
 }
 
+/// Tests task multi-agent follow scenario.
 #[test]
 #[serial]
 fn scenario_task_multi_agent_follow() -> Result<()> {
     run_task_scenario("task_multi_agent_follow")
 }
 
+/// Tests delivery PR requires push scenario.
 #[test]
 #[serial]
 fn scenario_task_delivery_pr_requires_push() -> Result<()> {
     run_task_scenario("task_delivery_pr_requires_push")
 }
 
+/// Tests task browser disabled scenario.
 #[test]
 #[serial]
 fn scenario_task_browser_disabled() -> Result<()> {
     run_task_scenario("task_browser_disabled")
 }
 
+/// Tests task follow with tmux scenario.
 #[test]
 #[serial]
 fn scenario_task_follow_tmux() -> Result<()> {

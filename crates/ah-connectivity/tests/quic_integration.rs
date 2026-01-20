@@ -291,6 +291,8 @@ fn bridge(
     RealQuicBridge::new(endpoints, params, Duration::from_millis(200))
 }
 
+/// Verifies that the path selector chooses the endpoint with the lowest round-trip time
+/// when multiple paths are available.
 #[tokio::test(flavor = "multi_thread")]
 async fn selects_lowest_rtt_path() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -330,6 +332,8 @@ async fn selects_lowest_rtt_path() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that the path selector reroutes to the backup connect path when the
+/// primary direct path becomes unreachable.
 #[tokio::test(flavor = "multi_thread")]
 async fn reroutes_after_direct_goes_down() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -372,6 +376,8 @@ async fn reroutes_after_direct_goes_down() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that connection attempts timeout gracefully when the target endpoint
+/// is unreachable or not running a QUIC server.
 #[tokio::test(flavor = "multi_thread")]
 async fn times_out_when_endpoint_dead() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -402,6 +408,8 @@ async fn times_out_when_endpoint_dead() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that mTLS authentication succeeds with matching SPIFFE IDs and fails
+/// with mismatched SPIFFE IDs, returning an Unauthorized error.
 #[tokio::test(flavor = "multi_thread")]
 async fn enforces_mtls_and_spiffe_id() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -445,6 +453,8 @@ async fn enforces_mtls_and_spiffe_id() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that the HTTP CONNECT relay correctly tunnels TCP traffic through QUIC,
+/// forwarding payloads bidirectionally between client and backend.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_connect_relay_forwards_payload() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -495,6 +505,8 @@ async fn http_connect_relay_forwards_payload() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that the path selector reroutes to an alternate path when the current
+/// path experiences significant latency degradation.
 #[tokio::test(flavor = "multi_thread")]
 async fn reroutes_on_latency_jitter_injection() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -536,6 +548,8 @@ async fn reroutes_on_latency_jitter_injection() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that multiple stream opens reuse a single QUIC connection rather than
+/// establishing new connections for each request.
 #[tokio::test(flavor = "multi_thread")]
 async fn reuses_connection_and_runtime() -> Result<()> {
     init_test_logging("ah-connectivity");

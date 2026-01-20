@@ -1144,6 +1144,7 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
     #[test]
     fn test_parse_bool() {
         assert!(parse_bool("true").unwrap());
@@ -1158,6 +1159,7 @@ mod tests {
         assert!(parse_bool("invalid").is_err());
     }
 
+    /// Verifies --acp-agent-cmd flag parses binary path and arguments.
     #[test]
     fn parse_acp_agent_cmd_flag() {
         #[derive(Parser)]
@@ -1184,6 +1186,7 @@ mod tests {
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
     }
 
+    /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.
     #[test]
     fn prepend_path_var_dedupes() {
         let path = PathBuf::from("/tmp/libah_command_trace_shim.so");
@@ -1195,6 +1198,7 @@ mod tests {
         assert_eq!(merged, "/tmp/other.so:/tmp/libah_command_trace_shim.so");
     }
 
+    /// Verifies find_command_trace_shim prefers AH_CMDTRACE_SHIM_PATH override.
     #[test]
     fn find_shim_prefers_override() {
         let dir = tempfile::tempdir().unwrap();
@@ -1213,6 +1217,7 @@ mod tests {
         }
     }
 
+    /// Tests MCP config path with tilde expands to home directory.
     #[test]
     fn test_mcp_config_tilde_expansion() {
         // Create a temporary MCP config file in home directory
@@ -1287,6 +1292,7 @@ mod tests {
         assert_eq!(config.mcp_servers[0].name, "test");
     }
 
+    /// Tests MCP config with absolute path loads servers correctly.
     #[test]
     fn test_mcp_config_absolute_path() {
         use std::io::Write;

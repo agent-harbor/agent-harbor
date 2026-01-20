@@ -56,6 +56,8 @@ mod tests {
     use super::*;
     use strum::IntoEnumIterator;
 
+    /// Verifies that the ExperimentalFeature enum can be iterated over and contains
+    /// all expected feature variants (Gemini, Copilot, CursorCli, Goose).
     #[test]
     fn test_experimental_feature_iter() {
         let features: Vec<ExperimentalFeature> = ExperimentalFeature::iter().collect();

@@ -66,6 +66,7 @@ mod tests {
     use super::replay::*;
     use crate::terminal_state::{InMemoryLineIndex, LineIndex};
 
+    /// Verifies interleave_with_terminal_state merges lines and snapshots correctly.
     #[test]
     fn test_interleave_with_terminal_state() {
         // Create a TerminalState and simulate recording
@@ -171,6 +172,7 @@ mod tests {
         assert_eq!(result.total_bytes, 200);
     }
 
+    /// Verifies snapshots are positioned correctly after newlines in terminal output.
     #[test]
     fn test_snapshot_association_with_newlines() {
         // Test that snapshots are correctly associated with lines when

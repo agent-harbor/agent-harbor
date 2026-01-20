@@ -844,6 +844,7 @@ impl PassthroughRecorder {
 mod tests {
     use super::*;
 
+    /// Verifies SessionBacklog stores frames and tracks byte counts correctly.
     #[tokio::test]
     async fn test_session_backlog() {
         let mut backlog = SessionBacklog::new(10, 1024);
@@ -861,6 +862,7 @@ mod tests {
         assert_eq!(snapshot.len(), 5);
     }
 
+    /// Verifies SessionBacklog evicts oldest frames when exceeding max_frames limit.
     #[tokio::test]
     async fn test_session_backlog_eviction() {
         let mut backlog = SessionBacklog::new(3, 100);

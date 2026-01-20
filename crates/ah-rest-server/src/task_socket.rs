@@ -145,6 +145,7 @@ pub struct TaskSocketStats {
 mod tests {
     use super::*;
 
+    /// Verifies backlog is capped by max frame count limit.
     #[tokio::test]
     async fn backlog_is_capped_by_frame_count() {
         let hub = TaskSocketHub::new();
@@ -161,6 +162,7 @@ mod tests {
         );
     }
 
+    /// Verifies backlog is capped by max byte limit.
     #[tokio::test]
     async fn backlog_is_capped_by_bytes() {
         let hub = TaskSocketHub::new();
@@ -181,6 +183,7 @@ mod tests {
         );
     }
 
+    /// Verifies backlog preserves PTY data, resize, and command chunk variants.
     #[tokio::test]
     async fn backlog_preserves_terminal_variants() {
         let hub = TaskSocketHub::new();
@@ -210,6 +213,7 @@ mod tests {
         }
     }
 
+    /// Verifies command chunk messages reach live subscribers.
     #[tokio::test]
     async fn command_chunk_reaches_subscribers() {
         let hub = TaskSocketHub::new();
@@ -231,6 +235,7 @@ mod tests {
         assert_eq!(seen, chunk);
     }
 
+    /// Verifies eviction counters increment when frames are dropped.
     #[tokio::test]
     async fn eviction_is_counted_and_logged() {
         let hub = TaskSocketHub::new();

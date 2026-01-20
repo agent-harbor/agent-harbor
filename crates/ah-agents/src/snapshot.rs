@@ -20,6 +20,7 @@ mod tests {
     // Mutex to serialize tests that modify the environment variable
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Verifies command unchanged when no recorder socket env var.
     #[test]
     fn test_build_snapshot_command_without_socket() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -30,6 +31,7 @@ mod tests {
         );
     }
 
+    /// Verifies recorder socket appended when env var present.
     #[test]
     fn test_build_snapshot_command_with_socket() {
         let _guard = ENV_LOCK.lock().unwrap();

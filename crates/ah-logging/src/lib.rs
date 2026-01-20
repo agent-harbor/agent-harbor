@@ -697,6 +697,7 @@ mod tests {
     use super::*;
     use tracing::{debug, error, info, trace, warn};
 
+    /// Verifies that redact() masks sensitive data in Display and Debug.
     #[test]
     fn test_redact() {
         let redacted = redact("sensitive-data");
@@ -705,6 +706,7 @@ mod tests {
         assert_eq!(format!("{:?}", redacted), "\"[REDACTED]\"");
     }
 
+    /// Verifies that correlation_id() generates unique IDs with corr- prefix.
     #[test]
     fn test_correlation_id() {
         let id1 = correlation_id();
@@ -714,6 +716,7 @@ mod tests {
         assert!(id2.starts_with("corr-"));
     }
 
+    /// Verifies that trace! calls compile differently in debug vs release builds.
     #[test]
     fn test_trace_compile_out() {
         // This test verifies that trace! calls are compiled out in release builds
@@ -733,6 +736,7 @@ mod tests {
         }
     }
 
+    /// Verifies that all log level macros (error, warn, info, debug) are available.
     #[test]
     fn test_log_levels() {
         // Test that all log levels are available
@@ -745,6 +749,7 @@ mod tests {
         trace!("Test trace message");
     }
 
+    /// Verifies that TracingExt component and operation methods work on spans.
     #[test]
     fn test_tracing_ext() {
         // Test that TracingExt methods work
@@ -756,6 +761,7 @@ mod tests {
         let _enter = span.enter();
     }
 
+    /// Verifies that init_for_test initializes tracing for test environments.
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn test_init_for_test() {
@@ -764,6 +770,7 @@ mod tests {
         // In a real test, we'd check the buffer contents
     }
 
+    /// Verifies that Level enum values are properly defined.
     #[test]
     fn test_level_conversion() {
         // Test that string to Level conversion works as expected
@@ -772,6 +779,7 @@ mod tests {
         assert_eq!(level, Level::INFO);
     }
 
+    /// Verifies that CliLogLevel converts correctly to tracing::Level.
     #[test]
     fn test_cli_log_level_conversion() {
         // Test CliLogLevel to Level conversion
@@ -782,6 +790,7 @@ mod tests {
         assert_eq!(Level::from(CliLogLevel::Trace), Level::TRACE);
     }
 
+    /// Verifies that CliLogLevel Display produces lowercase level names.
     #[test]
     fn test_cli_log_level_display() {
         // Test CliLogLevel Display implementation
@@ -792,6 +801,7 @@ mod tests {
         assert_eq!(format!("{}", CliLogLevel::Trace), "trace");
     }
 
+    /// Verifies that CliLogLevel defaults to Info.
     #[test]
     fn test_cli_log_level_default() {
         // Test that CliLogLevel defaults to Info
@@ -799,6 +809,7 @@ mod tests {
         assert_eq!(default, CliLogLevel::Info);
     }
 
+    /// Verifies that CliLoggingArgs has correct file logging defaults.
     #[test]
     fn test_cli_logging_args_defaults() {
         // Test that CliLoggingArgs has sensible defaults
@@ -825,6 +836,7 @@ mod tests {
         assert!(should_log_to_file_with_file); // Should be true when log_file is provided
     }
 
+    /// Verifies that component log paths use platform-specific directories.
     #[test]
     fn test_standard_log_path_for_component() {
         // Test that component-specific log paths are generated correctly

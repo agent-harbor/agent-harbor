@@ -26,6 +26,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
+/// Verifies session/list respects offset and limit pagination params.
 #[tokio::test]
 async fn acp_session_list_respects_pagination() {
     let (acp_url, handle) = spawn_acp_server_basic().await;

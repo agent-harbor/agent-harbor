@@ -29,6 +29,7 @@ fn create_test_settings() -> Settings {
     Settings::default()
 }
 
+/// Verifies that the settings dialog initializes with the General tab active and User scope as default.
 #[test]
 fn test_settings_dialog_initialization() {
     let (mut log, log_path) = common::create_test_log("settings_init");
@@ -54,6 +55,7 @@ fn test_settings_dialog_initialization() {
     );
 }
 
+/// Verifies that forward tab navigation cycles through all tabs and wraps from the last tab back to General.
 #[test]
 fn test_tab_navigation_forward() {
     let (mut log, log_path) = common::create_test_log("tab_nav_forward");
@@ -99,6 +101,7 @@ fn test_tab_navigation_forward() {
     );
 }
 
+/// Verifies that backward tab navigation cycles through all tabs in reverse and wraps from General to ActiveAgents.
 #[test]
 fn test_tab_navigation_backward() {
     let (mut log, log_path) = common::create_test_log("tab_nav_backward");
@@ -143,6 +146,7 @@ fn test_tab_navigation_backward() {
     );
 }
 
+/// Verifies that navigating down within a tab changes the selected field or switches tabs appropriately.
 #[test]
 fn test_field_navigation() {
     let (mut log, log_path) = common::create_test_log("field_nav");
@@ -168,6 +172,7 @@ fn test_field_navigation() {
     );
 }
 
+/// Verifies that User, Project, and RepoUser scopes are writable while System scope is read-only.
 #[test]
 fn test_scope_writability() {
     let (mut log, _log_path) = common::create_test_log("scope_writable");
@@ -192,6 +197,7 @@ fn test_scope_writability() {
     );
 }
 
+/// Verifies that each configuration scope returns the correct human-readable display name.
 #[test]
 fn test_scope_display_names() {
     let (mut log, _log_path) = common::create_test_log("scope_display");
@@ -207,6 +213,7 @@ fn test_scope_display_names() {
     );
 }
 
+/// Verifies that the User scope resolves its config path to ~/.config/agent-harbor/config.toml.
 #[test]
 fn test_config_path_resolution_user() {
     let (mut log, log_path) = common::create_test_log("config_path_user");
@@ -232,6 +239,7 @@ fn test_config_path_resolution_user() {
     );
 }
 
+/// Verifies that the Project scope resolves its config path to .agents/config.toml under the project root.
 #[test]
 fn test_config_path_resolution_project() {
     let (mut log, log_path) = common::create_test_log("config_path_project");
@@ -258,6 +266,7 @@ fn test_config_path_resolution_project() {
     );
 }
 
+/// Verifies that the RepoUser scope resolves its config path to .agents/config.user.toml under the project root.
 #[test]
 fn test_config_path_resolution_repo_user() {
     let (mut log, log_path) = common::create_test_log("config_path_repo_user");
@@ -284,6 +293,7 @@ fn test_config_path_resolution_repo_user() {
     );
 }
 
+/// Verifies that the SettingsTab enum helpers return correct display names and next/previous tab values.
 #[test]
 fn test_tab_enum_helpers() {
     let (mut log, _log_path) = common::create_test_log("tab_enum");
@@ -301,6 +311,7 @@ fn test_tab_enum_helpers() {
     assert_eq!(tab.previous(), SettingsTab::General);
 }
 
+/// Verifies that dialog state correctly hydrates general tab fields from a Settings object.
 #[test]
 fn test_load_from_settings() {
     let (mut log, log_path) = common::create_test_log("load_settings");
@@ -341,6 +352,7 @@ fn test_load_from_settings() {
     // its internal defaults; explicit values are covered in dedicated tests).
 }
 
+/// Verifies that apply_changes produces an updated Settings reflecting general tab field modifications.
 #[test]
 fn test_apply_changes_updates_settings() {
     let (mut log, log_path) = common::create_test_log("apply_changes");
@@ -375,6 +387,7 @@ fn test_apply_changes_updates_settings() {
     );
 }
 
+/// Verifies that apply_changes produces an updated Settings reflecting agent settings tab field modifications.
 #[test]
 fn test_apply_changes_updates_agent_settings_fields() {
     let (mut log, log_path) = common::create_test_log("apply_changes_agent_settings");
@@ -436,6 +449,7 @@ fn test_apply_changes_updates_agent_settings_fields() {
     );
 }
 
+/// Verifies that apply_changes updates the default_agents list from the Active Agents tab's enabled agents.
 #[test]
 fn test_apply_changes_updates_default_agents_from_active_agents_tab() {
     let (mut log, log_path) = common::create_test_log("apply_changes_default_agents");
@@ -478,6 +492,7 @@ fn test_apply_changes_updates_default_agents_from_active_agents_tab() {
     );
 }
 
+/// Verifies that Space toggles an agent's enabled state while Enter does not affect it in the Active Agents tab.
 #[test]
 fn test_space_toggles_active_agent_but_enter_does_not() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -544,6 +559,7 @@ fn test_space_toggles_active_agent_but_enter_does_not() {
     );
 }
 
+/// Verifies that keyboard shortcuts tab navigation wraps from the last operation to first and vice versa.
 #[test]
 fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -607,6 +623,7 @@ fn test_keyboard_shortcuts_navigation_wraps_between_first_and_last_operations() 
     );
 }
 
+/// Verifies that Active Agents tab navigation wraps from the last row to first and vice versa.
 #[test]
 fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -702,6 +719,7 @@ fn test_active_agents_navigation_wraps_between_first_and_last_rows() {
     );
 }
 
+/// Verifies that apply_changes includes newly captured keyboard shortcut bindings in the updated keymap.
 #[test]
 fn test_apply_changes_updates_keymap_for_modified_shortcuts() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -747,6 +765,7 @@ fn test_apply_changes_updates_keymap_for_modified_shortcuts() {
     );
 }
 
+/// Verifies that keyboard shortcut capture supports both "add" mode (appends) and "replace" mode (overwrites).
 #[test]
 fn test_keyboard_shortcut_capture_add_and_replace() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -836,6 +855,7 @@ fn test_keyboard_shortcut_capture_add_and_replace() {
     );
 }
 
+/// Verifies that capturing a conflicting shortcut moves the binding from the old operation to the new one.
 #[test]
 fn test_keyboard_shortcut_conflict_moves_binding_to_new_operation() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -892,6 +912,7 @@ fn test_keyboard_shortcut_conflict_moves_binding_to_new_operation() {
     );
 }
 
+/// Verifies that modified keyboard shortcuts are persisted to the TOML config file with correct format.
 #[test]
 fn test_keyboard_shortcut_persistence_in_toml() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -943,6 +964,7 @@ fn test_keyboard_shortcut_persistence_in_toml() {
     );
 }
 
+/// Verifies that toggling the global "all agents" row enables or disables all available agents at once.
 #[test]
 fn test_active_agents_all_toggle_row_toggles_all_agents() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1036,6 +1058,7 @@ fn test_active_agents_all_toggle_row_toggles_all_agents() {
     );
 }
 
+/// Verifies that toggling an agent group row enables or disables only agents within that group.
 #[test]
 fn test_active_agents_group_row_toggles_only_that_group() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1159,6 +1182,7 @@ fn test_active_agents_group_row_toggles_only_that_group() {
     );
 }
 
+/// Verifies that save_to_scope writes general settings (theme, high-contrast, activity-lines, etc.) to TOML.
 #[test]
 fn test_save_to_scope_persists_general_options() {
     let (mut log, log_path) = common::create_test_log("save_scope_general");
@@ -1221,6 +1245,7 @@ fn test_save_to_scope_persists_general_options() {
     );
 }
 
+/// Verifies that the dialog state stores and returns the provided project root path correctly.
 #[test]
 fn test_state_has_project_root() {
     let (mut log, log_path) = common::create_test_log("project_root");
@@ -1243,6 +1268,7 @@ fn test_state_has_project_root() {
     );
 }
 
+/// Verifies that the MCP config path is persisted to the TOML file when set in agent settings.
 #[test]
 fn test_mcp_config_path_persistence() {
     let (mut log, log_path) = common::create_test_log("mcp_config_path");
@@ -1286,6 +1312,7 @@ fn test_mcp_config_path_persistence() {
     );
 }
 
+/// Verifies that the RepoUser scope correctly saves config to .agents/config.user.toml under project root.
 #[test]
 fn test_save_to_scope_repo_user_scope_persists_under_project_root() {
     let (mut log, log_path) = common::create_test_log("save_scope_repo_user");
@@ -1332,6 +1359,7 @@ fn test_save_to_scope_repo_user_scope_persists_under_project_root() {
     );
 }
 
+/// Verifies that the mcp-config-path key is omitted from TOML when the MCP config path is None.
 #[test]
 fn test_mcp_config_path_omitted_when_none() {
     let (mut log, log_path) = common::create_test_log("mcp_config_path_none");
@@ -1374,6 +1402,7 @@ fn test_mcp_config_path_omitted_when_none() {
     );
 }
 
+/// Verifies that save_to_scope creates a backup of existing config and uses atomic temp file writes.
 #[test]
 fn test_save_to_scope_creates_backup_and_uses_temp_file() {
     let (mut log, log_path) = common::create_test_log("save_scope_backup");
@@ -1436,6 +1465,7 @@ fn test_save_to_scope_creates_backup_and_uses_temp_file() {
     );
 }
 
+/// Verifies that the agent settings tab has exactly 8 navigable fields.
 #[test]
 fn test_agent_settings_field_count() {
     let (mut log, log_path) = common::create_test_log("agent_field_count");
@@ -1457,6 +1487,7 @@ fn test_agent_settings_field_count() {
     );
 }
 
+/// Verifies that save_to_scope fails gracefully when the .agents directory cannot be created (e.g., file exists).
 #[test]
 fn test_save_to_scope_directory_creation_failure() {
     let (mut log, log_path) = common::create_test_log("save_scope_dir_failure");
@@ -1484,6 +1515,7 @@ fn test_save_to_scope_directory_creation_failure() {
     );
 }
 
+/// Verifies that whitespace-only input for MCP config path is normalized to None.
 #[test]
 fn test_mcp_config_path_whitespace_handling() {
     let (mut log, log_path) = common::create_test_log("mcp_whitespace");
@@ -1546,6 +1578,7 @@ fn test_mcp_config_path_whitespace_handling() {
     );
 }
 
+/// Verifies that save_to_scope returns a PermissionDenied error for the read-only System scope.
 #[test]
 fn test_save_to_scope_system_scope_permission_denied() {
     let (mut log, log_path) = common::create_test_log("save_scope_system_denied");
@@ -1573,6 +1606,7 @@ fn test_save_to_scope_system_scope_permission_denied() {
     );
 }
 
+/// Verifies that cycle_scope correctly cycles through all configuration scopes in both directions.
 #[test]
 fn test_cycle_scope_forward_and_backward() {
     let (mut log, log_path) = common::create_test_log("cycle_scope");
@@ -1652,6 +1686,7 @@ fn test_cycle_scope_forward_and_backward() {
     );
 }
 
+/// Verifies that has_unsaved_changes flag is set when modifying general fields or capturing shortcuts.
 #[test]
 fn test_has_unsaved_changes_flag_on_field_and_shortcut_edits() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1710,6 +1745,7 @@ fn test_has_unsaved_changes_flag_on_field_and_shortcut_edits() {
     );
 }
 
+/// Verifies that MCP config path is correctly loaded from an existing TOML configuration file.
 #[test]
 fn test_load_mcp_config_path_from_toml() {
     let (mut log, log_path) = common::create_test_log("load_mcp_from_toml");
@@ -1760,6 +1796,7 @@ mcp-config-path = "/home/user/.config/agent-harbor/mcp-config.json"
     );
 }
 
+/// Verifies that MCP config path remains None when the key is absent from the TOML configuration file.
 #[test]
 fn test_load_mcp_config_path_none_from_toml() {
     let (mut log, log_path) = common::create_test_log("load_mcp_none_from_toml");
@@ -1816,6 +1853,7 @@ record-sessions = true
     );
 }
 
+/// Verifies that save_to_scope writes all agent settings (sandbox, working-copy, etc.) to the TOML file.
 #[test]
 fn test_save_to_scope_persists_agent_settings_section() {
     let (mut log, log_path) = common::create_test_log("save_scope_agent");
@@ -1890,6 +1928,7 @@ fn test_save_to_scope_persists_agent_settings_section() {
     );
 }
 
+/// Verifies that Tab navigation in agent settings moves through all fields including Config Path.
 #[test]
 fn test_agent_settings_tab_navigation_to_config_path() {
     let (mut log, log_path) = common::create_test_log("agent_tab_nav_config_path");
@@ -1940,6 +1979,7 @@ fn test_agent_settings_tab_navigation_to_config_path() {
     );
 }
 
+/// Verifies that Shift+Tab navigation from Config Path returns through agent execution fields correctly.
 #[test]
 fn test_agent_settings_reverse_tab_navigation_from_config_path() {
     let (mut log, log_path) = common::create_test_log("agent_reverse_tab_nav_config_path");
@@ -1991,6 +2031,7 @@ fn test_agent_settings_reverse_tab_navigation_from_config_path() {
     );
 }
 
+/// Verifies that Down arrow navigation moves through all agent fields and then to scope selector.
 #[test]
 fn test_agent_settings_down_arrow_navigation() {
     let (mut log, log_path) = common::create_test_log("agent_down_arrow_nav");
@@ -2055,6 +2096,7 @@ fn test_agent_settings_down_arrow_navigation() {
     );
 }
 
+/// Verifies that Up arrow navigation moves backward through agent fields without going past the first field.
 #[test]
 fn test_agent_settings_up_arrow_navigation() {
     let (mut log, log_path) = common::create_test_log("agent_up_arrow_nav");
@@ -2120,6 +2162,7 @@ fn test_agent_settings_up_arrow_navigation() {
     );
 }
 
+/// Verifies that focus transitions correctly between agent fields and the scope selector.
 #[test]
 fn test_agent_settings_scope_selector_focus_transitions() {
     let (mut _log, log_path) = common::create_test_log("agent_scope_focus_transitions");
@@ -2160,6 +2203,7 @@ fn test_agent_settings_scope_selector_focus_transitions() {
     );
 }
 
+/// Verifies that agent settings navigation respects field bounds and prevents out-of-range selection.
 #[test]
 fn test_agent_settings_navigation_bounds_checking() {
     let (mut _log, log_path) = common::create_test_log("agent_navigation_bounds");

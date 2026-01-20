@@ -27,6 +27,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
+/// Verifies session/prompt round-trip echoes message in log event.
 #[tokio::test]
 async fn acp_prompt_round_trip() {
     let (acp_url, handle) = spawn_acp_server_basic().await;
@@ -118,6 +119,7 @@ async fn acp_prompt_round_trip() {
     handle.abort();
 }
 
+/// Verifies session/prompt rejects when context limit is exceeded.
 #[tokio::test]
 async fn acp_prompt_rejects_on_context_limit() {
     let (acp_url, handle) = spawn_acp_server_basic().await;

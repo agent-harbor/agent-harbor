@@ -254,6 +254,7 @@ mod tests {
         }
     }
 
+    /// Verifies ACP gateway binds when enabled in config.
     #[tokio::test]
     async fn acp_flag_enables_gateway() {
         let mut log = TestLog::new("acp_flag_enables_gateway");

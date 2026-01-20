@@ -4,6 +4,7 @@
 // Smoke tests for parsing the new named-field scenario format.
 use ah_scenario_format::Scenario;
 
+/// Verifies parsing of agentToolUse and llmResponse timeline events.
 #[test]
 fn parse_llm_response_with_tool_use() {
     let yaml = r#"
@@ -27,6 +28,7 @@ expect:
     let _scenario: Scenario = serde_yaml::from_str(yaml).expect("should parse");
 }
 
+/// Verifies parsing of llmResponse with think blocks and agentEdits events.
 #[test]
 fn parse_llm_response_with_agent_edits() {
     let yaml = r#"

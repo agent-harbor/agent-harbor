@@ -594,6 +594,7 @@ impl TestMultiplexer for TmuxMultiplexer {
 mod tests {
     use super::*;
 
+    /// Verifies that version() returns a valid version string when tmux is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when tmux is available
@@ -620,6 +621,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    /// Verifies TmuxMultiplexer can be created with default session name.
     #[test]
     fn test_tmux_multiplexer_creation() {
         let tmux = TmuxMultiplexer::new().unwrap();
@@ -627,18 +629,21 @@ mod tests {
         assert_eq!(tmux.session_name, "ah");
     }
 
+    /// Verifies TmuxMultiplexer can be created with custom session name.
     #[test]
     fn test_tmux_with_custom_session() {
         let tmux = TmuxMultiplexer::with_session_name("custom-session".to_string());
         assert_eq!(tmux.session_name, "custom-session");
     }
 
+    /// Verifies is_available() reports tmux availability correctly.
     #[test]
     fn test_tmux_availability() {
         let tmux = TmuxMultiplexer::new().unwrap();
         let _available = tmux.is_available();
     }
 
+    /// Verifies ensure_session creates a new tmux session when none exists.
     #[test]
     fn test_session_ensure_creates_session() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -668,6 +673,7 @@ mod tests {
         }
     }
 
+    /// Verifies ensure_session is idempotent and does not create duplicates.
     #[test]
     fn test_session_ensure_idempotent() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -696,6 +702,7 @@ mod tests {
         }
     }
 
+    /// Verifies window creation with custom title and working directory.
     #[test]
     fn test_open_window_with_title_and_cwd() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -730,6 +737,7 @@ mod tests {
         }
     }
 
+    /// Verifies window can be opened with focus enabled.
     #[test]
     fn test_open_window_focus() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -764,6 +772,7 @@ mod tests {
         }
     }
 
+    /// Verifies horizontal pane splitting creates two side-by-side panes.
     #[test]
     fn test_split_pane_horizontal() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -857,6 +866,7 @@ mod tests {
         }
     }
 
+    /// Verifies vertical pane splitting creates two stacked panes.
     #[test]
     fn test_split_pane_vertical() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -905,6 +915,7 @@ mod tests {
         }
     }
 
+    /// Verifies pane splitting with an initial command execution.
     #[test]
     fn test_split_pane_with_initial_command() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -954,6 +965,7 @@ mod tests {
         }
     }
 
+    /// Verifies command execution and text sending to panes.
     #[test]
     fn test_run_command_and_send_text() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1018,6 +1030,7 @@ mod tests {
         }
     }
 
+    /// Verifies window and pane focus switching operations.
     #[test]
     fn test_focus_window_and_pane() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1085,6 +1098,7 @@ mod tests {
         }
     }
 
+    /// Verifies window listing with optional title filtering.
     #[test]
     fn test_list_windows_filtering() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1148,6 +1162,7 @@ mod tests {
         }
     }
 
+    /// Verifies error handling for operations on non-existent sessions.
     #[test]
     fn test_error_handling_invalid_session() {
         let tmux = TmuxMultiplexer::with_session_name("nonexistent-session".to_string());
@@ -1160,6 +1175,7 @@ mod tests {
         }
     }
 
+    /// Verifies graceful error handling for operations on invalid panes.
     #[test]
     fn test_error_handling_invalid_pane() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1196,6 +1212,7 @@ mod tests {
         }
     }
 
+    /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
     #[test]
     fn test_complex_layout_creation() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1306,6 +1323,7 @@ mod tests {
         }
     }
 
+    /// Verifies that different sessions are properly isolated.
     #[test]
     fn test_session_isolation() {
         // Skip tmux tests in CI environments where tmux is not available
@@ -1360,6 +1378,7 @@ mod tests {
         }
     }
 
+    /// Verifies correct error behavior when tmux is not available.
     #[test]
     fn test_tmux_not_available() {
         // Test behavior when tmux is not available

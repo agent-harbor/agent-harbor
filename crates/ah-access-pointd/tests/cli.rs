@@ -36,6 +36,8 @@ fn unique_log(tmp: &TempDir, name: &str) -> PathBuf {
     tmp.path().join(format!("{name}.log"))
 }
 
+/// Verifies that CLI arguments take precedence over environment variables and config file
+/// settings when selecting the fleet for inventory output.
 #[test]
 fn inventory_respects_config_precedence() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -97,6 +99,7 @@ fn inventory_respects_config_precedence() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that the RUST_LOG environment variable is honored to enable debug-level logging.
 #[test]
 fn logging_uses_rust_log_override() -> Result<()> {
     let tmp = TempDir::new()?;

@@ -425,6 +425,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Verifies that a full container scenario (launch, enroll, inventory, exec) completes successfully.
     #[test]
     fn container_scenario_executes() -> Result<()> {
         if env::var("AH_CONTAINER_TESTS").unwrap_or_default() != "1" {

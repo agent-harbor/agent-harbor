@@ -6,6 +6,7 @@ mod support;
 use ah_tui::view_model::agent_session_model::AgentSessionMouseAction;
 use support::{render_hits, render_snapshot, vm_with_events};
 
+/// Verifies copy and expand buttons register mouse hit zones.
 #[test]
 fn registers_copy_and_expand_hit_zones() {
     let events = vec![
@@ -38,6 +39,7 @@ fn registers_copy_and_expand_hit_zones() {
     assert!(!expand_hits.is_empty(), "expected expand hit zones");
 }
 
+/// Verifies fork hit zone targets the correct visible card index.
 #[test]
 fn fork_hit_zone_targets_last_visible_index() {
     let events = vec![
@@ -68,6 +70,7 @@ fn fork_hit_zone_targets_last_visible_index() {
     }
 }
 
+/// Verifies fork tooltip renders above the target card.
 #[test]
 fn fork_tooltip_renders_near_target_card() {
     let events = vec![

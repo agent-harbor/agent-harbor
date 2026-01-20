@@ -178,6 +178,7 @@ mod tests {
     use std::env;
     use tempfile::NamedTempFile;
 
+    /// Verifies editor discovery respects the EDITOR environment variable.
     #[test]
     fn test_discover_editor_with_env_var() {
         // Test with EDITOR set
@@ -191,6 +192,7 @@ mod tests {
         env::remove_var("EDITOR");
     }
 
+    /// Verifies editor_available can check for common editors without panic.
     #[test]
     fn test_editor_available() {
         // Should be able to check availability of editors
@@ -200,6 +202,7 @@ mod tests {
         let _ = editor_available("vim");
     }
 
+    /// Verifies template processing removes hints and normalizes line endings.
     #[test]
     fn test_process_template() {
         let hint_with_newline = format!("\n{}", EDITOR_HINT);
@@ -222,6 +225,7 @@ mod tests {
         assert_eq!(process_template(input4), "Task content\nMore content");
     }
 
+    /// Verifies empty content and hint-only content become empty strings.
     #[test]
     fn test_process_template_empty_content() {
         // Empty content should remain empty
@@ -236,6 +240,7 @@ mod tests {
         assert_eq!(process_template(input), "");
     }
 
+    /// Verifies that hint-only file content is detected as empty after processing.
     #[test]
     fn test_empty_validation() {
         // Create a temporary file with only the hint

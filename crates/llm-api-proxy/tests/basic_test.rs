@@ -6,6 +6,7 @@
 use llm_api_proxy::proxy::{ProxyMode, ProxyRequest};
 use llm_api_proxy::{LlmApiProxy, ProxyConfig, converters::ApiFormat, routing::DynamicRouter};
 
+/// Tests LlmApiProxy instantiates successfully with default configuration.
 #[tokio::test]
 async fn test_proxy_creation() {
     // Create a basic configuration
@@ -23,6 +24,7 @@ async fn test_proxy_creation() {
     assert!(!proxy.scenario_enabled());
 }
 
+/// Verifies config validation passes for valid and fails for invalid configs.
 #[tokio::test]
 async fn test_config_validation() {
     // Test valid config
@@ -45,6 +47,7 @@ async fn test_config_validation() {
     assert!(invalid_config.validate().is_err());
 }
 
+/// Tests Anthropic format requests route to OpenRouter and update metrics.
 #[tokio::test]
 async fn test_anthropic_to_openrouter_routing() {
     // Create proxy with OpenRouter provider
@@ -110,6 +113,7 @@ async fn test_anthropic_to_openrouter_routing() {
     }
 }
 
+/// Tests complete proxy workflow with multiple requests and metrics accumulation.
 #[tokio::test]
 async fn test_full_proxy_workflow() {
     // Test the complete proxy workflow: Anthropic request → OpenRouter → metrics
@@ -194,6 +198,7 @@ async fn test_full_proxy_workflow() {
     }
 }
 
+/// Verifies Claude models are routed to the correct provider.
 #[tokio::test]
 async fn test_provider_routing_logic() {
     // Test that the routing logic correctly selects providers based on model names
@@ -232,6 +237,7 @@ async fn test_provider_routing_logic() {
     }
 }
 
+/// Tests model name patterns route to expected providers.
 #[tokio::test]
 async fn test_model_routing_patterns() {
     // Test the standard routing patterns (non-session based)
@@ -282,6 +288,7 @@ async fn test_model_routing_patterns() {
     }
 }
 
+/// Verifies metrics are updated after processing requests.
 #[tokio::test]
 async fn test_metrics_collection() {
     let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();

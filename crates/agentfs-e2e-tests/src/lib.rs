@@ -430,6 +430,7 @@ mod tests {
         }
     }
 
+    /// Verifies that the shim performs a handshake with the daemon when the process is in the allowlist.
     #[test]
     fn shim_performs_handshake_when_allowed() {
         let _lock = match ENV_GUARD.lock() {
@@ -528,6 +529,7 @@ mod tests {
         remove_env_var("AGENTFS_INTERPOSE_LOG");
     }
 
+    /// Verifies that fd_open requests can be properly SSZ-encoded and decoded with correct field values.
     #[test]
     fn test_fd_open_request_encoding() {
         // Test that fd_open requests can be properly encoded/decoded
@@ -546,6 +548,7 @@ mod tests {
         }
     }
 
+    /// Verifies that fd_open responses can be properly SSZ-encoded and decoded with correct fd values.
     #[test]
     fn test_fd_open_response_encoding() {
         // Test that fd_open responses can be properly encoded/decoded
@@ -561,6 +564,7 @@ mod tests {
         }
     }
 
+    /// Verifies that the shim does not connect to the daemon socket when the process is not in the allowlist.
     #[test]
     fn shim_skips_handshake_when_not_allowed() {
         let _lock = match ENV_GUARD.lock() {
@@ -618,6 +622,7 @@ mod tests {
         remove_env_var("AGENTFS_INTERPOSE_LOG");
     }
 
+    /// Verifies that file operations (open, read, write) are correctly interposed and routed through the daemon.
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
@@ -731,6 +736,7 @@ mod tests {
         // DaemonHandle cleanup happens automatically via Drop
     }
 
+    /// Verifies that directory operations (create, list, remove) are correctly interposed and routed through the daemon.
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
@@ -842,6 +848,7 @@ mod tests {
         // DaemonHandle cleanup happens automatically via Drop
     }
 
+    /// Verifies that readlink operations on symbolic links are correctly interposed through the daemon.
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
@@ -934,6 +941,7 @@ mod tests {
         // DaemonHandle cleanup happens automatically via Drop
     }
 
+    /// Verifies that file metadata operations (stat, chmod, chown) are correctly interposed through the daemon.
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
@@ -1010,6 +1018,7 @@ mod tests {
         // DaemonHandle cleanup happens automatically via Drop
     }
 
+    /// Verifies that namespace mutation operations (rename, link, unlink) are correctly interposed through the daemon.
     #[rstest]
     #[case(BackstoreMode::InMemory)]
     #[case(BackstoreMode::HostFs)]
@@ -2434,6 +2443,7 @@ mod tests {
         info!("   - Event routing infrastructure is in place");
     }
 
+    /// Verifies that FSEvents streams are correctly interposed via CFMessagePort and receive filesystem change events.
     #[test]
     fn test_milestone_6_fsevents_interposition() {
         use std::process::{Command, Stdio};

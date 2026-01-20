@@ -8,7 +8,7 @@ use ratatui::backend::TestBackend;
 use std::io::Result;
 // Removed unused import: Arc
 
-/// Test that the dashboard renders correctly on different terminal sizes
+/// Verifies dashboard renders basic content on small 80x24 terminal.
 #[test]
 fn test_dashboard_layout_small_terminal() -> Result<()> {
     let backend = TestBackend::new(80, 24);
@@ -34,6 +34,7 @@ fn test_dashboard_layout_small_terminal() -> Result<()> {
     Ok(())
 }
 
+/// Verifies dashboard adapts to larger 120x40 terminal dimensions.
 #[test]
 fn test_dashboard_layout_large_terminal() -> Result<()> {
     let backend = TestBackend::new(120, 40);
@@ -55,6 +56,7 @@ fn test_dashboard_layout_large_terminal() -> Result<()> {
     Ok(())
 }
 
+/// Verifies basic rendering completes without errors.
 #[test]
 fn test_focus_indication() -> Result<()> {
     let backend = TestBackend::new(80, 24);

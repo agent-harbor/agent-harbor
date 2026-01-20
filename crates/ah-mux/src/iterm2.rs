@@ -678,12 +678,14 @@ end extractUUID
         tracing::info!("iTerm2 test instance cleaned up");
     }
 
+    /// Verifies that id() returns "iterm2" for the multiplexer.
     #[test]
     fn test_id() {
         let mux = ITerm2Multiplexer::default();
         assert_eq!(mux.id(), "iterm2");
     }
 
+    /// Verifies that next_window_id() generates unique window IDs.
     #[test]
     fn test_next_window_id() {
         let mux = ITerm2Multiplexer::default();
@@ -694,6 +696,7 @@ end extractUUID
         assert!(id2.starts_with("iterm2-window-"));
     }
 
+    /// Verifies that next_pane_id() generates unique pane IDs.
     #[test]
     fn test_next_pane_id() {
         let mux = ITerm2Multiplexer::default();
@@ -704,6 +707,7 @@ end extractUUID
         assert!(id2.starts_with("iterm2-pane-"));
     }
 
+    /// Verifies that version() returns a valid version string when iTerm2 is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when iTerm2 is available
@@ -723,6 +727,7 @@ end extractUUID
         }
     }
 
+    /// Verifies that ITerm2Multiplexer can be created successfully on macOS.
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_multiplexer_creation() {
@@ -744,6 +749,7 @@ end extractUUID
         }
     }
 
+    /// Verifies that is_available() correctly reports iTerm2 availability.
     #[test]
     #[serial_test::file_serial]
     fn test_iterm2_availability() {
@@ -761,6 +767,7 @@ end extractUUID
         tracing::debug!("iTerm2 availability: {}", available);
     }
 
+    /// Verifies window creation with a custom title and working directory.
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_with_title_and_cwd() {
@@ -799,6 +806,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies that a window can be opened with focus enabled.
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_focus() {
@@ -837,6 +845,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies horizontal and vertical pane splitting functionality.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane() {
@@ -901,6 +910,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies pane splitting with an initial command execution.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
@@ -943,6 +953,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies command execution and text sending to panes.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
@@ -984,6 +995,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies window and pane focus switching operations.
     #[test]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
@@ -1032,6 +1044,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies window listing with optional title filtering.
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_filtering() {
@@ -1100,6 +1113,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies retrieval of the currently focused window.
     #[test]
     #[serial_test::file_serial]
     fn test_current_window() {
@@ -1138,6 +1152,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies that current_pane() returns expected type without panicking.
     #[test]
     fn test_current_pane() {
         // Test that current_pane() returns the expected type
@@ -1155,6 +1170,7 @@ end extractUUID
         }
     }
 
+    /// Verifies graceful error handling for operations on invalid panes.
     #[test]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
@@ -1205,6 +1221,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
     #[test]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
@@ -1282,6 +1299,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies listing of panes within a window.
     #[test]
     #[serial_test::file_serial]
     fn test_list_panes() {
@@ -1313,6 +1331,7 @@ end extractUUID
         stop_test_iterm2(test_window_id);
     }
 
+    /// Verifies basic AppleScript command execution.
     #[test]
     #[serial_test::file_serial]
     fn test_run_applescript_basic() {
@@ -1334,6 +1353,7 @@ end extractUUID
         tracing::debug!("AppleScript test passed");
     }
 
+    /// Verifies retrieval of the total window count.
     #[test]
     #[serial_test::file_serial]
     fn test_get_window_count() {

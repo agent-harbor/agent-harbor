@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
+/// Verifies initialize capabilities serialize and deserialize correctly.
 #[test]
 fn acp_initialize_caps_roundtrip() {
     let cfg = AcpConfig {
@@ -65,6 +66,7 @@ proptest! {
     }
 }
 
+/// Verifies initialize and auth scenario runs to completion with expected statuses.
 #[tokio::test]
 async fn acp_initialize_and_auth_scenario_succeeds() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -164,6 +166,7 @@ async fn acp_initialize_and_auth_scenario_succeeds() {
     handle.abort();
 }
 
+/// Verifies authenticate RPC uses tokens from JSON payload.
 #[tokio::test]
 async fn acp_authenticate_rpc_uses_payload_tokens() {
     use common::acp::spawn_acp_server;

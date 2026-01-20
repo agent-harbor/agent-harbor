@@ -108,6 +108,7 @@ mod tests {
     use std::fs::write;
     use tempfile::TempDir;
 
+    /// Verifies files copied correctly preserving directory structure.
     #[tokio::test]
     async fn test_copy_files() {
         let temp = TempDir::new().unwrap();
@@ -124,6 +125,7 @@ mod tests {
         assert!(dst.join(".claude/config.json").exists());
     }
 
+    /// Verifies directory copied recursively including subdirectories.
     #[tokio::test]
     async fn test_copy_directory() {
         let temp = TempDir::new().unwrap();

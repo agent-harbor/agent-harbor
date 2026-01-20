@@ -117,6 +117,7 @@ mod tests {
     use agent_client_protocol_schema::SessionUpdate;
     use ah_scenario_format::{InputContent, TimelineEvent, UserInputEntry};
 
+    /// Verifies MockAcpClient is correctly created with scenario and config.
     #[tokio::test]
     async fn test_mock_client_creation() {
         let scenario = Arc::new(Scenario {
@@ -146,6 +147,7 @@ mod tests {
         assert_eq!(client.working_directory(), Some("/tmp"));
     }
 
+    /// Verifies ACP transcript correctly maps user and assistant messages.
     #[test]
     fn acp_transcript_maps_user_and_assistant_messages() {
         use ah_scenario_format::{AssistantStep, ContentBlock, ResponseElement, SessionStartData};
@@ -226,6 +228,7 @@ mod tests {
         );
     }
 
+    /// Verifies ACP transcript captures tool calls and plan entries.
     #[test]
     fn acp_transcript_captures_tool_calls_and_plan() {
         use ah_scenario_format::{
@@ -294,6 +297,7 @@ mod tests {
         assert!(!transcript.cancel_requested);
     }
 
+    /// Verifies ACP transcript records permissions and file read requests.
     #[test]
     fn acp_transcript_records_permissions_and_file_reads() {
         use ah_scenario_format::{
@@ -343,6 +347,7 @@ mod tests {
         assert_eq!(transcript.file_reads.len(), 1);
     }
 
+    /// Verifies ScenarioAgent streams notifications and respects cancel requests.
     #[tokio::test]
     async fn scenario_agent_streams_notifications_and_respects_cancel() {
         use ah_scenario_format::{AssistantStep, ContentBlock, ResponseElement, SessionStartData};
@@ -448,6 +453,7 @@ mod tests {
         );
     }
 
+    /// Verifies scenario simulation executes timeline events successfully.
     #[tokio::test]
     async fn test_scenario_simulation() {
         let scenario = Arc::new(Scenario {
@@ -484,6 +490,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies build_playbook partitions events into historical and live.
     #[test]
     fn build_playbook_partitions_historical_and_live() {
         use ah_scenario_format::{

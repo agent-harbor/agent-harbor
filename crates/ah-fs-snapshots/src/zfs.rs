@@ -622,12 +622,14 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Verifies that ZfsProvider is created with correct kind.
     #[test]
     fn test_zfs_provider_creation() {
         let provider = ZfsProvider::new();
         assert_eq!(provider.kind(), SnapshotProviderKind::Zfs);
     }
 
+    /// Verifies that non-ZFS paths report zero capability score.
     #[test]
     fn test_zfs_capabilities_on_non_zfs_path() {
         let provider = ZfsProvider::new();
@@ -639,6 +641,7 @@ mod tests {
         assert!(!capabilities.supports_cow_overlay);
     }
 
+    /// Verifies that InPlace workspace mode succeeds without ZFS filesystem.
     #[test]
     fn test_zfs_inplace_workspace_creation() {
         let provider = ZfsProvider::new();
@@ -654,6 +657,7 @@ mod tests {
         assert!(ws.cleanup_token.starts_with("zfs:inplace:"));
     }
 
+    /// Verifies that Worktree mode fails with not-implemented error.
     #[test]
     fn test_zfs_worktree_mode_not_implemented() {
         let provider = ZfsProvider::new();
@@ -665,6 +669,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that Auto mode falls back to Worktree and fails.
     #[test]
     fn test_zfs_auto_mode_falls_back_to_worktree() {
         let provider = ZfsProvider::new();
@@ -676,6 +681,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that cleanup rejects tokens with invalid format.
     #[test]
     fn test_cleanup_invalid_token() {
         let provider = ZfsProvider::new();
@@ -685,6 +691,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Invalid ZFS cleanup token"));
     }
 
+    /// Verifies that cleanup succeeds for inplace tokens (no-op).
     #[test]
     fn test_cleanup_inplace_token() {
         let provider = ZfsProvider::new();
@@ -694,6 +701,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies that generated unique IDs are distinct and contain process ID.
     #[test]
     fn test_generate_unique_id() {
         let id1 = ah_fs_snapshots_traits::generate_unique_id();

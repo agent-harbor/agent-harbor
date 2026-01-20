@@ -3,6 +3,7 @@
 
 use ah_rest_server::acp::recorder::follower_command;
 
+/// Verifies follower_command generates CLI with all required flags.
 #[test]
 fn follower_command_includes_all_flags() {
     let cmd = follower_command(

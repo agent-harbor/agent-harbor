@@ -143,6 +143,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies that a PathResolver can be created and stores the correct root directory.
     #[test]
     fn test_path_resolver_creation() {
         let temp_dir = TempDir::new().unwrap();
@@ -150,6 +151,7 @@ mod tests {
         assert_eq!(resolver.root_dir(), temp_dir.path());
     }
 
+    /// Verifies that initializing the PathResolver opens the root directory and obtains a valid fd.
     #[test]
     fn test_path_resolver_initialization() {
         let temp_dir = TempDir::new().unwrap();
@@ -158,6 +160,7 @@ mod tests {
         assert!(resolver.root_fd.is_some());
     }
 
+    /// Verifies that resolving a simple relative path via openat2 does not panic.
     #[test]
     fn test_path_resolution_basic() {
         let temp_dir = TempDir::new().unwrap();
@@ -172,6 +175,7 @@ mod tests {
         let _ = result; // We just want to ensure it doesn't panic
     }
 
+    /// Verifies that paths escaping the root directory (via `..`) are rejected by RESOLVE_BENEATH.
     #[test]
     fn test_path_resolution_outside_root() {
         let temp_dir = TempDir::new().unwrap();
@@ -185,6 +189,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that the can_resolve helper method runs without panicking for a simple path.
     #[test]
     fn test_can_resolve() {
         let temp_dir = TempDir::new().unwrap();

@@ -159,6 +159,7 @@ fn test_git_snapshot_integration() {
     );
 }
 
+/// Tests Btrfs snapshot integration via harness driver.
 #[cfg(feature = "btrfs")]
 #[test]
 fn test_btrfs_snapshot_integration() {
@@ -198,6 +199,7 @@ fn test_btrfs_snapshot_integration() {
     );
 }
 
+/// Stub for Btrfs integration test when feature is disabled.
 #[cfg(not(feature = "btrfs"))]
 #[test]
 fn test_btrfs_snapshot_integration() {
@@ -207,6 +209,7 @@ fn test_btrfs_snapshot_integration() {
     );
 }
 
+/// Tests Git provider matrix via harness driver.
 #[test]
 #[ignore = "TODO: Add support for running this in GitHub Actions CI"]
 fn test_git_provider_matrix() {
@@ -240,6 +243,7 @@ fn test_git_provider_matrix() {
     );
 }
 
+/// Tests ZFS provider matrix via harness driver.
 #[cfg(feature = "zfs")]
 #[test]
 fn test_zfs_provider_matrix() {
@@ -281,6 +285,7 @@ fn test_zfs_provider_matrix() {
     );
 }
 
+/// Tests Btrfs provider matrix via harness driver.
 #[cfg(feature = "btrfs")]
 #[test]
 fn test_btrfs_provider_matrix() {
@@ -322,6 +327,7 @@ fn test_btrfs_provider_matrix() {
     );
 }
 
+/// Tests AgentFS provider matrix via harness driver on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[serial_test::file_serial(agentfs)]
 #[test]

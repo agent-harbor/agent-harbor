@@ -3,6 +3,7 @@
 
 use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands};
 
+/// Tests CLI parses `agent fs init-session` with all options.
 #[test]
 fn test_cli_parsing_init_session() {
     let args = vec![
@@ -31,6 +32,7 @@ fn test_cli_parsing_init_session() {
     ));
 }
 
+/// Tests CLI parses `agent fs snapshots` with session ID.
 #[test]
 fn test_cli_parsing_snapshots() {
     let args = vec!["ah", "agent", "fs", "snapshots", "my-session-id"];
@@ -48,6 +50,7 @@ fn test_cli_parsing_snapshots() {
     ));
 }
 
+/// Tests CLI parses `agent fs branch create` with snapshot and name.
 #[test]
 fn test_cli_parsing_branch_create() {
     let args = vec![
@@ -74,6 +77,7 @@ fn test_cli_parsing_branch_create() {
     ));
 }
 
+/// Tests CLI parses `agent fs branch list` subcommand.
 #[test]
 fn test_cli_parsing_branch_list() {
     let args = vec!["ah", "agent", "fs", "branch", "list"];
@@ -91,6 +95,7 @@ fn test_cli_parsing_branch_list() {
     ));
 }
 
+/// Tests CLI parses `agent fs branch enter` with trailing command.
 #[test]
 fn test_cli_parsing_branch_enter() {
     let args = vec![
@@ -118,6 +123,7 @@ fn test_cli_parsing_branch_enter() {
     ));
 }
 
+/// Tests CLI rejects invalid subcommand with error.
 #[test]
 fn test_cli_invalid_command() {
     let args = vec!["ah", "agent", "fs", "invalid", "command"];

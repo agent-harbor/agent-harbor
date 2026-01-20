@@ -20,6 +20,7 @@ use llm_api_proxy::{
     },
 };
 
+/// Tests Claude tool profiles map runCmd to Bash correctly.
 #[tokio::test]
 async fn test_tool_profiles_claude_mapping() {
     let profiles = ToolProfiles::new();
@@ -50,6 +51,7 @@ async fn test_tool_profiles_claude_mapping() {
     );
 }
 
+/// Tests Codex tool profiles map writeFile to write_file correctly.
 #[tokio::test]
 async fn test_tool_profiles_codex_mapping() {
     let profiles = ToolProfiles::new();
@@ -79,6 +81,7 @@ async fn test_tool_profiles_codex_mapping() {
     );
 }
 
+/// Tests ScenarioPlayer instantiates successfully with default config.
 #[tokio::test]
 async fn test_scenario_player_creation() {
     let config = ProxyConfig::default();
@@ -88,6 +91,7 @@ async fn test_scenario_player_creation() {
     assert!(player.is_ok());
 }
 
+/// Verifies ScenarioPlayer returns error when no scenarios are loaded.
 #[tokio::test]
 async fn test_scenario_player_no_scenarios() {
     let config = ProxyConfig::default();
@@ -116,6 +120,7 @@ async fn test_scenario_player_no_scenarios() {
     assert!(error_msg.contains("No scenarios loaded"));
 }
 
+/// Tests scenarios are loaded correctly from scenario directory.
 #[tokio::test]
 async fn test_scenario_loading() {
     use std::io::Write;
@@ -165,6 +170,7 @@ expect:
     assert!(player.scenarios.iter().any(|record| record.scenario.name == "test_scenario"));
 }
 
+/// Tests simple scenario playback returns expected assistant response.
 #[tokio::test]
 async fn test_scenario_playback_simple() {
     use std::io::Write;
@@ -226,6 +232,7 @@ expect:
     assert_eq!(content, "Hello from scenario");
 }
 
+/// Tests scenario playback with tool calls returns correct tool_calls array.
 #[tokio::test]
 async fn test_scenario_playback_with_tool_call() {
     use std::io::Write;
@@ -301,6 +308,7 @@ expect:
     assert_eq!(args["text"], "Generated content");
 }
 
+/// Tests system messages are extracted and user/assistant messages alternate.
 #[tokio::test]
 async fn test_system_message_extraction_and_alternation() {
     use std::io::Write;
@@ -373,6 +381,7 @@ expect:
     assert_eq!(content, "I'm doing well, thank you for asking!");
 }
 
+/// Tests streaming tool call chunks convert to Anthropic ContentBlockStart.
 #[tokio::test]
 async fn test_streaming_tool_call_conversion_unit() {
     use anthropic_ai_sdk::types::message::ContentBlock;
@@ -449,6 +458,7 @@ async fn test_streaming_tool_call_conversion_unit() {
     }
 }
 
+/// Tests Anthropic format returns thinking blocks and agent edits as tool_use.
 #[tokio::test]
 async fn test_anthropic_thinking_and_agent_edits() {
     use std::io::Write;
@@ -520,6 +530,7 @@ expect:
     assert_eq!(input["linesRemoved"], 1);
 }
 
+/// Tests FORCE_TOOLS_VALIDATION_FAILURE env var triggers validation failure.
 #[tokio::test]
 async fn test_force_tools_validation_failure() {
     use std::io::Write;
@@ -618,6 +629,7 @@ expect:
     std::fs::remove_dir_all(&agent_requests_dir).ok(); // Ignore errors if directory doesn't exist
 }
 
+/// Tests request logging to stdout and file outputs correct format.
 #[tokio::test]
 async fn test_request_logging() {
     use std::io::Write;
@@ -722,6 +734,7 @@ expect:
     std::env::remove_var("LLM_API_PROXY_LOG_RESPONSES");
 }
 
+/// Tests multiple requests with same session ID receive sequential responses.
 #[tokio::test]
 async fn test_scenario_session_management() {
     use std::io::Write;
@@ -791,6 +804,7 @@ expect:
     assert_eq!(content2, "Second response");
 }
 
+/// Tests x-scenario-name header selects specific scenario from directory.
 #[tokio::test]
 async fn test_scenario_with_named_scenario() {
     use std::io::Write;
@@ -852,6 +866,7 @@ timeline:
     assert_eq!(content, "Response from scenario 2");
 }
 
+/// Verifies different API keys get isolated sessions with separate responses.
 #[tokio::test]
 async fn test_session_isolation() -> Result<(), Box<dyn std::error::Error>> {
     // Test session isolation by API key - verify different API keys get different responses
@@ -905,6 +920,7 @@ async fn test_session_isolation() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Tests tool definitions validation passes for valid tools.
 #[tokio::test]
 async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables
@@ -933,6 +949,7 @@ async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Tests strict mode validation fails for invalid tool definitions.
 #[tokio::test]
 async fn test_tool_validation_strict_mode() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables
@@ -964,6 +981,7 @@ async fn test_tool_validation_strict_mode() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// Verifies OpenAI and Anthropic responses have correct format-specific fields.
 #[tokio::test]
 async fn test_response_formats() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
@@ -1036,6 +1054,7 @@ expect:
     Ok(())
 }
 
+/// Tests tool call validation passes for valid tool calls.
 #[tokio::test]
 async fn test_tool_call_validation() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables from other tests
@@ -1061,6 +1080,7 @@ async fn test_tool_call_validation() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Tests tool changes are saved with agent version when validation fails.
 #[tokio::test]
 async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::error::Error>> {
     use tempfile::TempDir;
@@ -1108,6 +1128,7 @@ async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// Tests API format correctly determines response structure.
 #[tokio::test]
 async fn test_agent_type_detection() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
@@ -1177,6 +1198,7 @@ expect:
     Ok(())
 }
 
+/// Tests minimize_logs config option affects log output format.
 #[tokio::test]
 async fn test_minimize_logs_configuration() {
     use std::io::Write;
@@ -1237,6 +1259,7 @@ expect:
     let _log_path_pretty = temp_dir_pretty.path().join("pretty_log.json");
 }
 
+/// Verifies scenarios with thinking but no assistant blocks fail validation.
 #[tokio::test]
 async fn test_scenario_validation_thinking_requires_assistant() {
     use std::io::Write;
@@ -1284,6 +1307,7 @@ expect:
     }
 }
 
+/// Tests OpenAI Responses API format returns correct structure.
 #[tokio::test]
 async fn test_openai_responses_api_format() {
     use std::io::Write;
@@ -1369,6 +1393,7 @@ expect:
     assert!(usage["total_tokens"].as_i64().unwrap() > 0);
 }
 
+/// Tests Anthropic thinking blocks are formatted correctly in responses.
 #[tokio::test]
 async fn test_anthropic_thinking_format() {
     use std::io::Write;
@@ -1486,12 +1511,14 @@ expect:
     assert!(usage["output_tokens"].as_i64().unwrap() > 0);
 }
 
+/// Tests SessionManager instantiates with no expired sessions.
 #[tokio::test]
 async fn test_session_manager_creation() {
     let session_manager = SessionManager::new();
     assert_eq!(session_manager.cleanup_expired_sessions().await, 0);
 }
 
+/// Tests session preparation and config retrieval by API key.
 #[tokio::test]
 async fn test_session_preparation_and_retrieval() {
     let session_manager = SessionManager::new();
@@ -1532,6 +1559,7 @@ async fn test_session_preparation_and_retrieval() {
     assert_eq!(session_config.model_mappings[0].source_pattern, "claude");
 }
 
+/// Tests different API keys get separate sessions even with same config.
 #[tokio::test]
 async fn test_session_config_deduplication() {
     let session_manager = SessionManager::new();
@@ -1577,6 +1605,7 @@ async fn test_session_config_deduplication() {
     assert!(session_manager.get_session_config("api-key-2").await.is_some());
 }
 
+/// Tests session end removes session from manager.
 #[tokio::test]
 async fn test_session_end() {
     let session_manager = SessionManager::new();
@@ -1614,6 +1643,7 @@ async fn test_session_end() {
     assert!(session_manager.get_session_config("test-api-key").await.is_none());
 }
 
+/// Tests model routing uses case-insensitive substring matching.
 #[tokio::test]
 async fn test_session_model_routing_substring_matching() {
     // Create a session config with model mappings
@@ -1725,6 +1755,7 @@ async fn test_session_model_routing_substring_matching() {
     }
 }
 
+/// Tests more specific model patterns take priority over general ones.
 #[tokio::test]
 async fn test_session_model_routing_priority() {
     // Test that more specific patterns take priority over general ones
@@ -1820,6 +1851,7 @@ async fn test_session_model_routing_priority() {
     }
 }
 
+/// Tests unmatched models fall back to default provider.
 #[tokio::test]
 async fn test_session_model_routing_default_fallback() {
     // Test default provider fallback when no mappings match
@@ -1908,6 +1940,7 @@ async fn test_session_model_routing_default_fallback() {
     }
 }
 
+/// Tests non-existent session returns None and end_session succeeds.
 #[tokio::test]
 async fn test_session_nonexistent() {
     let session_manager = SessionManager::new();
@@ -1918,6 +1951,7 @@ async fn test_session_nonexistent() {
     // Try to end non-existent session (should not error)
     assert!(session_manager.end_session("nonexistent").await.is_ok());
 }
+/// Tests Anthropic streaming returns correct SSE event structure.
 #[tokio::test]
 async fn test_anthropic_streaming_response() {
     use std::io::Write;
@@ -1993,6 +2027,7 @@ expect:
     );
 }
 
+/// Tests OpenAI streaming returns correct SSE data format.
 #[tokio::test]
 async fn test_openai_streaming_response() {
     use std::io::Write;
@@ -2062,6 +2097,7 @@ expect:
     );
 }
 
+/// Tests OpenAI Responses API streaming returns typed event format.
 #[tokio::test]
 async fn test_openai_responses_streaming() {
     use std::io::Write;
@@ -2140,6 +2176,7 @@ expect:
     );
 }
 
+/// Verifies extra queries not in scenario return minimal response.
 #[tokio::test]
 async fn test_extra_queries_dont_break_scenario() {
     use std::io::Write;
@@ -2265,6 +2302,7 @@ expect:
     );
 }
 
+/// Verifies extra tool results do not break scenario progression.
 #[tokio::test]
 async fn test_extra_tool_results_dont_break_scenario() {
     use std::io::Write;
@@ -2365,6 +2403,7 @@ expect:
     assert_eq!(content3, "Test completed successfully");
 }
 
+/// Tests out-of-order user inputs still match scenario responses.
 #[tokio::test]
 async fn test_out_of_order_user_inputs() {
     use std::io::Write;

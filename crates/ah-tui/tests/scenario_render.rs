@@ -6,6 +6,7 @@
 use ah_test_scenarios::Scenario;
 use ah_tui::create_test_terminal;
 
+/// Verifies basic scenario renders test content correctly.
 #[test]
 fn test_initial_render_from_minimal_scenario() -> anyhow::Result<()> {
     // Minimal scenario JSON (could be moved to a fixture file later)
@@ -40,7 +41,7 @@ fn test_initial_render_from_minimal_scenario() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Golden snapshot tests using tui-testing framework
+/// Verifies TUI initial screen matches golden snapshot.
 #[tokio::test]
 #[ignore = "TODO: Fix test and re-enable in CI"]
 async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
@@ -106,7 +107,7 @@ async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test TUI interaction scenarios with multiple screenshots
+/// Verifies TUI interaction screenshots match golden snapshots.
 #[tokio::test]
 #[ignore = "TODO: Fix test and re-enable in CI"]
 async fn test_tui_interaction_scenario() -> anyhow::Result<()> {

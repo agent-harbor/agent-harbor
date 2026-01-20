@@ -216,6 +216,7 @@ mod tests {
     use crate::writer::now_ns;
     use tempfile::NamedTempFile;
 
+    /// Verifies SnapshotsWriter creates and writes snapshot records to JSON.
     #[test]
     fn test_snapshots_writer_basic() -> Result<()> {
         let temp = NamedTempFile::new()?;
@@ -242,6 +243,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies SnapshotsReader loads snapshots from JSON with correct metadata.
     #[test]
     fn test_snapshots_reader_basic() -> Result<()> {
         let temp = NamedTempFile::new()?;
@@ -265,6 +267,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies find_closest returns the snapshot nearest to a given byte offset.
     #[test]
     fn test_find_closest() -> Result<()> {
         let temp = NamedTempFile::new()?;
@@ -291,6 +294,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies find_near returns snapshots within specified distance of byte offset.
     #[test]
     fn test_find_near() -> Result<()> {
         let temp = NamedTempFile::new()?;

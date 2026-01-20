@@ -77,6 +77,7 @@ fn parse_task_events_from_stdout(stdout: &str) -> Vec<TaskEvent> {
         .collect()
 }
 
+/// Tests ACP recording captures terminal commands from scenario.
 #[test]
 fn acp_recording_captures_terminal_output() {
     if cfg!(windows) {
@@ -189,6 +190,7 @@ fn acp_recording_captures_terminal_output() {
     }
 }
 
+/// Tests JSON-normalized output emits expected TaskEvents.
 #[test]
 fn acp_json_normalized_emits_events() {
     if cfg!(windows) {

@@ -35,6 +35,7 @@ mod tests {
     use super::*;
     use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
+    /// Verifies chown updates uid, gid, and ctime metadata.
     #[test]
     fn test_chown_updates_uid_gid_and_ctime() {
         let core = test_core();
@@ -51,6 +52,7 @@ mod tests {
         assert!(after.times.ctime >= before.times.ctime);
     }
 
+    /// Tests creating files with non-UTF8 names and readdir_plus_raw.
     #[test]
     fn test_create_with_non_utf8_name_and_readdir_bytes() {
         let (core, pid) = test_core_posix();
@@ -67,6 +69,7 @@ mod tests {
         assert!(entries.iter().any(|(b, _)| b == &name_bytes));
     }
 
+    /// Verifies register_process is idempotent and updates credentials.
     #[test]
     fn test_register_process_idempotent() {
         let core = test_core();
@@ -85,12 +88,14 @@ mod tests {
         assert_eq!(user.uid, 2000);
         assert_eq!(user.gid, 2000);
     }
+    /// Tests FsError Display implementation returns expected strings.
     #[test]
     fn test_error_display() {
         let err = FsError::NotFound;
         assert_eq!(err.to_string(), "not found");
     }
 
+    /// Verifies FsConfig can be created with valid parameters.
     #[test]
     fn test_config_creation() {
         let config = FsConfig {
@@ -195,6 +200,7 @@ mod tests {
         (core, pid)
     }
 
+    /// Tests owner/group/other permission enforcement for file access.
     #[test]
     fn test_permissions_with_actors_owner_group_other() {
         let (core, _) = test_core_posix();
@@ -228,6 +234,7 @@ mod tests {
         assert!(core.open(&other_pid, "/p/file.txt".as_ref(), &rw()).is_err());
     }
 
+    /// Verifies chown changes which users can access a file.
     #[test]
     fn test_chown_switches_access_rights() {
         let (core, _) = test_core_posix();
@@ -259,6 +266,7 @@ mod tests {
         assert!(core.open(&other_user_pid, "/d/f".as_ref(), &rw()).is_err());
     }
 
+    /// Tests FIFO open enforces POSIX read/write permission bits.
     #[test]
     fn test_fifo_open_enforces_posix_permissions() {
         let (core, _) = test_core_posix();
@@ -281,6 +289,7 @@ mod tests {
         ));
     }
 
+    /// Verifies opendir requires read permission on directory.
     #[test]
     fn test_directory_open_requires_read_bits() {
         let (core, _) = test_core_posix();
@@ -337,6 +346,7 @@ mod tests {
         }
     }
 
+    /// Tests basic file create, write, read roundtrip.
     #[test]
     fn test_create_read_write_roundtrip() {
         let core = test_core();
@@ -353,6 +363,7 @@ mod tests {
         core.close(&pid, h2).unwrap();
     }
 
+    /// Verifies unlink follows POSIX delete-on-close semantics.
     #[test]
     fn test_unlink_delete_on_close_semantics() {
         let core = test_core();
@@ -373,6 +384,7 @@ mod tests {
         assert!(core.open(&pid, "/x".as_ref(), &ro()).is_err());
     }
 
+    /// Tests fsync succeeds on regular file handles.
     #[test]
     fn test_fsync_on_regular_file() {
         let core = test_core();
@@ -386,6 +398,7 @@ mod tests {
         core.close(&pid, handle).unwrap();
     }
 
+    /// Verifies fsync rejects directory handles with InvalidArgument.
     #[test]
     fn test_fsync_rejects_directory_handles() {
         let core = test_core();
@@ -398,6 +411,7 @@ mod tests {
         core.closedir(&pid, dir_handle).unwrap();
     }
 
+    /// Tests mkdir, readdir_plus, rmdir directory operations.
     #[test]
     fn test_directory_operations() {
         let core = test_core();
@@ -436,6 +450,7 @@ mod tests {
         assert!(!names.contains(&"testdir"));
     }
 
+    /// Verifies rename works and readdir returns sorted entries.
     #[test]
     fn test_rename_and_sorted_readdir() {
         let core = test_core();
@@ -459,6 +474,7 @@ mod tests {
         assert_eq!(names2, vec!["b.txt", "c.txt"]);
     }
 
+    /// Tests set_mode and set_times update file metadata.
     #[test]
     fn test_set_mode_and_times() {
         let core = test_core();
@@ -488,6 +504,7 @@ mod tests {
         assert!(after.times.ctime >= new_times.ctime);
     }
 
+    /// Verifies snapshots preserve original content through branches.
     #[test]
     fn test_snapshot_immutability() {
         let core = test_core();
@@ -535,6 +552,7 @@ mod tests {
         assert!(branches.iter().any(|b| b.id == branch && b.name == Some("test".to_string())));
     }
 
+    /// Tests branch creation from snapshots and current state.
     #[test]
     fn test_branch_operations() {
         let core = test_core();
@@ -580,6 +598,7 @@ mod tests {
         // Note: branch deletion not implemented yet, so skip
     }
 
+    /// Verifies processes bound to different branches see different data.
     #[test]
     fn test_branch_process_isolation() {
         let core = test_core();
@@ -672,6 +691,7 @@ mod tests {
         }
     }
 
+    /// Tests handles remain valid across branch binding changes.
     #[test]
     fn test_handle_stability_across_binding_changes() {
         let core = test_core();
@@ -704,6 +724,7 @@ mod tests {
         core.close(&pid, h2).unwrap();
     }
 
+    /// Tests POSIX byte-range lock semantics: exclusive, shared, conflicts.
     #[test]
     fn test_posix_byte_range_locks() {
         let core = test_core();
@@ -765,6 +786,7 @@ mod tests {
         core.close(&pid, h).unwrap();
     }
 
+    /// Tests xattr set, get, list operations on files.
     #[test]
     fn test_xattr_operations() {
         let core = test_core();
@@ -795,6 +817,7 @@ mod tests {
         assert!(attrs2.contains(&"user.other".to_string()));
     }
 
+    /// Tests alternate data stream (ADS) read/write/list operations.
     #[test]
     fn test_ads_operations() {
         let core = test_core();
@@ -843,6 +866,7 @@ mod tests {
         core.close(&pid, h_main).unwrap();
     }
 
+    /// Verifies event subscription emits expected filesystem events.
     #[test]
     fn test_event_subscription_and_emission() {
         use std::sync::{Arc, Mutex};
@@ -958,6 +982,7 @@ mod tests {
         assert_eq!(events.len(), 0);
     }
 
+    /// Tests stats() reports correct branch, snapshot, handle counts.
     #[test]
     fn test_stats_reporting() {
         let core = test_core();
@@ -991,6 +1016,7 @@ mod tests {
         assert_eq!(stats.open_handles, 0);
     }
 
+    /// Verifies readdir_plus returns entries with full attributes.
     #[test]
     fn test_readdir_plus() {
         let core = test_core();
@@ -1022,6 +1048,7 @@ mod tests {
         assert!(core.readdir_plus(&pid, "/nonexistent".as_ref()).is_err());
     }
 
+    /// Tests no events emitted when track_events config is false.
     #[test]
     fn test_events_disabled_when_track_events_false() {
         use std::sync::{Arc, Mutex};
@@ -1092,6 +1119,7 @@ mod tests {
         core.unsubscribe_events(sub_id).unwrap();
     }
 
+    /// Tests Modified and Renamed events on write/rename operations.
     #[test]
     fn test_write_and_rename_events() {
         use std::sync::{Arc, Mutex};
@@ -1209,6 +1237,7 @@ mod tests {
         core.unsubscribe_events(sub_id).unwrap();
     }
 
+    /// Verifies complete event sequence: create/write/rename/unlink.
     #[test]
     fn test_milestone1_event_sequence_in_memory_backstore() {
         use std::sync::{Arc, Mutex};
@@ -1357,6 +1386,7 @@ mod tests {
         core.unsubscribe_events(sub_id).unwrap();
     }
 
+    /// Tests basic symlink creation, readlink, and attributes.
     #[test]
     fn test_symlink_basic_operations() {
         let core = test_core();
@@ -1391,6 +1421,7 @@ mod tests {
         assert!(core.getattr(&pid, "/link.txt".as_ref()).is_ok());
     }
 
+    /// Verifies symlinks can point to directories.
     #[test]
     fn test_symlink_to_directory() {
         let core = test_core();
@@ -1412,6 +1443,7 @@ mod tests {
         assert_eq!(attrs.len, 10); // length of "target_dir"
     }
 
+    /// Tests unlinking symlinks removes them correctly.
     #[test]
     fn test_symlink_unlink() {
         let core = test_core();
@@ -1430,6 +1462,7 @@ mod tests {
         assert!(core.getattr(&pid, "/test_link".as_ref()).is_err());
     }
 
+    /// Tests root_bypass_permissions allows root to access any file.
     #[test]
     fn test_root_bypass_permissions_flag() {
         // Build core with POSIX enforcement and root bypass enabled
@@ -1482,6 +1515,7 @@ mod tests {
         assert!(core.open(&root_pid, "/d/f".as_ref(), &rw()).is_ok());
     }
 
+    /// Verifies sticky bit prevents non-owners from deleting others' files.
     #[test]
     fn test_sticky_directory_restricts_deletion() {
         let (core, _) = test_core_posix();
@@ -1504,6 +1538,7 @@ mod tests {
         assert!(core.unlink(&alice, "/tmp/b.txt".as_ref()).is_ok());
     }
 
+    /// Tests set_owner clears setuid/setgid bits per POSIX.
     #[test]
     fn test_set_owner_clears_setid_bits() {
         let (core, _) = test_core_posix();
@@ -1523,6 +1558,7 @@ mod tests {
         assert_eq!(attrs.gid, 1000);
     }
 
+    /// Verifies readdir requires r+x, directory traversal requires x.
     #[test]
     fn test_readdir_requires_rx_and_traverse_requires_x() {
         let (core, _) = test_core_posix();
@@ -1550,6 +1586,7 @@ mod tests {
         assert!(core.open(&bob, "/d/sub/f.txt".as_ref(), &ro()).is_ok());
         assert!(core.readdir_plus(&bob, "/d/sub".as_ref()).is_err());
     }
+    /// Tests symlinks with safe relative paths (no parent traversal).
     #[test]
     fn test_symlink_relative_path() {
         let core = test_core();
@@ -1568,6 +1605,7 @@ mod tests {
         assert_eq!(target, "target.txt");
     }
 
+    /// Verifies symlinks with `..` parent traversal are rejected.
     #[test]
     fn test_symlink_parent_traversal_rejected() {
         let core = test_core();
@@ -1583,6 +1621,7 @@ mod tests {
         assert!(matches!(err, FsError::AccessDenied));
     }
 
+    /// Tests symlink error cases: existing name, non-existent paths, etc.
     #[test]
     fn test_symlink_errors() {
         let core = test_core();
@@ -1610,6 +1649,7 @@ mod tests {
         assert!(core.symlink(&pid, "target", "/regular.txt/link".as_ref()).is_err());
     }
 
+    /// Verifies readdir_plus correctly identifies symlink entries.
     #[test]
     fn test_symlink_readdir_plus() {
         let core = test_core();
@@ -1633,6 +1673,7 @@ mod tests {
         assert_eq!(symlink_entry.1.len, 6);
     }
 
+    /// Tests symlinks cannot be read/written as regular files.
     #[test]
     fn test_symlink_cannot_read_write_like_file() {
         let core = test_core();
@@ -1654,6 +1695,7 @@ mod tests {
         core.close(&pid, h2).unwrap();
     }
 
+    /// Tests symlinks in directories: listing, rmdir non-empty, unlink.
     #[test]
     fn test_symlink_in_directory_operations() {
         let core = test_core();
@@ -1679,6 +1721,7 @@ mod tests {
         core.rmdir(&pid, "/testdir".as_ref()).unwrap();
     }
 
+    /// Verifies symlinks with empty target are allowed.
     #[test]
     fn test_symlink_empty_target() {
         let core = test_core();
@@ -1695,6 +1738,7 @@ mod tests {
         assert_eq!(attrs.len, 0);
     }
 
+    /// Tests symlinks with long target paths (1000 chars).
     #[test]
     fn test_symlink_long_target() {
         let core = test_core();
@@ -1712,6 +1756,7 @@ mod tests {
         assert_eq!(attrs.len, 1000);
     }
 
+    /// Verifies multiple symlinks can point to the same target.
     #[test]
     fn test_multiple_symlinks_to_same_target() {
         let core = test_core();
@@ -2791,6 +2836,7 @@ mod tests {
         );
     }
 
+    /// Tests comprehensive file permission scenarios across users.
     #[test]
     fn test_comprehensive_file_permissions() {
         let (core, _) = test_core_posix();
@@ -2848,6 +2894,7 @@ mod tests {
         assert!(core.open(&charlie_pid, "/private/secret.txt".as_ref(), &ro()).is_err());
     }
 
+    /// Verifies ownership changes affect permission enforcement.
     #[test]
     fn test_ownership_changes_and_permissions() {
         let (core, _) = test_core_posix();
@@ -2898,6 +2945,7 @@ mod tests {
         assert_eq!(attrs.gid, 1001);
     }
 
+    /// Tests directory permissions control listing and traversal.
     #[test]
     fn test_directory_permissions_and_traversal() {
         let (core, _) = test_core_posix();
@@ -2942,6 +2990,7 @@ mod tests {
         // cannot traverse to it
     }
 
+    /// Verifies AccessDenied errors are returned for permission failures.
     #[test]
     fn test_permission_denied_errors_with_details() {
         let (core, _) = test_core_posix();
@@ -2978,6 +3027,7 @@ mod tests {
         core.close(&alice_pid, h).unwrap();
     }
 
+    /// Tests setuid/setgid bits interact correctly with permissions.
     #[test]
     fn test_setuid_setgid_permission_interaction() {
         let core = test_core();
@@ -3024,6 +3074,7 @@ mod tests {
         assert!(core.open(&bob_pid, "/setgid_file.txt".as_ref(), &rw()).is_ok());
     }
 
+    /// Tests cross-directory operations respect permission checks.
     #[test]
     fn test_cross_directory_permission_checks() {
         let (core, _) = test_core_posix();

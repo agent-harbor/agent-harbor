@@ -6,6 +6,8 @@
 use crate::TestedTerminalProgram;
 use std::io::{self, Write};
 
+/// Verifies that the basic TestedTerminalProgram components can be created and work together,
+/// including spawning a process, obtaining the endpoint URI, and accessing the screenshots map.
 #[tokio::test]
 async fn test_integration_basic_functionality() -> anyhow::Result<()> {
     // Test that the basic components can be created and work together
@@ -24,6 +26,8 @@ async fn test_integration_basic_functionality() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that the protocol message types (TestCommand and TestResponse) can be correctly
+/// constructed and pattern-matched, ensuring serialization/deserialization compatibility.
 #[test]
 fn test_protocol_types() {
     use crate::protocol::*;
@@ -54,6 +58,8 @@ fn test_protocol_types() {
     }
 }
 
+/// Verifies that the tui-testing-cmd CLI binary runs successfully and displays
+/// the expected help output including required command-line options (--uri, --cmd).
 #[test]
 fn test_cli_client_help() {
     use std::process::Command;
@@ -87,6 +93,8 @@ fn test_cli_client_help() {
     );
 }
 
+/// Verifies that the test-guest binary can be spawned, receives IPC commands,
+/// produces terminal output, and captures screenshots through the testing framework.
 #[tokio::test]
 async fn test_test_guest_integration() -> anyhow::Result<()> {
     // Find the test-guest binary at runtime
@@ -157,6 +165,8 @@ async fn test_test_guest_integration() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that a simple process (echo) can be spawned and that the runner
+/// is created successfully with a valid endpoint URI.
 #[tokio::test]
 async fn test_basic_echo() -> anyhow::Result<()> {
     // Simple test that just verifies we can spawn a process
@@ -172,6 +182,8 @@ async fn test_basic_echo() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that the TestedTerminalProgram builder pattern works correctly,
+/// including setting arguments, custom dimensions (width/height), and waiting for completion.
 #[tokio::test]
 async fn test_runner_builder() -> anyhow::Result<()> {
     // Test spawning a program

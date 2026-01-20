@@ -421,6 +421,7 @@ mod tests {
         path
     }
 
+    /// Verifies that AH_BROWSER_PROFILES_BASE_DIR env var overrides default base dir.
     #[test]
     fn env_override_base_dir_is_used_when_absolute() {
         let _log_path = write_log("env_override_base_dir_is_used_when_absolute");
@@ -433,6 +434,7 @@ mod tests {
         assert_eq!(resolved, custom);
     }
 
+    /// Verifies that relative paths in AH_BROWSER_PROFILES_BASE_DIR are rejected.
     #[test]
     fn relative_env_override_is_rejected() {
         let _log_path = write_log("relative_env_override_is_rejected");
@@ -442,6 +444,7 @@ mod tests {
         assert!(matches!(err, ProfileError::InvalidBaseDir(_)));
     }
 
+    /// Verifies that Linux defaults to XDG_DATA_HOME for base directory.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_defaults_to_xdg_data_home() {
@@ -459,6 +462,7 @@ mod tests {
         assert_eq!(resolved, xdg.join("agent-browser-profiles"));
     }
 
+    /// Verifies that macOS defaults to ~/Library/Application Support for base directory.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_defaults_to_library_application_support() {
@@ -474,6 +478,7 @@ mod tests {
         );
     }
 
+    /// Verifies that Windows defaults to %APPDATA% for base directory.
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_defaults_to_appdata() {
@@ -490,6 +495,7 @@ mod tests {
         assert_eq!(resolved, appdata.join("agent-browser-profiles"));
     }
 
+    /// Verifies that profile names must be lowercase slugs without spaces.
     #[test]
     fn profile_name_validation_enforces_slug_rules() {
         let _log_path = write_log("profile_name_validation_enforces_slug_rules");
@@ -499,6 +505,7 @@ mod tests {
         assert!(validate_profile_name("has space").is_err());
     }
 
+    /// Verifies that AH_DEFAULT_PROFILE env var overrides default profile name.
     #[test]
     fn resolve_profile_name_prefers_env_override() {
         let _log_path = write_log("resolve_profile_name_prefers_env_override");
@@ -508,6 +515,7 @@ mod tests {
         assert_eq!(name, "custom-profile");
     }
 
+    /// Verifies that profile directory is base_dir joined with profile name.
     #[test]
     fn resolve_profile_dir_combines_base_and_name() {
         let _log_path = write_log("resolve_profile_dir_combines_base_and_name");
@@ -520,6 +528,7 @@ mod tests {
         assert_eq!(dir, base.join("my-profile"));
     }
 
+    /// Verifies that profile name defaults to DEFAULT_PROFILE_NAME when unset.
     #[test]
     fn resolve_profile_name_defaults_to_reserved() {
         let _log_path = write_log("resolve_profile_name_defaults_to_reserved");
@@ -529,6 +538,7 @@ mod tests {
         assert_eq!(name, DEFAULT_PROFILE_NAME);
     }
 
+    /// Verifies that Linux falls back to ~/.local/share when XDG_DATA_HOME is unset.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_defaults_to_home_when_xdg_missing() {
@@ -545,6 +555,7 @@ mod tests {
         assert_eq!(resolved, home.join(".local/share/agent-browser-profiles"));
     }
 
+    /// Verifies that metadata validation rejects invalid origin URLs.
     #[test]
     fn metadata_validation_rejects_bad_origin() {
         let _log_path = write_log("metadata_validation_rejects_bad_origin");
@@ -559,6 +570,7 @@ mod tests {
         }
     }
 
+    /// Verifies that profile discovery filters by origin URL and username.
     #[test]
     fn discovery_matches_profile_by_origin_and_username() {
         let _log_path = write_log("discovery_matches_profile_by_origin_and_username");
@@ -589,6 +601,7 @@ mod tests {
         assert_eq!(matches[0].name, "primary");
     }
 
+    /// Verifies that load_profile reads metadata.json and validates content.
     #[test]
     fn load_profile_reads_and_validates_metadata() {
         let _log_path = write_log("load_profile_reads_and_validates_metadata");

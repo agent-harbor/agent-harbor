@@ -285,6 +285,7 @@ mod tests {
     use super::*;
     use std::str::FromStr as StdFromStr;
 
+    /// Verifies each AcpAgentType produces the correct command string.
     #[test]
     fn test_agent_type_to_command_string() {
         assert_eq!(
@@ -303,6 +304,7 @@ mod tests {
         );
     }
 
+    /// Tests parsing agent types from various string aliases.
     #[test]
     fn test_agent_type_from_str() {
         // Use explicit FromStr trait to avoid conflict with clap::ValueEnum::from_str
@@ -332,6 +334,7 @@ mod tests {
         );
     }
 
+    /// Ensures agent type parsing is case-insensitive.
     #[test]
     fn test_agent_type_from_str_case_insensitive() {
         assert_eq!(
@@ -344,11 +347,13 @@ mod tests {
         );
     }
 
+    /// Verifies unknown agent type strings return an error.
     #[test]
     fn test_agent_type_from_str_error() {
         assert!(<AcpAgentType as StdFromStr>::from_str("unknown").is_err());
     }
 
+    /// Tests AgentConfig resolution with defaults, explicit types, and custom commands.
     #[test]
     fn test_agent_config_resolve() {
         // Default to OpenCode
@@ -370,6 +375,7 @@ mod tests {
         assert_eq!(config.agent_type, None);
     }
 
+    /// Verifies each agent type returns the correct binary name.
     #[test]
     fn test_binary_names() {
         assert_eq!(AcpAgentType::OpenCode.binary_name(), "opencode-local");
@@ -379,6 +385,7 @@ mod tests {
         assert_eq!(AcpAgentType::MockAgent.binary_name(), "mock-agent");
     }
 
+    /// Verifies which agent types require a wrapper process.
     #[test]
     fn test_requires_wrapper() {
         assert!(!AcpAgentType::OpenCode.requires_wrapper());

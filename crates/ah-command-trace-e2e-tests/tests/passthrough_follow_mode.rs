@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::process::Command;
 
+/// Verifies session-socket framing for PTY data and input injection.
 #[tokio::test]
 async fn passthrough_follow_mode() -> Result<()> {
     let dir = tempdir()?;

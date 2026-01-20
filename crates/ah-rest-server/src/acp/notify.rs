@@ -198,6 +198,7 @@ mod tests {
     };
     use tokio::time::{Duration, timeout};
 
+    /// Verifies that notifier broadcasts JSON-RPC formatted session notifications.
     #[tokio::test]
     async fn notifier_forwards_jsonrpc_notifications() {
         let notifier = Notifier::new_threaded();
@@ -256,6 +257,7 @@ mod tests {
         );
     }
 
+    /// Verifies that raw notifications reach all subscribed receivers.
     #[tokio::test]
     async fn raw_notifications_reach_subscribers() {
         let notifier = Notifier::new_threaded();

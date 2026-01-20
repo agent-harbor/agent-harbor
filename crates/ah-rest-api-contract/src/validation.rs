@@ -93,6 +93,7 @@ mod tests {
     use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
     use serde_json;
 
+    /// Verifies that CreateTaskRequest validation passes with valid fields.
     #[test]
     fn test_validate_create_task_request_valid() {
         let request = CreateTaskRequest {
@@ -131,6 +132,7 @@ mod tests {
         assert!(validate_create_task_request(&request).is_ok());
     }
 
+    /// Verifies that CreateTaskRequest validation rejects empty prompt.
     #[test]
     fn test_validate_create_task_request_empty_prompt() {
         let request = CreateTaskRequest {
@@ -169,6 +171,7 @@ mod tests {
         assert!(validate_create_task_request(&request).is_err());
     }
 
+    /// Verifies that RepoConfig validation requires URL for Git mode.
     #[test]
     fn test_validate_repo_config_git_without_url() {
         let config = RepoConfig {
@@ -181,6 +184,7 @@ mod tests {
         assert!(validate_repo_config(&config).is_err());
     }
 
+    /// Verifies that validate_ulid accepts valid 26-character ULIDs.
     #[test]
     fn test_validate_ulid_valid() {
         let valid_ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -188,30 +192,35 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies that validate_ulid rejects ULIDs with wrong length.
     #[test]
     fn test_validate_ulid_invalid_length() {
         let invalid_ulid = "01HVZ6K9T1N8S6M3V3Q3F0X5B78"; // 27 chars
         assert!(validate_ulid(invalid_ulid).is_err());
     }
 
+    /// Verifies that validate_ulid rejects ULIDs with invalid characters.
     #[test]
     fn test_validate_ulid_invalid_chars() {
         let invalid_ulid = "01HVZ6K9T1N8S6M3V3Q3F0X5@"; // Contains @
         assert!(validate_ulid(invalid_ulid).is_err());
     }
 
+    /// Verifies that IdempotencyKey validation accepts valid ULID keys.
     #[test]
     fn test_validate_idempotency_key_valid() {
         let key = IdempotencyKey("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string());
         assert!(validate_idempotency_key(&key).is_ok());
     }
 
+    /// Verifies that IdempotencyKey validation rejects non-ULID keys.
     #[test]
     fn test_validate_idempotency_key_invalid() {
         let key = IdempotencyKey("invalid-key".to_string());
         assert!(validate_idempotency_key(&key).is_err());
     }
 
+    /// Verifies that CreateTaskRequest serializes and deserializes correctly.
     #[test]
     fn test_serialization_roundtrip_create_task_request() {
         let original = CreateTaskRequest {
@@ -252,6 +261,7 @@ mod tests {
         assert_eq!(original, deserialized);
     }
 
+    /// Verifies that SessionEvent serializes and deserializes correctly.
     #[test]
     fn test_serialization_roundtrip_session_event() {
         let original = SessionEvent::thought(
@@ -265,6 +275,7 @@ mod tests {
         assert_eq!(original, deserialized);
     }
 
+    /// Verifies that ProblemDetails serializes and deserializes correctly.
     #[test]
     fn test_problem_details_serialization() {
         let problem = ProblemDetails {
@@ -283,6 +294,7 @@ mod tests {
         assert_eq!(problem, deserialized);
     }
 
+    /// Verifies that PaginationQuery handles empty and populated values.
     #[test]
     fn test_pagination_query_edge_cases() {
         // Test empty pagination (should use defaults)

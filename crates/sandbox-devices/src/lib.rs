@@ -368,6 +368,8 @@ impl DeviceManager {
 mod tests {
     use super::*;
 
+    /// Verifies that DeviceConfig::default() returns a secure configuration with
+    /// containers and KVM disabled, no allowed devices, and Docker socket prohibitions.
     #[test]
     fn test_device_config_defaults() {
         let config = DeviceConfig::default();
@@ -379,6 +381,8 @@ mod tests {
         assert!(!config.container_storage_dirs.is_empty());
     }
 
+    /// Verifies that DeviceConfig::for_containers() enables container support with /dev/fuse
+    /// access while prohibiting Docker socket and keeping KVM disabled.
     #[test]
     fn test_container_config() {
         let config = DeviceConfig::for_containers();
@@ -391,6 +395,8 @@ mod tests {
         assert!(!config.prohibited_devices.contains(&"/dev/fuse".to_string()));
     }
 
+    /// Verifies that DeviceConfig::for_vms() enables KVM access while prohibiting /dev/fuse
+    /// and keeping container support disabled.
     #[test]
     fn test_vm_config() {
         let config = DeviceConfig::for_vms();
@@ -403,6 +409,8 @@ mod tests {
         assert!(!config.prohibited_devices.contains(&"/dev/kvm".to_string()));
     }
 
+    /// Verifies that DeviceConfig::for_containers_and_vms() enables both container
+    /// and KVM support, allowing access to both /dev/fuse and /dev/kvm.
     #[test]
     fn test_combined_config() {
         let config = DeviceConfig::for_containers_and_vms();
@@ -413,6 +421,8 @@ mod tests {
         assert!(config.allowed_devices.contains(&"/dev/kvm".to_string()));
     }
 
+    /// Verifies that is_device_allowed() correctly enforces device access policies,
+    /// allowing config-specific devices while denying prohibited ones like Docker socket.
     #[test]
     fn test_device_allowance() {
         let container_config = DeviceConfig::for_containers();
@@ -429,6 +439,8 @@ mod tests {
         assert!(!vm_config.is_device_allowed("/var/run/docker.sock"));
     }
 
+    /// Verifies that get_allowed_devices() returns only permitted devices,
+    /// excluding prohibited ones and devices not matching the config profile.
     #[test]
     fn test_get_allowed_devices() {
         let config = DeviceConfig::for_containers();
@@ -440,6 +452,8 @@ mod tests {
         assert!(!allowed.contains(&"/var/run/docker.sock".to_string()));
     }
 
+    /// Verifies that DeviceManager can be created and its setup/cleanup methods
+    /// execute without panicking (graceful failure is acceptable in test environments).
     #[tokio::test]
     async fn test_device_manager_creation() {
         let config = DeviceConfig::default();

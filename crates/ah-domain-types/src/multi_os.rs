@@ -854,12 +854,16 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    /// Verifies that fileset name validation accepts alphanumeric names with
+    /// underscores/hyphens and rejects names containing spaces or special characters.
     #[test]
     fn fileset_name_validation_rejects_invalid_chars() {
         assert!(validate_fileset_name("artifacts_v1").is_ok());
         assert!(validate_fileset_name("bad name").is_err());
     }
 
+    /// Verifies that TargetSelector prioritizes explicit host names over tag filters
+    /// when both are specified, selecting only the named hosts.
     #[test]
     fn selector_prioritizes_hosts_over_tags() {
         let hosts = vec![
@@ -897,6 +901,8 @@ mod tests {
         assert_eq!(matched[0].name, "leader");
     }
 
+    /// Verifies that RunEverywhereOutcome.aggregate_exit_code() returns non-zero
+    /// when any host reports a failure and correctly identifies the failed hosts.
     #[test]
     fn run_everywhere_outcome_exit_code_is_non_zero_on_failure() {
         let outcome = RunEverywhereOutcome {

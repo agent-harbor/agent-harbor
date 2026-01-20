@@ -27,6 +27,7 @@ fn which(bin: &str) -> bool {
     which::which(bin).is_ok()
 }
 
+/// Tests access-point merges models from multiple agents with prefixes.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     //TODO:(zah): Fix this test

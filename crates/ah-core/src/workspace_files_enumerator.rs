@@ -117,6 +117,7 @@ mod tests {
     use futures::StreamExt;
     use tokio::time::{self, Duration};
 
+    /// Verifies mock file enumerator respects delay and returns expected files.
     #[tokio::test]
     async fn test_mock_service_with_delay() {
         let start_time = time::Instant::now();
@@ -141,6 +142,7 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(200));
     }
 
+    /// Verifies mock file enumerator streams files without delay.
     #[tokio::test]
     async fn test_mock_service_no_delay() {
         let service = MockWorkspaceFilesEnumerator::with_test_files();

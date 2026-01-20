@@ -99,6 +99,7 @@ fn assert_round_trip_events(events: &[TaskEvent]) {
     );
 }
 
+/// Tests ACP round-trip produces expected JSON-normalized TaskEvents.
 #[test]
 fn acp_round_trip_json_normalized() {
     if cfg!(windows) {
@@ -152,6 +153,7 @@ fn acp_round_trip_json_normalized() {
     assert_round_trip_events(&events);
 }
 
+/// Tests ACP round-trip recording captures terminal output and events.
 #[test]
 fn acp_round_trip_recording() {
     //TODO:(zah): Fix this test

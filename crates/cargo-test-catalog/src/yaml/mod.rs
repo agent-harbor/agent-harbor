@@ -770,6 +770,7 @@ mod tests {
     // parse_timeout_duration tests
     // =========================================================================
 
+    /// Verifies seconds timeout parsing.
     #[test]
     fn test_timeout_seconds() {
         assert_eq!(
@@ -786,6 +787,7 @@ mod tests {
         );
     }
 
+    /// Verifies minutes timeout parsing.
     #[test]
     fn test_timeout_minutes() {
         assert_eq!(
@@ -802,6 +804,7 @@ mod tests {
         );
     }
 
+    /// Verifies hours timeout parsing.
     #[test]
     fn test_timeout_hours() {
         assert_eq!(
@@ -814,6 +817,7 @@ mod tests {
         );
     }
 
+    /// Verifies combined timeout format parsing.
     #[test]
     fn test_timeout_combined() {
         assert_eq!(
@@ -830,6 +834,7 @@ mod tests {
         );
     }
 
+    /// Verifies whitespace is trimmed from timeout.
     #[test]
     fn test_timeout_whitespace() {
         assert_eq!(
@@ -838,6 +843,7 @@ mod tests {
         );
     }
 
+    /// Verifies invalid timeout formats return errors.
     #[test]
     fn test_timeout_invalid() {
         assert!(parse_timeout_duration("").is_err());
@@ -851,6 +857,7 @@ mod tests {
     // ExternalTestDefinition tests
     // =========================================================================
 
+    /// Verifies display_name prefers name over id.
     #[test]
     fn test_external_test_display_name_with_name() {
         let test = ExternalTestDefinition {
@@ -861,6 +868,7 @@ mod tests {
         assert_eq!(test.display_name(), "Display Name");
     }
 
+    /// Verifies display_name falls back to id.
     #[test]
     fn test_external_test_display_name_without_name() {
         let test = ExternalTestDefinition {
@@ -871,6 +879,7 @@ mod tests {
         assert_eq!(test.display_name(), "test_id");
     }
 
+    /// Verifies expected_exit_code defaults to zero.
     #[test]
     fn test_external_test_expected_exit_code_default() {
         let test = ExternalTestDefinition {
@@ -880,6 +889,7 @@ mod tests {
         assert_eq!(test.expected_exit_code(), 0);
     }
 
+    /// Verifies expected_exit_code returns custom value.
     #[test]
     fn test_external_test_expected_exit_code_custom() {
         let test = ExternalTestDefinition {
@@ -889,6 +899,7 @@ mod tests {
         assert_eq!(test.expected_exit_code(), 1);
     }
 
+    /// Verifies timeout_duration parses timeout string.
     #[test]
     fn test_external_test_timeout_duration() {
         let test = ExternalTestDefinition {
@@ -898,6 +909,7 @@ mod tests {
         assert_eq!(test.timeout_duration(), Some(Duration::from_secs(300)));
     }
 
+    /// Verifies timeout_duration returns None when no timeout.
     #[test]
     fn test_external_test_timeout_duration_none() {
         let test = ExternalTestDefinition {
@@ -907,6 +919,7 @@ mod tests {
         assert_eq!(test.timeout_duration(), None);
     }
 
+    /// Verifies catalog_id adds ext/ prefix.
     #[test]
     fn test_external_test_catalog_id() {
         let test = ExternalTestDefinition {
@@ -920,6 +933,7 @@ mod tests {
     // generate_external_test_id tests
     // =========================================================================
 
+    /// Verifies generate_external_test_id adds ext/ prefix.
     #[test]
     fn test_generate_external_test_id() {
         assert_eq!(

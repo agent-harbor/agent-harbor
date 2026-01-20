@@ -714,6 +714,7 @@ mod tests {
         let _ = Command::new("zellij").args(["delete-session", name, "--force"]).output();
     }
 
+    /// Verifies that version() returns a valid version string when zellij is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when zellij is available
@@ -737,6 +738,7 @@ mod tests {
         }
     }
 
+    /// Verifies pane ID parsing strips role suffix correctly.
     #[test]
     fn test_pane_to_session_name_with_role_suffix() {
         assert_eq!(
@@ -746,6 +748,7 @@ mod tests {
         assert_eq!(pane_to_session_name(&"proj.42".to_string()), "proj");
     }
 
+    /// Verifies pane ID parsing strips zellij-pane- prefix correctly.
     #[test]
     fn test_pane_to_session_name_with_zellij_prefix() {
         assert_eq!(
@@ -754,6 +757,7 @@ mod tests {
         );
     }
 
+    /// Verifies plain session names pass through unchanged.
     #[test]
     fn test_pane_to_session_name_passthrough() {
         assert_eq!(
@@ -762,6 +766,7 @@ mod tests {
         );
     }
 
+    /// Verifies that id() returns "zellij" for the multiplexer.
     #[test]
     fn test_zellij_id() {
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -769,6 +774,7 @@ mod tests {
         }
     }
 
+    /// Verifies focus_pane returns NotAvailable (not implemented for zellij).
     #[test]
     fn test_zellij_focus_pane_not_available() {
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -777,6 +783,7 @@ mod tests {
         }
     }
 
+    /// Verifies list_panes returns NotAvailable (not implemented for zellij).
     #[test]
     fn test_zellij_list_panes_not_available() {
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -785,6 +792,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_window() returns session from ZELLIJ_SESSION_NAME.
     #[test]
     #[serial_test::file_serial]
     fn test_current_window_with_env() {
@@ -797,6 +805,7 @@ mod tests {
         env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
+    /// Verifies current_window() returns None when ZELLIJ_SESSION_NAME is unset.
     #[test]
     #[serial_test::file_serial]
     fn test_current_window_without_env() {
@@ -807,6 +816,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_window() handles empty ZELLIJ_SESSION_NAME variable.
     #[test]
     #[serial_test::file_serial]
     fn test_current_window_empty_env() {
@@ -818,6 +828,7 @@ mod tests {
         env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
+    /// Verifies current_pane() returns value from ZELLIJ_PANE_ID variable.
     #[test]
     #[serial_test::file_serial]
     fn test_current_pane_with_env() {
@@ -829,6 +840,7 @@ mod tests {
         env::remove_var("ZELLIJ_PANE_ID");
     }
 
+    /// Verifies current_pane() returns None when ZELLIJ_PANE_ID is unset.
     #[test]
     #[serial_test::file_serial]
     fn test_current_pane_without_env() {
@@ -839,6 +851,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_pane() handles empty ZELLIJ_PANE_ID variable.
     #[test]
     #[serial_test::file_serial]
     fn test_current_pane_empty_env() {
@@ -850,6 +863,7 @@ mod tests {
         env::remove_var("ZELLIJ_PANE_ID");
     }
 
+    /// Verifies window opening creates or reuses a zellij session.
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_in_zellij() {
@@ -896,6 +910,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies window opening with custom working directory.
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_with_cwd() {
@@ -933,6 +948,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies window opening reuses existing session.
     #[test]
     #[serial_test::file_serial]
     fn test_open_window_existing_session() {
@@ -974,6 +990,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies vertical pane splitting creates stacked panes.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_vertical() {
@@ -1017,6 +1034,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies horizontal pane splitting creates side-by-side panes.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_horizontal() {
@@ -1060,6 +1078,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies split_pane changes working directory correctly.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_cwd() {
@@ -1104,6 +1123,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies split_pane with initial command execution.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_cmd() {
@@ -1149,6 +1169,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies split_pane with environment variables.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_with_env() {
@@ -1195,6 +1216,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies split_pane handles complex commands with pipes and redirects.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_complex_command() {
@@ -1239,6 +1261,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies basic command execution in a pane.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_basic() {
@@ -1276,6 +1299,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies run_command with custom working directory.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_with_cwd() {
@@ -1314,6 +1338,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies run_command with environment variables.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_with_env() {
@@ -1352,6 +1377,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies run_command fails gracefully for invalid session.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_invalid_session() {
@@ -1397,6 +1423,7 @@ mod tests {
         env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
+    /// Verifies basic text sending to a pane.
     #[test]
     #[serial_test::file_serial]
     fn test_send_text_basic() {
@@ -1429,6 +1456,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies text sending with newline character.
     #[test]
     #[serial_test::file_serial]
     fn test_send_text_with_newline() {
@@ -1461,6 +1489,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies text sending handles special characters correctly.
     #[test]
     #[serial_test::file_serial]
     fn test_send_text_special_chars() {
@@ -1503,6 +1532,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies send_text behavior for invalid session.
     #[test]
     #[serial_test::file_serial]
     fn test_send_text_invalid_session() {
@@ -1543,6 +1573,7 @@ mod tests {
         env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
+    /// Verifies listing all zellij sessions.
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_all() {
@@ -1574,6 +1605,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies session listing with title filter.
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_with_filter() {
@@ -1607,6 +1639,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies listing returns empty when no matching sessions exist.
     #[test]
     #[serial_test::file_serial]
     fn test_list_windows_no_sessions() {
@@ -1627,6 +1660,7 @@ mod tests {
         }
     }
 
+    /// Verifies window focus operation (may require terminal).
     #[test]
     #[serial_test::file_serial]
     fn test_focus_window() {
@@ -1657,6 +1691,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies focus_window fails for non-existent session.
     #[test]
     #[serial_test::file_serial]
     fn test_focus_window_invalid_session() {
@@ -1669,6 +1704,7 @@ mod tests {
         }
     }
 
+    /// Verifies proper escaping of single quotes in commands.
     #[test]
     #[serial_test::file_serial]
     fn test_command_escaping_single_quotes() {
@@ -1706,6 +1742,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies proper escaping of double quotes in commands.
     #[test]
     #[serial_test::file_serial]
     fn test_command_escaping_double_quotes() {
@@ -1743,6 +1780,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies proper escaping of dollar signs in commands.
     #[test]
     #[serial_test::file_serial]
     fn test_command_escaping_dollar_signs() {
@@ -1780,6 +1818,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies proper escaping of backslashes in commands.
     #[test]
     #[serial_test::file_serial]
     fn test_command_escaping_backslashes() {
@@ -1817,6 +1856,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies proper escaping of mixed special characters in commands.
     #[test]
     #[serial_test::file_serial]
     fn test_command_escaping_mixed_special_chars() {
@@ -1854,6 +1894,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies complete zellij session lifecycle: create, use, destroy.
     #[test]
     #[serial_test::file_serial]
     fn test_zellij_integration_lifecycle() {
@@ -1954,6 +1995,7 @@ mod tests {
         assert!(windows_after.is_empty() || !windows_after.iter().any(|w| w == &session_name));
     }
 
+    /// Verifies run_command does not create new panes.
     #[test]
     #[serial_test::file_serial]
     fn test_run_command_does_not_create_panes() {
@@ -2013,6 +2055,7 @@ mod tests {
         kill_zellij_session(&session);
     }
 
+    /// Verifies split_pane creates new panes.
     #[test]
     #[serial_test::file_serial]
     fn test_split_pane_creates_new_panes() {

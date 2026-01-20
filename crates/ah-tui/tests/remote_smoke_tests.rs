@@ -49,6 +49,7 @@ fn extract_path(label: &str, output: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("expected '{}' line in script output:\n{}", label, output))
 }
 
+/// Verifies manual-test-remote.py runs successfully in REST mode.
 #[test]
 fn manual_remote_smoke_rest() {
     let root = project_root();
@@ -106,6 +107,7 @@ fn manual_remote_smoke_rest() {
     );
 }
 
+/// Verifies manual-test-remote.py runs successfully in mock mode.
 #[test]
 fn manual_remote_smoke_mock() {
     let root = project_root();
@@ -255,6 +257,7 @@ impl RestApiClient for RecordingClient {
     }
 }
 
+/// Verifies RemoteRepositoriesEnumerator calls REST client list_repositories.
 #[tokio::test]
 async fn remote_repositories_enumerator_invokes_rest_client() {
     let client = RecordingClient::default();

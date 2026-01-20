@@ -19,6 +19,7 @@ mod tests {
     use crate::types::{Request, Response};
     use ssz::{Decode, Encode};
 
+    /// Verifies that Request can be SSZ-encoded and decoded without data loss.
     #[test]
     fn test_ssz_encoding_roundtrip() {
         let request = Request::ping();
@@ -27,6 +28,7 @@ mod tests {
         assert_eq!(request, decoded);
     }
 
+    /// Verifies that daemon returns Success response for ping requests.
     #[test]
     fn test_ping_response() {
         let request = Request::ping();
@@ -42,6 +44,7 @@ mod tests {
         }
     }
 
+    /// Verifies that ZFS clone requests contain correct snapshot and clone names.
     #[test]
     fn test_zfs_clone_request_creation() {
         let request = Request::clone_zfs("test_snapshot".to_string(), "test_clone".to_string());
@@ -54,6 +57,7 @@ mod tests {
         }
     }
 
+    /// Verifies that Response constructors create correct Success and Error variants.
     #[test]
     fn test_response_constructors() {
         let success_resp = Response::success();
@@ -71,6 +75,7 @@ mod tests {
         }
     }
 
+    /// Verifies ZFS dataset and snapshot existence checks work correctly.
     #[test]
     fn test_zfs_dataset_validation() {
         use crate::operations::{zfs_dataset_exists, zfs_snapshot_exists};
@@ -123,6 +128,7 @@ mod tests {
         );
     }
 
+    /// Verifies that non-existent paths are not reported as Btrfs subvolumes.
     #[test]
     fn test_btrfs_subvolume_validation() {
         use crate::operations::btrfs_subvolume_exists;
@@ -219,6 +225,7 @@ mod integration_tests {
         Ok(response)
     }
 
+    /// Verifies that daemon socket exists and responds to ping requests.
     #[tokio::test]
     async fn test_daemon_liveness() {
         if !daemon_socket_exists() {
@@ -238,6 +245,7 @@ mod integration_tests {
         tracing::info!("Daemon is alive and responsive");
     }
 
+    /// Verifies that daemon returns Success response for socket-based ping.
     #[tokio::test]
     async fn test_daemon_ping_via_socket() {
         if !daemon_socket_exists() {
@@ -266,6 +274,7 @@ mod integration_tests {
         }
     }
 
+    /// Tests ZFS snapshot creation via daemon socket communication.
     #[tokio::test]
     async fn test_daemon_zfs_operations() {
         if !daemon_socket_exists() {
@@ -307,6 +316,7 @@ mod integration_tests {
         }
     }
 
+    /// Tests Btrfs snapshot creation via daemon socket communication.
     #[tokio::test]
     async fn test_daemon_btrfs_operations() {
         if !daemon_socket_exists() {
@@ -342,6 +352,7 @@ mod integration_tests {
         }
     }
 
+    /// Verifies SSZ encoding roundtrip and daemon protocol for all request types.
     #[tokio::test]
     async fn test_daemon_communication_protocol() {
         if !daemon_socket_exists() {

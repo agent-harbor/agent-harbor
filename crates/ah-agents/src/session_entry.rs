@@ -504,6 +504,7 @@ impl UnifiedSessionEntryBuilder {
 mod tests {
     use super::*;
 
+    /// Verifies session entry creation with ID and initial state.
     #[tokio::test]
     async fn test_basic_creation() {
         let entry = UnifiedSessionEntry::new("test-session", PathBuf::from("/tmp"));
@@ -511,6 +512,7 @@ mod tests {
         assert_eq!(entry.state().await, SessionState::Created);
     }
 
+    /// Verifies builder pattern configures all session options.
     #[tokio::test]
     async fn test_builder() {
         let entry = UnifiedSessionEntry::builder("test-session")
@@ -527,6 +529,7 @@ mod tests {
         assert!(entry.has_broadcast());
     }
 
+    /// Verifies session state transitions work correctly.
     #[tokio::test]
     async fn test_state_management() {
         let entry = UnifiedSessionEntry::new("test", PathBuf::from("/tmp"));
@@ -536,6 +539,7 @@ mod tests {
         assert_eq!(entry.state().await, SessionState::Active);
     }
 
+    /// Verifies backlog respects maximum size limit.
     #[tokio::test]
     async fn test_backlog_bounded() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(3).build();
@@ -551,6 +555,7 @@ mod tests {
         assert_eq!(backlog[2], "msg4");
     }
 
+    /// Verifies broadcast channel sends messages to subscribers.
     #[tokio::test]
     async fn test_broadcast_mode() {
         let entry = UnifiedSessionEntry::builder("test").with_broadcast(10, 10).build();
@@ -565,6 +570,7 @@ mod tests {
         assert_eq!(received, "test message");
     }
 
+    /// Verifies activity timestamp updates on update_activity call.
     #[tokio::test]
     async fn test_activity_tracking() {
         let entry = UnifiedSessionEntry::new("test", PathBuf::from("/tmp"));
@@ -578,6 +584,7 @@ mod tests {
         assert!(t2 > t1);
     }
 
+    /// Verifies agent session ID get/set operations.
     #[tokio::test]
     async fn test_agent_session_id() {
         let entry = UnifiedSessionEntry::builder("test")
@@ -592,6 +599,7 @@ mod tests {
         assert_eq!(agent_sid, Some("agent-456".to_string()));
     }
 
+    /// Verifies ACP message translation and backlog addition.
     #[tokio::test]
     async fn test_add_message_with_translation() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
@@ -632,6 +640,7 @@ mod tests {
         );
     }
 
+    /// Verifies invalid JSON returns empty events but added to backlog.
     #[tokio::test]
     async fn test_add_message_with_translation_invalid_json() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();
@@ -659,6 +668,7 @@ mod tests {
         );
     }
 
+    /// Verifies non-ACP JSON translated to RawAcpMessage event.
     #[tokio::test]
     async fn test_add_message_with_translation_valid_json_but_not_acp() {
         let entry = UnifiedSessionEntry::builder("test").max_backlog(10).max_events(10).build();

@@ -12,6 +12,7 @@ use ah_credentials::{
 use std::collections::HashMap;
 use tempfile::TempDir;
 
+/// Tests that adding accounts with conflicting aliases is rejected.
 #[tokio::test]
 async fn test_registry_alias_collision_detection() {
     let log_path =
@@ -53,6 +54,7 @@ async fn test_registry_alias_collision_detection() {
     assert!(registry.add_account(account3).await.is_err());
 }
 
+/// Verifies that duplicate account names and alias-name conflicts are prevented.
 #[tokio::test]
 async fn test_registry_name_collision_prevention() {
     let log_path =
@@ -93,6 +95,7 @@ async fn test_registry_name_collision_prevention() {
     assert!(registry.add_account(account3).await.is_err());
 }
 
+/// Tests valid and invalid account name patterns at boundary conditions.
 #[tokio::test]
 async fn test_registry_edge_case_names() {
     let temp_dir = TempDir::new().unwrap();
@@ -168,6 +171,7 @@ async fn test_registry_edge_case_names() {
     }
 }
 
+/// Tests registry operations scale correctly with 50 accounts and aliases.
 #[tokio::test]
 async fn test_registry_operations_with_many_accounts() {
     let temp_dir = TempDir::new().unwrap();
@@ -251,6 +255,7 @@ async fn test_registry_operations_with_many_accounts() {
     assert_eq!(new_registry.count().await, 50);
 }
 
+/// Tests concurrent account additions handle race conditions safely.
 #[tokio::test]
 async fn test_registry_concurrent_operations() {
     let temp_dir = TempDir::new().unwrap();
@@ -301,6 +306,7 @@ async fn test_registry_concurrent_operations() {
     assert!(count >= 10, "Expected at least 10 accounts, got {}", count);
 }
 
+/// Tests validate_no_conflicts detects name and alias collisions correctly.
 #[tokio::test]
 async fn test_registry_validation_edge_cases() {
     // Test validate_no_conflicts with various edge cases
@@ -355,6 +361,7 @@ async fn test_registry_validation_edge_cases() {
     }
 }
 
+/// Verifies identifier availability updates when accounts are added or removed.
 #[tokio::test]
 async fn test_identifier_uniqueness_tracking() {
     let temp_dir = TempDir::new().unwrap();

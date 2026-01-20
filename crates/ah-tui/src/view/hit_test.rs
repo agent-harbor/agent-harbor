@@ -98,6 +98,7 @@ mod tests {
         Two,
     }
 
+    /// Verifies hit test returns the most recently registered overlapping zone.
     #[test]
     fn returns_latest_registered_zone_first() {
         let mut registry = HitTestRegistry::new();
@@ -124,6 +125,7 @@ mod tests {
         assert_eq!(result.action, Action::Two);
     }
 
+    /// Verifies hit test returns None for coordinates outside all zones.
     #[test]
     fn returns_none_when_no_zone_matches() {
         let mut registry = HitTestRegistry::new();

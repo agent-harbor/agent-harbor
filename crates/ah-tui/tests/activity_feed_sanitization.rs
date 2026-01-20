@@ -8,6 +8,7 @@
 
 use ah_tui::view::text_utils::{sanitize_display_text, sanitize_single_line};
 
+/// Verifies ANSI color codes and newlines are stripped from git output.
 #[test]
 fn test_git_colored_output_is_sanitized() {
     // Simulate git diff output with ANSI color codes
@@ -20,6 +21,7 @@ fn test_git_colored_output_is_sanitized() {
     assert!(!sanitized.contains('\n'));
 }
 
+/// Verifies cursor positioning and screen clear escapes are removed.
 #[test]
 fn test_terminal_escape_sequences_are_removed() {
     // Simulate terminal output with cursor positioning
@@ -30,6 +32,7 @@ fn test_terminal_escape_sequences_are_removed() {
     assert!(!sanitized.contains('\x1b'));
 }
 
+/// Verifies terminal title sequences and BEL character are removed.
 #[test]
 fn test_shell_prompt_with_title_is_sanitized() {
     // Shell prompt that sets terminal title
@@ -41,6 +44,7 @@ fn test_shell_prompt_with_title_is_sanitized() {
     assert!(!sanitized.contains('\x07')); // BEL character
 }
 
+/// Verifies BEL, backspace, and other control characters are stripped.
 #[test]
 fn test_control_characters_are_removed() {
     // Text with various control characters that could break display
@@ -54,6 +58,7 @@ fn test_control_characters_are_removed() {
     assert!(!sanitized.contains('\x01')); // SOH
 }
 
+/// Verifies long text is truncated with ellipsis at specified limit.
 #[test]
 fn test_long_output_is_truncated() {
     // Simulate very long tool output
@@ -65,6 +70,7 @@ fn test_long_output_is_truncated() {
     assert!(sanitized.ends_with("..."));
 }
 
+/// Verifies complex input with multiple escape types is properly sanitized.
 #[test]
 fn test_mixed_problematic_content() {
     // Complex real-world example with multiple issues
@@ -78,6 +84,7 @@ fn test_mixed_problematic_content() {
     assert!(!sanitized.contains('\x07'));
 }
 
+/// Verifies emoji and Unicode characters are preserved in output.
 #[test]
 fn test_emoji_and_unicode_preserved() {
     // Unicode and emoji should be preserved
@@ -87,6 +94,7 @@ fn test_emoji_and_unicode_preserved() {
     assert_eq!(sanitized, input);
 }
 
+/// Verifies incomplete or malformed escape sequences do not cause panics.
 #[test]
 fn test_malformed_escape_sequences_handled_gracefully() {
     // Incomplete or malformed escape sequences shouldn't panic
@@ -104,6 +112,7 @@ fn test_malformed_escape_sequences_handled_gracefully() {
     }
 }
 
+/// Verifies sanitize_display_text preserves tabs and newlines.
 #[test]
 fn test_preserves_tabs_and_newlines_in_display_text() {
     // sanitize_display_text should preserve tabs and newlines
@@ -113,6 +122,7 @@ fn test_preserves_tabs_and_newlines_in_display_text() {
     assert_eq!(sanitized, "Line 1\nLine 2\tTabbed");
 }
 
+/// Verifies sanitize_single_line converts tabs and newlines to spaces.
 #[test]
 fn test_removes_tabs_and_newlines_in_single_line() {
     // sanitize_single_line should convert them to spaces
@@ -124,6 +134,7 @@ fn test_removes_tabs_and_newlines_in_single_line() {
     assert!(!sanitized.contains('\t'));
 }
 
+/// Verifies truncating multi-byte UTF-8 characters does not panic.
 #[test]
 fn test_unicode_truncation_does_not_panic() {
     // Test that truncating strings with multi-byte UTF-8 characters doesn't panic
@@ -147,6 +158,7 @@ fn test_unicode_truncation_does_not_panic() {
     assert!(mixed_preview.contains('🔍'));
 }
 
+/// Verifies real-world MCP stderr with Error prefix and ANSI is sanitized.
 #[test]
 fn test_agent_stderr_with_error_prefix_real_world() {
     // Real-world case: agent stderr output with Error prefix and ANSI codes

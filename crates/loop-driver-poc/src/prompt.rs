@@ -142,6 +142,7 @@ mod tests {
     use super::*;
     use crate::status_file::{Deliverable, Milestone, MilestoneStatus, StatusFile};
 
+    /// Tests basic implementation prompt contains required sections.
     #[test]
     fn test_generate_basic_prompt() {
         let status_file = StatusFile {
@@ -162,6 +163,7 @@ mod tests {
         assert!(prompt.contains("# CONSTRAINTS"));
     }
 
+    /// Tests prompt generation with milestone context and deliverables.
     #[test]
     fn test_generate_prompt_with_context() {
         let milestone = Milestone {

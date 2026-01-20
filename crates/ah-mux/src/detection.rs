@@ -293,6 +293,7 @@ pub fn is_in_editor() -> bool {
 mod tests {
     use super::*;
 
+    /// Verifies detection functions handle empty or unset environment gracefully.
     #[test]
     fn test_detect_empty_environment() {
         // Use a temporary environment to avoid affecting other tests
@@ -315,6 +316,7 @@ mod tests {
         assert!(detected.is_empty() || !detected.is_empty());
     }
 
+    /// Verifies tmux detection via TMUX and TMUX_PANE environment variables.
     #[test]
     fn test_detect_tmux() {
         // Save original values
@@ -342,6 +344,7 @@ mod tests {
         }
     }
 
+    /// Verifies zellij detection via ZELLIJ and ZELLIJ_SESSION_NAME variables.
     #[test]
     fn test_detect_zellij() {
         // Save original values
@@ -369,6 +372,7 @@ mod tests {
         }
     }
 
+    /// Verifies kitty terminal detection via KITTY_PID and TERM variables.
     #[test]
     fn test_detect_kitty() {
         // Save original values
@@ -398,6 +402,7 @@ mod tests {
         }
     }
 
+    /// Verifies Emacs detection via the INSIDE_EMACS environment variable.
     #[test]
     fn test_detect_emacs() {
         // Save original values
@@ -414,6 +419,7 @@ mod tests {
         }
     }
 
+    /// Verifies Neovim detection via VIMRUNTIME and NVIM environment variables.
     #[test]
     fn test_detect_neovim() {
         // Save original values
@@ -447,6 +453,7 @@ mod tests {
         }
     }
 
+    /// Verifies iTerm2 detection via TERM_PROGRAM and ITERM_SESSION_ID variables.
     #[test]
     fn test_detect_iterm2() {
         // Save original values
@@ -491,6 +498,7 @@ mod tests {
         }
     }
 
+    /// Verifies Vim detection distinguishes Vim from Neovim via VIMRUNTIME.
     #[test]
     #[serial_test::file_serial]
     fn test_detect_vim() {
@@ -513,6 +521,7 @@ mod tests {
         }
     }
 
+    /// Verifies correct ordering when multiple terminal environments are detected.
     #[test]
     #[serial_test::file_serial]
     fn test_wrapping_order() {

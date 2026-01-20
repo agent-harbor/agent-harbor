@@ -128,6 +128,7 @@ mod event_processing_tests {
         vm
     }
 
+    /// Verifies Thought events create AgentThought activity entries.
     #[test]
     fn agent_thought_events_create_activity_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -160,6 +161,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies FileEdit events create AgentEdit activity entries.
     #[test]
     fn file_edit_events_create_activity_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -202,6 +204,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies ToolUse events create ToolUse activity entries.
     #[test]
     fn tool_use_events_create_initial_activity_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -247,6 +250,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies Log events update existing ToolUse entry last_line.
     #[test]
     fn log_events_update_existing_tool_use_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -298,6 +302,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies ToolResult events mark ToolUse entries as completed.
     #[test]
     fn tool_result_events_complete_tool_use_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -364,6 +369,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies activity entries are trimmed to max_rows setting.
     #[test]
     fn activity_lines_respect_max_rows_setting() {
         let mut vm = create_test_view_model_with_active_task();
@@ -409,6 +415,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies Log events for unknown tool execution IDs are ignored.
     #[test]
     fn log_events_for_unknown_tool_execution_are_ignored() {
         let mut vm = create_test_view_model_with_active_task();
@@ -434,6 +441,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies ToolResult events for unknown tool execution IDs are ignored.
     #[test]
     fn tool_result_events_for_unknown_tool_execution_are_ignored() {
         let mut vm = create_test_view_model_with_active_task();
@@ -460,6 +468,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies Log events without tool_execution_id create AgentThought entries.
     #[test]
     fn log_events_without_tool_execution_id_create_activity_entries() {
         let mut vm = create_test_view_model_with_active_task();
@@ -491,6 +500,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies events for unknown task IDs are ignored.
     #[test]
     fn events_for_unknown_task_ids_are_ignored() {
         let mut vm = create_test_view_model_with_active_task();
@@ -515,6 +525,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies events for draft tasks are ignored without panic.
     #[test]
     fn events_for_draft_tasks_are_ignored() {
         let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
@@ -571,6 +582,7 @@ mod event_processing_tests {
         // This test just verifies that no panic occurs and processing continues
     }
 
+    /// Verifies multiple concurrent tool executions are tracked separately.
     #[test]
     fn multiple_tool_executions_are_handled_correctly() {
         let mut vm = create_test_view_model_with_active_task();
@@ -640,6 +652,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies ToolResult uses first line of output when no log received.
     #[test]
     fn tool_result_overwrites_log_message_when_no_log_received() {
         let mut vm = create_test_view_model_with_active_task();
@@ -686,6 +699,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies Status events do not create activity entries.
     #[test]
     fn status_events_do_not_create_activity_entries_but_log_events_do() {
         let mut vm = create_test_view_model_with_active_task();
@@ -722,6 +736,7 @@ mod event_processing_tests {
         }
     }
 
+    /// Verifies failed ToolResult sets status to Failed.
     #[test]
     fn failed_tool_result_updates_status_correctly() {
         let mut vm = create_test_view_model_with_active_task();

@@ -36,6 +36,8 @@ fn unique_log(tmp: &TempDir, name: &str) -> PathBuf {
     tmp.path().join(format!("{name}.log"))
 }
 
+/// Verifies that the `exec` subcommand emits a JSON request and outcome to stdout,
+/// confirming correct serialization of host selectors and execution results.
 #[test]
 fn exec_emits_request_and_outcome() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -79,6 +81,8 @@ fn exec_emits_request_and_outcome() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that configuration precedence follows the order: CLI flags > environment variables > repo config,
+/// ensuring flags can override env vars and env vars can override repo-level settings.
 #[test]
 fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -151,6 +155,8 @@ fn config_precedence_respects_flag_over_env_over_repo() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that setting the `RUST_LOG` environment variable to `debug` causes
+/// debug-level log entries to appear in the JSON log output.
 #[test]
 fn logging_honors_rust_log_override() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -185,6 +191,8 @@ fn logging_honors_rust_log_override() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that invoking `exec` without required arguments produces a clap usage error
+/// with exit code 2 and stderr containing usage instructions.
 #[test]
 fn missing_command_yields_clap_error() -> Result<()> {
     let tmp = TempDir::new()?;

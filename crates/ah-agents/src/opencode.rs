@@ -116,12 +116,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies credential_paths includes opencode auth.json.
     #[test]
     fn test_credential_paths() {
         let paths = credential_paths();
         assert!(paths.contains(&PathBuf::from(".local/share/opencode/auth.json")));
     }
 
+    /// Verifies config_paths includes both opencode config file variants.
     #[test]
     fn test_config_paths() {
         let paths = config_paths();
@@ -129,6 +131,7 @@ mod tests {
         assert!(paths.contains(&PathBuf::from(".config/opencode/opencode.json")));
     }
 
+    /// Verifies opencode data directory created in session home.
     #[tokio::test]
     async fn test_prepare_session_opencode_home_creates_directory() {
         let temp = TempDir::new().unwrap();

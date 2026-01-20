@@ -39,6 +39,7 @@ pub fn follower_command(
 mod tests {
     use super::*;
 
+    /// Verifies that follower_command builds the expected CLI invocation string.
     #[test]
     fn follower_command_formats_expected_invocation() {
         let cmd = follower_command("exec-123", "sess-abc", "make test", Some("/tmp/sock"));

@@ -593,11 +593,13 @@ fn validate_cpu_max(s: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Verifies that the default sandbox mode is `Dynamic`.
     #[test]
     fn test_sandbox_mode_default() {
         assert_eq!(SandboxMode::default(), SandboxMode::Dynamic);
     }
 
+    /// Verifies that `SandboxLimits` default values match the documented defaults.
     #[test]
     fn test_sandbox_limits_default() {
         let limits = SandboxLimits::default();
@@ -608,6 +610,7 @@ mod tests {
         assert_eq!(limits.io_max, None);
     }
 
+    /// Verifies that effective_* methods return documented default values when no explicit config is set.
     #[test]
     fn test_sandbox_config_effective_values() {
         let config = SandboxConfig::default();
@@ -620,6 +623,7 @@ mod tests {
         assert_eq!(config.effective_tmpfs_size(), "256m");
     }
 
+    /// Verifies that merging configs applies overrides from the overlay while preserving unchanged base values.
     #[test]
     fn test_sandbox_config_merge() {
         let mut base = SandboxConfig {
@@ -644,6 +648,7 @@ mod tests {
         assert_eq!(base.containers, Some(true)); // Added
     }
 
+    /// Verifies that merging SandboxLimits overrides individual fields while preserving unchanged ones.
     #[test]
     fn test_sandbox_config_merge_limits() {
         let mut base = SandboxConfig {
@@ -675,6 +680,8 @@ mod tests {
         assert_eq!(limits.cpu_max, Some("50000 100000".to_string())); // Added
     }
 
+    /// Verifies that size strings with valid suffixes (k, m, g) and bare numbers are accepted,
+    /// while empty strings and invalid suffixes are rejected.
     #[test]
     fn test_validate_size_string() {
         assert!(validate_size_string("256m").is_ok());
@@ -688,6 +695,8 @@ mod tests {
         assert!(validate_size_string("256x").is_err());
     }
 
+    /// Verifies that cpu-max strings in "quota period" format are accepted,
+    /// while malformed strings (missing period, non-numeric values) are rejected.
     #[test]
     fn test_validate_cpu_max() {
         assert!(validate_cpu_max("80000 100000").is_ok());
@@ -698,6 +707,8 @@ mod tests {
         assert!(validate_cpu_max("80000 abc").is_err());
     }
 
+    /// Verifies that `SandboxConfig::validate` accepts valid configs and rejects
+    /// invalid tmpfs sizes and allow-kvm without vm enabled.
     #[test]
     fn test_sandbox_config_validate() {
         let valid = SandboxConfig {
@@ -731,6 +742,7 @@ mod tests {
         ));
     }
 
+    /// Verifies that `SandboxMode` serializes to kebab-case JSON strings and deserializes correctly.
     #[test]
     fn test_sandbox_mode_serialization() {
         let dynamic = SandboxMode::Dynamic;
@@ -745,6 +757,7 @@ mod tests {
         assert_eq!(parsed, SandboxMode::Dynamic);
     }
 
+    /// Verifies that `SandboxConfig` round-trips through JSON serialization and uses kebab-case field names.
     #[test]
     fn test_sandbox_config_serialization() {
         let config = SandboxConfig {
@@ -787,6 +800,7 @@ mod tests {
         assert!(json.contains("\"io-max\""));
     }
 
+    /// Verifies that `SandboxConfig` parses correctly from TOML with kebab-case keys.
     #[test]
     fn test_sandbox_config_toml_parsing() {
         let toml_str = r#"
@@ -796,7 +810,7 @@ mod tests {
             containers = false
             tmpfs-size = "512m"
             rw-paths = ["/home/user/project"]
-            
+
             [limits]
             pids-max = 2048
             memory-max = "4G"

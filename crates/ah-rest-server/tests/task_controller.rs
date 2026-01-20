@@ -45,6 +45,7 @@ fn make_request() -> CreateTaskRequest {
     }
 }
 
+/// Verifies task controller pause/resume updates session status.
 #[tokio::test]
 async fn task_controller_pause_resume_updates_status() {
     let db = Arc::new(Database::open_in_memory().expect("db"));
@@ -64,6 +65,7 @@ async fn task_controller_pause_resume_updates_status() {
     assert_eq!(resumed.session.status.to_string(), "running");
 }
 
+/// Verifies inject_message stub does not error when backend is unavailable.
 #[tokio::test]
 async fn task_controller_inject_message_stub_is_non_fatal() {
     let db = Arc::new(Database::open_in_memory().expect("db"));

@@ -29,6 +29,7 @@ fn executables(requests: &[Request]) -> Vec<String> {
         .collect()
 }
 
+/// Verifies that shim captures command traces from all child processes.
 #[tokio::test]
 async fn agent_like_process_captures_all_children() {
     // Start the production SSZ server

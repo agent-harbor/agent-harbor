@@ -15,6 +15,7 @@ use proptest::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Verifies that StressTestConfig default values are correct.
 #[test]
 fn test_stress_config_default() {
     let config = StressTestConfig::default();
@@ -24,6 +25,7 @@ fn test_stress_config_default() {
     assert!(config.validate().is_ok());
 }
 
+/// Verifies that standard, extended, and chaos config presets are valid.
 #[test]
 fn test_stress_config_presets() {
     // Test standard config
@@ -47,6 +49,7 @@ fn test_stress_config_presets() {
     assert!(chaos.num_branches >= 2 && chaos.num_branches <= 8);
 }
 
+/// Verifies that StressTestConfig validation rejects invalid parameters.
 #[test]
 fn test_stress_config_validation() {
     let mut config = StressTestConfig::default();
@@ -95,6 +98,7 @@ fn test_stress_config_validation() {
     assert!(config.validate().is_ok());
 }
 
+/// Verifies that all FsOperation variants can be created and cloned.
 #[test]
 fn test_fs_operation_variants() {
     // Test that we can create all operation variants
@@ -159,6 +163,7 @@ fn test_fs_operation_variants() {
     assert_eq!(ops.len(), 13);
 }
 
+/// Verifies that StressTestResult aggregates worker results and tracks errors.
 #[test]
 fn test_stress_test_result() {
     let mut result = StressTestResult::new();
@@ -215,6 +220,7 @@ fn test_stress_test_result() {
     assert!(!result.is_success());
 }
 
+/// Verifies that ExpectedState tracks files and directories per branch.
 #[test]
 fn test_expected_state() {
     let mut state = ExpectedState::new();
@@ -248,6 +254,7 @@ fn test_expected_state() {
     assert_eq!(branch.directories.len(), 0);
 }
 
+/// Verifies that branches maintain independent file state.
 #[test]
 fn test_branch_state_independence() {
     let mut state = ExpectedState::new();
@@ -267,6 +274,7 @@ fn test_branch_state_independence() {
     assert!(!state.branches.get("branch2").unwrap().has_file(&file_path));
 }
 
+/// Verifies that FileState stores content hash, size, and mode correctly.
 #[test]
 fn test_file_state() {
     let hash = [42u8; 32];
@@ -286,6 +294,7 @@ fn test_file_state() {
     assert_eq!(cloned.mode, mode);
 }
 
+/// Verifies that WorkerResult stores operation counts and duration.
 #[test]
 fn test_worker_result() {
     let worker = WorkerResult {
@@ -305,16 +314,7 @@ fn test_worker_result() {
     assert_eq!(cloned.worker_id, 5);
 }
 
-// Test basic concurrent operations with auto-launched daemon.
-//
-// This test verifies intra-branch concurrency properties:
-// - Multiple workers operating on the same branch
-// - Write visibility across workers
-// - No lost updates
-// - Read-your-writes consistency
-//
-// The daemon is automatically launched and cleaned up by the test harness.
-// Tests gracefully skip if daemon binaries are not available.
+/// Tests intra-branch concurrency with auto-launched daemon.
 #[test]
 #[serial_test::file_serial(agentfs)]
 fn test_basic_concurrent_operations() {

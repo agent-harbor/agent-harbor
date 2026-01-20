@@ -356,6 +356,7 @@ mod tests {
     // escape_regex_pattern Tests
     // =========================================================================
 
+    /// Verifies simple strings pass through without escaping.
     #[test]
     fn test_escape_regex_pattern_simple() {
         // No special characters
@@ -363,6 +364,7 @@ mod tests {
         assert_eq!(escape_regex_pattern("my_crate"), "my_crate");
     }
 
+    /// Verifies colons are not escaped in Rust paths.
     #[test]
     fn test_escape_regex_pattern_colons() {
         // Colons should NOT be escaped (common in Rust paths)
@@ -370,6 +372,7 @@ mod tests {
         assert_eq!(escape_regex_pattern("ext::api_smoke"), "ext::api_smoke");
     }
 
+    /// Verifies regex special characters are properly escaped.
     #[test]
     fn test_escape_regex_pattern_special_chars() {
         // Dot
@@ -406,6 +409,7 @@ mod tests {
         assert_eq!(escape_regex_pattern("test/foo"), r"test\/foo");
     }
 
+    /// Verifies combined path with brackets is escaped correctly.
     #[test]
     fn test_escape_regex_pattern_combined() {
         assert_eq!(
@@ -418,6 +422,7 @@ mod tests {
     // entry_to_test_name Tests
     // =========================================================================
 
+    /// Verifies external YAML entry converts to ext:: prefix format.
     #[test]
     fn test_entry_to_test_name_external_yaml() {
         let entry = CatalogEntry {
@@ -442,6 +447,7 @@ mod tests {
         assert_eq!(entry_to_test_name(&entry), "ext::api_smoke");
     }
 
+    /// Verifies external YAML entry with underscores in name.
     #[test]
     fn test_entry_to_test_name_external_yaml_with_underscores() {
         let entry = CatalogEntry {
@@ -466,6 +472,7 @@ mod tests {
         assert_eq!(entry_to_test_name(&entry), "ext::db_migration_test");
     }
 
+    /// Verifies rustdoc entry converts to module::test format.
     #[test]
     fn test_entry_to_test_name_rustdoc_simple() {
         let entry = CatalogEntry {
@@ -490,6 +497,7 @@ mod tests {
         assert_eq!(entry_to_test_name(&entry), "my_crate::test_foo");
     }
 
+    /// Verifies nested rustdoc path preserves full module path.
     #[test]
     fn test_entry_to_test_name_rustdoc_nested() {
         let entry = CatalogEntry {
@@ -521,6 +529,7 @@ mod tests {
     // generate_filter_expression Tests
     // =========================================================================
 
+    /// Verifies empty entries produces none() filter.
     #[test]
     fn test_generate_filter_expression_empty() {
         let entries: Vec<CatalogEntry> = vec![];
@@ -528,6 +537,7 @@ mod tests {
         assert_eq!(filter, "none()");
     }
 
+    /// Verifies single external entry generates test regex.
     #[test]
     fn test_generate_filter_expression_single_external() {
         let entries = vec![CatalogEntry {
@@ -553,6 +563,7 @@ mod tests {
         assert_eq!(filter, "test(/^ext::api_smoke$/)");
     }
 
+    /// Verifies single rustdoc entry generates test regex.
     #[test]
     fn test_generate_filter_expression_single_rustdoc() {
         let entries = vec![CatalogEntry {
@@ -578,6 +589,7 @@ mod tests {
         assert_eq!(filter, "test(/^my_crate::test_foo$/)");
     }
 
+    /// Verifies multiple entries generates OR-joined filter.
     #[test]
     fn test_generate_filter_expression_multiple() {
         let entries = vec![
@@ -626,6 +638,7 @@ mod tests {
         );
     }
 
+    /// Verifies mixed external and rustdoc entries combine correctly.
     #[test]
     fn test_generate_filter_expression_mixed_origins() {
         let entries = vec![
@@ -674,6 +687,7 @@ mod tests {
         );
     }
 
+    /// Verifies special regex chars in test names are escaped.
     #[test]
     fn test_generate_filter_expression_special_chars_in_name() {
         // Test that special regex characters in test names are properly escaped
@@ -705,6 +719,7 @@ mod tests {
     // NextestFilterConfig Tests
     // =========================================================================
 
+    /// Verifies NextestFilterConfig with empty filters.
     #[test]
     fn test_nextest_filter_config_default() {
         use std::path::PathBuf;
@@ -723,6 +738,7 @@ mod tests {
         assert!(config.yaml_path.is_none());
     }
 
+    /// Verifies NextestFilterConfig with all filter options set.
     #[test]
     fn test_nextest_filter_config_with_filters() {
         use std::path::PathBuf;
@@ -745,6 +761,7 @@ mod tests {
     // Integration-style Tests (using mock data)
     // =========================================================================
 
+    /// Verifies tag filtering produces correct nextest filter.
     #[test]
     fn test_filter_and_generate_by_tag() {
         // Simulate filtering by tag and generating expression
@@ -823,6 +840,7 @@ mod tests {
         );
     }
 
+    /// Verifies external origin filter excludes rustdoc tests.
     #[test]
     fn test_filter_and_generate_external_only() {
         let all_entries = vec![
@@ -880,6 +898,7 @@ mod tests {
         assert_eq!(filter_expr, "test(/^ext::api_smoke$/)");
     }
 
+    /// Verifies no matches produces none() filter expression.
     #[test]
     fn test_filter_and_generate_no_matches() {
         let all_entries = vec![CatalogEntry {

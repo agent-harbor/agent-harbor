@@ -832,6 +832,7 @@ impl WatchServiceEventSink {
 mod tests {
     use super::*;
 
+    /// Verifies that a new WatchService starts with no watches registered.
     #[test]
     fn test_watch_service_creation() {
         let service = WatchService::new();
@@ -839,6 +840,7 @@ mod tests {
         assert_eq!(service.get_fsevents_watches_for_pid(123).len(), 0);
     }
 
+    /// Verifies that kqueue watches are correctly registered and retrievable.
     #[test]
     fn test_kqueue_watch_registration() {
         let service = WatchService::new();
@@ -855,6 +857,7 @@ mod tests {
         assert!(!watches[0].is_directory);
     }
 
+    /// Verifies that FSEvents watches are correctly registered and retrievable.
     #[test]
     fn test_fsevents_watch_registration() {
         let service = WatchService::new();
@@ -871,6 +874,7 @@ mod tests {
         assert_eq!(watches[0].last_sent_event_id, 0);
     }
 
+    /// Verifies that watches can be unregistered and are removed from the service.
     #[test]
     fn test_watch_unregistration() {
         let service = WatchService::new();
@@ -882,6 +886,7 @@ mod tests {
         assert_eq!(service.get_kqueue_watches_for_pid(123).len(), 0);
     }
 
+    /// Verifies that doorbell identifiers can be set on kqueue watches.
     #[test]
     fn test_doorbell_setting() {
         let service = WatchService::new();
@@ -892,6 +897,7 @@ mod tests {
         assert_eq!(watches[0].doorbell_ident, Some(0xABC));
     }
 
+    /// Verifies that Created events affect both the file and its parent directory.
     #[test]
     fn test_affected_paths_created() {
         let service = Arc::new(WatchService::new());
@@ -907,6 +913,7 @@ mod tests {
         assert!(paths.contains(&"/tmp/dir".to_string()));
     }
 
+    /// Verifies that Renamed events affect source, destination, and both parent directories.
     #[test]
     fn test_affected_paths_renamed() {
         let service = Arc::new(WatchService::new());
@@ -925,6 +932,7 @@ mod tests {
         assert!(paths.contains(&"/tmp".to_string())); // to parent
     }
 
+    /// Verifies that file creation maps to NOTE_WRITE vnode flag.
     #[test]
     fn test_event_to_vnode_flags_created_file() {
         let service = Arc::new(WatchService::new());
@@ -938,6 +946,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that file removal maps to NOTE_DELETE vnode flag.
     #[test]
     fn test_event_to_vnode_flags_removed_file() {
         let service = Arc::new(WatchService::new());
@@ -951,6 +960,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_DELETE);
     }
 
+    /// Verifies that file modification maps to NOTE_WRITE and NOTE_EXTEND vnode flags.
     #[test]
     fn test_event_to_vnode_flags_modified_file() {
         let service = Arc::new(WatchService::new());
@@ -964,6 +974,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_WRITE | kqueue::NOTE_EXTEND);
     }
 
+    /// Verifies that rename source file maps to NOTE_RENAME vnode flag.
     #[test]
     fn test_event_to_vnode_flags_renamed_source() {
         let service = Arc::new(WatchService::new());
@@ -978,6 +989,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_RENAME);
     }
 
+    /// Verifies that rename destination file maps to NOTE_RENAME vnode flag.
     #[test]
     fn test_event_to_vnode_flags_renamed_destination() {
         let service = Arc::new(WatchService::new());
@@ -992,6 +1004,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_RENAME);
     }
 
+    /// Verifies that rename triggers NOTE_WRITE on parent directory watcher.
     #[test]
     fn test_event_to_vnode_flags_renamed_parent() {
         let service = Arc::new(WatchService::new());
@@ -1006,6 +1019,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that directory watchers receive NOTE_WRITE for child file creation.
     #[test]
     fn test_event_to_vnode_flags_directory_watcher_created() {
         let service = Arc::new(WatchService::new());
@@ -1024,6 +1038,7 @@ mod tests {
         assert_eq!(flags, 0);
     }
 
+    /// Verifies that file watchers receive NOTE_WRITE only for their target file creation.
     #[test]
     fn test_event_to_vnode_flags_file_watcher_created() {
         let service = Arc::new(WatchService::new());
@@ -1042,6 +1057,7 @@ mod tests {
         assert_eq!(flags, 0);
     }
 
+    /// Verifies that directory watchers receive NOTE_WRITE for child file removal.
     #[test]
     fn test_event_to_vnode_flags_directory_watcher_removed() {
         let service = Arc::new(WatchService::new());
@@ -1056,6 +1072,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that file watchers receive NOTE_DELETE for their target file removal.
     #[test]
     fn test_event_to_vnode_flags_file_watcher_removed() {
         let service = Arc::new(WatchService::new());
@@ -1070,6 +1087,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_DELETE);
     }
 
+    /// Verifies that directory watchers receive NOTE_ATTRIB for child file modifications.
     #[test]
     fn test_event_to_vnode_flags_directory_watcher_modified() {
         let service = Arc::new(WatchService::new());
@@ -1084,6 +1102,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_ATTRIB);
     }
 
+    /// Verifies that file watchers receive NOTE_WRITE and NOTE_EXTEND for modifications.
     #[test]
     fn test_event_to_vnode_flags_file_watcher_modified() {
         let service = Arc::new(WatchService::new());
@@ -1098,6 +1117,7 @@ mod tests {
         assert_eq!(flags, kqueue::NOTE_WRITE | kqueue::NOTE_EXTEND);
     }
 
+    /// Verifies that creation events are sent to both file and directory watchers.
     #[test]
     fn test_event_coalescing_created_file() {
         let service = Arc::new(WatchService::new());
@@ -1139,6 +1159,7 @@ mod tests {
         assert_eq!(dir_event.fflags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that multiple operations on the same file coalesce into one event.
     #[test]
     fn test_event_coalescing_multiple_operations() {
         let service = Arc::new(WatchService::new());
@@ -1183,6 +1204,7 @@ mod tests {
         assert_eq!(event.fflags, kqueue::NOTE_WRITE | kqueue::NOTE_EXTEND);
     }
 
+    /// Verifies that rename events notify source, destination, and parent directory watchers.
     #[test]
     fn test_event_coalescing_renamed() {
         let service = Arc::new(WatchService::new());
@@ -1233,6 +1255,7 @@ mod tests {
         assert_eq!(dir_event.fflags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that directory watchers receive events for nested child file creation.
     #[test]
     fn test_directory_watcher_child_events() {
         let service = Arc::new(WatchService::new());
@@ -1258,6 +1281,7 @@ mod tests {
         assert_eq!(event.fflags, kqueue::NOTE_WRITE);
     }
 
+    /// Verifies that watchers do not receive events for flags they did not subscribe to.
     #[test]
     fn test_no_events_for_uninterested_watchers() {
         let service = Arc::new(WatchService::new());
@@ -1284,6 +1308,7 @@ mod tests {
         assert_eq!(service.pending_event_count(123, 5), 0);
     }
 
+    /// Verifies that watchers do not receive events for paths they are not watching.
     #[test]
     fn test_no_events_for_unrelated_paths() {
         let service = Arc::new(WatchService::new());

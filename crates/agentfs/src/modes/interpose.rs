@@ -549,12 +549,14 @@ pub use macos_impl::{find_daemon_path, find_dylib_path};
 mod tests {
     use super::*;
 
+    /// Verifies that InterposeMode returns the correct mode name "interpose".
     #[test]
     fn test_interpose_mode_name() {
         let mode = InterposeMode::new();
         assert_eq!(mode.name(), "interpose");
     }
 
+    /// Verifies that InterposeMode correctly reports ioctl capability based on platform.
     #[test]
     fn test_interpose_mode_supports_ioctl() {
         let mode = InterposeMode::new();
@@ -570,6 +572,7 @@ mod tests {
         }
     }
 
+    /// Verifies that daemon and dylib path lookups return existing files when built.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_find_binaries() {

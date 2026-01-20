@@ -410,6 +410,7 @@ impl TuiAcpSession {
 mod tests {
     use super::*;
 
+    /// Verifies default config has expected PTY size and protocol.
     #[test]
     fn test_config_default() {
         let config = TuiSessionConfig::default();
@@ -419,6 +420,7 @@ mod tests {
         assert!(config.initial_prompt.is_none());
     }
 
+    /// Verifies builder pattern configures all TUI session options.
     #[test]
     fn test_config_builder() {
         let command = AcpLaunchCommand::from_command_string("opencode").unwrap();
@@ -439,6 +441,7 @@ mod tests {
         assert_eq!(config.protocol_version, 2);
     }
 
+    /// Verifies TUI session creation with ID and initial state.
     #[tokio::test]
     async fn test_session_creation() {
         let config = TuiSessionConfig::default();
@@ -451,6 +454,7 @@ mod tests {
         assert!(!session.is_ended());
     }
 
+    /// Verifies TUI config converts to ACP session config correctly.
     #[test]
     fn test_config_to_acp_session_config() {
         let command = AcpLaunchCommand::from_command_string("opencode").unwrap();
@@ -475,6 +479,7 @@ mod tests {
         assert_eq!(acp_config.event_cache_size, 0); // TUI doesn't use cache
     }
 
+    /// Verifies builder defaults match TuiSessionConfig::default().
     #[test]
     fn test_builder_defaults() {
         let config = TuiSessionConfig::builder().build();

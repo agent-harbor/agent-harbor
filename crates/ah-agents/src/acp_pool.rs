@@ -617,6 +617,7 @@ mod tests {
         }
     }
 
+    /// Verifies new pool is empty with zero sessions.
     #[test]
     fn test_pool_creation() {
         let pool = AcpAgentPool::new();
@@ -625,12 +626,14 @@ mod tests {
         assert!(pool.session_ids().is_empty());
     }
 
+    /// Verifies Default trait creates an empty pool.
     #[test]
     fn test_pool_default() {
         let pool = AcpAgentPool::default();
         assert!(pool.is_empty());
     }
 
+    /// Verifies session creation adds a new session to the pool.
     #[tokio::test]
     async fn test_create_session() {
         let mut pool = AcpAgentPool::new();
@@ -652,6 +655,7 @@ mod tests {
         pool.remove_session(&session_id).await;
     }
 
+    /// Verifies sessions can be retrieved by ID (mutable and immutable).
     #[tokio::test]
     async fn test_get_session() {
         let mut pool = AcpAgentPool::new();
@@ -675,6 +679,7 @@ mod tests {
         pool.remove_session(&session_id).await;
     }
 
+    /// Verifies session removal decrements pool size correctly.
     #[tokio::test]
     async fn test_remove_session() {
         let mut pool = AcpAgentPool::new();
@@ -691,6 +696,7 @@ mod tests {
         pool.remove_session("non-existent").await;
     }
 
+    /// Verifies pool can manage multiple concurrent sessions.
     #[tokio::test]
     async fn test_multiple_sessions() {
         let mut pool = AcpAgentPool::new();
@@ -716,6 +722,7 @@ mod tests {
         pool.remove_session(&sid2).await;
     }
 
+    /// Verifies polling empty pool returns no events.
     #[tokio::test]
     async fn test_poll_all_events_empty() {
         let mut pool = AcpAgentPool::new();
@@ -723,6 +730,7 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    /// Verifies waiting on empty pool returns false immediately.
     #[tokio::test]
     async fn test_wait_for_events_empty_pool() {
         let pool = AcpAgentPool::new();

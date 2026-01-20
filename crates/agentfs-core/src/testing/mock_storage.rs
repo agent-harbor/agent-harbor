@@ -252,6 +252,7 @@ mod tests {
     use super::*;
     use crate::storage::InMemoryBackend;
 
+    /// Verifies mock storage operations succeed in default mode.
     #[test]
     fn mock_storage_always_succeed() {
         let base = Arc::new(InMemoryBackend::new());
@@ -264,6 +265,7 @@ mod tests {
         assert_eq!(mock.call_count("seal"), 1);
     }
 
+    /// Tests FailAfter behavior: succeeds N times then fails.
     #[test]
     fn mock_storage_fail_after_count() {
         let base = Arc::new(InMemoryBackend::new());
@@ -297,6 +299,7 @@ mod tests {
         assert_eq!(mock.call_count("write"), 4);
     }
 
+    /// Tests FailFor behavior: fails N times then succeeds.
     #[test]
     fn mock_storage_fail_for_count() {
         let base = Arc::new(InMemoryBackend::new());
@@ -319,6 +322,7 @@ mod tests {
         assert_eq!(mock.call_count("allocate"), 3);
     }
 
+    /// Tests AlwaysFail behavior for specified operations.
     #[test]
     fn mock_storage_always_fail() {
         let base = Arc::new(InMemoryBackend::new());
@@ -339,6 +343,7 @@ mod tests {
         assert_eq!(mock.call_count("sync"), 2);
     }
 
+    /// Tests custom predicate failure logic (e.g., fail every Nth call).
     #[test]
     fn mock_storage_custom_predicate() {
         let base = Arc::new(InMemoryBackend::new());
@@ -380,6 +385,7 @@ mod tests {
         assert_eq!(mock.call_count("read"), 6);
     }
 
+    /// Verifies reset_counters clears operation counts.
     #[test]
     fn mock_storage_reset_counters() {
         let base = Arc::new(InMemoryBackend::new());
@@ -396,6 +402,7 @@ mod tests {
         assert_eq!(mock.call_count("allocate"), 1);
     }
 
+    /// Tests changing failure behavior at runtime via set_behavior.
     #[test]
     fn mock_storage_runtime_behavior_change() {
         let base = Arc::new(InMemoryBackend::new());

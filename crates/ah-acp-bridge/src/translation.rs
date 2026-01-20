@@ -208,6 +208,7 @@ mod tests {
     };
     use serde_json::json;
 
+    /// Verifies that AgentThoughtChunk translates to Thought TaskEvent.
     #[test]
     fn test_translate_thought_chunk() {
         let notification = SessionNotification {
@@ -237,6 +238,7 @@ mod tests {
         }
     }
 
+    /// Verifies that AgentMessageChunk translates to Log TaskEvent.
     #[test]
     fn test_translate_message_chunk() {
         let notification = SessionNotification {
@@ -264,6 +266,7 @@ mod tests {
         }
     }
 
+    /// Verifies that ToolCall translates to ToolUse TaskEvent.
     #[test]
     fn test_translate_tool_call() {
         let notification = SessionNotification {
@@ -303,6 +306,7 @@ mod tests {
         }
     }
 
+    /// Verifies that completed ToolCallUpdate translates to ToolResult.
     #[test]
     fn test_translate_tool_call_update_completed() {
         let notification = SessionNotification {
@@ -344,6 +348,7 @@ mod tests {
         }
     }
 
+    /// Verifies that failed ToolCallUpdate translates to failed ToolResult.
     #[test]
     fn test_translate_tool_call_update_failed() {
         let notification = SessionNotification {
@@ -376,6 +381,7 @@ mod tests {
         }
     }
 
+    /// Verifies that permission request translates to Paused TaskState.
     #[test]
     fn test_translate_permission_request() {
         use agent_client_protocol::{
@@ -420,6 +426,7 @@ mod tests {
         }
     }
 
+    /// Verifies that unknown ACP messages preserve raw JSON in TaskEvent.
     #[test]
     fn test_translate_unknown_preserves_raw() {
         let raw = json!({
@@ -450,6 +457,7 @@ mod tests {
         }
     }
 
+    /// Verifies that TerminalCreate message produces no TaskEvents.
     #[test]
     fn test_translate_terminal_create_empty() {
         use agent_client_protocol::CreateTerminalRequest;

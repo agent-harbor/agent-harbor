@@ -14,6 +14,8 @@ mod macos {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// Verifies that the AgentFS daemon performs a handshake within 2 seconds and successfully
+    /// handles snapshot creation, branch creation, binding, and listing via the control plane.
     #[test]
     fn handshake_smoke() {
         let daemon_path = find_daemon_path();
@@ -158,6 +160,7 @@ mod macos {
 }
 
 #[cfg(not(target_os = "macos"))]
+/// Verifies that the handshake smoke test is skipped on non-macOS platforms.
 #[test]
 fn handshake_smoke() {
     use std::io::{self, Write};

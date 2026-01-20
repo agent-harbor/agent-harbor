@@ -162,6 +162,7 @@ pub fn measure_filesystem_space(path_or_pool: &str, filesystem_type: Option<&str
 mod tests {
     use super::*;
 
+    /// Verifies that size strings are correctly parsed to byte values.
     #[test]
     fn test_parse_size_to_bytes() {
         assert_eq!(parse_size_to_bytes("0"), 0);
@@ -173,6 +174,7 @@ mod tests {
         assert_eq!(parse_size_to_bytes("1TB"), 1_099_511_627_776);
     }
 
+    /// Verifies that empty and invalid size strings return zero or default.
     #[test]
     fn test_parse_size_edge_cases() {
         assert_eq!(parse_size_to_bytes(""), 0);

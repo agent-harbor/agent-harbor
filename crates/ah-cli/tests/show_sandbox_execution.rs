@@ -7,6 +7,7 @@ use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::task;
 
+/// Tests show-sandbox-execution replays backlog and exits on socket close.
 #[tokio::test]
 async fn show_execution_replays_backlog_and_exits_on_close() {
     let dir = TempDir::new().expect("tmpdir");

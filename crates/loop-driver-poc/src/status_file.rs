@@ -554,6 +554,7 @@ impl StatusFile {
 mod tests {
     use super::*;
 
+    /// Tests org-mode property line parsing extracts key-value pairs.
     #[test]
     fn test_parse_property_line() {
         assert_eq!(
@@ -569,6 +570,7 @@ mod tests {
         assert_eq!(StatusFile::parse_property_line("not a property"), None);
     }
 
+    /// Verifies checkbox parsing handles checked, unchecked, and non-checkbox lines.
     #[test]
     fn test_parse_checkbox() {
         let unchecked = StatusFile::parse_checkbox("- [ ] Do something");
@@ -592,6 +594,7 @@ mod tests {
         assert!(StatusFile::parse_checkbox("not a checkbox").is_none());
     }
 
+    /// Tests parsing a complete status file with milestones and verification.
     #[test]
     fn test_parse_simple_status_file() {
         let content = r#"#+TITLE: Test Status
@@ -660,6 +663,7 @@ mod tests {
         assert_eq!(test.status, TestStatus::Passing);
     }
 
+    /// Verifies get_current_milestone returns the milestone matching current_milestone ID.
     #[test]
     fn test_get_current_milestone() {
         let content = r#"#+TITLE: Test Status
@@ -695,6 +699,7 @@ mod tests {
         assert_eq!(current.status, MilestoneStatus::InProgress);
     }
 
+    /// Tests parsing status files with multiple milestones and mixed statuses.
     #[test]
     fn test_parse_multiple_milestones() {
         let content = r#"#+TITLE: Multi-Milestone Project
@@ -813,6 +818,7 @@ mod tests {
         assert_eq!(current.id, "M1");
     }
 
+    /// Verifies parsing verification entries with all fields and status variants.
     #[test]
     fn test_parse_verification_with_all_fields() {
         let content = r#"#+TITLE: Test

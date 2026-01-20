@@ -813,6 +813,8 @@ pub unsafe extern "C" fn agentfs_bridge_get_error_message(
 mod tests {
     use super::*;
 
+    /// Verifies that C-compatible FFI types have the expected memory layout sizes
+    /// for correct interoperability with Swift/FSKit.
     #[test]
     fn test_type_sizes() {
         // Test that our C-compatible types have expected sizes

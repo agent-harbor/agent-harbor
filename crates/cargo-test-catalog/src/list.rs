@@ -726,6 +726,7 @@ mod tests {
     // OutputFormat Tests
     // =========================================================================
 
+    /// Verifies table format parses case-insensitively.
     #[test]
     fn test_output_format_from_str_table() {
         assert_eq!(
@@ -742,12 +743,14 @@ mod tests {
         );
     }
 
+    /// Verifies json format parses case-insensitively.
     #[test]
     fn test_output_format_from_str_json() {
         assert_eq!("json".parse::<OutputFormat>().unwrap(), OutputFormat::Json);
         assert_eq!("JSON".parse::<OutputFormat>().unwrap(), OutputFormat::Json);
     }
 
+    /// Verifies markdown format parses from md or markdown.
     #[test]
     fn test_output_format_from_str_markdown() {
         assert_eq!(
@@ -768,6 +771,7 @@ mod tests {
         );
     }
 
+    /// Verifies invalid format returns error.
     #[test]
     fn test_output_format_from_str_invalid() {
         let result = "xml".parse::<OutputFormat>();
@@ -779,6 +783,7 @@ mod tests {
     // ListConfig Tests
     // =========================================================================
 
+    /// Verifies ListConfig default has table format and no long.
     #[test]
     fn test_list_config_default() {
         let config = ListConfig::default();
@@ -787,6 +792,7 @@ mod tests {
         assert!(!config.long);
     }
 
+    /// Verifies ListConfig::new sets all fields correctly.
     #[test]
     fn test_list_config_new() {
         let config = ListConfig::new(Some(PathBuf::from("/tmp/test")), OutputFormat::Json, true);
@@ -799,17 +805,20 @@ mod tests {
     // Truncation Tests
     // =========================================================================
 
+    /// Verifies short strings are not truncated.
     #[test]
     fn test_truncate_short_string() {
         assert_eq!(truncate_with_ellipsis("hello", 10), "hello");
         assert_eq!(truncate_with_ellipsis("hi", 5), "hi");
     }
 
+    /// Verifies strings at exact width are not truncated.
     #[test]
     fn test_truncate_exact_length() {
         assert_eq!(truncate_with_ellipsis("hello", 5), "hello");
     }
 
+    /// Verifies long strings are truncated with ellipsis.
     #[test]
     fn test_truncate_long_string() {
         assert_eq!(truncate_with_ellipsis("hello world", 8), "hello...");
@@ -819,6 +828,7 @@ mod tests {
         );
     }
 
+    /// Verifies very small width truncates without ellipsis.
     #[test]
     fn test_truncate_very_small_width() {
         // Edge case: width too small for ellipsis
@@ -826,6 +836,7 @@ mod tests {
         assert_eq!(truncate_with_ellipsis("hello", 2), "he");
     }
 
+    /// Verifies empty string remains empty.
     #[test]
     fn test_truncate_empty_string() {
         assert_eq!(truncate_with_ellipsis("", 10), "");
@@ -835,6 +846,7 @@ mod tests {
     // Table Format Tests
     // =========================================================================
 
+    /// Verifies table format shows message for empty entries.
     #[test]
     fn test_format_table_empty() {
         let entries: Vec<CatalogEntry> = vec![];
@@ -842,6 +854,7 @@ mod tests {
         assert!(result.contains("No tests found"));
     }
 
+    /// Verifies table format shows entry data and count.
     #[test]
     fn test_format_table_single_entry() {
         let entry = create_test_entry("test_foo", vec!["smoke"], Some("Test summary"));
@@ -858,6 +871,7 @@ mod tests {
         assert!(result.contains("Total: 1 test(s)"));
     }
 
+    /// Verifies table long mode includes details column.
     #[test]
     fn test_format_table_long_mode() {
         let entry = CatalogEntry {
@@ -891,6 +905,7 @@ mod tests {
     // JSON Format Tests
     // =========================================================================
 
+    /// Verifies JSON format returns empty array for no entries.
     #[test]
     fn test_format_json_empty() {
         let entries: Vec<CatalogEntry> = vec![];
@@ -898,6 +913,7 @@ mod tests {
         assert_eq!(result.trim(), "[]");
     }
 
+    /// Verifies JSON format produces valid JSON array.
     #[test]
     fn test_format_json_valid_array() {
         let entry = create_test_entry("test_foo", vec!["smoke"], Some("Summary"));
@@ -911,6 +927,7 @@ mod tests {
         assert_eq!(parsed.as_array().unwrap().len(), 1);
     }
 
+    /// Verifies JSON long mode includes details_markdown.
     #[test]
     fn test_format_json_long_includes_details() {
         let entry = CatalogEntry {
@@ -947,6 +964,7 @@ mod tests {
     // Markdown Format Tests
     // =========================================================================
 
+    /// Verifies markdown format has headers for empty entries.
     #[test]
     fn test_format_markdown_empty() {
         let entries: Vec<CatalogEntry> = vec![];
@@ -958,6 +976,7 @@ mod tests {
         assert!(result.contains("*Total: 0 test(s)*"));
     }
 
+    /// Verifies markdown format produces valid table structure.
     #[test]
     fn test_format_markdown_valid_table() {
         let entry = create_test_entry("test_foo", vec!["smoke"], Some("Summary"));
@@ -974,6 +993,7 @@ mod tests {
         assert!(result.contains("Summary"));
     }
 
+    /// Verifies markdown format escapes pipe characters.
     #[test]
     fn test_format_markdown_escapes_pipe() {
         let entry = CatalogEntry {
@@ -1002,6 +1022,7 @@ mod tests {
         assert!(result.contains("\\|"));
     }
 
+    /// Verifies markdown long mode includes details with br tags.
     #[test]
     fn test_format_markdown_long_mode() {
         let entry = CatalogEntry {

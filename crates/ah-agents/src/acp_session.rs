@@ -1424,6 +1424,7 @@ impl AgentActivitySource<TaskEvent> for AcpAgentSession {
 mod tests {
     use super::*;
 
+    /// Verifies default session config has expected protocol version and PTY size.
     #[test]
     fn test_config_default() {
         let config = AcpSessionConfig::default();
@@ -1432,6 +1433,7 @@ mod tests {
         assert_eq!(config.pty_rows, 40);
     }
 
+    /// Verifies session creation initializes with correct ID and state.
     #[tokio::test]
     async fn test_session_creation() {
         let config = AcpSessionConfig::default();
@@ -1444,6 +1446,7 @@ mod tests {
         assert!(!session.is_ended());
     }
 
+    /// Verifies emitted events are buffered in the session.
     #[tokio::test]
     async fn test_event_buffering() {
         let config = AcpSessionConfig::default();

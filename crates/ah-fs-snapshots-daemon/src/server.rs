@@ -1234,6 +1234,7 @@ mod tests {
         }
     }
 
+    /// Verifies that child exit status is published to the session socket.
     #[tokio::test]
     async fn exit_status_is_published_to_session_socket() {
         let tmp = tempfile::tempdir().expect("tmpdir");
@@ -1281,6 +1282,7 @@ mod tests {
         }
     }
 
+    /// Verifies that signals sent via session socket terminate the child process.
     #[tokio::test]
     async fn signal_terminates_child_via_session_socket() {
         let tmp = tempfile::tempdir().expect("tmpdir");

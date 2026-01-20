@@ -767,6 +767,7 @@ mod tests {
     use super::*;
     use crate::review_runner::{Fix, ReviewVerdict};
 
+    /// Verifies MergeResult::Success serialization and deserialization roundtrip.
     #[test]
     fn test_merge_result_serialization() {
         let result = MergeResult::Success {
@@ -786,6 +787,7 @@ mod tests {
         }
     }
 
+    /// Tests MergeResult::Conflicts serialization with conflict details.
     #[test]
     fn test_merge_result_conflicts() {
         let result = MergeResult::Conflicts {
@@ -798,6 +800,7 @@ mod tests {
         assert!(json.contains("src/config.rs"));
     }
 
+    /// Verifies ExecutionTimeline serialization preserves timestamps.
     #[test]
     fn test_execution_timeline_serialization() {
         let now = Utc::now();
@@ -816,6 +819,7 @@ mod tests {
         assert_eq!(parsed.snapshot_created_at.timestamp(), now.timestamp());
     }
 
+    /// Tests parallel speedup calculation yields expected ratio for concurrent reviews.
     #[test]
     fn test_parallel_speedup_calculation() {
         let now = Utc::now();
@@ -856,6 +860,7 @@ mod tests {
         assert!(speedup < 2.0);
     }
 
+    /// Verifies ReviewerOutputWithBranch serialization includes all fields.
     #[test]
     fn test_reviewer_output_with_branch_serialization() {
         let now = Utc::now();

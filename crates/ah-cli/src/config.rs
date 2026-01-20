@@ -225,6 +225,7 @@ mod tests {
         }
     }
 
+    /// Tests Config struct deserializes from JSON with all fields.
     #[test]
     #[serial]
     fn test_config_deserialization() {
@@ -267,6 +268,7 @@ mod tests {
         assert_eq!(config.logging.level, Some(CliLogLevel::Info));
     }
 
+    /// Tests Config subsystem accessor methods return correct values.
     #[test]
     #[serial]
     fn test_config_subsystem_access() {
@@ -338,6 +340,7 @@ mod tests {
         assert_eq!(config.logging().level, Some(CliLogLevel::Debug));
     }
 
+    /// Tests TOML config loading with system/user/repo precedence order.
     #[test]
     #[serial]
     fn test_config_toml_loading_and_precedence() {
@@ -425,6 +428,7 @@ log-level = "debug"
         assert_eq!(init_config.vcs.as_deref(), Some("git"));
     }
 
+    /// Tests admin-enforced config keys cannot be overridden by user.
     #[test]
     #[serial]
     fn test_admin_enforcement() {
@@ -501,6 +505,7 @@ multiplexer = "tmux"
         assert!(!resolved.provenance.enforced.contains("ui"));
     }
 
+    /// Tests provenance tracks which scope each config value came from.
     #[test]
     #[serial]
     fn test_provenance_tracking() {
@@ -606,6 +611,7 @@ log-level = "debug"  # overrides system
         unsafe { std::env::remove_var("AH_MULTIPLEXER") };
     }
 
+    /// Tests CLI args serialize to JSON overrides when options provided.
     #[test]
     #[serial]
     fn test_cli_serialization_with_provided_options() {
@@ -638,6 +644,7 @@ log-level = "debug"  # overrides system
         assert_eq!(json, expected);
     }
 
+    /// Tests CLI args serialize to empty JSON when no options provided.
     #[test]
     #[serial]
     fn test_cli_serialization_with_no_options() {
@@ -666,6 +673,7 @@ log-level = "debug"  # overrides system
         assert_eq!(json, expected);
     }
 
+    /// Tests CLI args serialize only provided options, skips None values.
     #[test]
     #[serial]
     fn test_cli_serialization_with_partial_options() {
@@ -697,6 +705,7 @@ log-level = "debug"  # overrides system
         assert_eq!(json, expected);
     }
 
+    /// Tests full config precedence: system < user < repo < env < CLI.
     #[test]
     #[serial]
     fn test_multi_layer_config_precedence_with_cli() {
@@ -773,6 +782,7 @@ editor = "vim"
         unsafe { std::env::remove_var("AH_FS_SNAPSHOTS") };
     }
 
+    /// Tests CLI overrides take precedence over environment variables.
     #[test]
     #[serial]
     fn test_environment_variable_overrides_with_cli() {
@@ -824,6 +834,7 @@ fs-snapshots = "zfs"
         unsafe { std::env::remove_var("AH_FS_SNAPSHOTS") };
     }
 
+    /// Tests partial CLI overrides preserve non-overridden config values.
     #[test]
     #[serial]
     fn test_cli_partial_override_behavior() {
@@ -869,6 +880,7 @@ editor = "nano"
         assert_eq!(config.tui.editor.as_deref(), Some("nano"));
     }
 
+    /// Tests CLI override with empty array replaces existing array values.
     #[test]
     #[serial]
     fn test_cli_override_with_empty_values() {
@@ -906,6 +918,7 @@ experimental-features = ["codex", "claude"]
         // Note: experimental_features not yet stored in config
     }
 
+    /// Tests full CLI-to-config integration pipeline end-to-end.
     #[test]
     #[serial]
     fn test_full_integration_cli_to_config() {
@@ -1000,6 +1013,7 @@ editor = "vim"
         unsafe { std::env::remove_var("AH_LOG_LEVEL") };
     }
 
+    /// Tests subcommand overrides produce correct JSON structure.
     #[test]
     #[serial]
     fn test_subcommand_override_structure() {
@@ -1046,6 +1060,7 @@ editor = "vim"
         // }
     }
 
+    /// Tests TUI subcommand options serialize to nested JSON config.
     #[test]
     #[serial]
     fn test_tui_subcommand_overrides() {
@@ -1087,6 +1102,7 @@ editor = "vim"
         assert_eq!(json, expected);
     }
 
+    /// Tests health subcommand options serialize to nested JSON config.
     #[test]
     #[serial]
     fn test_health_subcommand_overrides() {
@@ -1126,6 +1142,7 @@ editor = "vim"
         assert_eq!(json, expected);
     }
 
+    /// Tests subcommand with no options omits nested section from JSON.
     #[test]
     #[serial]
     fn test_subcommand_with_no_config_options() {

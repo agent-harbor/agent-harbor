@@ -72,6 +72,7 @@ fn setup_git_repo() -> Result<(TempDir, TempDir), Box<dyn std::error::Error>> {
     Ok((temp_home, repo_dir))
 }
 
+/// Verifies that VcsRepo detects git repository from nested directory.
 #[test]
 fn test_repository_detection() {
     if !check_git_available() {
@@ -91,6 +92,7 @@ fn test_repository_detection() {
     assert_eq!(vcs_repo.vcs_type(), VcsType::Git);
 }
 
+/// Verifies that current_branch returns the active branch name.
 #[test]
 fn test_current_branch() {
     if !check_git_available() {
@@ -105,6 +107,7 @@ fn test_current_branch() {
     assert_eq!(branch, "main");
 }
 
+/// Verifies that valid_branch_name rejects spaces, slashes, and @ symbols.
 #[test]
 fn test_branch_validation() {
     // Valid branch names
@@ -119,6 +122,7 @@ fn test_branch_validation() {
     assert!(!VcsRepo::valid_branch_name("feature@branch")); // @ symbol
 }
 
+/// Verifies that is_protected_branch returns true for main/master/trunk.
 #[test]
 fn test_protected_branches() {
     if !check_git_available() {
@@ -136,6 +140,7 @@ fn test_protected_branches() {
     assert!(!vcs_repo.is_protected_branch("feature-branch"));
 }
 
+/// Verifies that start_branch creates new branch and rejects protected names.
 #[test]
 fn test_start_branch() {
     if !check_git_available() {
@@ -158,6 +163,7 @@ fn test_start_branch() {
     assert!(matches!(result, Err(VcsError::ProtectedBranch(_))));
 }
 
+/// Verifies that commit_file stages and commits a file with message.
 #[test]
 fn test_commit_file() {
     if !check_git_available() {
@@ -182,6 +188,7 @@ fn test_commit_file() {
     assert!(!status.contains("test.txt"));
 }
 
+/// Verifies that branches() lists all local branches.
 #[test]
 fn test_branches() {
     if !check_git_available() {
@@ -203,6 +210,7 @@ fn test_branches() {
     assert!(branches.contains(&"branch2".to_string()));
 }
 
+/// Verifies that default_remote_http_url converts SSH URLs to HTTPS.
 #[test]
 fn test_default_remote_http_url() {
     if !check_git_available() {
@@ -244,6 +252,7 @@ fn test_default_remote_http_url() {
     assert_eq!(url, Some("https://github.com/user/repo.git".to_string()));
 }
 
+/// Verifies that VcsRepo::new returns RepositoryNotFound for non-git dirs.
 #[test]
 fn test_repository_not_found() {
     let temp_dir = TempDir::new().unwrap();
@@ -251,6 +260,7 @@ fn test_repository_not_found() {
     assert!(matches!(result, Err(VcsError::RepositoryNotFound(_))));
 }
 
+/// Verifies that start_branch returns InvalidBranchName for illegal names.
 #[test]
 fn test_invalid_branch_name() {
     if !check_git_available() {
@@ -265,6 +275,7 @@ fn test_invalid_branch_name() {
     assert!(matches!(result, Err(VcsError::InvalidBranchName(_))));
 }
 
+/// Verifies that stream_tracked_files returns all committed files.
 #[tokio::test]
 async fn test_stream_tracked_files_basic() {
     if !check_git_available() {
@@ -323,6 +334,7 @@ edition = "2021""#,
     assert!(has_cargo, "Cargo.toml should be tracked");
 }
 
+/// Verifies that stream_tracked_files returns only README.md in new repo.
 #[tokio::test]
 async fn test_stream_tracked_files_empty_repo() {
     if !check_git_available() {
@@ -345,6 +357,7 @@ async fn test_stream_tracked_files_empty_repo() {
     assert_eq!(files[0], "README.md");
 }
 
+/// Verifies that stream can be partially consumed without issues.
 #[tokio::test]
 async fn test_stream_tracked_files_partial_collection() {
     if !check_git_available() {
@@ -387,6 +400,7 @@ async fn test_stream_tracked_files_partial_collection() {
     assert!(third.ends_with(".txt") || third == "README.md");
 }
 
+/// Verifies that stream_tracked_files includes deeply nested files.
 #[tokio::test]
 async fn test_stream_tracked_files_with_nested_dirs() {
     if !check_git_available() {
@@ -427,6 +441,7 @@ async fn test_stream_tracked_files_with_nested_dirs() {
     assert!(file_names.contains(&"README.md".to_string()));
 }
 
+/// Verifies that stream_tracked_files returns empty for non-git directory.
 #[tokio::test]
 async fn test_stream_tracked_files_non_git_repo() {
     let temp_dir = TempDir::new().unwrap();
@@ -452,6 +467,7 @@ async fn test_stream_tracked_files_non_git_repo() {
     assert_eq!(files.len(), 0);
 }
 
+/// Verifies that stream_tracked_files handles missing .git directory.
 #[tokio::test]
 async fn test_stream_tracked_files_error_handling() {
     if !check_git_available() {
@@ -481,6 +497,7 @@ async fn test_stream_tracked_files_error_handling() {
     assert_eq!(files.len(), 0);
 }
 
+/// Verifies that stream_tracked_files handles 100+ files efficiently.
 #[tokio::test]
 async fn test_stream_tracked_files_large_repo() {
     if !check_git_available() {
@@ -524,6 +541,7 @@ async fn test_stream_tracked_files_large_repo() {
     assert!(file_names.contains(&"file_99.txt".to_string()));
 }
 
+/// Verifies that multiple concurrent streams return consistent results.
 #[tokio::test]
 async fn test_stream_tracked_files_concurrent_access() {
     if !check_git_available() {

@@ -1235,6 +1235,8 @@ mod tests {
     // Unit tests - pure logic tests that run without special environment
     // ------------------------------------------------------------------------
 
+    /// Verifies that BorderInfo::for_multiplexer returns correct border dimensions for each
+    /// supported multiplexer (tmux, zellij, kitty, tilix) and defaults to zero for unknown ones.
     #[test]
     fn test_border_info_for_multiplexers() {
         let tmux_borders = BorderInfo::for_multiplexer("tmux");
@@ -1258,6 +1260,8 @@ mod tests {
         assert_eq!(unknown_borders.horizontal_border_rows, 0);
     }
 
+    /// Verifies that pane sizing calculations correctly account for border overhead across
+    /// different multiplexers, ensuring two split panes fit within available terminal width.
     #[test]
     fn test_multiplexer_sizing_logic() {
         // Test border calculations for different multiplexers
@@ -1304,6 +1308,8 @@ mod tests {
         }
     }
 
+    /// Verifies that terminal size measurement returns valid positive dimensions for both
+    /// columns and rows.
     #[test]
     #[ignore = "TODO: Add support for running this in GitHub Actions CI"]
     fn test_measure_terminal_size() {

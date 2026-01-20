@@ -107,6 +107,7 @@ fn create_viewmodel_test_log(test_name: &str) -> (std::fs::File, std::path::Path
 mod viewmodel_tests {
     use super::*;
 
+    /// Verifies initial focus is on the first draft task card.
     #[test]
     fn viewmodel_initial_focus_is_draft_task_description() {
         // Test PRD requirement: "The initially focused element is the top draft task card."
@@ -114,6 +115,7 @@ mod viewmodel_tests {
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
+    /// Verifies Tab cycles through draft card controls in order.
     #[test]
     fn viewmodel_tab_navigation_cycles_through_draft_card_controls() {
         // Test PRD requirement: "TAB navigation between controls" for draft cards
@@ -168,6 +170,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies Shift+Tab cycles backward through draft card controls.
     #[test]
     fn viewmodel_shift_tab_navigation_cycles_backward_through_card_controls() {
         // Test PRD requirement: "TAB navigation between controls" (reverse direction)
@@ -217,6 +220,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies text input updates draft description correctly.
     #[test]
     fn viewmodel_text_input_updates_draft_description() {
         // Test PRD requirement: text input in draft description
@@ -245,6 +249,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies backspace removes characters from draft description.
     #[test]
     fn viewmodel_backspace_removes_characters() {
         // Test PRD requirement: backspace functionality in text input
@@ -275,6 +280,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies Shift+Enter adds newline to draft description.
     #[test]
     fn viewmodel_shift_enter_adds_newline() {
         // Test PRD requirement: "Shift+Enter creates a new line in the text area"
@@ -303,6 +309,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies Enter opens appropriate modal for each selector type.
     #[test]
     fn viewmodel_enter_opens_modal_for_selectors() {
         // Test PRD requirement: Enter key activates modal dialogs for selectors
@@ -331,6 +338,7 @@ mod viewmodel_tests {
         assert_eq!(vm.modal_state, ModalState::ModelSearch);
     }
 
+    /// Verifies Enter behavior depends on card internal focus element.
     #[test]
     fn viewmodel_enter_on_draft_card_activates_based_on_internal_focus() {
         // Test PRD requirement: Enter key on draft card activates based on internal focus
@@ -388,6 +396,7 @@ mod viewmodel_tests {
         assert!(vm.status_bar.error_message.is_some());
     }
 
+    /// Verifies double Esc required for exit, interrupted by other keys.
     #[test]
     fn viewmodel_escape_requires_double_press_to_request_exit() {
         let (mut log, log_path) = create_viewmodel_test_log("escape_double_press");
@@ -450,6 +459,7 @@ mod viewmodel_tests {
         );
     }
 
+    /// Verifies task launch fails validation without description.
     #[test]
     fn viewmodel_task_launch_validation_requires_description() {
         // Test PRD requirement: Task launch validation
@@ -464,6 +474,7 @@ mod viewmodel_tests {
         assert!(vm.status_bar.error_message.as_ref().unwrap().contains("required"));
     }
 
+    /// Verifies task launch fails validation without models selected.
     #[test]
     fn viewmodel_task_launch_validation_requires_models() {
         // Test PRD requirement: Task launch validation
@@ -489,6 +500,7 @@ mod viewmodel_tests {
         assert!(vm.status_bar.error_message.as_ref().unwrap().contains("model"));
     }
 
+    /// Verifies Ctrl+N creates new draft task and moves focus to it.
     #[test]
     fn viewmodel_ctrl_n_creates_new_draft_task() {
         // Test PRD requirement: Ctrl+N creates new draft task
@@ -514,6 +526,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies auto-save timer is set when text is typed.
     #[test]
     fn viewmodel_auto_save_timer_gets_set_on_text_input() {
         // Test PRD requirement: Auto-save functionality
@@ -540,6 +553,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies auto-save triggers after timer expires.
     #[test]
     fn viewmodel_auto_save_timer_expires_after_delay() {
         // Test PRD requirement: Auto-save timer expiration
@@ -586,6 +600,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies save completion updates state when generation matches.
     #[test]
     fn auto_save_completion_updates_saved_state_for_matching_generation() {
         let (mut vm, _rx) = create_test_view_model_with_channel();
@@ -616,6 +631,7 @@ mod viewmodel_tests {
         assert!(vm.needs_redraw);
     }
 
+    /// Verifies save completion is ignored when request ID mismatches.
     #[test]
     fn auto_save_completion_is_ignored_when_request_id_mismatch() {
         let (mut vm, _rx) = create_test_view_model_with_channel();
@@ -644,6 +660,7 @@ mod viewmodel_tests {
         assert!(!vm.needs_redraw);
     }
 
+    /// Verifies save failure sets error state and shows error message.
     #[test]
     fn auto_save_completion_sets_error_state_on_failure() {
         let (mut vm, _rx) = create_test_view_model_with_channel();
@@ -680,6 +697,7 @@ mod viewmodel_tests {
         assert!(vm.needs_redraw);
     }
 
+    /// Verifies state is Unsaved when generation has advanced past saved.
     #[test]
     fn auto_save_completion_leaves_unsaved_when_generation_has_advanced() {
         let (mut vm, _rx) = create_test_view_model_with_channel();
@@ -707,6 +725,7 @@ mod viewmodel_tests {
         assert!(vm.needs_redraw);
     }
 
+    /// Verifies Enter selects from modal and returns focus to task.
     #[test]
     fn viewmodel_enter_selects_from_modal_and_returns_focus() {
         // Test PRD requirement: Enter key selects entry from modal and returns focus to task entry
@@ -783,6 +802,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies model selection modal creates AgentSelection type.
     #[test]
     fn test_modal_input_height() {
         let mut vm = create_test_view_model();
@@ -802,6 +822,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies modal text editing with backspace and delete operations.
     #[test]
     fn test_modal_text_editing_operations() {
         let mut vm = create_test_view_model();
@@ -834,6 +855,7 @@ mod viewmodel_tests {
         assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "");
     }
 
+    /// Verifies Enter opens correct modal for each draft card button.
     #[test]
     fn test_draft_button_navigation_focus() {
         let mut vm = create_test_view_model();
@@ -1068,6 +1090,7 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies model selection modal populates with catalog agents.
     #[test]
     fn test_model_selection_modal_creation() {
         let mut vm = create_test_view_model();

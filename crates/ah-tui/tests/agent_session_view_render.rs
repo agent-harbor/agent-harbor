@@ -31,6 +31,7 @@ fn assert_snapshots_all_sizes_and_themes(
     }
 }
 
+/// Verifies basic activity cards render correctly across themes and sizes.
 #[test]
 fn renders_basic_cards_snapshot() {
     let _guard = make_settings().bind_to_scope();
@@ -61,6 +62,7 @@ fn renders_basic_cards_snapshot() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_basic", &vm);
 }
 
+/// Verifies hero card renders separated from timeline history.
 #[test]
 fn renders_hero_and_timeline_separation() {
     let _guard = make_settings().bind_to_scope();
@@ -99,6 +101,7 @@ fn renders_hero_and_timeline_separation() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_hero", &vm);
 }
 
+/// Verifies cards render dimmed when user has scrolled up.
 #[test]
 fn renders_dimmed_when_scrolled_up() {
     let _guard = make_settings().bind_to_scope();
@@ -128,6 +131,7 @@ fn renders_dimmed_when_scrolled_up() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_dimmed", &vm);
 }
 
+/// Verifies empty session state renders correctly.
 #[test]
 fn test_render_empty_state() {
     let _guard = make_settings().bind_to_scope();
@@ -135,6 +139,7 @@ fn test_render_empty_state() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_empty", &vm);
 }
 
+/// Verifies selected card displays with highlight styling.
 #[test]
 fn test_render_card_selected() {
     let _guard = make_settings().bind_to_scope();
@@ -160,6 +165,7 @@ fn test_render_card_selected() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_selected", &vm);
 }
 
+/// Verifies control box Copy button shows focus styling.
 #[test]
 fn test_render_control_box_focused() {
     let _guard = make_settings().bind_to_scope();
@@ -191,6 +197,7 @@ fn test_render_control_box_focused() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_control_focus", &vm);
 }
 
+/// Verifies control box Expand button shows focus styling.
 #[test]
 fn test_render_control_box_expand_focused() {
     let _guard = make_settings().bind_to_scope();
@@ -223,6 +230,7 @@ fn test_render_control_box_expand_focused() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_control_expand_focus", &vm);
 }
 
+/// Verifies markdown formatting renders in thought cards.
 #[test]
 fn test_render_thought_markdown() {
     let _guard = make_settings().bind_to_scope();
@@ -240,6 +248,7 @@ fn test_render_thought_markdown() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_thought_markdown", &vm);
 }
 
+/// Verifies multiline user messages render correctly.
 #[test]
 fn test_render_user_multiline() {
     let _guard = make_settings().bind_to_scope();
@@ -257,6 +266,7 @@ fn test_render_user_multiline() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_user_multiline", &vm);
 }
 
+/// Verifies running command shows stop button.
 #[test]
 fn test_render_command_stop_button() {
     let _guard = make_settings().bind_to_scope();
@@ -282,6 +292,7 @@ fn test_render_command_stop_button() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_command_stop_button", &vm);
 }
 
+/// Verifies output size indicator displays in tool card.
 #[test]
 fn test_render_output_size_indicator() {
     let _guard = make_settings().bind_to_scope();
@@ -310,6 +321,7 @@ fn test_render_output_size_indicator() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_output_size_indicator", &vm);
 }
 
+/// Verifies mixed card types (user, thought, tool, edit) render together.
 #[test]
 fn test_render_mixed_card_sequence() {
     let _guard = make_settings().bind_to_scope();
@@ -364,6 +376,7 @@ fn test_render_mixed_card_sequence() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_mixed_sequence", &vm);
 }
 
+/// Verifies many cards trigger scrolling behavior.
 #[test]
 fn test_render_viewport_overflow() {
     let _guard = make_settings().bind_to_scope();
@@ -385,6 +398,7 @@ fn test_render_viewport_overflow() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_viewport_overflow", &vm);
 }
 
+/// Verifies hero card shows thinking state correctly.
 #[test]
 fn test_render_hero_thinking() {
     let _guard = make_settings().bind_to_scope();
@@ -407,6 +421,7 @@ fn test_render_hero_thinking() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_hero_thinking", &vm);
 }
 
+/// Verifies hero card shows active tool execution.
 #[test]
 fn test_render_hero_tool_running() {
     let _guard = make_settings().bind_to_scope();
@@ -442,6 +457,7 @@ fn test_render_hero_tool_running() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_hero_tool_running", &vm);
 }
 
+/// Verifies pipeline segments render with success indicators.
 #[test]
 fn test_render_pipeline_success() {
     let _guard = make_settings().bind_to_scope();
@@ -474,6 +490,7 @@ fn test_render_pipeline_success() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_pipeline_success", &vm);
 }
 
+/// Verifies pipeline shows mixed success/failure/skipped segments.
 #[test]
 fn test_render_pipeline_partial_failure() {
     let _guard = make_settings().bind_to_scope();
@@ -501,6 +518,7 @@ fn test_render_pipeline_partial_failure() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_pipeline_partial_failure", &vm);
 }
 
+/// Verifies long commands wrap correctly in card display.
 #[test]
 fn test_render_command_wrapping() {
     let _guard = make_settings().bind_to_scope();
@@ -527,6 +545,7 @@ fn test_render_command_wrapping() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_command_wrapping", &vm);
 }
 
+/// Verifies collaborative user messages show author name.
 #[test]
 fn test_render_collaborative_user() {
     let _guard = make_settings().bind_to_scope();
@@ -542,6 +561,7 @@ fn test_render_collaborative_user() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_collaborative_user", &vm);
 }
 
+/// Verifies hero card stays pinned when user scrolls up.
 #[test]
 fn test_render_hero_pinned_scrolled() {
     let _guard = make_settings().bind_to_scope();
@@ -567,6 +587,7 @@ fn test_render_hero_pinned_scrolled() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_hero_pinned_scrolled", &vm);
 }
 
+/// Verifies all cells have background color (no transparency).
 #[test]
 fn test_background_fills_entire_area() {
     let theme = Theme::default();
@@ -595,6 +616,7 @@ fn test_background_fills_entire_area() {
     assert!(base_seen, "base color should be present in the frame");
 }
 
+/// Verifies critical context percentage shows in error color.
 #[test]
 fn test_render_footer_context_critical() {
     let theme = Theme::default();
@@ -606,6 +628,7 @@ fn test_render_footer_context_critical() {
     assert_eq!(style.fg, Some(theme.error));
 }
 
+/// Verifies hero card renders below fork tooltip when active.
 #[test]
 fn test_render_hero_below_fork() {
     let theme = Theme::default();
@@ -641,6 +664,7 @@ fn test_render_hero_below_fork() {
     );
 }
 
+/// Verifies instructions card moves up in smaller viewports.
 #[test]
 fn test_render_instructions_card_moved_up_when_space_is_tight() {
     let theme = Theme::default();
@@ -675,6 +699,7 @@ fn test_render_instructions_card_moved_up_when_space_is_tight() {
     );
 }
 
+/// Verifies text output modal renders with correct header style.
 #[test]
 fn test_render_output_modal_text() {
     let theme = Theme::default();
@@ -697,6 +722,7 @@ fn test_render_output_modal_text() {
     assert_eq!(scrim_style.bg, Some(theme.bg));
 }
 
+/// Verifies stderr modal renders with error styling.
 #[test]
 fn test_render_output_modal_stderr() {
     let theme = Theme::default();
@@ -717,6 +743,7 @@ fn test_render_output_modal_stderr() {
     assert_eq!(header_style.bg, Some(theme.bg));
 }
 
+/// Verifies binary output modal renders with appropriate header.
 #[test]
 fn test_render_output_modal_binary() {
     let theme = Theme::default();
@@ -737,6 +764,7 @@ fn test_render_output_modal_binary() {
     assert_eq!(style.fg, Some(theme.primary));
 }
 
+/// Verifies added lines use accent color, removed lines use error color.
 #[test]
 fn edit_diff_lines_use_semantic_colors() {
     let theme = Theme::default();
@@ -766,6 +794,7 @@ fn edit_diff_lines_use_semantic_colors() {
     );
 }
 
+/// Verifies fork tooltip uses theme tooltip colors.
 #[test]
 fn fork_tooltip_matches_theme_colors() {
     let theme = Theme::default();
@@ -785,6 +814,7 @@ fn fork_tooltip_matches_theme_colors() {
     assert_eq!(style.bg, Some(theme.bg));
 }
 
+/// Verifies hero card renders above instructions card.
 #[test]
 fn hero_pinned_above_instructions() {
     let theme = Theme::default();
