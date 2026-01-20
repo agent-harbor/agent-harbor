@@ -206,6 +206,12 @@ test-rust-single *args: build-rust-test-binaries
 test-rust-verbose *args: build-rust-test-binaries
     cargo nextest run --workspace --verbose {{args}}
 
+# Run Rust tests with sharding (for CI parallelization)
+# Usage: just test-rust-shard <shard> <total>
+# Example: just test-rust-shard 1 3  (runs shard 1 of 3)
+test-rust-shard shard total *args: build-rust-test-binaries
+    cargo nextest run --workspace --partition hash:{{shard}}/{{total}} {{args}}
+
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'

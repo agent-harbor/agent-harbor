@@ -528,127 +528,6 @@ This naming convention allows easy filtering of external tests versus rustdoc-di
        cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
    ```
 
-## CI Sharding with Nextest
-
-For large test suites, distributing tests across multiple CI jobs significantly reduces feedback time. Nextest supports hash-based partitioning that ensures consistent test-to-shard assignment.
-
-### Hash-Based Partitioning
-
-Split tests deterministically using the `--partition` flag:
-
-```bash
-# Split tests into 3 partitions
-cargo nextest run --partition hash:1/3  # Job 1
-cargo nextest run --partition hash:2/3  # Job 2
-cargo nextest run --partition hash:3/3  # Job 3
-```
-
-Each test is assigned to exactly one shard based on a hash of its name. This ensures:
-
-- **Determinism**: Same tests always run in the same shard
-- **Balance**: Tests are distributed evenly across shards
-- **Stability**: Adding/removing tests minimally affects other shards
-
-### Example GitHub Actions Workflow
-
-```yaml
-jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [1, 2, 3]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
-
-      - name: Install nextest
-        run: cargo install cargo-nextest --locked
-
-      - name: Run tests (partition ${{ matrix.partition }}/3)
-        run: cargo nextest run --partition hash:${{ matrix.partition }}/3
-```
-
-### Archive and Partition Workflow
-
-For maximum efficiency, build tests once and distribute the binary to shards:
-
-```yaml
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build test archive
-        run: cargo nextest archive --archive-file tests.tar.zst
-      - uses: actions/upload-artifact@v4
-        with:
-          name: test-archive
-          path: tests.tar.zst
-
-  test:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [1, 2, 3]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: test-archive
-      - name: Run tests
-        run: |
-          cargo nextest run \
-            --archive-file tests.tar.zst \
-            --partition hash:${{ matrix.partition }}/3
-```
-
-This approach:
-
-1. **Builds once**: Compilation happens in the `build` job only
-2. **Runs in parallel**: All shards start as soon as the archive is ready
-3. **Saves CI time**: No redundant compilation across shards
-
-### Catalog id_hash Field
-
-The catalog export includes an `id_hash` field for each test entry - a stable 64-bit hash of the test ID. This allows external tools to implement custom sharding logic:
-
-```json
-{
-  "entries": [
-    {
-      "id": "my_crate/lib:my_crate::tests::test_foo",
-      "id_hash": 12345678901234567890,
-      ...
-    }
-  ]
-}
-```
-
-To assign a test to shard M of N total shards using the hash:
-
-```python
-# Python example for custom sharding
-shard = (entry["id_hash"] % total_shards) + 1  # 1-indexed
-if shard == target_shard:
-    # Include this test in the current shard
-```
-
-### Choosing the Number of Shards
-
-Consider these factors when deciding on shard count:
-
-- **Test count**: More tests benefit from more shards
-- **Test duration distribution**: If a few tests are much slower, consider fewer shards
-- **CI parallelism limits**: Match shard count to available runners
-- **Overhead**: Each shard has fixed startup time; too many shards increases overhead
-
-A good starting point is 2-4 shards for medium test suites, scaling up as needed.
-
 ## Infrastructure Integration
 
 ### Just Targets
@@ -673,16 +552,21 @@ just stats-test-catalog
 
 # Display statistics in JSON format
 just stats-test-catalog-json
+
+# Run tests with sharding (for CI parallelization)
+just test-rust-shard <shard> <total>  # e.g., just test-rust-shard 1 3
 ```
 
 ### CI Integration
 
-For CI pipelines, run the lint command:
+For CI pipelines, use sharded test execution to parallelize across runners:
 
 ```bash
-# In CI workflow
-just lint-test-catalog
+# Run shard 1 of 3 total shards
+just test-rust-shard 1 3
 ```
+
+The shard count can be platform-specific based on available CI runners.
 
 ## Migrating Existing Tests
 

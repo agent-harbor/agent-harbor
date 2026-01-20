@@ -116,29 +116,57 @@ jobs:
       - name: Build the main AH Nix Package
         run: nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${{ matrix.system }}.default
 
-  test:
-    strategy:
-      matrix:
-        include:
-          - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3, microvm]
-            allowedToFail: false
-          # - name: aarch64-darwin (macOS, self-hosted)
-          #   runner: [self-hosted, nix-darwin]
-          #   allowedToFail: true
+  # Generate test matrix dynamically based on available runners per platform
+  test-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - id: generate
+        run: |
+          # Configure shards per platform (adjust these numbers based on available runners)
+          LINUX_SHARDS=8
+          MACOS_SHARDS=2
 
-    name: Rust tests | ${{ matrix.name }}
+          # Generate matrix JSON
+          matrix='{"include":['
+
+          # Linux shards
+          for i in $(seq 1 $LINUX_SHARDS); do
+            matrix+='{"name":"x86_64-linux","runner":["self-hosted","nixos","x86-64-v3","microvm"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+          done
+
+          # macOS shards
+          for i in $(seq 1 $MACOS_SHARDS); do
+            matrix+='{"name":"aarch64-darwin","runner":["self-hosted","nix-darwin"],"shard":'$i',"total":'$MACOS_SHARDS',"allowedToFail":true},'
+          done
+
+          # Remove trailing comma and close JSON
+          matrix="${matrix%,}]}"
+
+          echo "matrix=$matrix" >> $GITHUB_OUTPUT
+
+  test:
+    needs: test-matrix
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.test-matrix.outputs.matrix) }}
+
+    name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.allowedToFail }}
 
     steps:
-      - name: Test user namespace availability
+      # Linux-specific diagnostics for debugging CI runner permissions
+      - name: Test user namespace availability (Linux)
+        if: matrix.name == 'x86_64-linux'
         run: unshare -U true && echo "✅ userns OK" || echo "❌ userns blocked"
 
       - name: Test passwordless `sudo` availability
         run: sudo true && echo "✅ sudo OK" || echo "❌ sudo blocked"
 
-      - name: Investigate sudo
+      - name: Investigate sudo (Linux)
+        if: matrix.name == 'x86_64-linux'
         run: |
           set -x
           ls -l "$(command -v sudo)"
@@ -151,9 +179,6 @@ jobs:
           grep -E '^(NoNewPrivs|CapEff|CapBnd|Seccomp)' /proc/self/status
           echo "-- uid/gid maps (user namespace check) --"
           cat /proc/self/uid_map /proc/self/gid_map 2>/dev/null || true
-
-      - name: Test passwordless `sudo` availability
-        run: sudo true && echo "✅ sudo OK" || echo "❌ sudo blocked"
 
       - uses: actions/checkout@v5
         with:
@@ -172,25 +197,29 @@ jobs:
           direnv allow .
           direnv export gha > "$GITHUB_ENV"
 
-      - name: Run sandbox-fs tests to fail-fast check the CI runner permissions
+      - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: |
           cargo test -p sandbox-fs
 
       - name: Check compilation
+        if: matrix.shard == 1
         run: just check
 
-      - name: Build sandbox helper binary
+      - name: Build sandbox helper binary (Linux)
+        if: matrix.name == 'x86_64-linux'
         run: just build-sbx-helper-release
 
-      - name: Build cgroup enforcement test binaries
+      - name: Build cgroup enforcement test binaries (Linux)
+        if: matrix.name == 'x86_64-linux'
         run: just build-cgroup-tests
 
       # - run: sudo just create-test-filesystems
       #
       # - run: sudo just start-ah-fs-snapshots-daemon
 
-      - name: Run tests
-        run: just test-rust-verbose
+      - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
