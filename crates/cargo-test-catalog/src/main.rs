@@ -93,6 +93,22 @@ enum Commands {
     /// best practice rules.
     Lint(LintArgs),
 
+    /// Display statistics about the test suite.
+    ///
+    /// Shows counts and breakdowns of tests by crate, documentation status,
+    /// and other metrics useful for monitoring test coverage.
+    ///
+    /// # Example
+    ///
+    /// ```bash
+    /// # Show test suite statistics
+    /// cargo test-catalog stats
+    ///
+    /// # Show statistics in JSON format
+    /// cargo test-catalog stats --format json
+    /// ```
+    Stats(StatsArgs),
+
     /// Generate nextest filter expressions from catalog queries.
     ///
     /// This command queries the test catalog and generates a nextest-compatible
@@ -288,6 +304,28 @@ struct ResultsArgs {
     demo: bool,
 }
 
+/// Arguments for the `stats` subcommand.
+///
+/// Display statistics about the test suite.
+#[derive(Parser)]
+struct StatsArgs {
+    /// Path to the workspace root. Defaults to current directory.
+    #[arg(long, short = 'p')]
+    path: Option<String>,
+
+    /// Output format: human (default), json
+    #[arg(long, short = 'f', default_value = "human")]
+    format: String,
+
+    /// Test discovery method: source (default), rustdoc, auto.
+    ///
+    /// - `source`: Parse Rust source files directly (fast, no nightly required)
+    /// - `rustdoc`: Use pre-built rustdoc JSON files (requires `cargo test-catalog build`)
+    /// - `auto`: Try source first, fall back to rustdoc if no tests found
+    #[arg(long, short = 'd', default_value = "source")]
+    discovery: String,
+}
+
 /// Arguments for the `nextest-filter` subcommand.
 ///
 /// Generate nextest filter expressions from catalog queries. The output can be
@@ -379,6 +417,7 @@ fn run_command(command: Commands, config_path: Option<String>) -> anyhow::Result
         Commands::List(args) => run_list(args, config_path),
         Commands::Export(args) => run_export(args, config_path),
         Commands::Lint(args) => run_lint(args, config_path),
+        Commands::Stats(args) => run_stats(args, config_path),
         Commands::NextestFilter(args) => run_nextest_filter(args, config_path),
         Commands::Results(args) => run_results(args, config_path),
     }
@@ -707,6 +746,127 @@ fn run_lint(args: LintArgs, config_path: Option<String>) -> anyhow::Result<()> {
     if exit_code != LintExitCode::SUCCESS {
         // Use a custom error type that main() can detect
         return Err(LintExitError { code: exit_code }.into());
+    }
+
+    Ok(())
+}
+
+/// Display statistics about the test suite.
+///
+/// Shows counts and breakdowns of tests by crate, documentation status,
+/// and other metrics.
+fn run_stats(args: StatsArgs, config_path: Option<String>) -> anyhow::Result<()> {
+    use std::collections::HashMap;
+
+    // Load configuration
+    let (workspace_path, _catalog_config) =
+        load_command_config(args.path.as_deref(), config_path.as_deref())?;
+
+    // Discover tests based on the selected method
+    let entries = match args.discovery.as_str() {
+        "source" => discover_tests_from_source_for_lint(&workspace_path)?,
+        "rustdoc" => discover_tests_from_rustdoc_for_lint(&workspace_path)?,
+        "auto" => {
+            let source_entries = discover_tests_from_source_for_lint(&workspace_path)?;
+            if source_entries.is_empty() {
+                discover_tests_from_rustdoc_for_lint(&workspace_path)?
+            } else {
+                source_entries
+            }
+        }
+        other => {
+            anyhow::bail!(
+                "Unknown discovery method '{}'. Valid options: source, rustdoc, auto",
+                other
+            );
+        }
+    };
+
+    // Compute statistics
+    let total_tests = entries.len();
+
+    // Count tests by crate (package)
+    let mut by_crate: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        *by_crate.entry(entry.package.clone()).or_default() += 1;
+    }
+
+    // Count documented vs undocumented
+    let documented = entries
+        .iter()
+        .filter(|e| e.summary.is_some() || e.details_markdown.is_some())
+        .count();
+    let undocumented = total_tests - documented;
+
+    // Count tests with tags
+    let mut tag_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        for tag in &entry.tags {
+            *tag_counts.entry(tag.clone()).or_default() += 1;
+        }
+    }
+
+    // Count ignored tests
+    let ignored = entries.iter().filter(|e| e.attrs.ignore).count();
+
+    // Sort crates by test count (descending)
+    let mut crate_list: Vec<_> = by_crate.into_iter().collect();
+    crate_list.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // Sort tags by count (descending)
+    let mut tag_list: Vec<_> = tag_counts.into_iter().collect();
+    tag_list.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // Output based on format
+    if args.format == "json" {
+        let stats = serde_json::json!({
+            "total_tests": total_tests,
+            "documented": documented,
+            "undocumented": undocumented,
+            "ignored": ignored,
+            "by_crate": crate_list.iter().map(|(k, v)| {
+                serde_json::json!({"crate": k, "count": v})
+            }).collect::<Vec<_>>(),
+            "by_tag": tag_list.iter().map(|(k, v)| {
+                serde_json::json!({"tag": k, "count": v})
+            }).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else {
+        // Human-readable format
+        println!("Test Suite Statistics");
+        println!("=====================");
+        println!();
+        println!("Total tests: {}", total_tests);
+        println!(
+            "  Documented:   {} ({:.1}%)",
+            documented,
+            (documented as f64 / total_tests as f64) * 100.0
+        );
+        println!(
+            "  Undocumented: {} ({:.1}%)",
+            undocumented,
+            (undocumented as f64 / total_tests as f64) * 100.0
+        );
+        println!("  Ignored:      {}", ignored);
+        println!();
+        println!("Tests by crate (top 20):");
+        for (crate_name, count) in crate_list.iter().take(20) {
+            println!("  {:4} {}", count, crate_name);
+        }
+        if crate_list.len() > 20 {
+            println!("  ... and {} more crates", crate_list.len() - 20);
+        }
+        println!();
+        if !tag_list.is_empty() {
+            println!("Tests by tag:");
+            for (tag, count) in tag_list.iter().take(10) {
+                println!("  {:4} @{}", count, tag);
+            }
+            if tag_list.len() > 10 {
+                println!("  ... and {} more tags", tag_list.len() - 10);
+            }
+        }
     }
 
     Ok(())
