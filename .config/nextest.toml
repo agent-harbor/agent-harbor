@@ -35,7 +35,8 @@ access-point-daemons = { max-threads = 1 }
 # - Tests with "agentfs" in the name (covers shared_fs_tests, smoke tests, etc.)
 # - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
 # - Provider core behavior tests for AgentFS
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs)'
+# - Snapshot tests that use auto-detection (may detect AgentFS)
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot)'
 test-group = 'agentfs'
 
 [[profile.default.overrides]]
@@ -91,7 +92,7 @@ test-threads = 1
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs)'
+filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot)'
 test-group = 'agentfs'
 
 [[profile.single.overrides]]
