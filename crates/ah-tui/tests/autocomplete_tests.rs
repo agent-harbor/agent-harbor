@@ -376,6 +376,37 @@ fn workspace_terms_menu_tracks_selected_item() {
 
 /// Verifies workspace terms menu respects disabled preference.
 #[test]
+fn workspace_terms_selection_resets_to_first_item_on_typing() {
+    let mut vm = common::build_view_model_with_terms(vec![
+        "helloWorld".to_string(),
+        "helloWarehouse".to_string(),
+        "helloUniverse".to_string(),
+    ]);
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
+
+    for ch in ['h', 'e', 'l'] {
+        vm.handle_char_input(ch);
+    }
+
+    let menu_state = vm.autocomplete.menu_state().expect("workspace terms menu should open");
+    assert_eq!(menu_state.selected_index, 0);
+    assert!(menu_state.results.len() >= 2);
+
+    // Move selection down, then type another character.
+    vm.autocomplete.select_next();
+    let menu_state = vm.autocomplete.menu_state().expect("menu should remain open");
+    assert_eq!(menu_state.selected_index, 1);
+
+    vm.handle_char_input('l'); // now "hell"
+    let menu_state = vm.autocomplete.menu_state().expect("menu should remain open");
+    assert_eq!(
+        menu_state.selected_index, 0,
+        "selection should reset to the top candidate when prefix changes"
+    );
+}
+
+#[test]
 fn workspace_terms_menu_can_be_disabled() {
     let settings = Settings {
         workspace_terms_menu: Some(false),
@@ -395,7 +426,7 @@ fn workspace_terms_menu_can_be_disabled() {
         "terms menu should remain hidden when the preference is disabled"
     );
     let ghost = vm.autocomplete.ghost_state().expect("ghost text should still be available");
-    assert_eq!(ghost.completion_extension(), "helloWorld");
+    assert_eq!(ghost.completion_extension(), "loWorld");
 }
 
 /// Test that autocomplete triggers immediately after typing a single character after '/'
