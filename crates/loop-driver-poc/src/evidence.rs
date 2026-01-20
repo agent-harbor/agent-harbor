@@ -248,16 +248,19 @@ impl EvidenceCollector {
     }
 
     /// Get all recorded snapshots.
+    #[allow(dead_code)] // Public API for snapshot access
     pub fn get_snapshots(&self) -> &[SnapshotRecord] {
         &self.snapshots
     }
 
     /// Get a snapshot by ID.
+    #[allow(dead_code)] // Public API for snapshot access
     pub fn get_snapshot(&self, id: &str) -> Option<&SnapshotRecord> {
         self.snapshots.iter().find(|s| s.id == id)
     }
 
     /// Get the last snapshot taken.
+    #[allow(dead_code)] // Public API for snapshot access
     pub fn get_last_snapshot(&self) -> Option<&SnapshotRecord> {
         self.snapshots.last()
     }
