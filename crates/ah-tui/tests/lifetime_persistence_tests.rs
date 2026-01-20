@@ -31,6 +31,7 @@ fn create_test_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
 // The tests below verify session persistence and storage behavior.
 // ============================================================================
 
+/// Verifies advanced options are stored in draft card when modal closes.
 #[test]
 fn advanced_options_stored_in_draft_card_when_modal_closed() {
     let (mut log, log_path) = create_test_log("advanced_options_storage");
@@ -112,6 +113,7 @@ fn advanced_options_stored_in_draft_card_when_modal_closed() {
     writeln!(log, "✓ Test passed: Advanced options stored in draft card").expect("write log");
 }
 
+/// Verifies Ctrl+N creates fresh draft card without prior options.
 #[test]
 fn advanced_options_preserved_when_new_draft_created_after_configuring() {
     let (mut log, log_path) = create_test_log("advanced_options_preservation");
@@ -193,6 +195,7 @@ fn advanced_options_preserved_when_new_draft_created_after_configuring() {
     .expect("write log");
 }
 
+/// Verifies split mode preference changes during session.
 #[test]
 fn split_mode_preference_remembered_in_session() {
     let (mut log, log_path) = create_test_log("split_mode_memory");
@@ -260,6 +263,7 @@ fn split_mode_preference_remembered_in_session() {
     }
 }
 
+/// Verifies default split mode is None at session start.
 #[test]
 fn split_mode_none_is_session_default() {
     let (mut log, log_path) = create_test_log("split_mode_default");
@@ -280,6 +284,7 @@ fn split_mode_none_is_session_default() {
     writeln!(log, "✓ Default split mode is None").expect("write log");
 }
 
+/// Verifies each draft card maintains independent advanced options.
 #[test]
 fn advanced_options_independent_across_multiple_draft_cards() {
     let (mut log, log_path) = create_test_log("independent_advanced_options");
@@ -357,6 +362,7 @@ fn advanced_options_independent_across_multiple_draft_cards() {
     .expect("write log");
 }
 
+/// Verifies session settings are not persisted to disk.
 #[test]
 fn session_persistence_does_not_write_to_disk() {
     let (mut log, _log_path) = create_test_log("no_disk_persistence");
@@ -387,6 +393,7 @@ fn session_persistence_does_not_write_to_disk() {
     // implementation details in the status document.
 }
 
+/// Verifies Ctrl+Enter opens advanced options from textarea.
 #[test]
 fn keyboard_shortcuts_work_from_textarea() {
     let (mut log, log_path) = create_test_log("keyboard_shortcuts_textarea");
@@ -447,6 +454,7 @@ fn keyboard_shortcuts_work_from_textarea() {
     }
 }
 
+/// Verifies advanced options are consistent across all launch methods.
 #[test]
 fn launch_methods_use_consistent_advanced_options() {
     let (mut log, log_path) = create_test_log("consistent_launch_methods");
@@ -504,6 +512,7 @@ fn launch_methods_use_consistent_advanced_options() {
 // Tests for advanced options saved via keyboard shortcuts
 // ============================================================================
 
+/// Verifies character shortcuts (t,s,h,v,T,S,H,V) save advanced options with task.
 #[test]
 fn advanced_options_saved_via_character_shortcuts_with_task_input() {
     let (mut log, log_path) = create_test_log("advanced_options_char_shortcuts_with_input");
@@ -598,6 +607,7 @@ fn advanced_options_saved_via_character_shortcuts_with_task_input() {
     .expect("write log");
 }
 
+/// Verifies character shortcuts save advanced options even without task input.
 #[test]
 fn advanced_options_saved_via_character_shortcuts_without_task_input() {
     let (mut log, log_path) = create_test_log("advanced_options_char_shortcuts_no_input");
@@ -693,6 +703,7 @@ fn advanced_options_saved_via_character_shortcuts_without_task_input() {
     .expect("write log");
 }
 
+/// Verifies advanced options persist across multiple modal open/close cycles.
 #[test]
 fn advanced_options_persist_across_multiple_modal_openings() {
     let (mut log, log_path) = create_test_log("advanced_options_persist_multiple_openings");

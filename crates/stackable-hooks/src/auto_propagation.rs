@@ -369,6 +369,8 @@ fn init_auto_propagation() {
 mod tests {
     use super::*;
 
+    /// Verifies that enable/disable auto-propagation functions can be called
+    /// without crashing or deadlocking.
     #[test]
     fn test_enable_disable() {
         disable_auto_propagation();

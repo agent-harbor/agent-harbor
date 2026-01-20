@@ -1379,6 +1379,7 @@ mod tests {
     use ah_core::RestApiClient;
     use ah_domain_types::AgentSoftware;
 
+    /// Verifies that a properly configured task launches successfully and returns the expected task ID.
     #[tokio::test]
     async fn mock_client_launches_successful_task() {
         let client = MockRestClient::new();
@@ -1411,6 +1412,7 @@ mod tests {
         assert_eq!(result.session_ids().unwrap()[0], "test-task-id");
     }
 
+    /// Verifies that the TaskLaunchParams builder rejects tasks with empty descriptions.
     #[tokio::test]
     async fn mock_client_validates_empty_description() {
         let result = TaskLaunchParams::builder()
@@ -1439,6 +1441,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), "Task description cannot be empty");
     }
 
+    /// Verifies that the TaskLaunchParams builder rejects tasks with no agent models selected.
     #[tokio::test]
     async fn mock_client_validates_empty_models() {
         let result = TaskLaunchParams::builder()
@@ -1457,6 +1460,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), "At least one model must be selected");
     }
 
+    /// Verifies that the mock client correctly simulates task launch failures when configured to do so.
     #[tokio::test]
     async fn mock_client_handles_simulated_failures() {
         let client = MockRestClient::with_failures(true);
@@ -1489,6 +1493,7 @@ mod tests {
         assert_eq!(result.error().unwrap(), "Simulated task launch failure");
     }
 
+    /// Verifies that a newly created mock client starts with empty task and draft lists.
     #[tokio::test]
     async fn mock_client_get_initial_tasks() {
         let client = MockRestClient::new();
@@ -1499,6 +1504,7 @@ mod tests {
         assert_eq!(tasks.len(), 0);
     }
 
+    /// Verifies that the mock client returns the expected set of predefined mock repositories.
     #[tokio::test]
     async fn mock_client_list_repositories() {
         let client = MockRestClient::new();
@@ -1510,6 +1516,7 @@ mod tests {
         assert_eq!(repos[2].display_name, "myapp/mobile");
     }
 
+    /// Verifies that branches are returned correctly for known repositories and empty for unknown ones.
     #[tokio::test]
     async fn mock_client_get_repository_branches() {
         let client = MockRestClient::new();

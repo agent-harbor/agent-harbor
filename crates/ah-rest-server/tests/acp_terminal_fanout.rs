@@ -78,6 +78,7 @@ async fn read_response(
     panic!("response {target_id} not found");
 }
 
+/// Verifies terminal/follow replays backlog and streams live updates.
 #[tokio::test]
 async fn terminal_follow_replays_backlog_and_live_to_transport() {
     let controller = TestTaskController::new();

@@ -164,6 +164,7 @@ mod tests {
     use super::*;
     use tempfile::NamedTempFile;
 
+    /// Verifies replay_ahr_file handles empty files without errors.
     #[test]
     fn test_replay_empty_file() {
         let temp_file = NamedTempFile::new().unwrap();
@@ -176,6 +177,7 @@ mod tests {
         assert_eq!(replay.total_bytes, 0);
     }
 
+    /// Verifies replay_ahr_file returns error for non-existent files.
     #[test]
     fn test_replay_invalid_file() {
         // Try to replay a non-existent file

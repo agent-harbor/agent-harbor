@@ -743,6 +743,7 @@ impl AgentExecutor for GeminiAgent {
 mod tests {
     use super::*;
 
+    /// Verifies version parsing from "gemini X.Y.Z" format.
     #[test]
     fn test_parse_version() {
         let output = "gemini 1.0.0";
@@ -752,6 +753,7 @@ mod tests {
         assert_eq!(version.version, "1.0.0");
     }
 
+    /// Verifies version parsing from "gemini version X.Y.Z" format.
     #[test]
     fn test_parse_version_with_prefix() {
         let output = "gemini version 0.2.2";
@@ -761,6 +763,7 @@ mod tests {
         assert_eq!(version.version, "0.2.2");
     }
 
+    /// Verifies version parsing from bare version number string.
     #[test]
     fn test_parse_version_simple() {
         let output = "1.2.3";
@@ -770,12 +773,14 @@ mod tests {
         assert_eq!(version.version, "1.2.3");
     }
 
+    /// Verifies agent name returns "gemini".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = GeminiAgent::new();
         assert_eq!(agent.name(), "gemini");
     }
 
+    /// Verifies config directory is ~/.gemini under home.
     #[tokio::test]
     async fn test_config_dir() {
         let agent = GeminiAgent::new();
@@ -784,6 +789,7 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.gemini"));
     }
 
+    /// Verifies gemini-api-key auth type detected from settings.json.
     #[tokio::test]
     async fn test_get_auth_type_gemini_api_key() {
         let agent = GeminiAgent::new();
@@ -813,6 +819,7 @@ mod tests {
         assert_eq!(auth_type, Some("gemini-api-key".to_string()));
     }
 
+    /// Verifies vertex-ai auth type detected from settings.json.
     #[tokio::test]
     async fn test_get_auth_type_vertex_ai() {
         let agent = GeminiAgent::new();
@@ -842,6 +849,7 @@ mod tests {
         assert_eq!(auth_type, Some("vertex-ai".to_string()));
     }
 
+    /// Verifies None returned when settings.json does not exist.
     #[tokio::test]
     async fn test_get_auth_type_no_settings() {
         let agent = GeminiAgent::new();
@@ -852,6 +860,7 @@ mod tests {
         assert_eq!(auth_type, None);
     }
 
+    /// Verifies error returned for malformed settings.json.
     #[tokio::test]
     async fn test_get_auth_type_malformed_settings() {
         let agent = GeminiAgent::new();
@@ -869,6 +878,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies credential_paths includes all Gemini credential files.
     #[test]
     fn test_credential_paths() {
         let agent = GeminiAgent::new();
@@ -881,6 +891,7 @@ mod tests {
 
     // Tests for detect_auth_details_sync method
 
+    /// Verifies GEMINI_API_KEY detected as auth method and source.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_gemini_api_key() {
@@ -919,6 +930,7 @@ mod tests {
         assert_eq!(auth_source, "GEMINI_API_KEY");
     }
 
+    /// Verifies GOOGLE_API_KEY detected as vertex-ai auth source.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_vertex_ai() {
@@ -954,6 +966,7 @@ mod tests {
         assert_eq!(auth_source, "GOOGLE_API_KEY");
     }
 
+    /// Verifies oauth_creds.json detected as oauth-personal auth source.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_oauth_personal() {
@@ -991,6 +1004,7 @@ mod tests {
         assert_eq!(auth_source, oauth_creds_path.to_string_lossy());
     }
 
+    /// Verifies "configured but invalid" when auth type set but source missing.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_configured_but_invalid() {
@@ -1028,6 +1042,7 @@ mod tests {
         assert_eq!(auth_source, "configured but invalid");
     }
 
+    /// Verifies GEMINI_API_KEY fallback detection without settings.json.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_fallback_gemini_api_key() {
@@ -1048,6 +1063,7 @@ mod tests {
         assert_eq!(auth_source, "GEMINI_API_KEY");
     }
 
+    /// Verifies GOOGLE_API_KEY fallback detection without settings.json.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_fallback_google_api_key() {
@@ -1068,6 +1084,7 @@ mod tests {
         assert_eq!(auth_source, "GOOGLE_API_KEY");
     }
 
+    /// Verifies OAuth fallback detection from oauth_creds.json.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_fallback_oauth() {
@@ -1095,6 +1112,7 @@ mod tests {
         assert_eq!(auth_source, oauth_creds_path.to_string_lossy());
     }
 
+    /// Verifies "Unknown" returned when no auth credentials available.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_no_auth() {
@@ -1119,6 +1137,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies "Unknown" returned when HOME env var is missing.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_no_home() {
@@ -1133,6 +1152,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies fallback to env vars when settings.json is malformed.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_malformed_settings() {
@@ -1159,6 +1179,7 @@ mod tests {
         assert_eq!(auth_source, "GEMINI_API_KEY");
     }
 
+    /// Verifies "configured but invalid" for unrecognized auth type.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_auth_details_sync_unknown_auth_type() {
@@ -1315,6 +1336,7 @@ mod tests {
         }
     }
 
+    /// Verifies status reports unavailable when Gemini CLI is not found.
     #[tokio::test]
     async fn test_get_gemini_status_agent_not_found() {
         let mock_agent = MockGeminiAgent::new().with_not_found();
@@ -1331,6 +1353,7 @@ mod tests {
         );
     }
 
+    /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
     async fn test_get_gemini_status_timeout() {
         let mock_agent = MockGeminiAgent::new().with_timeout();
@@ -1347,6 +1370,7 @@ mod tests {
         );
     }
 
+    /// Verifies status reports version detection failure error.
     #[tokio::test]
     async fn test_get_gemini_status_version_detection_failed() {
         let mock_agent = MockGeminiAgent::new().with_failure();
@@ -1363,6 +1387,7 @@ mod tests {
         );
     }
 
+    /// Verifies successful status with version and gemini-api-key auth.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_gemini_status_successful_with_auth() {
@@ -1386,6 +1411,7 @@ mod tests {
         assert_eq!(status.error, None);
     }
 
+    /// Verifies status shows available but not authenticated.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_gemini_status_successful_no_auth() {
@@ -1410,6 +1436,7 @@ mod tests {
         assert_eq!(status.error, None);
     }
 
+    /// Verifies status with vertex-ai auth from GOOGLE_API_KEY.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_gemini_status_with_vertex_ai_auth() {
@@ -1449,6 +1476,7 @@ mod tests {
         assert_eq!(status.error, None);
     }
 
+    /// Verifies status with oauth-personal auth from oauth_creds.json.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_gemini_status_with_oauth_auth() {
@@ -1485,6 +1513,7 @@ mod tests {
 
     // MCP configuration tests
 
+    /// Verifies HTTP MCP server config written with httpUrl field.
     #[tokio::test]
     async fn test_configure_mcp_servers_http() {
         let agent = GeminiAgent::new();
@@ -1531,6 +1560,7 @@ mod tests {
         assert_eq!(settings["mcpServers"]["http-server"]["trust"], true);
     }
 
+    /// Verifies SSE MCP server config written with url field.
     #[tokio::test]
     async fn test_configure_mcp_servers_sse() {
         let agent = GeminiAgent::new();
@@ -1574,6 +1604,7 @@ mod tests {
         assert_eq!(settings["mcpServers"]["sse-server"]["trust"], false);
     }
 
+    /// Verifies stdio MCP server config with command, args, and cwd.
     #[tokio::test]
     async fn test_configure_mcp_servers_stdio() {
         let agent = GeminiAgent::new();
@@ -1634,6 +1665,7 @@ mod tests {
         assert_eq!(settings["mcpServers"]["stdio-server"]["trust"], true);
     }
 
+    /// Verifies existing MCP servers preserved when adding new ones.
     #[tokio::test]
     async fn test_configure_mcp_servers_preserves_existing() {
         let agent = GeminiAgent::new();
@@ -1703,6 +1735,7 @@ mod tests {
         assert_eq!(settings["someOtherSetting"], "value");
     }
 
+    /// Verifies existing MCP server config updated with new values.
     #[tokio::test]
     async fn test_configure_mcp_servers_updates_existing() {
         let agent = GeminiAgent::new();
@@ -1761,6 +1794,7 @@ mod tests {
         );
     }
 
+    /// Verifies multiple MCP servers configured with default timeout.
     #[tokio::test]
     async fn test_configure_mcp_servers_multiple() {
         let agent = GeminiAgent::new();
@@ -1841,6 +1875,7 @@ mod tests {
         );
     }
 
+    /// Verifies prepare_launch includes --allowed-mcp-server-names flag.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_servers() {
         let agent = GeminiAgent::new();
@@ -1918,6 +1953,7 @@ mod tests {
         }
     }
 
+    /// Verifies no --allowed-mcp-server-names when no servers configured.
     #[tokio::test]
     async fn test_prepare_launch_without_mcp_servers() {
         let agent = GeminiAgent::new();

@@ -49,6 +49,8 @@ pub struct AuditEntry {
 mod tests {
     use super::*;
 
+    /// Verifies that Message variants can be serialized to JSON and deserialized back
+    /// with all fields preserved correctly.
     #[test]
     fn test_message_serialization() {
         let request = Message::FilesystemRequest(FilesystemRequest {

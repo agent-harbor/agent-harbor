@@ -41,6 +41,8 @@ fn write_log(test_name: &str) -> PathBuf {
     path
 }
 
+/// Verifies that the registry correctly identifies an adapter whose `supports_origin`
+/// method returns true for the given login selector URL.
 #[test]
 fn registry_detects_matching_adapter() {
     let _log_path = write_log("registry_detects_matching_adapter");
@@ -56,6 +58,8 @@ fn registry_detects_matching_adapter() {
     assert_eq!(matches[0].id(), ID_CODEX);
 }
 
+/// Verifies that when multiple adapters match the same origin, `detect_one` returns
+/// one of them (rather than failing) so callers receive a valid adapter.
 #[test]
 fn registry_warns_and_returns_first_when_multiple_match() {
     let _log_path = write_log("registry_warns_and_returns_first_when_multiple_match");
@@ -74,6 +78,8 @@ fn registry_warns_and_returns_first_when_multiple_match() {
     assert!(chosen.id() == ID_CODEX || chosen.id() == ID_CURSOR);
 }
 
+/// Verifies that the default registry includes all built-in provider adapters
+/// (Codex, Copilot, Cursor, and Jules).
 #[test]
 fn default_registry_contains_expected_adapters() {
     let _log_path = write_log("default_registry_contains_expected_adapters");
@@ -85,6 +91,8 @@ fn default_registry_contains_expected_adapters() {
     assert!(ids.contains(&ID_JULES));
 }
 
+/// Verifies that the default registry correctly maps each provider's known hostname
+/// to its corresponding adapter (chatgpt.com -> Codex, copilot.github.com -> Copilot, etc.).
 #[test]
 fn default_registry_detects_by_host() {
     let _log_path = write_log("default_registry_detects_by_host");
@@ -103,6 +111,8 @@ fn default_registry_detects_by_host() {
     assert!(jules.iter().any(|a| a.id() == ID_JULES));
 }
 
+/// Verifies that `driver_config` produces a payload containing the provider ID, task ID,
+/// workspace, instructions, and extra fields from the given `ProviderParams`.
 #[test]
 fn driver_payload_includes_provider_and_task() {
     let _log_path = write_log("driver_payload_includes_provider_and_task");
@@ -123,6 +133,8 @@ fn driver_payload_includes_provider_and_task() {
     assert_eq!(cfg.payload["extra"]["hint"], true);
 }
 
+/// Verifies that `decode_provider_event` correctly parses a `DriverEvent::Custom` with
+/// `type: "provider"` into a `ProviderEvent::Stage` variant with the expected fields.
 #[test]
 fn provider_events_decode_from_driver_custom() {
     let _log_path = write_log("provider_events_decode_from_driver_custom");
@@ -145,6 +157,8 @@ fn provider_events_decode_from_driver_custom() {
     }
 }
 
+/// Verifies that `decode_provider_event` correctly parses `type: "stream"` and `type: "result"`
+/// events into their respective `ProviderEvent::Stream` and `ProviderEvent::Result` variants.
 #[test]
 fn stream_and_result_events_are_detected() {
     let _log_path = write_log("stream_and_result_events_are_detected");

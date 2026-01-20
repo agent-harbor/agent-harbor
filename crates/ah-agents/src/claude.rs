@@ -927,6 +927,7 @@ mod tests {
 
     use super::*;
 
+    /// Verifies version parsing from "claude version X.Y.Z" format.
     #[test]
     fn test_parse_version() {
         let output = "claude version 2.0.15";
@@ -936,6 +937,7 @@ mod tests {
         assert_eq!(version.version, "2.0.15");
     }
 
+    /// Verifies version parsing from bare version number string.
     #[test]
     fn test_parse_version_simple() {
         let output = "2.0.15";
@@ -945,12 +947,14 @@ mod tests {
         assert_eq!(version.version, "2.0.15");
     }
 
+    /// Verifies agent name returns "claude".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = ClaudeAgent::new();
         assert_eq!(agent.name(), "claude");
     }
 
+    /// Verifies config directory is ~/.claude under home.
     #[tokio::test]
     async fn test_config_dir() {
         let agent = ClaudeAgent::new();
@@ -959,6 +963,7 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.claude"));
     }
 
+    /// Verifies access token extraction from OAuth credentials JSON.
     #[tokio::test]
     async fn test_extract_access_token() {
         let agent = ClaudeAgent::new();
@@ -983,6 +988,7 @@ mod tests {
         assert!(result_invalid.is_err());
     }
 
+    /// Verifies OAuth credentials JSON deserialization.
     #[test]
     fn test_parse_oauth_credentials() {
         let json_str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test-token","refreshToken":"refresh-token","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
@@ -994,6 +1000,7 @@ mod tests {
         );
     }
 
+    /// Verifies parsing of real Claude credentials format with full tokens.
     #[test]
     fn test_parse_real_claude_credentials() {
         // Test with the real format from the user's example
@@ -1006,6 +1013,7 @@ mod tests {
         );
     }
 
+    /// Verifies credentials retrieval from ~/.claude/.credentials.json on Linux.
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_retrieve_credentials_linux_primary_location() {
@@ -1030,6 +1038,7 @@ mod tests {
         assert_eq!(creds.unwrap(), test_creds);
     }
 
+    /// Verifies credentials retrieval from ~/.config/claude on Linux.
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_retrieve_credentials_linux_config_location() {
@@ -1054,6 +1063,7 @@ mod tests {
         assert_eq!(creds.unwrap(), test_creds);
     }
 
+    /// Verifies ~/.claude takes precedence over ~/.config/claude for credentials.
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_retrieve_credentials_linux_prefers_primary() {
@@ -1084,6 +1094,7 @@ mod tests {
         assert_eq!(creds.unwrap(), primary_creds);
     }
 
+    /// Verifies None returned when no credentials files exist.
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_retrieve_credentials_linux_missing() {
@@ -1099,6 +1110,7 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
+    /// Verifies credential_paths includes both .claude and .config/claude paths.
     #[test]
     fn test_credential_paths() {
         let agent = ClaudeAgent::new();
@@ -1109,6 +1121,7 @@ mod tests {
         assert!(paths.contains(&PathBuf::from(".config/claude/.credentials.json")));
     }
 
+    /// Verifies prepare_launch fails with helpful error when no credentials exist.
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn test_prepare_launch_fails_without_credentials() {
@@ -1157,6 +1170,7 @@ mod tests {
         }
     }
 
+    /// Verifies status reports unavailable when Claude CLI is not found.
     #[serial_test::serial(env)]
     async fn test_get_claude_status_agent_not_found() {
         use crate::test_support::EnvVarGuard;
@@ -1181,6 +1195,7 @@ mod tests {
         assert!(status.error.unwrap().contains("Claude CLI not found"));
     }
 
+    /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
     async fn test_get_claude_status_timeout() {
         use std::time::Duration;
@@ -1243,6 +1258,7 @@ mod tests {
         assert!(status.error.unwrap().contains("timed out"));
     }
 
+    /// Verifies ANTHROPIC_API_KEY detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
@@ -1261,6 +1277,7 @@ mod tests {
         assert_eq!(auth_method, "ANTHROPIC_API_KEY environment variable");
     }
 
+    /// Verifies ANTHROPIC_API_KEY_FILE detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
@@ -1279,6 +1296,7 @@ mod tests {
         assert_eq!(auth_method, "ANTHROPIC_API_KEY_FILE");
     }
 
+    /// Verifies Claude OAuth credentials detected as auth method.
     #[tokio::test]
     async fn test_detect_auth_method_claude_oauth() {
         use std::fs;
@@ -1314,6 +1332,7 @@ mod tests {
         assert_eq!(auth_method, "Claude Code OAuth");
     }
 
+    /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no authentication methods available
@@ -1332,6 +1351,7 @@ mod tests {
         assert_eq!(auth_method, "Unknown");
     }
 
+    /// Verifies ANTHROPIC_API_KEY detected as auth source.
     #[tokio::test]
     async fn test_detect_auth_source_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
@@ -1350,6 +1370,7 @@ mod tests {
         assert_eq!(auth_source, "ANTHROPIC_API_KEY");
     }
 
+    /// Verifies ANTHROPIC_API_KEY_FILE path detected as auth source.
     #[tokio::test]
     async fn test_detect_auth_source_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
@@ -1371,6 +1392,7 @@ mod tests {
         );
     }
 
+    /// Verifies macOS Keychain detected as OAuth auth source.
     #[tokio::test]
     async fn test_detect_auth_source_claude_oauth_macos() {
         // Mock agent that simulates macOS Keychain authentication source
@@ -1389,6 +1411,7 @@ mod tests {
         assert_eq!(auth_source, "macOS Keychain (Claude Code-credentials)");
     }
 
+    /// Verifies credentials file path detected as OAuth auth source on Linux.
     #[tokio::test]
     async fn test_detect_auth_source_claude_oauth_linux() {
         use std::fs;
@@ -1432,6 +1455,7 @@ mod tests {
         assert!(auth_source.contains(".claude/.credentials.json"));
     }
 
+    /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no authentication sources available
@@ -1450,6 +1474,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies successful status with version and authentication details.
     #[tokio::test]
     async fn test_get_claude_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
@@ -1541,6 +1566,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
     async fn test_get_claude_status_no_auth() {
         struct TestClaudeAgentNoAuth;
@@ -1614,6 +1640,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies status reports authentication check failure in error field.
     #[tokio::test]
     async fn test_get_claude_status_authentication_error() {
         struct TestClaudeAgentAuthError;
@@ -1692,6 +1719,7 @@ mod tests {
         assert!(status.error.unwrap().contains("Authentication check failed"));
     }
 
+    /// Verifies MCP HTTP server config written to mcp-config.json.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_http_server() {
         use crate::mcp_config::McpServerConfig;
@@ -1761,6 +1789,7 @@ mod tests {
         );
     }
 
+    /// Verifies MCP SSE server config written to mcp-config.json.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_sse_server() {
         use crate::mcp_config::McpServerConfig;
@@ -1819,6 +1848,7 @@ mod tests {
         assert!(config_content.contains("sse://localhost:9090/stream"));
     }
 
+    /// Verifies MCP stdio server config written to mcp-config.json.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_stdio_server() {
         use crate::mcp_config::McpServerConfig;
@@ -1878,6 +1908,7 @@ mod tests {
         assert!(config_content.contains("server.js"));
     }
 
+    /// Verifies MCP server environment variables included in config.
     #[tokio::test]
     async fn test_prepare_launch_with_mcp_env_vars() {
         use crate::mcp_config::McpServerConfig;
@@ -1946,6 +1977,7 @@ mod tests {
         assert!(config_content.contains("test-key-123"));
     }
 
+    /// Verifies multiple MCP servers of different types in config.
     #[tokio::test]
     async fn test_prepare_launch_with_multiple_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
@@ -2032,6 +2064,7 @@ mod tests {
         assert!(config_content.contains("\"sse\""));
     }
 
+    /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
     async fn test_prepare_launch_without_mcp_servers() {
         use tempfile::TempDir;

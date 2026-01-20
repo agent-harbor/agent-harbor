@@ -443,6 +443,7 @@ pub async fn intercept_terminal_create(
 mod tests {
     use super::*;
 
+    /// Verifies non-terminal messages return None from intercept.
     #[test]
     fn test_intercept_non_terminal_returns_none() {
         // Create a non-terminal message
@@ -489,6 +490,7 @@ mod tests {
         });
     }
 
+    /// Verifies SessionHandler returns SandboxCommandStarted event data.
     #[test]
     fn test_session_handler_on_execution_start() {
         // Create a SessionHandler
@@ -529,6 +531,7 @@ mod tests {
         });
     }
 
+    /// Verifies AccessPointHandler rewrites params to ah command.
     #[test]
     fn test_access_point_handler_on_execution_start() {
         // Create an AccessPointHandler
@@ -566,6 +569,7 @@ mod tests {
         });
     }
 
+    /// Verifies intercept result contains handler-provided data.
     #[test]
     fn test_intercept_result_has_handler_data() {
         // Create a terminal/create message

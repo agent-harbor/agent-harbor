@@ -1633,6 +1633,7 @@ mod tests {
         }
     }
 
+    /// Tests CLI parses extended task flags like --agent, --model, --delivery.
     #[test]
     fn parse_extended_task_flags() {
         let cli = crate::Cli::try_parse_from([
@@ -1685,6 +1686,7 @@ mod tests {
         }
     }
 
+    /// Tests agent selection converts to AgentChoice and rejects cloud agents.
     #[test]
     fn test_agent_choice_conversion_and_cloud_rejection() {
         let args = base_task_args();
@@ -1737,6 +1739,7 @@ mod tests {
         }
     }
 
+    /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).
     #[test]
     fn test_parse_push_to_remote_flag_truthy() {
         assert!(parse_push_to_remote_flag("1").unwrap());
@@ -1747,6 +1750,7 @@ mod tests {
         assert!(parse_push_to_remote_flag("True").unwrap());
     }
 
+    /// Tests parse_push_to_remote_flag handles falsy values (0, false, no, n).
     #[test]
     fn test_parse_push_to_remote_flag_falsy() {
         assert!(!parse_push_to_remote_flag("0").unwrap());
@@ -1757,6 +1761,7 @@ mod tests {
         assert!(!parse_push_to_remote_flag("False").unwrap());
     }
 
+    /// Tests parse_push_to_remote_flag rejects invalid values.
     #[test]
     fn test_parse_push_to_remote_flag_invalid() {
         assert!(parse_push_to_remote_flag("maybe").is_err());
@@ -1764,6 +1769,7 @@ mod tests {
         assert!(parse_push_to_remote_flag("").is_err());
     }
 
+    /// Tests task create records workspace metadata in database.
     #[test]
     fn integration_task_records_workspace_metadata() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
@@ -1808,6 +1814,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests TaskCreateArgs builder sets all fields correctly.
     #[test]
     fn test_task_create_args_builder() {
         let args = TaskCreateArgs {
@@ -1826,6 +1833,7 @@ mod tests {
         assert!(args.non_interactive);
     }
 
+    /// Tests get_prompt_content returns content from --prompt option.
     #[tokio::test]
     async fn test_get_prompt_content_from_prompt_option() {
         let temp_dir = TempDir::new().unwrap();
@@ -1845,6 +1853,7 @@ mod tests {
         std::env::set_current_dir(original_dir).unwrap();
     }
 
+    /// Tests get_prompt_content reads content from --prompt-file.
     #[tokio::test]
     async fn test_get_prompt_content_from_file() {
         let temp_dir = TempDir::new().unwrap();
@@ -1864,6 +1873,7 @@ mod tests {
         assert_eq!(content, Some("Task content from file".to_string()));
     }
 
+    /// Verifies --prompt and --prompt-file are mutually exclusive.
     #[test]
     fn test_cli_args_mutually_exclusive() {
         // Test that clap properly rejects mutually exclusive --prompt and --prompt-file
@@ -1882,6 +1892,7 @@ mod tests {
         assert!(args1.prompt.is_some() && args1.prompt_file.is_some());
     }
 
+    /// Tests get_prompt_content returns error for non-existent file.
     #[tokio::test]
     async fn test_get_prompt_content_file_not_found() {
         let temp_dir = TempDir::new().unwrap();
@@ -1903,6 +1914,7 @@ mod tests {
         std::env::set_current_dir(original_dir).unwrap();
     }
 
+    /// Verifies empty task content is detected as invalid.
     #[test]
     fn test_task_validation_empty_content() {
         let _args = TaskCreateArgs {
@@ -1917,6 +1929,7 @@ mod tests {
         assert!(empty_content.trim().is_empty());
     }
 
+    /// Verifies whitespace-only task content is detected as invalid.
     #[test]
     fn test_task_validation_whitespace_only() {
         let _args = TaskCreateArgs {
@@ -1931,6 +1944,7 @@ mod tests {
         assert!(whitespace_content.trim().is_empty());
     }
 
+    /// Tests branch name validation accepts valid names, rejects invalid.
     #[test]
     fn test_branch_name_validation_regex() {
         use ah_repo::VcsRepo;
@@ -1948,6 +1962,7 @@ mod tests {
         assert!(!VcsRepo::valid_branch_name("")); // empty
     }
 
+    /// Tests branch name validation and primary branch protection.
     #[tokio::test]
     async fn test_validate_branch_name_and_primary_guard() {
         TaskCreateArgs::validate_branch_name("feat-123").unwrap();
@@ -1962,6 +1977,7 @@ mod tests {
         assert!(!TaskCreateArgs::is_primary_branch(&repo, "topic"));
     }
 
+    /// Tests protected branch detection for main, master, trunk, default.
     #[test]
     fn test_main_branch_protection() {
         use ah_repo::VcsType;
@@ -1981,6 +1997,7 @@ mod tests {
         assert!(!protected.contains(&"develop"));
     }
 
+    /// Tests task files and metadata commits options validation.
     #[test]
     fn test_create_task_files_options_validation() {
         // Valid yes/yes
@@ -2006,6 +2023,7 @@ mod tests {
         assert!(err.to_string().contains("--create-metadata-commits cannot be 'no'"));
     }
 
+    /// Tests devshell validation fails when flake.nix is missing.
     #[tokio::test]
     async fn test_devshell_validation_no_flake() {
         let temp_dir = TempDir::new().unwrap();
@@ -2034,6 +2052,7 @@ mod tests {
         std::env::set_current_dir(original_dir).unwrap();
     }
 
+    /// Tests devshell validation parses shells from flake.nix.
     #[tokio::test]
     async fn test_devshell_validation_with_flake() {
         let temp_dir = TempDir::new().unwrap();
@@ -2081,6 +2100,7 @@ mod tests {
         }
     }
 
+    /// Tests model/instances flags apply to default implicit agent.
     #[test]
     fn test_agent_flag_precedence_default_and_pending() {
         // model/instances before any agent apply to default implicit agent
@@ -2102,6 +2122,7 @@ mod tests {
         );
     }
 
+    /// Tests model/instances flags apply to last specified agent.
     #[test]
     fn test_agent_flag_precedence_applies_to_last_agent() {
         let args = TaskCreateArgs {
@@ -2131,6 +2152,7 @@ mod tests {
         );
     }
 
+    /// Tests default-agents config parsing extracts agent selections.
     #[test]
     fn test_default_agents_from_config() {
         let config_json = serde_json::json!({
@@ -2158,6 +2180,7 @@ mod tests {
         );
     }
 
+    /// Tests push preference resolves from flag, --yes, or defaults None.
     #[test]
     fn test_resolve_push_preference_flags_and_yes() {
         // Explicit flag true
@@ -2186,6 +2209,7 @@ mod tests {
         assert_eq!(args.resolve_push_preference().unwrap(), None);
     }
 
+    /// Tests process_prompt removes comment lines and collapses blank lines.
     #[test]
     fn test_process_prompt_strips_comments_and_collapses_blanks() {
         let raw = "# comment line\nLine 1\r\n\r\n# another\nLine 2\n\nLine 3";
@@ -2198,6 +2222,7 @@ mod tests {
         assert_eq!(processed2, "Task body\n\nMore");
     }
 
+    /// Tests metadata commit message includes remote URL and devshell.
     #[tokio::test]
     async fn test_metadata_commit_message_includes_remote_and_devshell() -> Result<()> {
         let (_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -2216,6 +2241,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests parse_labels extracts key=value pairs, rejects invalid format.
     #[test]
     fn test_parse_labels() {
         let labels =
@@ -2226,6 +2252,7 @@ mod tests {
         assert!(TaskCreateArgs::parse_labels(&["badlabel".to_string()]).is_err());
     }
 
+    /// Tests comment prefix resolution from defaults and git config.
     #[tokio::test]
     async fn test_resolve_comment_prefix_defaults_and_git_config() -> Result<()> {
         // Default prefix when no config/git override
@@ -2253,6 +2280,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests process_prompt removes only lines with specified prefix.
     #[test]
     fn test_process_prompt_removes_only_prefixed_comments() {
         let raw = "# keep this\n// actual content\n#another";
@@ -2263,6 +2291,7 @@ mod tests {
         assert!(!processed.contains("#another"));
     }
 
+    /// Tests process_prompt removes hints but preserves inline # in text.
     #[test]
     fn test_process_prompt_ignores_editor_hints_and_preserves_inline_hashes() {
         let raw = r#"# Please write your task prompt above.
@@ -2281,6 +2310,7 @@ Ensure MFA is enforced
         assert!(!processed.contains("\n\n\n"));
     }
 
+    /// Tests MCP config path with tilde expands to home directory.
     #[tokio::test]
     async fn test_mcp_config_tilde_expansion() -> Result<()> {
         use std::fs;
@@ -2404,6 +2434,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Tests MCP config with absolute path loads servers correctly.
     #[tokio::test]
     async fn test_mcp_config_absolute_path() -> Result<()> {
         use std::fs;
@@ -2526,6 +2557,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Tests lone tilde "~" expands to home directory correctly.
     #[tokio::test]
     async fn test_mcp_config_just_tilde() -> Result<()> {
         // Test that just "~" expands to home directory
@@ -2552,6 +2584,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Tests config precedence: system enforced > user > repo > env.
     #[tokio::test]
     async fn test_config_precedence_merging_for_task() -> Result<()> {
         use std::fs;
@@ -2625,6 +2658,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Verifies existing branch validation rejects primary branches.
     #[tokio::test]
     async fn test_validate_existing_branch_rejects_primary_branch() -> Result<()> {
         let repo = ah_repo::test_helpers::create_git_repo(None)
@@ -2641,6 +2675,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Verifies devshell option is rejected on follow-up tasks.
     #[tokio::test]
     async fn test_validate_existing_branch_rejects_devshell_on_follow_up() -> Result<()> {
         let repo = ah_repo::test_helpers::create_git_repo(None)
@@ -2663,6 +2698,7 @@ Ensure MFA is enforced
         Ok(())
     }
 
+    /// Verifies non-interactive mode requires --prompt or --prompt-file.
     #[test]
     fn test_non_interactive_mode_requires_input() {
         let args = TaskCreateArgs {
@@ -2678,6 +2714,7 @@ Ensure MFA is enforced
         assert!(args.non_interactive);
     }
 
+    /// Verifies devshell option is only allowed for new branches.
     #[test]
     fn test_devshell_only_for_new_branches() {
         let args = TaskCreateArgs {
@@ -2694,6 +2731,7 @@ Ensure MFA is enforced
         assert!(args.devshell.is_some()); // But devshell is specified
     }
 
+    /// Tests error messages contain expected text for invalid input.
     #[test]
     fn test_error_messages_format() {
         // Test that error messages contain expected text
@@ -2960,6 +2998,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails on dirty repository with staged changes.
     #[test]
     fn integration_test_dirty_repo_rejected() -> Result<()> {
         use std::process::Command;
@@ -2990,6 +3029,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests --prompt option creates task without invoking editor.
     #[test]
     fn integration_test_prompt_option() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -3018,6 +3058,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests follow-up task appends to existing task file with separator.
     #[test]
     fn integration_test_follow_up_appends_task_file() -> Result<()> {
         use std::process::Command;
@@ -3112,6 +3153,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests --prompt-file option reads task from file.
     #[test]
     fn integration_test_prompt_file_option() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -3145,6 +3187,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when editor exits with error.
     #[test]
     fn integration_test_editor_failure() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3168,6 +3211,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when prompt file is empty.
     #[test]
     fn integration_test_empty_file() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3195,6 +3239,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails on dirty repo and preserves staged changes.
     #[test]
     fn integration_test_dirty_repo_staged() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -3239,6 +3284,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails on dirty repo and preserves unstaged changes.
     #[test]
     fn integration_test_dirty_repo_unstaged() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -3281,6 +3327,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests --devshell option creates task with specified nix shell.
     #[test]
     fn integration_test_devshell_option() -> Result<()> {
         use std::process::Command;
@@ -3327,6 +3374,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when specified devshell does not exist.
     #[test]
     fn integration_test_devshell_option_invalid() -> Result<()> {
         use std::process::Command;
@@ -3369,6 +3417,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when devshell requested but no flake.nix.
     #[test]
     fn integration_test_devshell_without_flake() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3392,6 +3441,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when --prompt contains only whitespace.
     #[test]
     fn integration_test_prompt_option_empty() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3415,6 +3465,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails when prompt file contains only whitespace.
     #[test]
     fn integration_test_prompt_file_empty() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3442,6 +3493,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails for invalid branch names without invoking editor.
     #[test]
     fn integration_test_invalid_branch() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3467,6 +3519,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests basic sandbox task creation with local isolation.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_basic() -> Result<()> {
@@ -3511,6 +3564,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests sandbox task creation with network access enabled.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_network() -> Result<()> {
@@ -3544,6 +3598,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests sandbox task creation with seccomp filtering enabled.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_sandbox_with_seccomp() -> Result<()> {
@@ -3577,6 +3632,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests agent start with TUI screenshot capture integration.
     #[tokio::test]
     async fn integration_test_agent_start_with_screenshots() -> Result<()> {
         if !get_workspace_root()
@@ -3671,6 +3727,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests agent start creates ZFS snapshots during execution.
     #[test]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -3824,6 +3881,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests branch-points extraction from recording matches golden snapshot.
     #[test]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_agent_record_branch_points() -> Result<()> {
@@ -3893,6 +3951,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests viewer navigation with instruction overlay and arrow keys.
     #[tokio::test]
     #[ignore = "requires manual setup and can hang indefinitely"]
     async fn integration_test_viewer_navigation() -> Result<()> {
@@ -4024,6 +4083,7 @@ exit {}
         Ok(())
     }
 
+    /// Tests task create fails for invalid sandbox type.
     #[test]
     fn integration_test_sandbox_invalid_type() -> Result<()> {
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -4086,7 +4146,7 @@ exit {}
         }
     }
 
-    /// Test Codex CLI integration with in-place working copy mode
+    /// Tests Codex CLI integration with in-place working copy mode.
     #[test]
     fn integration_test_codex_in_place() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -4160,7 +4220,7 @@ exit {}
         Ok(())
     }
 
-    /// Integration test for Codex CLI with FS snapshots mode (milestone 2.4.4)
+    /// Tests Codex CLI with FS snapshots mode and ZFS integration.
     #[test]
     fn integration_test_codex_fs_snapshots() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -4259,7 +4319,7 @@ exit {}
         Ok(())
     }
 
-    /// Integration test for Codex CLI with sandbox mode (milestone 2.4.4)
+    /// Tests Codex CLI with sandbox workspace isolation.
     #[test]
     fn integration_test_codex_sandbox() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
@@ -4337,7 +4397,7 @@ exit {}
         Ok(())
     }
 
-    /// Integration test for session recording with mock agent (milestone 2.4.5)
+    /// Tests session recording captures mock agent execution and replay.
     #[test]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_session_recording_mock_agent() -> Result<()> {
@@ -4454,7 +4514,7 @@ exit {}
         Ok(())
     }
 
-    /// Integration test for session recording with Codex CLI (milestone 2.4.5)
+    /// Tests session recording captures Codex CLI execution and replay.
     #[test]
     #[ignore = "requires manual setup and can hang indefinitely"]
     fn integration_test_session_recording_codex() -> Result<()> {

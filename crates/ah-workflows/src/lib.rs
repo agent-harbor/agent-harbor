@@ -578,6 +578,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies basic workflow processing strips setup directives and sets env vars.
     #[tokio::test]
     async fn test_process_workflows_basic() {
         let config = WorkflowConfig::default();
@@ -594,6 +595,7 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
+    /// Verifies that append operators (+=) combine values with comma separators.
     #[tokio::test]
     async fn test_process_workflows_with_append() {
         let config = WorkflowConfig::default();
@@ -608,6 +610,7 @@ mod tests {
         );
     }
 
+    /// Verifies that duplicate variable assignments produce conflict diagnostics.
     #[tokio::test]
     async fn test_process_workflows_conflicting_assignment() {
         let config = WorkflowConfig::default();
@@ -619,6 +622,7 @@ mod tests {
         assert!(result.diagnostics.iter().any(|d| d.contains("Conflicting assignment")));
     }
 
+    /// Verifies that .txt workflow files are read as plain text content.
     #[tokio::test]
     async fn test_process_workflows_text_file_fallback() {
         let temp_dir = TempDir::new().unwrap();
@@ -648,6 +652,7 @@ mod tests {
         assert_eq!(result.processed_text, "Text file content");
     }
 
+    /// Verifies multiple workflow scripts expand correctly and accumulate env vars.
     #[tokio::test]
     async fn test_workflow_expansion_and_env() {
         let temp_dir = TempDir::new().unwrap();
@@ -721,6 +726,7 @@ mod tests {
         assert_eq!(result.environment.get("BAZ"), Some(&"1".to_string()));
     }
 
+    /// Verifies that Ruby-based workflow scripts execute and emit setup directives.
     #[tokio::test]
     async fn test_ruby_workflow_command() {
         let temp_dir = TempDir::new().unwrap();
@@ -766,6 +772,7 @@ mod tests {
         assert_eq!(result.environment.get("RUBY_FLAG"), Some(&"1".to_string()));
     }
 
+    /// Verifies that text workflow files are inlined into the processed output.
     #[tokio::test]
     async fn test_text_workflow_command() {
         let temp_dir = TempDir::new().unwrap();
@@ -797,6 +804,7 @@ mod tests {
         assert!(result.processed_text.contains("Some additional details about the task."));
     }
 
+    /// Verifies that workflow commands correctly pass quoted and unquoted arguments.
     #[tokio::test]
     async fn test_workflow_with_arguments() {
         let temp_dir = TempDir::new().unwrap();
@@ -839,6 +847,7 @@ mod tests {
         assert!(result.processed_text.contains("After commands."));
     }
 
+    /// Verifies that workflow scripts can emit @agents-setup directives to set env vars.
     #[tokio::test]
     async fn test_setup_script_receives_env_vars() {
         let temp_dir = TempDir::new().unwrap();
@@ -880,6 +889,7 @@ mod tests {
         assert_eq!(result.environment.get("FOO"), Some(&"BAR".to_string()));
     }
 
+    /// Verifies that non-whitelisted workflow commands produce diagnostic warnings.
     #[tokio::test]
     async fn test_unknown_workflow_command() {
         let temp_dir = TempDir::new().unwrap();
@@ -903,6 +913,7 @@ mod tests {
         assert!(result.diagnostics.iter().any(|d| d.contains("not in the workflow whitelist")));
     }
 
+    /// Verifies that reassigning the same variable with = produces a conflict diagnostic.
     #[tokio::test]
     async fn test_conflicting_env_assignments() {
         let config = WorkflowConfig::default();
@@ -914,6 +925,7 @@ mod tests {
         assert!(result.diagnostics.iter().any(|d| d.contains("Conflicting assignment")));
     }
 
+    /// Verifies that initial assignment followed by appends merges values correctly.
     #[tokio::test]
     async fn test_assignment_with_appends() {
         let config = WorkflowConfig::default();
@@ -929,6 +941,7 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
+    /// Verifies that multiple append-only operations combine values without conflicts.
     #[tokio::test]
     async fn test_append_only_combines_values() {
         let config = WorkflowConfig::default();
@@ -941,6 +954,7 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
+    /// Tests shell-style argument splitting with quotes and error handling.
     #[test]
     fn test_shellwords_split() {
         use super::shellwords::split;
@@ -964,6 +978,7 @@ mod tests {
         assert!(split("unclosed \"quote").is_err());
     }
 
+    /// Verifies enumeration finds PATH commands even when repo has no workflows dir.
     #[tokio::test]
     async fn test_enumerate_workflow_commands_empty_repo() {
         let temp_dir = TempDir::new().unwrap();
@@ -999,6 +1014,7 @@ mod tests {
         );
     }
 
+    /// Verifies enumeration discovers repo scripts, text files, and PATH commands.
     #[tokio::test]
     async fn test_enumerate_workflow_commands_with_repo_scripts() {
         let temp_dir = TempDir::new().unwrap();
@@ -1059,6 +1075,7 @@ mod tests {
         );
     }
 
+    /// Verifies that non-whitelisted repo scripts are excluded from enumeration.
     #[tokio::test]
     async fn test_enumerate_workflow_commands_non_whitelisted() {
         let temp_dir = TempDir::new().unwrap();
@@ -1105,6 +1122,7 @@ mod tests {
         );
     }
 
+    /// Verifies enumeration works without a repository, finding only PATH commands.
     #[tokio::test]
     async fn test_enumerate_workflow_commands_no_repo() {
         let config = WorkflowConfig {
@@ -1128,6 +1146,7 @@ mod tests {
         );
     }
 
+    /// Verifies that empty text files get default "No description available" message.
     #[tokio::test]
     async fn test_enumerate_workflow_commands_empty_description() {
         let temp_dir = TempDir::new().unwrap();
@@ -1164,6 +1183,7 @@ mod tests {
         );
     }
 
+    /// Verifies MockWorkspaceWorkflowsEnumerator returns configured mock commands.
     #[tokio::test]
     async fn test_mock_workspace_workflows() {
         let mock_commands = vec![
@@ -1187,6 +1207,7 @@ mod tests {
         assert_eq!(commands[1].name, "info");
     }
 
+    /// Verifies MockWorkspaceWorkflowsEnumerator::empty() returns no commands.
     #[tokio::test]
     async fn test_mock_workspace_workflows_empty() {
         let service = MockWorkspaceWorkflowsEnumerator::empty();

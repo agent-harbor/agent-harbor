@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
+/// Verifies pause/resume scenario streams paused and completed statuses.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_pause_resume_status_streams() {
@@ -89,6 +90,7 @@ async fn acp_pause_resume_status_streams() {
     handle.abort();
 }
 
+/// Verifies session/pause and session/resume RPCs emit correct status updates.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_pause_and_resume_rpcs_emit_status() {

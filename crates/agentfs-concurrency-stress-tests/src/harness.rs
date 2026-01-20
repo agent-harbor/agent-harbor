@@ -522,6 +522,7 @@ impl Drop for StressTestHarness {
 mod tests {
     use super::*;
 
+    /// Verifies that StressTestHarness can be created with valid configuration.
     #[test]
     fn test_harness_creation() {
         let config = StressTestConfig {
@@ -543,6 +544,7 @@ mod tests {
         assert_eq!(harness.branches.len(), 0); // Not set up yet
     }
 
+    /// Verifies that generated operations use correct worker-specific paths.
     #[test]
     fn test_operation_generation() {
         let config = StressTestConfig {
@@ -586,6 +588,7 @@ mod tests {
         }
     }
 
+    /// Verifies that harness creation fails with invalid configuration.
     #[test]
     fn test_invalid_config() {
         let config = StressTestConfig {

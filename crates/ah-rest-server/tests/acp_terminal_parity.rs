@@ -86,6 +86,7 @@ async fn read_response(
     panic!("response {target_id} not found");
 }
 
+/// Verifies command chunk and PTY data broadcast to both ACP and REST.
 #[tokio::test]
 async fn command_chunk_and_pty_broadcast_to_acp_and_rest() {
     let _socket_dir = TempDir::new().expect("tmpdir");

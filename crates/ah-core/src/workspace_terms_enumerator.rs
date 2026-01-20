@@ -422,6 +422,7 @@ mod tests {
     use crate::workspace_files_enumerator::MockWorkspaceFilesEnumerator;
     use tokio::time::{Duration, sleep};
 
+    /// Verifies term index builds from files and returns correct prefix matches.
     #[tokio::test]
     async fn builds_index_and_returns_prefix_matches() {
         let files = vec![

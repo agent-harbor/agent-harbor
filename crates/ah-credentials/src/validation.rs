@@ -159,6 +159,7 @@ mod tests {
     use super::*;
     use crate::types::{Account, AccountRegistry, AgentSoftware};
 
+    /// Verifies that valid account name patterns are accepted.
     #[test]
     fn test_validate_account_name_valid() {
         assert!(validate_account_name("valid-name").is_ok());
@@ -168,6 +169,7 @@ mod tests {
         assert!(validate_account_name("a1").is_ok());
     }
 
+    /// Ensures invalid account name patterns are rejected.
     #[test]
     fn test_validate_account_name_invalid() {
         assert!(validate_account_name("").is_err());
@@ -179,6 +181,7 @@ mod tests {
         assert!(validate_account_name("invalid@name").is_err());
     }
 
+    /// Tests that duplicate account names are detected as conflicts.
     #[test]
     fn test_validate_no_conflicts() {
         let mut registry = AccountRegistry::new();

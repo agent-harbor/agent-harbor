@@ -85,12 +85,14 @@ fn default_transport_for_platform() -> Transport {
 mod tests {
     use super::*;
 
+    /// Verifies that each Transport variant returns the correct human-readable name.
     #[test]
     fn test_transport_names() {
         assert_eq!(Transport::Interpose.name(), "interpose");
         assert_eq!(Transport::Fuse.name(), "fuse");
     }
 
+    /// Verifies that Transport variants implement PartialEq correctly.
     #[test]
     fn test_transport_equality() {
         assert_eq!(Transport::Interpose, Transport::Interpose);

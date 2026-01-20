@@ -475,6 +475,7 @@ pub fn check_daemon_binaries_available() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Verifies that DaemonHarness can be created with default configuration.
     #[test]
     fn test_daemon_harness_creation() {
         let config = DaemonHarnessConfig::default();
@@ -482,6 +483,7 @@ mod tests {
         assert!(harness.is_ok());
     }
 
+    /// Verifies that Auto mode resolves correctly per platform (FUSE vs Interpose).
     #[test]
     fn test_resolve_mode() {
         #[cfg(target_os = "macos")]
@@ -497,6 +499,7 @@ mod tests {
         }
     }
 
+    /// Verifies that try_connect_existing returns None without env vars set.
     #[test]
     fn test_try_connect_existing_none() {
         // With no environment variables set, should return None

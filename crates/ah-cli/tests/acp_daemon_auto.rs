@@ -37,6 +37,7 @@ async fn wait_for_path(path: &Path, timeout_ms: u64) -> bool {
     false
 }
 
+/// Tests ACP daemon auto-spawns on UDS endpoint and handles RPCs.
 #[tokio::test]
 async fn acp_daemon_auto_spawns_and_routes() -> anyhow::Result<()> {
     //TODO:(zah): Fix this test

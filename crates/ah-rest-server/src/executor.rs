@@ -813,6 +813,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::time::timeout;
 
+    /// Verifies recorder session events are persisted to store and broadcast.
     #[tokio::test]
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
@@ -929,6 +930,7 @@ mod tests {
         }
     }
 
+    /// Verifies inject_message forwards input to the recorder socket.
     #[tokio::test]
     async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory()?);
@@ -978,6 +980,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies PTY backlog and live updates are recorded and broadcast to subscribers.
     #[tokio::test]
     async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()> {
         use tokio::time::Duration;
@@ -1035,6 +1038,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies inject_bytes writes raw bytes without appending newline.
     #[tokio::test]
     async fn inject_bytes_writes_raw_without_newline() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory()?);

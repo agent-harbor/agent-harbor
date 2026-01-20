@@ -780,6 +780,8 @@ setInterval(() => {}, 1000);
         false
     }
 
+    /// Verifies that `LoginSelector::new` returns `AutomationError::InvalidOrigin` when
+    /// given a malformed URL string that cannot be parsed.
     #[test]
     fn selector_rejects_invalid_origin() {
         let _env_lock = lock_env();
@@ -788,6 +790,8 @@ setInterval(() => {}, 1000);
         assert!(matches!(err, AutomationError::InvalidOrigin(_)));
     }
 
+    /// Verifies that `discover_matching_profiles` correctly delegates to `agent_browser_profiles`
+    /// and returns profiles matching the specified origin and username.
     #[test]
     fn discover_profiles_delegates_to_agent_profiles() {
         let _env_lock = lock_env();
@@ -809,6 +813,8 @@ setInterval(() => {}, 1000);
         assert_eq!(matches[0].name, "primary");
     }
 
+    /// Verifies that `load_named_profile` reads and parses the profile metadata file
+    /// from the expected directory location.
     #[test]
     fn load_named_profile_reads_metadata() {
         let _env_lock = lock_env();
@@ -827,6 +833,8 @@ setInterval(() => {}, 1000);
         assert_eq!(loaded.name, "default");
     }
 
+    /// Verifies that `launch_playwright` in dry-run mode emits the expected lifecycle events
+    /// (Started, AuthStatePersisted, Completed) and persists authentication state to disk.
     #[test]
     fn playwright_dry_run_persists_auth_and_events() {
         let _env_lock = lock_env();
@@ -879,6 +887,8 @@ setInterval(() => {}, 1000);
         assert_eq!(persisted_state.backend, "playwright");
     }
 
+    /// Verifies that console output from the subprocess (both stdout and stderr) is captured
+    /// and emitted as `AutomationEvent::Console` events with the correct stream designation.
     #[test]
     fn playwright_streams_console_output() {
         let _env_lock = lock_env();
@@ -945,6 +955,8 @@ setInterval(() => {}, 1000);
         assert!(!saw_driver); // parse_driver_events disabled for this test
     }
 
+    /// Verifies that NDJSON lines emitted by the driver process are parsed into structured
+    /// `DriverEvent` variants (e.g., `Done` with `ok` and `exit_code` fields).
     #[test]
     fn driver_events_are_parsed_from_ndjson() {
         let _env_lock = lock_env();
@@ -997,6 +1009,8 @@ setInterval(() => {}, 1000);
         assert!(saw_driver_done);
     }
 
+    /// Verifies that a mock provider can receive a JSON payload via stdin and emit custom
+    /// driver events (provider/result) that are parsed and delivered to the session consumer.
     #[test]
     fn driver_mock_provider_streams_events() {
         let _env_lock = lock_env();
@@ -1061,6 +1075,8 @@ print(json.dumps({"type":"done","ok":True,"exitCode":0}))
         assert!(saw_provider_custom);
     }
 
+    /// Verifies that the bundled Playwright JS driver can launch a real browser against a
+    /// mock HTTP server and emit structured result/done events for the automation session.
     #[test]
     fn driver_launches_bundled_playwright_against_mock_site() {
         let _env_lock = lock_env();

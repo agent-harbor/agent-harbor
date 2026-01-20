@@ -65,6 +65,7 @@ fn credential_path(agent: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Verifies that credentials are successfully acquired and the temporary home directory is cleaned up afterward.
 #[tokio::test]
 async fn acquires_and_cleans_temp_home() {
     let _log = log_path("acquires_and_cleans_temp_home");
@@ -92,6 +93,7 @@ async fn acquires_and_cleans_temp_home() {
     );
 }
 
+/// Verifies that expiry metadata in acquired credentials is correctly detected and reported.
 #[tokio::test]
 async fn detects_expiry_metadata() {
     let _log = log_path("detects_expiry_metadata");
@@ -119,6 +121,7 @@ async fn detects_expiry_metadata() {
     );
 }
 
+/// Verifies that multiple concurrent credential acquisitions are isolated and do not interfere with each other.
 #[tokio::test]
 async fn concurrent_acquisitions_are_isolated() {
     let _log = log_path("concurrent_acquisitions_are_isolated");
@@ -153,6 +156,7 @@ async fn concurrent_acquisitions_are_isolated() {
     assert!(entries.next_entry().await.unwrap().is_none());
 }
 
+/// Verifies that agent process launch failures are properly surfaced as errors to the caller.
 #[tokio::test]
 async fn surfaces_launch_failures() {
     let _log = log_path("surfaces_launch_failures");

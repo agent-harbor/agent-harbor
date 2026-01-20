@@ -55,6 +55,7 @@ fn create_mock_settings() -> ah_tui::Settings {
 mod tests {
     use super::*;
 
+    /// Verifies InputMinorMode correctly reports supported operations.
     #[test]
     fn test_input_minor_mode_creation() {
         let mode = &SESSION_VIEWER_MODE;
@@ -65,6 +66,7 @@ mod tests {
         assert!(!mode.handles_operation(&KeyboardOperation::SelectAll));
     }
 
+    /// Verifies SELECTION_PROMINENT_MODE has correct prominent operations.
     #[test]
     fn test_input_minor_mode_with_prominent_operations() {
         let mode = &minor_modes::SELECTION_PROMINENT_MODE;
@@ -77,6 +79,7 @@ mod tests {
         assert!(mode.prominent_operations().contains(&KeyboardOperation::DraftNewTask));
     }
 
+    /// Verifies key events resolve to correct operations per mode.
     #[test]
     fn test_resolve_key_to_operation() {
         let settings = create_mock_settings();
@@ -102,6 +105,7 @@ mod tests {
         );
     }
 
+    /// Verifies Esc and Ctrl+A resolve correctly in SELECTION_MODE.
     #[test]
     fn test_resolve_key_to_operation_with_selection() {
         let settings = create_mock_settings();
@@ -119,6 +123,7 @@ mod tests {
         );
     }
 
+    /// Verifies static mode constants work and implement Debug.
     #[test]
     fn test_clone_and_debug() {
         let mode = &minor_modes::NAVIGATION_PROMINENT_MODE;
@@ -133,6 +138,7 @@ mod tests {
         assert!(debug_str.contains("InputMinorMode"));
     }
 
+    /// Verifies default InputMinorMode has no operations.
     #[test]
     fn test_default_mode() {
         let mode = InputMinorMode::default();
@@ -140,6 +146,7 @@ mod tests {
         assert_eq!(mode.prominent_operations().len(), 0);
     }
 
+    /// Verifies operation constants contain expected keyboard operations.
     #[test]
     fn test_operations_constants() {
         // Test that our operation constants contain expected operations
@@ -150,6 +157,7 @@ mod tests {
         assert!(operations::TEXT_EDITING.contains(&KeyboardOperation::DeleteCharacterForward));
     }
 
+    /// Verifies unbound keys return None from resolve_key_to_operation.
     #[test]
     fn test_resolve_unbound_key() {
         let settings = create_mock_settings();
@@ -163,6 +171,7 @@ mod tests {
         );
     }
 
+    /// Verifies same key resolves in different modes that support it.
     #[test]
     fn test_resolve_key_outside_mode() {
         let settings = create_mock_settings();

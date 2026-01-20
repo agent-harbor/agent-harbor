@@ -8,6 +8,8 @@ mod linux_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
+    /// Verifies that the agentfs-fuse-host binary runs successfully with --help
+    /// and exits without attempting a mount operation.
     #[test]
     fn fuse_host_binary_help_runs() {
         // Locate workspace root via CARGO_MANIFEST_DIR (this file lives in crates/agentfs-fuse-host)

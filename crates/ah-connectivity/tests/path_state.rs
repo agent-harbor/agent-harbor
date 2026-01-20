@@ -34,6 +34,8 @@ fn target() -> SshTarget {
     }
 }
 
+/// Verifies that `PathSelector::establish` selects the first available transport
+/// method in preference order and emits a `Fixed` event upon success.
 #[test]
 fn fixes_path_in_preference_order() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -69,6 +71,8 @@ fn fixes_path_in_preference_order() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that `degrade_and_reroute` switches to a fallback transport method
+/// when the current path degrades, emitting `Degraded` and `Restored` events.
 #[test]
 fn reroutes_on_degradation_and_emits_events() -> Result<()> {
     init_test_logging("ah-connectivity");
@@ -107,6 +111,8 @@ fn reroutes_on_degradation_and_emits_events() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that a timeout failure during path establishment is surfaced as a
+/// `ConnectivityErrorKind::Timeout` error with the correct transport method.
 #[test]
 fn surfaces_timeout_error() -> Result<()> {
     init_test_logging("ah-connectivity");

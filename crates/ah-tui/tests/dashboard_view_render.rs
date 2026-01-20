@@ -408,6 +408,7 @@ fn assert_snapshots_all_sizes_and_themes_task(
     }
 }
 
+/// Verifies draft card renders correctly in unfocused state.
 #[test]
 fn renders_draft_card_basic() {
     let _guard = make_settings().bind_to_scope();
@@ -415,6 +416,7 @@ fn renders_draft_card_basic() {
     assert_snapshots_all_sizes_and_themes_draft("draft_card_basic", &card, false);
 }
 
+/// Verifies draft card renders with focus styling when selected.
 #[test]
 fn renders_draft_card_focused() {
     let _guard = make_settings().bind_to_scope();
@@ -422,6 +424,7 @@ fn renders_draft_card_focused() {
     assert_snapshots_all_sizes_and_themes_draft("draft_card_focused", &card, true);
 }
 
+/// Verifies draft card repository button shows focus styling.
 #[test]
 fn renders_draft_card_with_focused_repository_button() {
     let _guard = make_settings().bind_to_scope();
@@ -430,6 +433,7 @@ fn renders_draft_card_with_focused_repository_button() {
     assert_snapshots_all_sizes_and_themes_draft("draft_card_repository_focused", &card, true);
 }
 
+/// Verifies draft card GO button shows focus styling.
 #[test]
 fn renders_draft_card_with_focused_go_button() {
     let _guard = make_settings().bind_to_scope();
@@ -438,6 +442,7 @@ fn renders_draft_card_with_focused_go_button() {
     assert_snapshots_all_sizes_and_themes_draft("draft_card_go_button_focused", &card, true);
 }
 
+/// Verifies active task card renders with activity entries.
 #[test]
 fn renders_active_task_card() {
     let _guard = make_settings().bind_to_scope();
@@ -445,6 +450,7 @@ fn renders_active_task_card() {
     assert_snapshots_all_sizes_and_themes_task("active_task_card", &card, false);
 }
 
+/// Verifies completed task card renders with checkmark and indicators.
 #[test]
 fn renders_completed_task_card() {
     let _guard = make_settings().bind_to_scope();

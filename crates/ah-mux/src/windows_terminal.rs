@@ -267,6 +267,7 @@ impl Multiplexer for WindowsTerminalMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Verifies that version() returns a valid version string when Windows Terminal is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when Windows Terminal is available

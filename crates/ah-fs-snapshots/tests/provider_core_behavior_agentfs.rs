@@ -74,6 +74,7 @@ fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempf
         .expect("failed to create temporary directory")
 }
 
+/// Tests AgentFS provider core behavior via subprocess harness on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[test]
 fn provider_core_behavior_agentfs() {
@@ -187,6 +188,7 @@ fn provider_core_behavior_agentfs() {
     }
 }
 
+/// Tests AgentFS provider core behavior via FUSE harness on Linux.
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 #[serial_test::file_serial(agentfs)]
 #[test]
@@ -454,6 +456,7 @@ fn provider_core_behavior_agentfs_fuse() {
     );
 }
 
+/// Stub for AgentFS provider core test on unsupported platforms.
 #[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
 #[test]
 fn provider_core_behavior_agentfs() {

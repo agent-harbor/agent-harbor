@@ -151,6 +151,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Tests FS snapshot health collection for current working directory.
     #[test]
     fn test_collect_fs_snapshot_health_current_dir() {
         let path = std::env::current_dir().unwrap();
@@ -162,6 +163,7 @@ mod tests {
         assert!(!status.provider.is_empty());
     }
 
+    /// Tests FS snapshot health collection for system temp directory.
     #[test]
     fn test_collect_fs_snapshot_health_temp_dir() {
         let temp_dir = std::env::temp_dir();
@@ -171,6 +173,7 @@ mod tests {
         assert!(!status.provider.is_empty());
     }
 
+    /// Tests FS snapshot health returns error status for invalid paths.
     #[test]
     fn test_collect_fs_snapshot_health_invalid_path() {
         let invalid_path = PathBuf::from("/nonexistent/path/that/does/not/exist");
@@ -182,6 +185,7 @@ mod tests {
         assert!(!status.path.is_empty());
     }
 
+    /// Tests filesystem type detection returns valid type on Linux.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_filesystem_type() {
@@ -195,6 +199,7 @@ mod tests {
         }
     }
 
+    /// Tests mount point detection returns valid path on Linux.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_mount_point() {

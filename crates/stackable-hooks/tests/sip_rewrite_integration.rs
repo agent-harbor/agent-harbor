@@ -76,6 +76,8 @@ where
 // Basic rewrite_sip_path tests
 // =============================================================================
 
+/// Verifies that all four SIP-protected prefixes (/bin/, /usr/bin/, /sbin/,
+/// /usr/sbin/) are correctly rewritten when sandbox-tools binaries exist.
 #[test]
 fn rewrite_all_sip_protected_prefixes() {
     // Test all four SIP-protected prefixes
@@ -102,6 +104,8 @@ fn rewrite_all_sip_protected_prefixes() {
     });
 }
 
+/// Verifies that paths outside SIP-protected directories (e.g., /usr/local/bin,
+/// /opt/homebrew/bin, relative paths) are not rewritten.
 #[test]
 fn no_rewrite_for_non_sip_paths() {
     with_sandbox_tools(&["myapp"], |_| {
@@ -127,6 +131,8 @@ fn no_rewrite_for_non_sip_paths() {
     });
 }
 
+/// Verifies that nested paths under SIP directories (e.g., /bin/subdir/bash)
+/// are not rewritten, only direct binaries.
 #[test]
 fn no_rewrite_for_nested_sip_paths() {
     with_sandbox_tools(&["bash", "nested"], |_| {
@@ -149,6 +155,8 @@ fn no_rewrite_for_nested_sip_paths() {
     });
 }
 
+/// Verifies that SIP paths are not rewritten when the corresponding binary
+/// does not exist in the sandbox-tools directory.
 #[test]
 fn no_rewrite_when_binary_missing() {
     with_sandbox_tools(&["bash"], |_| {
@@ -175,6 +183,8 @@ fn no_rewrite_when_binary_missing() {
     });
 }
 
+/// Verifies that SIP paths are not rewritten when the AH_SANDBOX_TOOLS_DIR
+/// environment variable is not set.
 #[test]
 fn no_rewrite_without_sandbox_tools_dir() {
     without_sandbox_tools(|| {
@@ -199,6 +209,7 @@ fn no_rewrite_without_sandbox_tools_dir() {
 // SipRewriteState tests
 // =============================================================================
 
+/// Verifies that SipRewriteState handles null pointer input gracefully.
 #[test]
 fn sip_rewrite_state_null_path() {
     let state = unsafe { SipRewriteState::from_c_path(std::ptr::null()) };
@@ -208,6 +219,8 @@ fn sip_rewrite_state_null_path() {
     );
 }
 
+/// Verifies that the CString in SipRewriteState remains valid for the struct's
+/// lifetime, ensuring safe pointer access for exec calls.
 #[test]
 fn sip_rewrite_state_preserves_cstring_lifetime() {
     with_sandbox_tools(&["bash", "cat", "ls"], |tools_dir| {
@@ -231,6 +244,8 @@ fn sip_rewrite_state_preserves_cstring_lifetime() {
     });
 }
 
+/// Verifies that SipRewriteState returns None for non-SIP paths and
+/// SIP paths where the binary is missing from sandbox-tools.
 #[test]
 fn sip_rewrite_state_no_rewrite_preserves_none() {
     with_sandbox_tools(&["bash"], |_| {
@@ -256,6 +271,8 @@ fn sip_rewrite_state_no_rewrite_preserves_none() {
 // Common shell/interpreter rewriting tests
 // =============================================================================
 
+/// Verifies that common shells, interpreters, and utilities (bash, python3,
+/// cat, grep, etc.) are correctly rewritten from both /bin/ and /usr/bin/.
 #[test]
 fn common_shells_and_interpreters() {
     // Test common binaries that would typically be in sandbox-tools
@@ -296,6 +313,8 @@ fn common_shells_and_interpreters() {
 // Edge case tests
 // =============================================================================
 
+/// Verifies that invalid UTF-8 byte sequences are handled gracefully without
+/// crashing, returning None instead.
 #[test]
 fn utf8_handling() {
     with_sandbox_tools(&[], |_| {
@@ -306,6 +325,7 @@ fn utf8_handling() {
     });
 }
 
+/// Verifies that empty paths are handled gracefully, returning None.
 #[test]
 fn empty_path() {
     with_sandbox_tools(&["bash"], |_| {
@@ -314,6 +334,8 @@ fn empty_path() {
     });
 }
 
+/// Verifies that binary names with special characters (hyphens, underscores,
+/// dots) are correctly handled and rewritten.
 #[test]
 fn path_with_special_characters() {
     // Binaries with special characters in names (unlikely but should handle)
@@ -336,6 +358,8 @@ fn path_with_special_characters() {
 // Concurrency safety tests (basic)
 // =============================================================================
 
+/// Verifies that concurrent calls to rewrite_sip_path from multiple threads
+/// do not cause data races or panics.
 #[test]
 fn concurrent_access_to_rewrite() {
     use std::sync::Arc;

@@ -537,6 +537,7 @@ mod tests {
     use tokio::io::{duplex, split};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+    /// Verifies ACP client initializes with custom binary and detects version.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_client_initialization() {
         let temp = TempDir::new().expect("tempdir");
@@ -565,6 +566,7 @@ mod tests {
         assert_eq!(version.version, "0.1.0");
     }
 
+    /// Verifies version parsing handles noisy output with extra arguments.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_version_parses_noisy_output_with_args() {
         let temp = TempDir::new().expect("tempdir");
@@ -593,6 +595,7 @@ mod tests {
         assert_eq!(version.version, "0.2.3");
     }
 
+    /// Verifies version detection respects command from launch config override.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_version_honors_launch_config_command() {
         let temp = TempDir::new().expect("tempdir");
@@ -619,6 +622,7 @@ mod tests {
         assert_eq!(version.version, "0.3.4");
     }
 
+    /// Verifies helpful error message when ACP binary is missing.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_version_missing_binary_errors_cleanly() {
         let agent = AcpAgent::with_binary("/no/such/acp-agent");
@@ -630,6 +634,7 @@ mod tests {
         );
     }
 
+    /// Verifies structured TaskEvent JSON is preferred over raw output parsing.
     #[test]
     fn parse_output_prefers_structured_task_events() {
         let agent = AcpAgent::new();
@@ -646,6 +651,7 @@ mod tests {
         ));
     }
 
+    /// Verifies ACP client can dispatch requests to a stub server.
     #[tokio::test(flavor = "current_thread")]
     async fn acp_client_basic_dispatch() {
         let local = tokio::task::LocalSet::new();

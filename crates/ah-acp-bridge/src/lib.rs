@@ -697,6 +697,7 @@ mod tests {
 
     use super::*;
 
+    /// Verifies that tool use events include execution ID in notification meta.
     #[test]
     fn tool_use_translation_includes_meta() {
         let event = SessionEvent::tool_use(
@@ -716,6 +717,7 @@ mod tests {
         );
     }
 
+    /// Verifies that notification_envelope produces valid JSON-RPC structure.
     #[test]
     fn notification_envelope_wraps_jsonrpc() {
         let event = SessionEvent::status(SessionStatus::Running, 0);
@@ -727,6 +729,7 @@ mod tests {
         );
     }
 
+    /// Verifies that notification meta can be parsed back into SessionEvent.
     #[test]
     fn notification_meta_roundtrips_to_session_event() {
         let task_evt = TaskEvent::Status {
@@ -746,6 +749,7 @@ mod tests {
         }
     }
 
+    /// Verifies that default UDS path ends with acp.sock filename.
     #[test]
     fn default_uds_path_uses_expected_filename() {
         let path = default_uds_path();

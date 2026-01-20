@@ -6,6 +6,7 @@ use common::acp_scenario::run_acp_scenario;
 
 mod common;
 
+/// Verifies terminal follow/detach scenario replays updates correctly.
 #[tokio::test]
 async fn scenario_terminal_follow_detach_replays_updates() {
     // Uses Scenario Format timeline in tests/scenarios/terminal/terminal_follow_detach.yaml

@@ -48,6 +48,7 @@ async fn prepare_autocomplete(vm: &mut ViewModel, trigger_char: char, query: &st
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 }
 
+/// Verifies autocomplete navigation wraps around at list boundaries.
 #[tokio::test]
 async fn autocomplete_navigation_wraps_for_keyboard_operations() {
     let mut vm = common::build_view_model();
@@ -104,6 +105,7 @@ async fn autocomplete_navigation_wraps_for_keyboard_operations() {
     );
 }
 
+/// Verifies caret movement to line start closes autocomplete menu.
 #[tokio::test]
 async fn caret_movement_closes_autocomplete_menu() {
     let mut vm = common::build_view_model();
@@ -125,6 +127,7 @@ async fn caret_movement_closes_autocomplete_menu() {
     );
 }
 
+/// Verifies mouse click commits selected autocomplete entry.
 #[tokio::test]
 async fn mouse_selection_commits_autocomplete_entry() {
     // Arrange: Set up the view model with a known set of workflow items
@@ -209,6 +212,7 @@ async fn mouse_selection_commits_autocomplete_entry() {
     );
 }
 
+/// Verifies workspace terms menu tracks selection with ghost text.
 #[test]
 fn workspace_terms_menu_tracks_selected_item() {
     let mut vm = common::build_view_model_with_terms(vec![
@@ -243,6 +247,7 @@ fn workspace_terms_menu_tracks_selected_item() {
     assert_eq!(ghost.completion_extension(), "loWarehouse");
 }
 
+/// Verifies workspace terms menu respects disabled preference.
 #[test]
 fn workspace_terms_menu_can_be_disabled() {
     let settings = Settings {
@@ -303,6 +308,7 @@ async fn autocomplete_triggers_after_single_character_at() {
 }
 
 /// Test that workspace terms autocomplete triggers immediately after typing a single character
+/// Verifies workspace terms autocomplete triggers with single character.
 #[test]
 fn workspace_terms_autocomplete_triggers_after_single_character() {
     let mut vm = common::build_view_model_with_terms(vec![
@@ -338,6 +344,7 @@ fn workspace_terms_autocomplete_triggers_after_single_character() {
 }
 
 /// Test that no autocomplete is triggered when there are zero characters typed
+/// Verifies no autocomplete triggers with empty input.
 #[test]
 fn workspace_terms_no_autocomplete_for_zero_characters() {
     let mut vm = common::build_view_model_with_terms(vec![

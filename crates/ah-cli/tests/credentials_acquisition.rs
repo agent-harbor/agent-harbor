@@ -65,6 +65,7 @@ fn credential_path(agent: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// Tests credential acquisition stores credentials and registers account.
 #[tokio::test]
 async fn stores_acquired_credentials_and_account() {
     let _log = log_path("stores_acquired_credentials_and_account");
@@ -101,6 +102,7 @@ async fn stores_acquired_credentials_and_account() {
     assert_eq!(stored.account.status, ah_credentials::AccountStatus::Active);
 }
 
+/// Tests credential acquisition marks accounts as Expired when token expired.
 #[tokio::test]
 async fn marks_expired_accounts() {
     let _log = log_path("marks_expired_accounts");

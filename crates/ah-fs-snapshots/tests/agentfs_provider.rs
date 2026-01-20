@@ -15,6 +15,7 @@ use fs_snapshots_test_harness::agentfs;
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
 use tracing::info;
 
+/// Tests the full AgentFS snapshot/branch/cleanup lifecycle on macOS.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[serial_test::file_serial(agentfs)]
 #[test]
@@ -218,6 +219,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that AgentFS provider rejects invalid repository paths.
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_invalid_repo_path_rejected() -> Result<()> {

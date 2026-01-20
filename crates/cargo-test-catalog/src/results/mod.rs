@@ -742,6 +742,7 @@ mod tests {
     // TestStatus Tests
     // =========================================================================
 
+    /// Verifies is_passed returns true only for Passed status.
     #[test]
     fn test_status_is_passed() {
         assert!(TestStatus::Passed.is_passed());
@@ -750,6 +751,7 @@ mod tests {
         assert!(!TestStatus::TimedOut.is_passed());
     }
 
+    /// Verifies is_failed returns true only for Failed status.
     #[test]
     fn test_status_is_failed() {
         assert!(!TestStatus::Passed.is_failed());
@@ -758,6 +760,7 @@ mod tests {
         assert!(!TestStatus::TimedOut.is_failed());
     }
 
+    /// Verifies is_failure returns true for Failed and TimedOut.
     #[test]
     fn test_status_is_failure() {
         assert!(!TestStatus::Passed.is_failure());
@@ -766,6 +769,7 @@ mod tests {
         assert!(TestStatus::TimedOut.is_failure());
     }
 
+    /// Verifies TestStatus Display shows snake_case names.
     #[test]
     fn test_status_display() {
         assert_eq!(TestStatus::Passed.to_string(), "passed");
@@ -774,6 +778,7 @@ mod tests {
         assert_eq!(TestStatus::TimedOut.to_string(), "timed_out");
     }
 
+    /// Verifies TestStatus serializes to snake_case strings.
     #[test]
     fn test_status_serialization() {
         assert_eq!(
@@ -794,6 +799,7 @@ mod tests {
         );
     }
 
+    /// Verifies successful execution converts to Passed status.
     #[test]
     fn test_status_from_execution_result_passed() {
         let execution = ExecutionResult {
@@ -807,6 +813,7 @@ mod tests {
         assert_eq!(TestStatus::from(&execution), TestStatus::Passed);
     }
 
+    /// Verifies failed execution converts to Failed status.
     #[test]
     fn test_status_from_execution_result_failed() {
         let execution = ExecutionResult {
@@ -820,6 +827,7 @@ mod tests {
         assert_eq!(TestStatus::from(&execution), TestStatus::Failed);
     }
 
+    /// Verifies timed out execution converts to TimedOut status.
     #[test]
     fn test_status_from_execution_result_timed_out() {
         let execution = ExecutionResult {
@@ -837,6 +845,7 @@ mod tests {
     // TestResult Tests
     // =========================================================================
 
+    /// Verifies passed execution creates result with no message.
     #[test]
     fn test_result_from_execution_passed() {
         let execution = ExecutionResult {
@@ -857,6 +866,7 @@ mod tests {
         assert!(result.message.is_none());
     }
 
+    /// Verifies failed execution creates result with exit code message.
     #[test]
     fn test_result_from_execution_failed() {
         let execution = ExecutionResult {
@@ -875,6 +885,7 @@ mod tests {
         assert!(result.message.as_ref().unwrap().contains("Exit code: 1"));
     }
 
+    /// Verifies timed out execution creates result with timeout message.
     #[test]
     fn test_result_from_execution_timed_out() {
         let execution = ExecutionResult {
@@ -893,6 +904,7 @@ mod tests {
         assert!(result.message.as_ref().unwrap().contains("timed out"));
     }
 
+    /// Verifies skipped creates result with zero duration.
     #[test]
     fn test_result_skipped() {
         let result = TestResult::skipped("test_id", Some("Test is ignored"));
@@ -903,6 +915,7 @@ mod tests {
         assert_eq!(result.message, Some("Test is ignored".to_string()));
     }
 
+    /// Verifies with_stdout_path and with_stderr_path set paths.
     #[test]
     fn test_result_with_paths() {
         let result = TestResult::skipped("test_id", None)
@@ -913,12 +926,14 @@ mod tests {
         assert_eq!(result.stderr_path, Some(PathBuf::from("/tmp/stderr.log")));
     }
 
+    /// Verifies with_retry_count sets retry count.
     #[test]
     fn test_result_with_retry_count() {
         let result = TestResult::skipped("test_id", None).with_retry_count(3);
         assert_eq!(result.retry_count, 3);
     }
 
+    /// Verifies TestResult serialization omits optional null fields.
     #[test]
     fn test_result_serialization() {
         let result = TestResult {
@@ -945,6 +960,7 @@ mod tests {
     // TestResultEntry Tests
     // =========================================================================
 
+    /// Verifies from_result_and_catalog copies catalog metadata.
     #[test]
     fn test_result_entry_from_result_and_catalog() {
         use crate::catalog::{CatalogEntry, Origin, TestAttrs};
@@ -985,6 +1001,7 @@ mod tests {
         assert_eq!(entry.owner, Some("team-a".to_string()));
     }
 
+    /// Verifies TestResultEntry serializes with flattened result fields.
     #[test]
     fn test_result_entry_serialization() {
         let entry = TestResultEntry {
@@ -1018,6 +1035,7 @@ mod tests {
     // ResultsSummary Tests
     // =========================================================================
 
+    /// Verifies ResultsSummary::new initializes all counts to zero.
     #[test]
     fn test_summary_new() {
         let summary = ResultsSummary::new();
@@ -1029,6 +1047,7 @@ mod tests {
         assert_eq!(summary.timed_out, 0);
     }
 
+    /// Verifies all_passed returns true only when no failures.
     #[test]
     fn test_summary_all_passed() {
         let mut summary = ResultsSummary::new();
@@ -1041,6 +1060,7 @@ mod tests {
         assert!(!summary.all_passed());
     }
 
+    /// Verifies failure_count sums failed and timed_out.
     #[test]
     fn test_summary_failure_count() {
         let mut summary = ResultsSummary::new();
@@ -1054,6 +1074,7 @@ mod tests {
     // TestResults Tests
     // =========================================================================
 
+    /// Verifies TestResults::new creates empty results with version.
     #[test]
     fn test_results_new() {
         let results = TestResults::new();
@@ -1064,6 +1085,7 @@ mod tests {
         assert_eq!(results.summary.total, 0);
     }
 
+    /// Verifies add_entry updates entries and summary.
     #[test]
     fn test_results_add_entry() {
         let mut results = TestResults::new();
@@ -1090,6 +1112,7 @@ mod tests {
         assert_eq!(results.summary.passed, 1);
     }
 
+    /// Verifies summary tracks counts for all status types.
     #[test]
     fn test_results_summary_counts() {
         let mut results = TestResults::new();
@@ -1163,6 +1186,7 @@ mod tests {
         assert!(!results.all_passed());
     }
 
+    /// Verifies total_duration sums all entry durations.
     #[test]
     fn test_results_total_duration() {
         let mut results = TestResults::new();
@@ -1201,6 +1225,7 @@ mod tests {
         assert!((results.total_duration_secs() - 0.3).abs() < 0.001);
     }
 
+    /// Verifies entries_with_status filters by status.
     #[test]
     fn test_results_entries_with_status() {
         let mut results = TestResults::new();
@@ -1257,6 +1282,7 @@ mod tests {
         assert_eq!(failures.len(), 1);
     }
 
+    /// Verifies to_json produces valid JSON with version and entries.
     #[test]
     fn test_results_to_json() {
         let mut results = TestResults::new();
@@ -1289,6 +1315,7 @@ mod tests {
     // ResultsFormat Tests
     // =========================================================================
 
+    /// Verifies ResultsFormat parses from various format strings.
     #[test]
     fn test_format_from_str() {
         assert_eq!("json".parse::<ResultsFormat>(), Ok(ResultsFormat::Json));
@@ -1305,6 +1332,7 @@ mod tests {
         assert!("unknown".parse::<ResultsFormat>().is_err());
     }
 
+    /// Verifies ResultsFormat Display shows canonical format name.
     #[test]
     fn test_format_display() {
         assert_eq!(ResultsFormat::Json.to_string(), "json");

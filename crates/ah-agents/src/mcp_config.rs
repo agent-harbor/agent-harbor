@@ -96,6 +96,7 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    /// Verifies stdio transport requires command field.
     #[test]
     fn test_validate_stdio_requires_command() {
         let server = McpServerConfig {
@@ -113,6 +114,7 @@ mod tests {
         assert!(server.validate().unwrap_err().contains("requires 'command' field"));
     }
 
+    /// Verifies HTTP transport requires url field.
     #[test]
     fn test_validate_http_requires_url() {
         let server = McpServerConfig {
@@ -130,6 +132,7 @@ mod tests {
         assert!(server.validate().unwrap_err().contains("requires 'url' field"));
     }
 
+    /// Verifies stdio transport rejects url field.
     #[test]
     fn test_validate_stdio_no_url() {
         let server = McpServerConfig {
@@ -147,6 +150,7 @@ mod tests {
         assert!(server.validate().unwrap_err().contains("should not have 'url' field"));
     }
 
+    /// Verifies HTTP transport rejects command field.
     #[test]
     fn test_validate_http_no_command() {
         let server = McpServerConfig {
@@ -164,6 +168,7 @@ mod tests {
         assert!(server.validate().unwrap_err().contains("should not have 'command' field"));
     }
 
+    /// Verifies MCP config file load and write operations.
     #[test]
     fn test_load_and_write_config_file() {
         // Create a config file
@@ -215,6 +220,7 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
     }
 
+    /// Verifies config preserves all fields through save/load cycle.
     #[test]
     fn test_config_roundtrip() {
         let servers = vec![
@@ -266,6 +272,7 @@ mod tests {
         assert_eq!(test2.args, Some(vec!["server.py".to_string()]));
     }
 
+    /// Verifies "local" transport type works like stdio for Copilot CLI.
     #[test]
     fn test_local_transport_type() {
         // Test that "local" transport type (Copilot CLI naming) works like "stdio"
@@ -290,6 +297,7 @@ mod tests {
         assert!(json.contains(r#""type":"local"#));
     }
 
+    /// Verifies tools field preserved through serialization.
     #[test]
     fn test_tools_field_preserved() {
         // Test that the tools field (GitHub Copilot CLI extension) is preserved

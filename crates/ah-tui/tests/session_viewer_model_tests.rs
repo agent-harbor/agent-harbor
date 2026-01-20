@@ -239,7 +239,7 @@ fn get_display_items(view_model: &mut SessionViewerViewModel) -> Vec<DisplayItem
     result
 }
 
-/// Test auto-scroll behavior: lines drop off screen and last line stays at bottom
+/// Verifies auto-scroll shows last viewport lines at bottom.
 #[test]
 fn test_auto_scroll_behavior() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -283,6 +283,8 @@ fn test_auto_scroll_behavior() {
     // Test passed: auto-scroll correctly shows the last 10 lines (14-23) of 24 total lines
 }
 
+/// Verifies that display structure maintains correct dimensions when content is added
+/// progressively, ensuring no extra empty lines appear in the viewport.
 #[test]
 fn test_no_empty_lines_added_progressively() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -385,6 +387,8 @@ fn test_no_empty_lines_added_progressively() {
     // Test completed successfully.
 }
 
+/// Verifies that display structure handles limited scrollback correctly, avoiding
+/// rendering of non-existent lines when old content falls out of the scrollback buffer.
 #[test]
 fn test_no_empty_lines_when_scrolling_with_limited_scrollback() {
     // Create a terminal with limited scrollback to force lines to fall out of memory
@@ -448,7 +452,7 @@ fn test_no_empty_lines_when_scrolling_with_limited_scrollback() {
     );
 }
 
-/// Test task entry creation and navigation with key events
+/// Verifies task entry activates and navigates between snapshots.
 #[test]
 fn test_task_entry_navigation() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -487,7 +491,7 @@ fn test_task_entry_navigation() {
     assert_eq!(view_model.current_snapshot_index, Some(1)); // Back to latest
 }
 
-/// Test that navigating task entry to old lines scrolls back and disables auto-scroll
+/// Verifies navigating to old snapshot scrolls back and disables auto-follow.
 #[test]
 fn test_scroll_back_behavior() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -570,7 +574,7 @@ fn test_scroll_back_behavior() {
     }
 }
 
-/// Test comprehensive task entry navigation behavior
+/// Verifies snapshot navigation stays within bounds and reports visibility.
 #[test]
 fn test_task_entry_navigation_comprehensive() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -645,7 +649,7 @@ fn test_task_entry_navigation_comprehensive() {
     assert_snapshot_visible(&mut view_model, None); // Verify snapshot is visible per spec rules
 }
 
-/// Test mouse scrolling behavior
+/// Verifies mouse scroll disables auto-follow and re-enables at bottom.
 #[test]
 fn test_mouse_scrolling() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -686,7 +690,7 @@ fn test_mouse_scrolling() {
     assert!(view_model.auto_follow);
 }
 
-/// Test that navigating to a snapshot already visible in viewport doesn't scroll
+/// Verifies visible snapshot navigation does not trigger scroll.
 #[test]
 fn test_snapshot_navigation_visible_no_scroll() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -744,7 +748,7 @@ fn test_snapshot_navigation_visible_no_scroll() {
     assert_snapshot_visible(&mut view_model, Some(false));
 }
 
-/// Test that navigating to a snapshot outside viewport centers the view around it
+/// Verifies navigating to offscreen snapshot centers the view.
 #[test]
 fn test_snapshot_navigation_outside_centers_view() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -807,7 +811,7 @@ fn test_snapshot_navigation_outside_centers_view() {
     assert_snapshot_visible(&mut view_model, Some(true));
 }
 
-/// Test scrolling to bottom re-activates auto-scroll
+/// Verifies scrolling to bottom re-enables auto-follow.
 #[test]
 fn test_scroll_to_bottom() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -851,7 +855,7 @@ fn test_scroll_to_bottom() {
     assert_eq!(view_model.scroll_offset.as_usize(), expected_scroll);
 }
 
-/// Test that auto_follow is suppressed when task entry is displayed
+/// Verifies auto-follow is suppressed when task entry is visible.
 #[test]
 fn test_auto_follow_suppressed_when_task_entry_visible() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -919,7 +923,7 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
     assert!(snapshot_line <= display_structure.terminal_output.last_line.as_usize());
 }
 
-/// Test that manual scrolling moves the task entry with its snapshot when task entry is displayed
+/// Verifies manual scrolling keeps task entry at its snapshot line.
 #[test]
 fn test_manual_scrolling_moves_task_entry_with_snapshot() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -979,7 +983,7 @@ fn test_manual_scrolling_moves_task_entry_with_snapshot() {
     }
 }
 
-/// Test DismissOverlay operation (Esc key handling)
+/// Verifies Esc dismisses task entry or arms exit after two presses.
 #[test]
 fn test_dismiss_overlay_operation() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -1027,7 +1031,7 @@ fn test_dismiss_overlay_operation() {
     assert!(result.is_empty());
 }
 
-/// Test NewDraft operation (Ctrl+N key for inserting instruction)
+/// Verifies Ctrl+N shows task entry at latest snapshot.
 #[test]
 fn test_new_draft_operation() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -1055,7 +1059,7 @@ fn test_new_draft_operation() {
     assert!(result.is_empty());
 }
 
-/// Test IncrementalSearchForward operation (Ctrl+S key)
+/// Verifies Ctrl+S starts incremental search with empty query.
 #[test]
 fn test_incremental_search_operation() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -1075,7 +1079,7 @@ fn test_incremental_search_operation() {
     assert!(result.is_empty());
 }
 
-/// Test scrolling operations (Home, End, PageUp, PageDown)
+/// Verifies Home, End, PageUp, PageDown scroll correctly.
 #[test]
 fn test_scrolling_operations() {
     let mut view_model = create_test_view_model(80, 24, 1000);
@@ -1139,7 +1143,7 @@ fn test_scrolling_operations() {
     assert!(result.is_empty());
 }
 
-/// Test integration of key handling with SessionViewer state changes
+/// Verifies key operations integrate with SessionViewer state changes.
 #[test]
 fn test_minor_mode_integration() {
     let mut view_model = create_test_view_model(80, 24, 1000);

@@ -905,6 +905,7 @@ while true; do sleep 1; done
             }
         }
 
+        /// Verifies that interpose manager can mount and unmount a stub daemon.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn mount_and_unmount_stub_daemon() {
             let _lock = GUARD.lock().await;
@@ -944,6 +945,7 @@ while true; do sleep 1; done
             );
         }
 
+        /// Verifies that mount uses the socket path from hints when provided.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn mount_respects_socket_hint() {
             let _lock = GUARD.lock().await;

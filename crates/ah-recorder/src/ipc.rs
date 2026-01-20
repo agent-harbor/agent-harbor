@@ -323,6 +323,7 @@ mod tests {
     use super::*;
     use ssz::{Decode, Encode};
 
+    /// Verifies IPC Request serialization and deserialization via SSZ.
     #[test]
     fn test_request_roundtrip() {
         let req = Request::snapshot(42, "test-checkpoint".to_string());
@@ -337,6 +338,7 @@ mod tests {
         }
     }
 
+    /// Verifies IPC Request handles empty snapshot labels correctly.
     #[test]
     fn test_request_empty_label() {
         let req = Request::snapshot(99, String::new());
@@ -351,6 +353,7 @@ mod tests {
         }
     }
 
+    /// Verifies successful IPC Response preserves snapshot metadata.
     #[test]
     fn test_response_success() {
         let resp = Response::success(42, 1000, 123456789);
@@ -363,6 +366,7 @@ mod tests {
         assert_eq!(decoded.ts_ns(), Some(123456789));
     }
 
+    /// Verifies error IPC Response preserves error message.
     #[test]
     fn test_response_error() {
         let resp = Response::error("test error".to_string());

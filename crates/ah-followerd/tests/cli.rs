@@ -37,6 +37,8 @@ fn unique_log(tmp: &TempDir, name: &str) -> PathBuf {
     tmp.path().join(format!("{name}.log"))
 }
 
+/// Verifies that the enroll command outputs a valid JSON EnrollmentRecord
+/// with name, os, and tag values correctly set from CLI arguments.
 #[test]
 fn enroll_outputs_record_with_overrides() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -72,6 +74,7 @@ fn enroll_outputs_record_with_overrides() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that configuration precedence is CLI > env var > repo config file.
 #[test]
 fn config_precedence_prefers_cli_over_env_over_repo() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -150,6 +153,8 @@ fn config_precedence_prefers_cli_over_env_over_repo() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that providing an invalid OS value (e.g., "plan9") results in
+/// a clap validation error and exit code 2.
 #[test]
 fn invalid_os_yields_clap_error_and_exit_2() -> Result<()> {
     let tmp = TempDir::new()?;

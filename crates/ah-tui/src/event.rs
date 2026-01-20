@@ -142,6 +142,7 @@ impl Default for EventHandler {
 mod tests {
     use super::*;
 
+    /// Verifies quit detection for Ctrl+C, 'q', and Escape keys.
     #[test]
     fn test_should_quit() {
         // Ctrl+C should quit

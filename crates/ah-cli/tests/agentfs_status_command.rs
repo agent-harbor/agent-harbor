@@ -5,6 +5,7 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
 
+/// Tests `ah agent fs status --json` reports AgentFS capabilities.
 #[test]
 fn status_reports_agentfs_capabilities_in_json() {
     let mut cmd = cargo_bin_cmd!("ah");

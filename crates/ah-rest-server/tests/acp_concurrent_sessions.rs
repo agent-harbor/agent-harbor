@@ -58,6 +58,7 @@ async fn expect_session_log(
     panic!("did not observe log with needle {needle}");
 }
 
+/// Verifies concurrent ACP clients have isolated session scopes.
 #[tokio::test]
 async fn acp_clients_isolate_sessions() {
     let _guard = set_unique_socket_dir();

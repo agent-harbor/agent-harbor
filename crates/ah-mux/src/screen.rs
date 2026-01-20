@@ -660,6 +660,7 @@ mod tests {
         });
     }
 
+    /// Verifies that version() returns a valid version string when screen is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when screen is available
@@ -760,6 +761,7 @@ mod tests {
         let _ = Command::new("screen").args(["-S", sty, "-X", "quit"]).status();
     }
 
+    /// Verifies that id() returns "screen" for the multiplexer.
     #[test]
     fn test_screen_id() {
         // Only run if screen is available or just create instance if possible
@@ -770,6 +772,7 @@ mod tests {
         }
     }
 
+    /// Verifies parsing of screen -Q windows output format.
     #[test]
     fn test_parse_windows_output() {
         let output = "0* bash  1- vim  2  misc";
@@ -780,6 +783,7 @@ mod tests {
         assert_eq!(windows[2], "misc");
     }
 
+    /// Verifies window filtering by title substring in parsed output.
     #[test]
     fn test_parse_windows_output_filter() {
         let output = "0* bash  1- vim  2  misc";
@@ -788,6 +792,7 @@ mod tests {
         assert_eq!(windows[0], "vim");
     }
 
+    /// Verifies current window resolution from STY and WINDOW variables.
     #[test]
     fn test_resolve_current_window() {
         // Test with valid session
@@ -803,6 +808,7 @@ mod tests {
         assert_eq!(res, None);
     }
 
+    /// Verifies current pane resolution from environment variables.
     #[test]
     fn test_resolve_current_pane() {
         // Test with valid window ID
@@ -818,6 +824,7 @@ mod tests {
         assert_eq!(res, None);
     }
 
+    /// Verifies methods return NotAvailable error when screen is not running.
     #[test]
     fn test_screen_not_available_methods() {
         // Even if screen is not available, we can test the behavior of these methods if we could instantiate it.
@@ -836,6 +843,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_window() returns session from WINDOW environment variable.
     #[test]
     #[serial]
     fn test_current_window_with_env() {
@@ -848,6 +856,7 @@ mod tests {
         env::remove_var("WINDOW");
     }
 
+    /// Verifies current_window() returns None when WINDOW is unset.
     #[test]
     #[serial]
     fn test_current_window_without_env() {
@@ -859,6 +868,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_window() handles empty WINDOW variable.
     #[test]
     #[serial]
     fn test_current_window_empty_env() {
@@ -871,6 +881,7 @@ mod tests {
         env::remove_var("WINDOW");
     }
 
+    /// Verifies current_pane() returns value from WINDOW environment variable.
     #[test]
     #[serial]
     fn test_current_pane_with_env() {
@@ -883,6 +894,7 @@ mod tests {
         env::remove_var("WINDOW");
     }
 
+    /// Verifies current_pane() returns None when WINDOW is unset.
     #[test]
     #[serial]
     fn test_current_pane_without_env() {
@@ -894,6 +906,7 @@ mod tests {
         }
     }
 
+    /// Verifies current_pane() handles empty WINDOW variable.
     #[test]
     #[serial]
     fn test_current_pane_empty_env() {
@@ -906,6 +919,7 @@ mod tests {
         env::remove_var("WINDOW");
     }
 
+    /// Verifies parsing returns empty list for empty input.
     #[test]
     fn test_parse_windows_output_empty() {
         // Test with empty output
@@ -913,6 +927,7 @@ mod tests {
         assert_eq!(windows.len(), 0);
     }
 
+    /// Verifies parsing handles malformed window output gracefully.
     #[test]
     fn test_parse_windows_output_malformed() {
         // Test with malformed output (no window titles)
@@ -921,6 +936,7 @@ mod tests {
         assert_eq!(windows.len(), 0);
     }
 
+    /// Verifies parsing recognizes special flags like * and $ in window list.
     #[test]
     fn test_parse_windows_output_special_flags() {
         // Test with various flag combinations
@@ -933,6 +949,7 @@ mod tests {
         assert_eq!(windows[3], "normal");
     }
 
+    /// Verifies parsing handles multiple windows correctly.
     #[test]
     fn test_parse_windows_output_many_windows() {
         // Test with many windows
@@ -944,6 +961,7 @@ mod tests {
         assert_eq!(windows.len(), 20);
     }
 
+    /// Verifies parsing handles window titles containing numbers.
     #[test]
     fn test_parse_windows_output_with_numbers_in_title() {
         // Test window titles containing numbers
@@ -955,6 +973,7 @@ mod tests {
         assert_eq!(windows[2], "test789");
     }
 
+    /// Verifies send_text sends keystrokes to a screen session.
     #[test]
     #[serial]
     fn test_send_text_integration() {
@@ -993,6 +1012,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies send_text fails gracefully for invalid session.
     #[test]
     #[serial]
     fn test_send_text_invalid_session() {
@@ -1010,6 +1030,7 @@ mod tests {
         env::remove_var("STY");
     }
 
+    /// Verifies proper escaping of single quotes in commands.
     #[test]
     #[serial]
     fn test_command_escaping_single_quotes() {
@@ -1053,6 +1074,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies proper escaping of dollar signs in commands.
     #[test]
     #[serial]
     fn test_command_escaping_dollar_signs() {
@@ -1096,6 +1118,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies proper escaping of backslashes in commands.
     #[test]
     #[serial]
     fn test_command_escaping_backslashes() {
@@ -1139,6 +1162,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies proper escaping of mixed special characters in commands.
     #[test]
     #[serial]
     fn test_command_escaping_mixed_special_chars() {
@@ -1182,6 +1206,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies split_pane properly escapes initial command.
     #[test]
     #[serial]
     fn test_split_pane_escaping_initial_cmd() {
@@ -1232,6 +1257,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies split_pane changes working directory correctly.
     #[test]
     #[serial]
     fn test_split_pane_with_cwd() {
@@ -1294,6 +1320,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies split_pane with both cwd and initial command.
     #[test]
     #[serial]
     fn test_split_pane_with_cwd_and_initial_cmd() {
@@ -1345,6 +1372,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies split_pane handles special characters in cwd path.
     #[test]
     #[serial]
     fn test_split_pane_with_special_chars_in_cwd() {
@@ -1397,6 +1425,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies open_window creates new session when STY is unset.
     #[test]
     #[serial]
     fn test_open_window_without_sty() {
@@ -1422,6 +1451,7 @@ mod tests {
         }
     }
 
+    /// Verifies open_window creates window with specified title.
     #[test]
     #[serial]
     fn test_open_window_with_title() {
@@ -1458,6 +1488,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies open_window creates window with default title when none specified.
     #[test]
     #[serial]
     fn test_open_window_without_title() {
@@ -1494,6 +1525,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies open_window reuses existing session instead of creating duplicate.
     #[test]
     #[serial]
     fn test_open_window_reuse_existing() {
@@ -1535,6 +1567,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies multiple windows can be opened in the same session.
     #[test]
     #[serial]
     fn test_open_multiple_windows() {
@@ -1596,6 +1629,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies open_window handles special characters in title.
     #[test]
     #[serial]
     fn test_open_window_with_special_chars_in_title() {
@@ -1634,6 +1668,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies open_window is idempotent for same session name.
     #[test]
     #[serial]
     fn test_open_window_idempotent() {
@@ -1676,6 +1711,7 @@ mod tests {
         stop_session(&sty);
     }
 
+    /// Verifies list_windows returns empty list when STY is unset.
     #[test]
     #[serial]
     fn test_list_windows_without_sty() {
@@ -1692,6 +1728,7 @@ mod tests {
         }
     }
 
+    /// Verifies run_command fails gracefully for invalid session.
     #[test]
     #[serial]
     fn test_run_command_invalid_session() {
@@ -1714,6 +1751,7 @@ mod tests {
         env::remove_var("STY");
     }
 
+    /// Verifies list_windows handles invalid session gracefully.
     #[test]
     #[serial]
     fn test_list_windows_invalid_session() {
@@ -1732,6 +1770,7 @@ mod tests {
         env::remove_var("STY");
     }
 
+    /// Verifies init_agent_harbor_layout fails when STY is unset.
     #[test]
     #[serial]
     fn test_init_agent_harbor_layout_without_sty() {
@@ -1748,6 +1787,7 @@ mod tests {
         }
     }
 
+    /// Verifies focus_window fails gracefully for invalid session.
     #[test]
     #[serial]
     fn test_focus_window_invalid_session() {
@@ -1761,6 +1801,7 @@ mod tests {
         }
     }
 
+    /// Verifies complete screen session lifecycle: create, use, destroy.
     #[test]
     #[serial]
     fn test_screen_integration_lifecycle() {

@@ -205,6 +205,8 @@ impl Drop for NetworkManager {
 mod tests {
     use super::*;
 
+    /// Verifies that NetworkManager can be created with default configuration and
+    /// successfully completes the isolation setup and cleanup lifecycle.
     #[tokio::test]
     async fn test_network_manager_creation() {
         let config = NetworkConfig::default();
@@ -213,6 +215,8 @@ mod tests {
         assert!(manager.cleanup().is_ok());
     }
 
+    /// Verifies that NetworkManager correctly handles loopback-only isolation when
+    /// internet access (slirp4netns) is explicitly disabled.
     #[tokio::test]
     async fn test_network_manager_with_slirp_disabled() {
         let config = NetworkConfig {
@@ -224,6 +228,7 @@ mod tests {
         assert!(manager.cleanup().is_ok());
     }
 
+    /// Verifies that the loopback network interface can be set up successfully.
     #[tokio::test]
     async fn test_loopback_setup() {
         let config = NetworkConfig::default();

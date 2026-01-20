@@ -139,6 +139,7 @@ pub fn parse_push_to_remote_flag(value: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// Verifies truthy values like "1", "true", "yes" parse to true.
     #[test]
     fn test_parse_push_to_remote_flag_truthy() {
         assert!(parse_push_to_remote_flag("1").unwrap());
@@ -149,6 +150,7 @@ mod tests {
         assert!(parse_push_to_remote_flag("True").unwrap());
     }
 
+    /// Verifies falsy values like "0", "false", "no" parse to false.
     #[test]
     fn test_parse_push_to_remote_flag_falsy() {
         assert!(!parse_push_to_remote_flag("0").unwrap());
@@ -159,6 +161,7 @@ mod tests {
         assert!(!parse_push_to_remote_flag("False").unwrap());
     }
 
+    /// Verifies invalid values return an error.
     #[test]
     fn test_parse_push_to_remote_flag_invalid() {
         assert!(parse_push_to_remote_flag("maybe").is_err());
@@ -166,6 +169,7 @@ mod tests {
         assert!(parse_push_to_remote_flag("").is_err());
     }
 
+    /// Verifies PushOptions builder correctly sets all fields.
     #[test]
     fn test_push_options_builder() {
         let options = PushOptions::new("feature-branch".to_string())

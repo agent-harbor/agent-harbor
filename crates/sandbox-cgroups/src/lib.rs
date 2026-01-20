@@ -339,6 +339,8 @@ impl CgroupManager {
 mod tests {
     use super::*;
 
+    /// Verifies that CgroupConfig default values are correctly set for cgroup root path,
+    /// PID limits (1024), memory limits (1GB high, 2GB max), and CPU limits (80% of one core).
     #[test]
     fn test_cgroup_config_defaults() {
         let config = CgroupConfig::default();
@@ -350,6 +352,8 @@ mod tests {
         assert_eq!(config.cpu.max, Some("80000 100000".to_string()));
     }
 
+    /// Verifies that CgroupManager can be created with default config and that metrics
+    /// collection returns empty values when no cgroup subtree has been set up yet.
     #[test]
     fn test_cgroup_manager_creation() {
         let config = CgroupConfig::default();
@@ -368,6 +372,7 @@ mod tests {
         assert!(metrics.cpu_system.is_none());
     }
 
+    /// Verifies that PidLimits defaults to 1024 max processes and can be customized.
     #[test]
     fn test_pid_limits_config() {
         let limits = PidLimits::default();
@@ -377,6 +382,7 @@ mod tests {
         assert_eq!(custom_limits.max, Some(512));
     }
 
+    /// Verifies that MemoryLimits defaults to 1GB high and 2GB max limits and can be customized.
     #[test]
     fn test_memory_limits_config() {
         let limits = MemoryLimits::default();
@@ -391,6 +397,7 @@ mod tests {
         assert_eq!(custom_limits.max, Some(1024 * 1024 * 1024));
     }
 
+    /// Verifies that CpuLimits defaults to 80% of one CPU core and can be customized.
     #[test]
     fn test_cpu_limits_config() {
         let limits = CpuLimits::default();

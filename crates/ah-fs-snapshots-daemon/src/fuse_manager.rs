@@ -1066,6 +1066,7 @@ while true; do sleep 1; done
         }
     }
 
+    /// Verifies that FUSE manager can mount and unmount a stub host process.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mount_and_unmount_stub_host() {
         let _guard = TEST_GUARD.lock().await;

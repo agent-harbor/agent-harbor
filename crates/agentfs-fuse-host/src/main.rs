@@ -195,6 +195,8 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    /// Verifies that load_config returns a valid default FsConfig when no
+    /// configuration file path is provided.
     #[test]
     fn test_config_loading_default() {
         let config = load_config(None).unwrap();
@@ -202,6 +204,8 @@ mod tests {
         assert!(!config.enable_ads);
     }
 
+    /// Verifies that load_config correctly parses a JSON configuration file
+    /// and applies all specified settings to the returned FsConfig.
     #[test]
     fn test_config_loading_from_file() {
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -264,6 +268,8 @@ mod tests {
         assert!(config.track_events);
     }
 
+    /// Verifies that the AgentFsFuse adapter can be successfully created
+    /// with a default FsConfig when the FUSE feature is enabled.
     #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn test_adapter_creation() {

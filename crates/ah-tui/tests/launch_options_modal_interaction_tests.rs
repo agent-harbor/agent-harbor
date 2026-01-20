@@ -40,6 +40,7 @@ use ah_tui::view_model::{DashboardFocusState, ModalState, Msg};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
 
+/// Verifies Esc discards modal changes and restores original config.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_esc_key_discards_changes_and_restores_original() {
@@ -140,6 +141,7 @@ fn test_esc_key_discards_changes_and_restores_original() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies Esc restores default config when no prior config existed.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_esc_key_with_no_prior_config() {
@@ -226,6 +228,7 @@ fn test_esc_key_with_no_prior_config() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies Enter saves changes that persist when modal reopens.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_key_followed_by_reopening_modal_shows_saved_changes() {
@@ -291,6 +294,7 @@ fn test_enter_key_followed_by_reopening_modal_shows_saved_changes() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies multiple Esc presses do not corrupt config state.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_multiple_esc_presses_dont_corrupt_state() {
@@ -360,6 +364,7 @@ fn test_multiple_esc_presses_dont_corrupt_state() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies focus returns to TaskDescription after Enter key.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_focus_restoration_after_enter_key() {
@@ -410,6 +415,7 @@ fn test_focus_restoration_after_enter_key() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies mouse click on Apply saves changes and closes modal.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_mouse_click_apply_saves_changes() {
@@ -482,6 +488,7 @@ fn test_mouse_click_apply_saves_changes() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies mouse click on Cancel discards changes and restores config.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_mouse_click_cancel_discards_changes() {
@@ -569,6 +576,7 @@ fn test_mouse_click_cancel_discards_changes() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies mouse and keyboard inputs are interchangeable for modal actions.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_mouse_click_and_keyboard_interchangeable() {
@@ -663,6 +671,7 @@ fn test_mouse_click_and_keyboard_interchangeable() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies split launch shortcuts restore focus to TaskDescription.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_split_launch_shortcut_restores_focus_to_task_description() {
@@ -783,6 +792,7 @@ fn test_split_launch_shortcut_restores_focus_to_task_description() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies Space key toggles boolean options in launch modal.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_space_key_toggles_boolean_options() {
@@ -894,6 +904,7 @@ fn test_space_key_toggles_boolean_options() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies Enter key saves changes and closes modal like 'A' key.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_key_saves_and_closes_like_a_key() {
@@ -992,6 +1003,7 @@ fn test_enter_key_saves_and_closes_like_a_key() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
+/// Verifies Tab cycles through Options, Actions, and Settings columns.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn mouse_scroll_does_not_move_dashboard_focus_with_launch_options_open() {
@@ -1211,6 +1223,7 @@ fn test_tab_navigation_includes_settings_button() {
     );
 }
 
+/// Verifies Enter on Settings column opens Settings modal.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_on_settings_column_opens_settings_modal() {
@@ -1293,6 +1306,7 @@ fn test_enter_on_settings_column_opens_settings_modal() {
     }
 }
 
+/// Verifies Enter on Options column saves config and closes modal.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_on_options_column_saves_and_closes_modal() {
@@ -1349,6 +1363,7 @@ fn test_enter_on_options_column_saves_and_closes_modal() {
     }
 }
 
+/// Verifies Enter on Actions column saves config and closes modal.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_on_actions_column_saves_and_closes_modal() {
@@ -1407,6 +1422,7 @@ fn test_enter_on_actions_column_saves_and_closes_modal() {
     );
 }
 
+/// Verifies Settings button can be navigated to for visual highlighting.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_settings_button_visual_highlighting() {
@@ -1444,6 +1460,7 @@ fn test_settings_button_visual_highlighting() {
     );
 }
 
+/// Verifies Enter in enum popup selects value and closes popup only.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_enter_in_enum_popup_selects_value() {
@@ -1542,8 +1559,7 @@ fn test_enter_in_enum_popup_selects_value() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
-/// Test that pressing Space on "Agent UI Style" (index 12) opens an enum popup
-/// with "native" and "ah" options, and does NOT toggle a boolean.
+/// Verifies Space on Agent UI Style opens enum popup, not boolean toggle.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_space_on_agent_ui_style_opens_enum_popup() {
@@ -1651,7 +1667,7 @@ fn test_space_on_agent_ui_style_opens_enum_popup() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
-/// Test that pressing Space on "Record Session" (index 13) toggles the boolean value
+/// Verifies Space on Record Session toggles the boolean value.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_space_on_record_session_toggles_boolean() {
@@ -1762,7 +1778,7 @@ fn test_space_on_record_session_toggles_boolean() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
-/// Test that selecting a value from the Agent UI Style enum popup correctly updates the config
+/// Verifies selecting Agent UI Style from enum popup updates config.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_agent_ui_style_enum_selection_updates_config() {
@@ -1871,8 +1887,7 @@ fn test_agent_ui_style_enum_selection_updates_config() {
     println!("✓ Test passed. See log for details (if needed): {log_hint}");
 }
 
-/// Test that all option indices map to the correct config fields.
-/// This is a comprehensive test to catch index mismatches.
+/// Verifies all option indices map to correct config fields.
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_option_index_to_config_field_mapping() {

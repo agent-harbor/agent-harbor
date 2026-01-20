@@ -727,6 +727,7 @@ mod tests {
     use super::*;
     use crate::TerminalState;
 
+    /// Verifies TerminalState processes data and updates screen contents.
     #[test]
     fn test_terminal_state_basic() {
         let mut term = TerminalState::new(24, 80);
@@ -739,6 +740,7 @@ mod tests {
         assert!(screen.contents().contains("Hello"));
     }
 
+    /// Verifies TerminalState accumulates content across multiple write operations.
     #[test]
     fn test_terminal_state_multiple_writes() {
         let mut term = TerminalState::new(24, 80);
@@ -752,6 +754,7 @@ mod tests {
         assert!(contents.contains("Line 2"));
     }
 
+    /// Verifies RecordingSession writes an initial resize record to the recording file.
     #[tokio::test]
     async fn test_recording_session_initial_resize_record() -> Result<()> {
         use crate::writer::WriterConfig;

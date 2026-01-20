@@ -404,6 +404,7 @@ mod tests {
         }
     }
 
+    /// Verifies message routed by sessionId in params.
     #[tokio::test]
     async fn test_route_message_with_session_id() {
         let ctx = MockContext::new();
@@ -426,6 +427,7 @@ mod tests {
         assert_eq!(routed[0].0, "session-123");
     }
 
+    /// Verifies pending request response handled correctly.
     #[tokio::test]
     async fn test_route_pending_request_response() {
         let ctx = MockContext::new();
@@ -446,6 +448,7 @@ mod tests {
         assert_eq!(routed.len(), 0);
     }
 
+    /// Verifies response routed by request-to-session mapping.
     #[tokio::test]
     async fn test_route_response_by_request_id() {
         let ctx = MockContext::new();
@@ -466,6 +469,7 @@ mod tests {
         assert_eq!(routed[0].0, "session-999");
     }
 
+    /// Verifies messages without session ID update activity but not routed.
     #[tokio::test]
     async fn test_route_message_without_session_id() {
         let ctx = MockContext::new();
@@ -485,6 +489,7 @@ mod tests {
         assert_eq!(routed.len(), 0);
     }
 
+    /// Verifies error returned for invalid JSON input.
     #[tokio::test]
     async fn test_route_invalid_json() {
         let ctx = MockContext::new();

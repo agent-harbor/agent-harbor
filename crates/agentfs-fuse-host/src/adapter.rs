@@ -4666,6 +4666,8 @@ mod tests {
     use super::*;
     use agentfs_proto::{Request as ControlRequest, Response as ControlResponse};
 
+    /// Verifies that cache TTL values from FsConfig are correctly propagated
+    /// to the AgentFsFuse adapter's attr_ttl, entry_ttl, and negative_ttl fields.
     #[test]
     fn cache_ttls_follow_config() {
         let mut config = FsConfig::default();
@@ -4695,6 +4697,8 @@ mod tests {
         &framed[4..4 + len]
     }
 
+    /// Verifies that snapshot create and list operations via the control ioctl
+    /// interface correctly encode/decode SSZ-framed requests and responses.
     #[test]
     fn control_ioctl_snapshot_roundtrip() {
         let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");

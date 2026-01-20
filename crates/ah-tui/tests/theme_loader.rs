@@ -7,6 +7,8 @@ use ratatui::style::Color;
 use std::io::Write;
 use tempfile::NamedTempFile;
 
+/// Verifies that theme colors can be loaded from a TOML file and override defaults
+/// while unspecified fields fall back to default values.
 #[test]
 fn loads_theme_overrides_from_file() {
     let mut file = NamedTempFile::new().expect("temp file");
@@ -33,6 +35,7 @@ tooltip-text = [9, 8, 7]
     assert_eq!(theme.border, default.border);
 }
 
+/// Verifies that enabling the high_contrast flag applies the high-contrast color palette.
 #[test]
 fn respects_high_contrast_flag() {
     let cfg = TuiConfig {
@@ -47,6 +50,8 @@ fn respects_high_contrast_flag() {
     assert_eq!(theme.border_focused, Color::Rgb(59, 130, 246));
 }
 
+/// Verifies that spinner sequences and definitions are correctly parsed from a theme file,
+/// including both simple string frames and complex frames with custom durations.
 #[test]
 fn loads_spinner_definitions() {
     let mut file = NamedTempFile::new().expect("temp file");

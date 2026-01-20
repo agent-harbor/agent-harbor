@@ -305,6 +305,7 @@ async fn send_control(path: &PathBuf, lines: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Verifies that backlog precedes live output in piped mode.
 #[tokio::test]
 async fn passthrough_piped_backlog_and_live() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -331,6 +332,7 @@ async fn passthrough_piped_backlog_and_live() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that stdin injection reaches the child and echoes back.
 #[tokio::test]
 async fn passthrough_input_injection_round_trip() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -349,6 +351,7 @@ async fn passthrough_input_injection_round_trip() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that stdout and stderr are interleaved correctly.
 #[tokio::test]
 async fn passthrough_stderr_interleave() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -371,6 +374,7 @@ async fn passthrough_stderr_interleave() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that slow followers do not drop data under rapid output.
 #[tokio::test]
 async fn passthrough_slow_follower_no_drop() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -395,6 +399,7 @@ async fn passthrough_slow_follower_no_drop() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that SIGKILL preserves backlog in piped mode.
 #[tokio::test]
 async fn passthrough_sigkill_piped_preserves_backlog() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -420,6 +425,7 @@ async fn passthrough_sigkill_piped_preserves_backlog() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that PTY mode handles backlog and resize events.
 #[tokio::test]
 async fn passthrough_pty_backlog_and_resize() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -454,6 +460,7 @@ async fn passthrough_pty_backlog_and_resize() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that abrupt process termination yields captured backlog.
 #[tokio::test]
 async fn passthrough_abrupt_kill_yields_backlog() -> Result<()> {
     let dir = tempfile::tempdir()?;

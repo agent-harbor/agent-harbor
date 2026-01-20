@@ -833,6 +833,7 @@ mod tests {
         }
     }
 
+    /// Verifies that version() returns a valid version string when Tilix is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when tilix is available

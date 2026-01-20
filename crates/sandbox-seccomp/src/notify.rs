@@ -455,6 +455,7 @@ impl Drop for NotificationHandler {
 mod tests {
     use super::*;
 
+    /// Verifies that a ChannelSupervisorClient can be instantiated with an mpsc channel.
     #[test]
     fn test_channel_supervisor_client_creation() {
         let (tx, _rx) = mpsc::unbounded_channel();

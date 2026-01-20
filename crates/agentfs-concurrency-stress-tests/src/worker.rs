@@ -420,6 +420,7 @@ impl Worker {
 mod tests {
     use super::*;
 
+    /// Verifies that WorkerConfig can be created and modified with delay.
     #[test]
     fn test_worker_config_creation() {
         let config = WorkerConfig::new(
@@ -439,6 +440,7 @@ mod tests {
         assert_eq!(config_with_delay.op_delay, Some(Duration::from_millis(10)));
     }
 
+    /// Verifies that Worker resolves relative/absolute paths correctly.
     #[test]
     fn test_worker_path_resolution() {
         let config = WorkerConfig::new(

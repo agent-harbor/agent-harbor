@@ -324,6 +324,7 @@ impl AgentModelsArgs {
 mod tests {
     use super::*;
 
+    /// Tests ModelInfo builder pattern sets all fields correctly.
     #[test]
     fn test_model_info_builder() {
         let model = ModelInfo::new("claude-sonnet-4.5")
@@ -339,6 +340,7 @@ mod tests {
         assert_eq!(model.context_window, Some(200000));
     }
 
+    /// Verifies ModelsResult serializes to JSON with expected structure.
     #[test]
     fn test_models_result_serialization() {
         let result = ModelsResult {
@@ -356,6 +358,7 @@ mod tests {
         assert!(json.contains("claude-opus-4.5"));
     }
 
+    /// Tests format_model_name capitalizes hyphen-separated words.
     #[test]
     fn test_format_model_name() {
         let args = AgentModelsArgs {
@@ -372,6 +375,7 @@ mod tests {
         );
     }
 
+    /// Tests list_models returns valid models for Claude agent.
     #[tokio::test]
     async fn test_list_models_for_claude() {
         let args = AgentModelsArgs {

@@ -1198,6 +1198,7 @@ mod tests {
     use crate::view_model::task_execution::{PipelineMeta, PipelineSegment, PipelineStatus};
     use ah_domain_types::task::ToolStatus;
 
+    /// Verifies pipeline commands are colored based on their execution status.
     #[test]
     fn pipeline_metadata_colors_each_command() {
         let theme = Theme::default();
@@ -1229,6 +1230,7 @@ mod tests {
         assert_eq!(find_color("1KB"), Some(theme.muted));
     }
 
+    /// Verifies dimmed pipelines use dim color styling.
     #[test]
     fn dimmed_pipeline_prefers_dim_colors() {
         let theme = Theme::default();
@@ -1251,6 +1253,7 @@ mod tests {
         assert!(line.spans.iter().any(|s| s.content.contains("2KB")));
     }
 
+    /// Verifies file read range lines are styled with dim text.
     #[test]
     fn read_range_lines_are_dimmed() {
         let theme = Theme::default();
@@ -1274,6 +1277,7 @@ mod tests {
         );
     }
 
+    /// Verifies dimmed activity cards render content with dim text color.
     #[test]
     fn dimmed_cards_use_dim_text_for_content() {
         use ratatui::{Terminal, backend::TestBackend};

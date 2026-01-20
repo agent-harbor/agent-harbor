@@ -142,6 +142,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
+/// Tests full ACP relay flow with command tracing and session sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_full_relay_integration() -> Result<()> {
     //TODO:(zah): Fix this test

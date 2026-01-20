@@ -79,6 +79,7 @@ fn vm_with_timeline_focus(
     vm
 }
 
+/// Verifies auto-follow enables when at bottom and disables when scrolling up.
 #[test]
 fn test_auto_follow_toggle() {
     let mut vm = vm_with_timeline_focus("test", vec![], 3);
@@ -123,6 +124,7 @@ fn test_auto_follow_toggle() {
     assert_eq!(vm.scroll(), before); // no auto-follow while user scrolled up
 }
 
+/// Verifies PageUp disables auto-follow and scrolls viewport.
 #[test]
 fn test_scroll_behavior() {
     let mut events = Vec::new();
@@ -145,6 +147,7 @@ fn test_scroll_behavior() {
     assert_eq!(msg, Some(AgentSessionMsg::QuitRequested));
 }
 
+/// Verifies Tab cycles through control box buttons (Copy, Expand).
 #[test]
 fn test_cycle_control_box() {
     let events = vec![
@@ -185,6 +188,7 @@ fn test_cycle_control_box() {
     );
 }
 
+/// Verifies Ctrl+Shift+Up/Down moves fork point between cards.
 #[test]
 fn test_move_instruction_card() {
     let events = vec![
@@ -221,6 +225,7 @@ fn test_move_instruction_card() {
     assert_eq!(vm.fork_index(), Some(0));
 }
 
+/// Verifies Up/Down navigation clamps at list boundaries.
 #[test]
 fn test_navigate_cards_boundary() {
     let events = vec![
@@ -248,6 +253,7 @@ fn test_navigate_cards_boundary() {
     assert_eq!(vm.selected(), Some(1));
 }
 
+/// Verifies Shift+Tab returns focus from control box to timeline.
 #[test]
 fn test_leave_control_box() {
     let events = vec![TaskEvent::Thought {
@@ -265,6 +271,7 @@ fn test_leave_control_box() {
     assert!(matches!(vm.focus(), FocusArea::Timeline));
 }
 
+/// Verifies Up/Down keys navigate between activity cards.
 #[test]
 fn test_navigate_cards_vertical() {
     let events = vec![
@@ -295,6 +302,7 @@ fn test_navigate_cards_vertical() {
     assert!(vm.auto_follow());
 }
 
+/// Verifies Home/End keys jump to first/last cards.
 #[test]
 fn test_scroll_to_extremes() {
     let mut events = Vec::new();
@@ -317,6 +325,7 @@ fn test_scroll_to_extremes() {
     assert!(vm.auto_follow());
 }
 
+/// Verifies Tab cycles focus: Timeline -> Copy -> Expand -> Instructions.
 #[test]
 fn test_focus_control_box() {
     let events = vec![TaskEvent::Thought {
@@ -346,6 +355,7 @@ fn test_focus_control_box() {
     assert!(matches!(vm.focus(), FocusArea::Timeline));
 }
 
+/// Verifies default focus starts on Instructions for immediate typing.
 #[test]
 fn test_draft_mode_entry() {
     let events = vec![TaskEvent::Thought {
@@ -364,6 +374,7 @@ fn test_draft_mode_entry() {
     assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
 }
 
+/// Verifies Ctrl+Shift+Up/Down moves fork insertion point.
 #[test]
 fn test_fork_point_selection() {
     let events = vec![
@@ -404,6 +415,7 @@ fn test_fork_point_selection() {
     assert_eq!(vm.fork_index(), Some(1));
 }
 
+/// Verifies '/' activates search mode and finds matches.
 #[test]
 fn test_enter_search_mode() {
     let events = vec![
@@ -432,6 +444,7 @@ fn test_enter_search_mode() {
     assert_eq!(vm.search_matches(), &[0, 2]);
 }
 
+/// Verifies 'n' and 'N' navigate between search matches.
 #[test]
 fn test_search_navigation() {
     let events = vec![
@@ -464,6 +477,7 @@ fn test_search_navigation() {
     assert_eq!(vm.selected(), Some(0));
 }
 
+/// Verifies search jumps selection to first matching result.
 #[test]
 fn test_search_selection_moves_to_first_match() {
     let events = vec![
@@ -505,6 +519,7 @@ fn test_search_selection_moves_to_first_match() {
     );
 }
 
+/// Verifies Esc exits search mode and clears matches.
 #[test]
 fn test_exit_search() {
     let events = vec![TaskEvent::Thought {
@@ -523,6 +538,7 @@ fn test_exit_search() {
     assert!(vm.search_matches().is_empty());
 }
 
+/// Verifies output modal opens and closes via Esc key.
 #[test]
 fn test_modal_open_and_close_via_escape() {
     let events = vec![TaskEvent::Thought {
@@ -540,6 +556,7 @@ fn test_modal_open_and_close_via_escape() {
     assert!(vm.output_modal().is_none());
 }
 
+/// Verifies first Esc closes modal, second Esc requests quit.
 #[test]
 fn test_modal_overlay_state_closes_before_quit() {
     let events = vec![TaskEvent::Thought {
@@ -562,6 +579,7 @@ fn test_modal_overlay_state_closes_before_quit() {
     assert_eq!(second, Some(AgentSessionMsg::QuitRequested));
 }
 
+/// Verifies open_output_modal stores modal with correct title and body.
 #[test]
 fn test_open_output_modal_sets_overlay() {
     let events = vec![TaskEvent::Thought {

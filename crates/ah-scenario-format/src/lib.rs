@@ -114,6 +114,7 @@ timeline:
         input: "after boundary"
 "#;
 
+    /// Verifies scenario parsing and playback iterator produces expected event types.
     #[test]
     fn load_and_iterate_scenario() {
         let scenario: Scenario = serde_yaml::from_str(SAMPLE).expect("parse scenario");
@@ -132,6 +133,7 @@ timeline:
         assert!(events.iter().any(|e| matches!(e.kind, PlaybackEventKind::Complete)));
     }
 
+    /// Verifies that ScenarioLoader loads scenarios from directory sources.
     #[test]
     fn loader_reads_directory_sources() {
         let dir = tempdir().expect("tempdir");
@@ -146,6 +148,7 @@ timeline:
         assert_eq!(loader.scenarios()[0].path, file_path);
     }
 
+    /// Verifies that ScenarioMatcher selects the scenario with closest matching prompt.
     #[test]
     fn matcher_prefers_closest_prompt() {
         let scenario_a: Scenario = serde_yaml::from_str(SAMPLE).unwrap();
@@ -169,6 +172,7 @@ timeline:
         assert_eq!(matched.scenario.name, "demo");
     }
 
+    /// Verifies matcher returns a scenario even when no initial prompts are defined.
     #[test]
     fn matcher_falls_back_when_no_initial_prompts() {
         let mut scenario_a: Scenario = serde_yaml::from_str(SAMPLE).unwrap();
@@ -182,6 +186,7 @@ timeline:
         assert_eq!(matched.scenario.name, scenario_a.name);
     }
 
+    /// Verifies effective_initial_prompt uses user inputs after session boundary.
     #[test]
     fn effective_initial_prompt_prefers_post_boundary_user_inputs() {
         let scenario: Scenario = serde_yaml::from_str(USER_INPUT_PROMPT).unwrap();
@@ -191,6 +196,7 @@ timeline:
         );
     }
 
+    /// Verifies matcher uses effective_initial_prompt for matching when available.
     #[test]
     fn matcher_uses_effective_prompt_when_available() {
         let scenario: Scenario = serde_yaml::from_str(USER_INPUT_PROMPT).unwrap();
@@ -204,6 +210,7 @@ timeline:
         assert_eq!(matched.scenario.name, "user_prompt_demo");
     }
 
+    /// Verifies playback speed multiplier correctly scales event timestamps.
     #[test]
     fn playback_speed_adjusts_schedule() {
         let scenario: Scenario = serde_yaml::from_str(SAMPLE).unwrap();
@@ -227,6 +234,7 @@ timeline:
         assert!(fast_last.at_ms < slow_last.at_ms);
     }
 
+    /// Verifies playback emits both userInputs and assert events.
     #[test]
     fn playback_honors_control_and_user_events() {
         let scenario: Scenario = serde_yaml::from_str(CONTROL).unwrap();
@@ -245,6 +253,7 @@ timeline:
         assert!(saw_assert, "assert blocks should emit playback events");
     }
 
+    /// Verifies playback correctly handles object-style user input entries.
     #[test]
     fn playback_supports_object_user_inputs() {
         let scenario: Scenario = serde_yaml::from_str(NEW_USER_INPUTS).unwrap();
@@ -262,6 +271,7 @@ timeline:
         assert_eq!(target.as_deref(), Some("tui"));
     }
 
+    /// Verifies playback rejects user inputs with non-monotonic timestamps.
     #[test]
     fn playback_rejects_non_monotonic_user_inputs() {
         let scenario: Scenario = serde_yaml::from_str(INVALID_USER_INPUTS).unwrap();
@@ -278,6 +288,7 @@ timeline:
         }
     }
 
+    /// Verifies validation of text, image, resource, and embedded content blocks.
     #[test]
     fn validate_content_blocks() {
         use model::validation;
@@ -352,6 +363,7 @@ timeline:
         assert!(validation::validate_rich_content_block(&embedded_resource, None).is_ok());
     }
 
+    /// Verifies content blocks require appropriate ACP capabilities to be enabled.
     #[test]
     fn validate_capability_requirements() {
         use model::validation;
@@ -383,6 +395,7 @@ timeline:
         assert!(validation::validate_content_capabilities(&[image_block], &image_caps).is_ok());
     }
 
+    /// Verifies ACP config validation including MCP server name requirements.
     #[test]
     fn validate_acp_config() {
         use model::{
@@ -464,6 +477,7 @@ timeline:
         assert!(invalid_scenario.validate_acp_requirements().is_err());
     }
 
+    /// Verifies setModel timeline event requires unstable flag to be enabled.
     #[test]
     fn validate_setmodel_requires_unstable() {
         use model::{AcpConfig, SetModelData, TimelineEvent};
@@ -529,6 +543,7 @@ timeline:
         assert!(scenario_with_unstable.validate_acp_requirements().is_ok());
     }
 
+    /// Verifies permission request validation including decision and granted fields.
     #[test]
     fn validate_agent_permission_request() {
         use model::{AgentPermissionRequestData, PermissionOption, TimelineEvent, UserDecision};
@@ -647,6 +662,7 @@ timeline:
         assert!(conflicting_fields.validate().is_err());
     }
 
+    /// Verifies parsing sessionStart with expectedPromptResponse and usage data.
     #[test]
     fn parse_session_start_with_expected_prompt_response() {
         use model::SessionStartData;
@@ -676,6 +692,7 @@ expectedPromptResponse:
         assert_eq!(usage.total_tokens, Some(225));
     }
 
+    /// Verifies userInputs with expectedResponse field passes validation.
     #[test]
     fn user_inputs_expected_response_validates() {
         let yaml = r#"
@@ -696,6 +713,7 @@ timeline:
         assert!(scenario.validate_acp_requirements().is_ok());
     }
 
+    /// Verifies initialize event rejects non-mapping meta values.
     #[test]
     fn initialize_meta_must_be_mapping() {
         use model::{ClientCapabilities, FilesystemCapabilities, InitializeData, TimelineEvent};
@@ -731,6 +749,7 @@ timeline:
         assert!(scenario.validate_acp_requirements().is_err());
     }
 
+    /// Verifies baseline capabilities are always allowed; extended require enablement.
     #[test]
     fn validate_acp_capability_baseline() {
         use model::{
@@ -855,6 +874,7 @@ timeline:
         assert!(scenario_with_audio.validate_acp_requirements().is_ok());
     }
 
+    /// Verifies MCP server transport requires matching capability (HTTP/SSE).
     #[test]
     fn validate_mcp_server_transport_alignment() {
         use model::{AcpCapabilities, AcpConfig, AcpMcpCapabilities, McpServerConfig};
@@ -936,6 +956,7 @@ timeline:
         assert!(scenario_no_http.validate_acp_requirements().is_err());
     }
 
+    /// Verifies loadSession capability must align with sessionStart boundary presence.
     #[test]
     fn load_session_requires_boundary_and_capability_alignment() {
         use model::{AcpCapabilities, AcpConfig, SessionStartData, TimelineEvent};
@@ -1031,6 +1052,7 @@ timeline:
         assert!(scenario_aligned.validate_acp_requirements().is_ok());
     }
 
+    /// Verifies content block validation for edge cases like empty text and invalid base64.
     #[test]
     fn validate_content_block_edge_cases() {
         use model::{ContentAnnotation, RichContentBlock};
@@ -1099,6 +1121,7 @@ timeline:
         assert!(validation::validate_rich_content_block(&valid_resource, None).is_ok());
     }
 
+    /// Verifies full scenario validation enforces ACP capability constraints.
     #[test]
     fn validate_scenario_acp_integration() {
         use model::{AcpCapabilities, AcpConfig, AcpPromptCapabilities, RichContentBlock};
@@ -1187,6 +1210,7 @@ timeline:
         assert!(invalid_scenario.validate_acp_requirements().is_err());
     }
 
+    /// Verifies assistant response content requires matching prompt capabilities.
     #[test]
     fn validate_assistant_content_capabilities() {
         use model::{
@@ -1265,6 +1289,7 @@ timeline:
         assert!(scenario_with_image_cap.validate_acp_requirements().is_ok());
     }
 
+    /// Verifies partition_by_session_start separates historical and live events.
     #[test]
     fn partition_by_session_start_splits_timeline() {
         use serde_yaml::Value;
@@ -1314,6 +1339,7 @@ timeline:
         assert!(partitioned.session_start_meta.is_some());
     }
 
+    /// Verifies default rules merge config into scenario during resolution.
     #[test]
     fn rules_are_resolved_with_defaults() {
         use model::{Scenario, SymbolTable};
@@ -1338,6 +1364,7 @@ timeline: []
         assert!(scenario.tags.contains(&"base".to_string()));
     }
 
+    /// Verifies rules with undefined symbols skip without error.
     #[test]
     fn undefined_symbol_rules_do_not_error() {
         use model::{Scenario, SymbolTable};
@@ -1361,6 +1388,7 @@ timeline: []
         assert_eq!(scenario.server.unwrap().mode, Some("none".into()));
     }
 
+    /// Verifies symbol-based rule conditions control config merging.
     #[test]
     fn rule_symbols_control_merging() {
         use model::{Scenario, SymbolTable, SymbolValue};
@@ -1385,6 +1413,7 @@ timeline: []
         assert_eq!(scenario.server.unwrap().mode, Some("mock".into()));
     }
 
+    /// Verifies timeline event meta fields must be YAML mappings.
     #[test]
     fn meta_validation_rejects_non_mapping() {
         use model::{AgentFileReadsData, FileReadSpec, TimelineEvent};
@@ -1414,6 +1443,7 @@ timeline: []
         assert!(scenario.validate_acp_requirements().is_err());
     }
 
+    /// Verifies legacy 'events' key is rejected with a helpful error message.
     #[test]
     fn legacy_events_key_is_rejected() {
         let yaml = r#"
@@ -1434,6 +1464,7 @@ events:
         );
     }
 
+    /// Verifies RichContentBlock parsing with camelCase YAML field names.
     #[test]
     fn parse_rich_content_block_from_yaml() {
         use model::RichContentBlock;
@@ -1476,6 +1507,7 @@ mimeType: audio/wav
         }
     }
 
+    /// Verifies InputContent::Rich parses arrays of mixed content blocks.
     #[test]
     fn parse_rich_input_content_from_yaml() {
         use model::InputContent;

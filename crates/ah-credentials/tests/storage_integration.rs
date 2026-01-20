@@ -16,6 +16,7 @@ use ah_credentials::{
 use std::collections::HashMap;
 use tempfile::TempDir;
 
+/// Verifies ensure_credentials_dirs creates storage, keys, and temp directories.
 #[tokio::test]
 async fn test_ensure_credentials_dirs() {
     let log_path = test_utils::setup_test_logging("test_ensure_credentials_dirs");
@@ -67,6 +68,7 @@ async fn test_ensure_credentials_dirs() {
     );
 }
 
+/// Tests that load_registry rejects TOML files with missing required fields.
 #[tokio::test]
 async fn test_schema_validation_rejects_malformed_data() {
     let log_path = test_utils::setup_test_logging("test_schema_validation_rejects_malformed_data");
@@ -131,6 +133,7 @@ async fn test_schema_validation_rejects_malformed_data() {
     );
 }
 
+/// Tests registry save to TOML and reload preserves all account data.
 #[tokio::test]
 async fn test_registry_save_load() {
     let temp_dir = TempDir::new().unwrap();
@@ -175,6 +178,7 @@ async fn test_registry_save_load() {
     assert!(!loaded_account2.encrypted);
 }
 
+/// Verifies empty registry can be saved and loaded correctly.
 #[tokio::test]
 async fn test_empty_registry_save_load() {
     let temp_dir = TempDir::new().unwrap();
@@ -196,6 +200,7 @@ async fn test_empty_registry_save_load() {
     assert!(loaded_registry.is_empty());
 }
 
+/// Tests load_registry returns empty registry when file does not exist.
 #[tokio::test]
 async fn test_registry_load_nonexistent_file() {
     let temp_dir = TempDir::new().unwrap();
@@ -213,6 +218,7 @@ async fn test_registry_load_nonexistent_file() {
     assert!(loaded_registry.is_empty());
 }
 
+/// Verifies plain and encrypted credential files can coexist and be read back.
 #[tokio::test]
 async fn test_plain_and_encrypted_credentials_coexist() {
     let log_path = test_utils::setup_test_logging("test_plain_and_encrypted_credentials_coexist");
@@ -269,6 +275,7 @@ async fn test_plain_and_encrypted_credentials_coexist() {
     assert!(log_path.exists());
 }
 
+/// Tests that credentials directories are created with 0700 permissions.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_directory_permissions() {
@@ -302,6 +309,7 @@ async fn test_directory_permissions() {
     assert_eq!(temp_perms.mode() & 0o777, 0o700);
 }
 
+/// Verifies validate_permissions succeeds on properly created directories.
 #[tokio::test]
 async fn test_validate_permissions_success() {
     let temp_dir = TempDir::new().unwrap();
@@ -321,6 +329,7 @@ async fn test_validate_permissions_success() {
     validate_permissions(&config).await.unwrap();
 }
 
+/// Verifies accounts.toml is saved with 0600 permissions.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_file_permissions_accounts_toml() {
@@ -354,6 +363,7 @@ async fn test_file_permissions_accounts_toml() {
     assert_eq!(file_perms.mode() & 0o777, 0o600);
 }
 
+/// Tests credential files are created with 0600 permissions and pass validation.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_credential_file_permissions_and_validation() {
@@ -392,6 +402,7 @@ async fn test_credential_file_permissions_and_validation() {
     }
 }
 
+/// Tests that stale error accounts older than 90 days are pruned on load.
 #[tokio::test]
 async fn test_stale_metadata_cleanup_on_load() {
     use chrono::{Duration, Utc};

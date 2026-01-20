@@ -1543,6 +1543,7 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
 mod session_backlog_tests {
     use super::{SESSION_SOCKET_MAX_BYTES, SESSION_SOCKET_MAX_FRAMES, SessionBacklog};
 
+    /// Verifies session backlog respects both frame count and byte size limits.
     #[test]
     fn backlog_capped_by_frames_and_bytes() {
         let mut backlog = SessionBacklog::default();
@@ -1576,6 +1577,7 @@ mod session_socket_tests {
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
 
+    /// Verifies socket replays backlog to followers and forwards their input.
     #[tokio::test]
     async fn session_socket_replays_backlog_and_forwards_input() {
         let dir = tempdir().expect("tmpdir");
@@ -1656,6 +1658,7 @@ mod session_socket_tests {
         handle.abort();
     }
 
+    /// Verifies slow followers are evicted while fast followers continue receiving.
     #[tokio::test]
     async fn slow_follower_gets_evicted_fast_follower_keeps_up() {
         let dir = tempdir().expect("tmpdir");

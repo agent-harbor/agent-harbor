@@ -73,6 +73,7 @@ fn setup_test_repo() -> (TempDir, VcsRepo) {
     (temp_dir, repo)
 }
 
+/// Verifies initial task recording creates correct .agents/tasks directory structure.
 #[tokio::test]
 async fn test_record_initial_task_creates_correct_file_structure() {
     let _temp_home = setup_git_isolation();
@@ -132,6 +133,7 @@ async fn test_record_initial_task_creates_correct_file_structure() {
     assert_eq!(content, "Test task content");
 }
 
+/// Verifies initial task commit message contains branch, remote, and devshell info.
 #[tokio::test]
 async fn test_record_initial_task_commit_message() {
     let _temp_home = setup_git_isolation();
@@ -181,6 +183,7 @@ async fn test_record_initial_task_commit_message() {
     );
 }
 
+/// Verifies on_task_branch returns false when not on an agent task branch.
 #[tokio::test]
 async fn test_on_task_branch_false_when_not_on_task_branch() {
     let _temp_home = setup_git_isolation();
@@ -191,6 +194,7 @@ async fn test_on_task_branch_false_when_not_on_task_branch() {
     assert!(!agent_tasks.on_task_branch().expect("Failed to check task branch"));
 }
 
+/// Verifies on_task_branch returns true after recording an initial task.
 #[tokio::test]
 async fn test_on_task_branch_true_after_recording_initial_task() {
     let _temp_home = setup_git_isolation();
@@ -217,6 +221,7 @@ async fn test_on_task_branch_true_after_recording_initial_task() {
     assert!(agent_tasks.on_task_branch().expect("Failed to check task branch"));
 }
 
+/// Verifies agent_task_file_in_current_branch returns the correct task file path.
 #[tokio::test]
 async fn test_agent_task_file_in_current_branch() {
     let _temp_home = setup_git_isolation();
@@ -252,6 +257,7 @@ async fn test_agent_task_file_in_current_branch() {
     assert_eq!(content, "Test task content");
 }
 
+/// Verifies agent_task_file_in_current_branch errors when not on a task branch.
 #[tokio::test]
 async fn test_agent_task_file_in_current_branch_error_when_not_on_task_branch() {
     let _temp_home = setup_git_isolation();
@@ -269,6 +275,7 @@ async fn test_agent_task_file_in_current_branch_error_when_not_on_task_branch() 
     );
 }
 
+/// Verifies append_task correctly adds follow-up content with separator.
 #[tokio::test]
 async fn test_append_task() {
     let _temp_home = setup_git_isolation();
@@ -303,6 +310,7 @@ async fn test_append_task() {
     assert_eq!(content, expected);
 }
 
+/// Verifies append_task creates a commit with "Follow-up task" message.
 #[tokio::test]
 async fn test_append_task_commit_message() {
     let _temp_home = setup_git_isolation();
@@ -338,6 +346,7 @@ async fn test_append_task_commit_message() {
     assert_eq!(commit_msg, "Follow-up task");
 }
 
+/// Verifies append_task fails when not on an agent task branch.
 #[tokio::test]
 async fn test_append_task_error_when_not_on_task_branch() {
     let _temp_home = setup_git_isolation();
@@ -350,6 +359,7 @@ async fn test_append_task_error_when_not_on_task_branch() {
     assert!(result.unwrap_err().to_string().contains("Could not locate task start commit"));
 }
 
+/// Tests that online connectivity check method exists and is callable.
 #[test]
 fn test_online_connectivity_check() {
     // We need a synchronous test for the online check since it's not async
@@ -357,6 +367,7 @@ fn test_online_connectivity_check() {
     // In a real scenario, this would be tested with a mock HTTP client
 }
 
+/// Verifies setup_autopush configures git hooks for automatic push.
 #[tokio::test]
 async fn test_setup_autopush() {
     let _temp_home = setup_git_isolation();

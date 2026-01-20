@@ -18,6 +18,7 @@ fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
+/// Verifies that Ctrl+Tab and Ctrl+Shift+Tab navigate between settings dialog tabs.
 #[test]
 fn test_settings_dialog_keyboard_tab_navigation() {
     let (mut log, log_path) = common::create_test_log("settings_keyboard_tabs");
@@ -84,6 +85,7 @@ fn test_settings_dialog_keyboard_tab_navigation() {
     );
 }
 
+/// Verifies that arrow keys and vim bindings (j/k) navigate between fields within a settings tab.
 #[test]
 fn test_settings_dialog_keyboard_field_navigation() {
     let (mut log, log_path) = common::create_test_log("settings_keyboard_fields");
@@ -142,6 +144,7 @@ fn test_settings_dialog_keyboard_field_navigation() {
     );
 }
 
+/// Verifies that Tab/BackTab navigate tabs and Enter saves changes and closes the settings modal.
 #[test]
 fn test_keyboard_tab_and_enter_save_in_settings_modal() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -218,6 +221,7 @@ fn test_keyboard_tab_and_enter_save_in_settings_modal() {
         "Settings.activity_rows should be updated after Enter (log: {log_hint})"
     );
 }
+/// Verifies that the Escape key is not handled by the settings dialog itself (delegated to dashboard).
 #[test]
 fn test_settings_dialog_escape_not_handled_by_dialog() {
     let (mut log, log_path) = common::create_test_log("settings_escape");
@@ -265,6 +269,7 @@ fn sample_bounds() -> Rect {
     }
 }
 
+/// Verifies that a mouse click on the settings action opens the settings modal.
 #[test]
 fn test_mouse_click_opens_settings_modal() {
     let (mut log, log_path) = common::create_test_log("mouse_click_settings");
@@ -296,6 +301,7 @@ fn test_mouse_click_opens_settings_modal() {
     );
 }
 
+/// Verifies that clicking on a settings tab switches to that tab.
 #[test]
 fn test_mouse_select_settings_tab() {
     let (mut log, log_path) = common::create_test_log("mouse_select_tab");
@@ -328,6 +334,7 @@ fn test_mouse_select_settings_tab() {
     );
 }
 
+/// Verifies that clicking on a settings field selects that field.
 #[test]
 fn test_mouse_select_settings_field() {
     let (mut log, log_path) = common::create_test_log("mouse_select_field");
@@ -360,6 +367,7 @@ fn test_mouse_select_settings_field() {
     );
 }
 
+/// Verifies that clicking the cancel button closes the settings modal without saving.
 #[test]
 fn test_mouse_cancel_closes_settings_modal() {
     let (mut log, log_path) = common::create_test_log("mouse_cancel_settings");
@@ -385,6 +393,7 @@ fn test_mouse_cancel_closes_settings_modal() {
     );
 }
 
+/// Verifies that clicking "Open Settings" from the launch options modal opens the settings modal.
 #[test]
 fn test_mouse_open_settings_from_launch_options() {
     let (mut log, log_path) = common::create_test_log("mouse_settings_from_launch");

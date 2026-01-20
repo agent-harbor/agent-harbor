@@ -7878,6 +7878,7 @@ mod tests {
         }
     }
 
+    /// Tests stat returns correct attributes for regular files.
     #[test]
     fn test_stat_regular_file() {
         let fs = create_test_fs();
@@ -7901,6 +7902,7 @@ mod tests {
         assert_eq!(stat_data.gid, 1000);
     }
 
+    /// Tests stat returns correct attributes for directories.
     #[test]
     fn test_stat_directory() {
         let fs = create_test_fs();
@@ -7918,6 +7920,7 @@ mod tests {
         assert_eq!(stat_data.gid, 0);
     }
 
+    /// Verifies symlink node creation succeeds.
     #[test]
     fn test_lstat_symlink() {
         let fs = create_test_fs();
@@ -7935,6 +7938,7 @@ mod tests {
         assert!(node_id.0 > 0);
     }
 
+    /// Tests set_mode changes file permissions correctly.
     #[test]
     fn test_chmod() {
         let fs = create_test_fs();
@@ -7954,6 +7958,7 @@ mod tests {
         assert_eq!(stat_data.mode() & 0o777, 0o755);
     }
 
+    /// Tests set_owner changes uid/gid correctly.
     #[test]
     fn test_chown() {
         let fs = create_test_fs();
@@ -7975,6 +7980,7 @@ mod tests {
         assert_eq!(stat_data.gid, 2000);
     }
 
+    /// Tests ftruncate reduces file size and content correctly.
     #[test]
     fn test_truncate() {
         let fs = create_test_fs();
@@ -8008,6 +8014,7 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Verifies CoW clones stream once on first write after snapshot.
     #[test]
     fn test_snapshot_write_only_clones_once_per_stream() {
         let fs = create_test_fs();
@@ -8041,6 +8048,7 @@ mod tests {
         fs.close(&pid, handle).expect("close cow handle");
     }
 
+    /// Tests statfs returns valid filesystem statistics.
     #[test]
     fn test_statfs() {
         let fs = create_test_fs();
@@ -8054,6 +8062,7 @@ mod tests {
         assert!(statfs_data.f_blocks > 0);
     }
 
+    /// Verifies mkfifo creates FIFO special file with correct mode.
     #[test]
     fn test_mkfifo_sets_fifo_type() {
         let fs = create_test_fs();
@@ -8069,6 +8078,7 @@ mod tests {
         assert_eq!(attrs.mode() & 0o777, 0o640);
     }
 
+    /// Tests mknod creates character device with correct rdev.
     #[test]
     fn test_mknod_char_device_records_rdev() {
         let fs = create_test_fs();
@@ -8092,6 +8102,7 @@ mod tests {
         assert_eq!(attrs.rdev(), dev);
     }
 
+    /// Tests mknod creates Unix socket special file.
     #[test]
     fn test_mknod_socket_creates_special_file() {
         let fs = create_test_fs();
@@ -8114,6 +8125,7 @@ mod tests {
         assert_eq!(attrs.special_kind, Some(SpecialNodeKind::Socket));
     }
 
+    /// Verifies unlinked names can be reused for different file types.
     #[test]
     fn test_unlink_allows_recreate_same_name() {
         let fs = create_test_fs();
@@ -8139,6 +8151,7 @@ mod tests {
         .expect("mknod socket after unlink");
     }
 
+    /// Tests unlink updates ctime on remaining hard links.
     #[test]
     fn test_unlink_updates_ctime_for_remaining_links() {
         let fs = create_test_fs();
@@ -8168,6 +8181,7 @@ mod tests {
         assert!(after.times.ctime > before.times.ctime);
     }
 
+    /// Verifies fstat shows nlink=0 after unlink with open handle.
     #[test]
     fn test_unlink_sets_nlink_zero_for_open_handle() {
         let fs = create_test_fs();
@@ -8182,6 +8196,7 @@ mod tests {
         fs.close(&pid, handle).expect("close ghost");
     }
 
+    /// Tests fstatfs returns valid filesystem stats for file handle.
     #[test]
     fn test_fstatfs() {
         let fs = create_test_fs();
@@ -8202,6 +8217,7 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Verifies metadata operations update ctime appropriately.
     #[test]
     fn test_metadata_operations_update_timestamps() {
         let fs = create_test_fs();
@@ -8225,6 +8241,7 @@ mod tests {
         assert!(after.times.ctime >= before.times.ctime);
     }
 
+    /// Tests set_owner fails without parent directory search permission.
     #[test]
     fn test_set_owner_requires_parent_search_permission() {
         let fs = create_test_fs_with_security(crate::config::SecurityPolicy {
@@ -8250,6 +8267,7 @@ mod tests {
 
     // M24.g - Extended attributes, ACLs, and flags unit tests
 
+    /// Tests xattr set, get, list, remove operations.
     #[test]
     fn test_xattr_operations() {
         let fs = create_test_fs();
@@ -8287,6 +8305,7 @@ mod tests {
         assert!(fs.xattr_get(&pid, "/test_xattr.txt".as_ref(), name).is_err());
     }
 
+    /// Tests file-descriptor based xattr operations.
     #[test]
     fn test_xattr_fd_operations() {
         let fs = create_test_fs();
@@ -8314,6 +8333,7 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Tests ACL set, get, delete operations on files.
     #[test]
     fn test_acl_operations() {
         let fs = create_test_fs();
@@ -8342,6 +8362,7 @@ mod tests {
             .expect("acl_delete_def_file should succeed");
     }
 
+    /// Tests file-descriptor based ACL operations.
     #[test]
     fn test_acl_fd_operations() {
         let fs = create_test_fs();
@@ -8365,6 +8386,7 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Tests chflags and lchflags set file flags correctly.
     #[test]
     fn test_file_flags_operations() {
         let fs = create_test_fs();
@@ -8386,6 +8408,7 @@ mod tests {
             .expect("lchflags should succeed");
     }
 
+    /// Tests fchflags sets file flags via file descriptor.
     #[test]
     fn test_file_flags_fd_operations() {
         let fs = create_test_fs();
@@ -8404,6 +8427,7 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Tests getattrlist and setattrlist macOS attribute operations.
     #[test]
     fn test_getattrlist_operations() {
         let fs = create_test_fs();
@@ -8437,6 +8461,7 @@ mod tests {
         fs.close(&pid, dir_handle).expect("Failed to close directory handle");
     }
 
+    /// Tests copyfile and clonefile create file copies.
     #[test]
     fn test_copyfile_clonefile_operations() {
         let fs = create_test_fs();
@@ -8466,6 +8491,7 @@ mod tests {
         assert!(result.is_ok()); // Should succeed
     }
 
+    /// Tests fcopyfile copies content between file descriptors.
     #[test]
     fn test_copyfile_fd_operations() {
         let fs = create_test_fs();
@@ -8499,6 +8525,7 @@ mod tests {
         fs.close(&pid, dst_handle).expect("Failed to close dest handle");
     }
 
+    /// Tests xattr error handling for non-existent files and attributes.
     #[test]
     fn test_xattr_error_handling() {
         let fs = create_test_fs();
@@ -8523,6 +8550,7 @@ mod tests {
         assert!(fs.xattr_remove(&pid, "/test_errors.txt".as_ref(), "user.nonexistent").is_err());
     }
 
+    /// Tests ACL error handling for non-existent files.
     #[test]
     fn test_acl_error_handling() {
         let fs = create_test_fs();
@@ -8548,6 +8576,7 @@ mod tests {
         let _ = result;
     }
 
+    /// Tests flags error handling for non-existent files.
     #[test]
     fn test_flags_error_handling() {
         let fs = create_test_fs();
@@ -8558,6 +8587,7 @@ mod tests {
         assert!(fs.lchflags(&pid, "/nonexistent.txt".as_ref(), 0x00000001).is_err());
     }
 
+    /// Tests error handling for invalid file handles.
     #[test]
     fn test_fd_error_handling() {
         let fs = create_test_fs();

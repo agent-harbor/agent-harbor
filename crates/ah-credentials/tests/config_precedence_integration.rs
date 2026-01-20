@@ -10,6 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Tests extracting credentials config from merged config-core JSON.
 #[tokio::test]
 async fn test_credentials_config_extraction_from_merged_config() {
     let log_path = ah_credentials::test_utils::setup_test_logging(
@@ -85,6 +86,7 @@ async fn test_credentials_config_extraction_from_merged_config() {
     );
 }
 
+/// Verifies user config values override system config values.
 #[tokio::test]
 async fn test_config_precedence_user_over_system() {
     let log_path =
@@ -154,6 +156,7 @@ async fn test_config_precedence_user_over_system() {
     );
 }
 
+/// Verifies repo-level config values override user config values.
 #[tokio::test]
 async fn test_config_precedence_repo_over_user() {
     let log_path =
@@ -216,6 +219,7 @@ async fn test_config_precedence_repo_over_user() {
     );
 }
 
+/// Tests that ah_home_override determines storage directory location.
 #[tokio::test]
 async fn test_ah_home_environment_override() {
     let log_path =
@@ -252,6 +256,7 @@ async fn test_ah_home_environment_override() {
     );
 }
 
+/// Verifies explicit storage_path takes precedence over AH_HOME.
 #[tokio::test]
 async fn test_ah_home_custom_storage_path_precedence() {
     let log_path = ah_credentials::test_utils::setup_test_logging(
@@ -292,6 +297,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
     );
 }
 
+/// Tests JSON serialization and deserialization of CredentialsConfig.
 #[tokio::test]
 async fn test_credentials_config_serialization() {
     let log_path =
@@ -344,6 +350,7 @@ async fn test_credentials_config_serialization() {
     );
 }
 
+/// Verifies CredentialsConfig::default() has expected empty/disabled values.
 #[tokio::test]
 async fn test_credentials_config_default_values() {
     let log_path =
@@ -371,6 +378,7 @@ async fn test_credentials_config_default_values() {
     );
 }
 
+/// Tests full config precedence chain: storage_path > AH_HOME > base_config_dir.
 #[tokio::test]
 async fn test_full_config_precedence_system_user_repo_ah_home() {
     let log_path = ah_credentials::test_utils::setup_test_logging(

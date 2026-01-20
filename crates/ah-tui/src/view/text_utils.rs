@@ -255,6 +255,7 @@ pub fn sanitize_single_line(text: &str, max_length: Option<usize>) -> String {
 mod tests {
     use super::*;
 
+    /// Verifies CSI escape sequences (colors, cursor, clear) are stripped.
     #[test]
     fn test_strip_csi_sequences() {
         // Common color codes
@@ -277,6 +278,7 @@ mod tests {
         );
     }
 
+    /// Verifies OSC sequences (window titles) with BEL and ESC terminators are stripped.
     #[test]
     fn test_strip_osc_sequences() {
         // Window title with BEL terminator
@@ -292,6 +294,7 @@ mod tests {
         );
     }
 
+    /// Verifies control characters are stripped while preserving newlines and tabs.
     #[test]
     fn test_strip_control_characters() {
         // Bell character
@@ -305,18 +308,21 @@ mod tests {
         assert_eq!(strip_problematic_sequences("Hello\tWorld"), "Hello\tWorld");
     }
 
+    /// Verifies plain text without escape sequences passes through unchanged.
     #[test]
     fn test_plain_text() {
         let plain = "Just plain text";
         assert_eq!(strip_problematic_sequences(plain), plain);
     }
 
+    /// Verifies multiple different escape sequence types are all stripped.
     #[test]
     fn test_mixed_sequences() {
         let mixed = "\x1b[31mRed\x1b[0m Normal \x1b]0;Title\x07 \x1b[1mBold\x1b[0m";
         assert_eq!(strip_problematic_sequences(mixed), "Red Normal  Bold");
     }
 
+    /// Verifies text truncation adds ellipsis when exceeding max length.
     #[test]
     fn test_truncate_with_ellipsis() {
         assert_eq!(truncate_with_ellipsis("Short", 10), "Short");
@@ -327,6 +333,7 @@ mod tests {
         );
     }
 
+    /// Verifies truncation handles Unicode characters without breaking them.
     #[test]
     fn test_truncate_unicode() {
         // Unicode characters should be handled correctly
@@ -336,6 +343,7 @@ mod tests {
         assert!(result.starts_with("Hello 👋 W") || result.starts_with("Hello 👋 Wo"));
     }
 
+    /// Verifies display text sanitization strips sequences and optionally truncates.
     #[test]
     fn test_sanitize_display_text() {
         // Combined test
@@ -348,6 +356,7 @@ mod tests {
         assert_eq!(result.len(), 13); // 10 chars + "..."
     }
 
+    /// Verifies single line sanitization removes newlines and escape sequences.
     #[test]
     fn test_sanitize_single_line() {
         let multiline = "Line 1\nLine 2\tTab";
@@ -357,6 +366,7 @@ mod tests {
         assert_eq!(sanitize_single_line(with_escape, None), "Red text");
     }
 
+    /// Verifies malformed and incomplete escape sequences are handled gracefully.
     #[test]
     fn test_malformed_sequences() {
         // Incomplete CSI sequence (no terminator)
@@ -369,6 +379,7 @@ mod tests {
         assert_eq!(strip_problematic_sequences("Text\x1b["), "Text");
     }
 
+    /// Verifies real-world git diff and shell prompt outputs are cleaned correctly.
     #[test]
     fn test_real_world_examples() {
         // Git diff output with colors
@@ -383,6 +394,7 @@ mod tests {
         assert_eq!(strip_problematic_sequences(shell), "user@host:~$ ");
     }
 
+    /// Verifies "Error:" prefix is stripped from output text.
     #[test]
     fn test_strip_error_prefix() {
         // Test stripping "Error: " prefix
@@ -397,6 +409,7 @@ mod tests {
         );
     }
 
+    /// Verifies Warning, Debug, and Info prefixes are stripped from text.
     #[test]
     fn test_strip_various_prefixes() {
         // Warning prefix
@@ -424,6 +437,7 @@ mod tests {
         );
     }
 
+    /// Verifies prefix stripping works correctly with embedded escape sequences.
     #[test]
     fn test_prefix_stripping_with_escape_sequences() {
         // Real-world case: agent output with both escape sequences and Error prefix
@@ -438,6 +452,7 @@ mod tests {
         assert_eq!(result2, "Something went wrong");
     }
 
+    /// Verifies prefixes are only stripped from the start, not mid-text.
     #[test]
     fn test_prefix_only_at_start() {
         // "Error:" in the middle of text should not be stripped

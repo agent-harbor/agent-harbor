@@ -193,6 +193,7 @@ pub fn is_tool_use_stop_reason(format: ApiFormat, reason: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Tests OpenAI Chat stop reasons map correctly to Anthropic equivalents.
     #[test]
     fn test_stop_reason_openai_to_anthropic() {
         assert_eq!(
@@ -217,6 +218,7 @@ mod tests {
         );
     }
 
+    /// Tests Anthropic stop reasons map correctly to OpenAI Chat equivalents.
     #[test]
     fn test_stop_reason_anthropic_to_openai() {
         assert_eq!(
@@ -233,6 +235,7 @@ mod tests {
         );
     }
 
+    /// Tests OpenAI Chat stop reasons map correctly to Responses status values.
     #[test]
     fn test_stop_reason_openai_to_responses() {
         assert_eq!(
@@ -245,6 +248,7 @@ mod tests {
         );
     }
 
+    /// Verifies mapping same format to itself returns the input unchanged.
     #[test]
     fn test_stop_reason_same_format() {
         let reason = "stop";
@@ -254,6 +258,7 @@ mod tests {
         );
     }
 
+    /// Verifies unknown stop reasons pass through unchanged.
     #[test]
     fn test_stop_reason_unknown() {
         let unknown = "unknown_reason";
@@ -263,6 +268,7 @@ mod tests {
         );
     }
 
+    /// Tests role names map correctly between OpenAI and Anthropic formats.
     #[test]
     fn test_role_mapping() {
         assert_eq!(
@@ -279,6 +285,7 @@ mod tests {
         );
     }
 
+    /// Verifies tool_use stop reasons are correctly identified per API format.
     #[test]
     fn test_is_tool_use_stop_reason() {
         assert!(is_tool_use_stop_reason(ApiFormat::OpenAIChat, "tool_calls"));

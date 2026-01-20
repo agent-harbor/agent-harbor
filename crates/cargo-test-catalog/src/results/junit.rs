@@ -510,30 +510,35 @@ mod tests {
     // escape_xml Tests
     // =========================================================================
 
+    /// Verifies plain text passes through without escaping.
     #[test]
     fn test_escape_xml_no_special_chars() {
         assert_eq!(escape_xml("hello world"), "hello world");
         assert_eq!(escape_xml("test123"), "test123");
     }
 
+    /// Verifies less-than character is escaped.
     #[test]
     fn test_escape_xml_less_than() {
         assert_eq!(escape_xml("<"), "&lt;");
         assert_eq!(escape_xml("a < b"), "a &lt; b");
     }
 
+    /// Verifies greater-than character is escaped.
     #[test]
     fn test_escape_xml_greater_than() {
         assert_eq!(escape_xml(">"), "&gt;");
         assert_eq!(escape_xml("a > b"), "a &gt; b");
     }
 
+    /// Verifies ampersand character is escaped.
     #[test]
     fn test_escape_xml_ampersand() {
         assert_eq!(escape_xml("&"), "&amp;");
         assert_eq!(escape_xml("a & b"), "a &amp; b");
     }
 
+    /// Verifies quote characters are escaped.
     #[test]
     fn test_escape_xml_quotes() {
         assert_eq!(escape_xml("\""), "&quot;");
@@ -541,6 +546,7 @@ mod tests {
         assert_eq!(escape_xml("\"quoted\""), "&quot;quoted&quot;");
     }
 
+    /// Verifies multiple special characters are all escaped.
     #[test]
     fn test_escape_xml_multiple_specials() {
         assert_eq!(
@@ -549,6 +555,7 @@ mod tests {
         );
     }
 
+    /// Verifies empty string returns empty.
     #[test]
     fn test_escape_xml_empty_string() {
         assert_eq!(escape_xml(""), "");
@@ -558,6 +565,7 @@ mod tests {
     // generate_junit_xml Tests
     // =========================================================================
 
+    /// Verifies empty results produce valid JUnit XML structure.
     #[test]
     fn test_generate_junit_xml_empty() {
         let results = TestResults::new();
@@ -570,6 +578,7 @@ mod tests {
         assert!(xml.contains("</testsuites>"));
     }
 
+    /// Verifies passed test generates self-closing testcase.
     #[test]
     fn test_generate_junit_xml_passed_test() {
         let mut results = TestResults::new();
@@ -599,6 +608,7 @@ mod tests {
         assert!(xml.contains("/>"));
     }
 
+    /// Verifies failed test includes failure element with message.
     #[test]
     fn test_generate_junit_xml_failed_test() {
         let mut results = TestResults::new();
@@ -626,6 +636,7 @@ mod tests {
         assert!(xml.contains("owner: team-a"));
     }
 
+    /// Verifies timed out test includes TimeoutError type.
     #[test]
     fn test_generate_junit_xml_timed_out_test() {
         let mut results = TestResults::new();
@@ -652,6 +663,7 @@ mod tests {
         assert!(xml.contains("retries: 2"));
     }
 
+    /// Verifies skipped test includes skipped element.
     #[test]
     fn test_generate_junit_xml_skipped_test() {
         let mut results = TestResults::new();
@@ -677,6 +689,7 @@ mod tests {
         assert!(xml.contains("message=\"Test is ignored\""));
     }
 
+    /// Verifies mixed results have correct counts.
     #[test]
     fn test_generate_junit_xml_mixed_results() {
         let mut results = TestResults::new();
@@ -736,6 +749,7 @@ mod tests {
         assert!(xml.contains("skipped=\"1\""));
     }
 
+    /// Verifies special characters in names are escaped.
     #[test]
     fn test_generate_junit_xml_special_characters() {
         let mut results = TestResults::new();
@@ -761,6 +775,7 @@ mod tests {
         assert!(xml.contains("classname=\"pkg&lt;test&gt;\""));
     }
 
+    /// Verifies output paths are included in failure body.
     #[test]
     fn test_generate_junit_xml_with_output_paths() {
         let mut results = TestResults::new();
@@ -789,6 +804,7 @@ mod tests {
     // parse_junit_summary Tests
     // =========================================================================
 
+    /// Verifies basic JUnit summary parses all counts.
     #[test]
     fn test_parse_junit_summary_basic() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -805,6 +821,7 @@ mod tests {
         assert_eq!(skipped, 3);
     }
 
+    /// Verifies missing skipped attribute defaults to zero.
     #[test]
     fn test_parse_junit_summary_no_skipped() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -821,6 +838,7 @@ mod tests {
         assert_eq!(skipped, 0);
     }
 
+    /// Verifies non-JUnit XML returns error.
     #[test]
     fn test_parse_junit_summary_invalid_xml() {
         let xml = "<html><body>Not JUnit</body></html>";
@@ -831,6 +849,7 @@ mod tests {
     // validate_junit_xml Tests
     // =========================================================================
 
+    /// Verifies valid JUnit XML passes validation.
     #[test]
     fn test_validate_junit_xml_valid() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -843,6 +862,7 @@ mod tests {
         assert!(validate_junit_xml(xml).is_ok());
     }
 
+    /// Verifies missing XML declaration fails validation.
     #[test]
     fn test_validate_junit_xml_missing_declaration() {
         let xml = r#"<testsuites tests="1" failures="0" errors="0" time="0.1">
@@ -853,6 +873,7 @@ mod tests {
         assert!(result.unwrap_err().contains("XML declaration"));
     }
 
+    /// Verifies missing testsuites element fails validation.
     #[test]
     fn test_validate_junit_xml_missing_testsuites() {
         let xml = r#"<?xml version="1.0"?>
@@ -864,6 +885,7 @@ mod tests {
         assert!(result.unwrap_err().contains("testsuites"));
     }
 
+    /// Verifies missing testsuite element fails validation.
     #[test]
     fn test_validate_junit_xml_missing_testsuite() {
         let xml = r#"<?xml version="1.0"?>
@@ -875,6 +897,7 @@ mod tests {
         assert!(result.unwrap_err().contains("testsuite"));
     }
 
+    /// Verifies missing required attributes fail validation.
     #[test]
     fn test_validate_junit_xml_missing_required_attrs() {
         let xml = r#"<?xml version="1.0"?>
@@ -892,6 +915,7 @@ mod tests {
     // Integration Tests
     // =========================================================================
 
+    /// Verifies generated XML passes validation round-trip.
     #[test]
     fn test_roundtrip_generate_and_validate() {
         let mut results = TestResults::new();

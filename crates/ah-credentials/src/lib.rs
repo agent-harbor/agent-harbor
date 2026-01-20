@@ -72,6 +72,7 @@ mod crypto_tests {
     use std::time::Duration;
     use zeroize::Zeroizing;
 
+    /// Verifies that encrypted data can be decrypted back to original payload.
     #[test]
     fn test_encrypt_decrypt_round_trip() {
         let log = test_utils::setup_test_logging("crypto_round_trip");
@@ -85,6 +86,7 @@ mod crypto_tests {
         assert!(log.exists());
     }
 
+    /// Ensures that tampering with ciphertext causes decryption failure.
     #[test]
     fn test_tamper_detection() {
         let log = test_utils::setup_test_logging("crypto_tamper_detection");
@@ -100,6 +102,7 @@ mod crypto_tests {
         assert!(log.exists());
     }
 
+    /// Tests that cached keys expire after TTL and are cleared properly.
     #[test]
     fn test_key_cache_timeout_and_refresh() {
         let mut cache = KeyCache::with_ttl(Duration::from_millis(50));

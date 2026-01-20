@@ -1142,6 +1142,7 @@ mod tests {
     use chrono::Utc;
     use tokio::io::AsyncReadExt;
 
+    /// Verifies task events are serialized and forwarded to a Unix socket.
     #[tokio::test(flavor = "current_thread")]
     async fn forwards_task_events_over_socket() {
         let dir = tempfile::tempdir().expect("tmpdir");

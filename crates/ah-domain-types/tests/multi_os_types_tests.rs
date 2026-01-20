@@ -38,6 +38,8 @@ fn create_test_log(test_name: &str) -> (File, PathBuf) {
     (file, dir)
 }
 
+/// Verifies that `RunEverywhereRequest` survives JSON serialization and deserialization
+/// with all fields preserved, including nested selectors and transport preferences.
 #[test]
 fn serde_round_trip_preserves_run_everywhere_request() {
     let (mut log, _log_path) = create_test_log("serde_round_trip");
@@ -69,6 +71,8 @@ fn serde_round_trip_preserves_run_everywhere_request() {
     );
 }
 
+/// Verifies that deserializing an unknown `TransportMethod` variant returns an error
+/// rather than silently accepting invalid values.
 #[test]
 fn transport_enum_rejects_unknown_value() {
     let (mut log, _log_path) = create_test_log("transport_enum_rejects_unknown");
@@ -77,6 +81,8 @@ fn transport_enum_rejects_unknown_value() {
     assert!(result.is_err(), "unknown transport should error");
 }
 
+/// Verifies that the JSON Schema generated for RunEverywhereRequest correctly validates
+/// fixture files, accepting valid requests and rejecting those with invalid tags or transports.
 #[test]
 fn schema_validates_fixtures() {
     let (mut log, _log_path) = create_test_log("schema_validates_fixtures");
@@ -121,6 +127,8 @@ fn schema_validates_fixtures() {
     );
 }
 
+/// Verifies that `RunEverywhereOutcome` survives JSON serialization and deserialization
+/// with session metadata intact and aggregate exit code computed correctly.
 #[test]
 fn serde_round_trip_preserves_outcome_envelope() {
     let (mut log, _log_path) = create_test_log("serde_round_trip_outcome");
@@ -143,6 +151,8 @@ fn serde_round_trip_preserves_outcome_envelope() {
     assert_eq!(decoded.aggregate_exit_code(), 0);
 }
 
+/// Verifies that `RunEverywhereFrame::Summary` can be encoded to SSZ bytes and decoded back
+/// with all fields (session, fence, results) preserved correctly.
 #[cfg(feature = "ssz")]
 #[test]
 fn ssz_frame_round_trip() {

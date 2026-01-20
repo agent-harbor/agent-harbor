@@ -19,6 +19,7 @@ use serde_json::json;
 // Chat ↔ Responses Tests
 // ============================================================================
 
+/// Verifies Chat API request with system message converts to Responses format.
 #[test]
 fn test_chat_to_responses_simple_text() {
     // Create a simple chat request
@@ -75,6 +76,7 @@ fn test_chat_to_responses_simple_text() {
     }
 }
 
+/// Verifies Chat API tool definitions convert to Responses function tools.
 #[test]
 fn test_chat_to_responses_with_tools() {
     // Create chat request with tools
@@ -127,6 +129,7 @@ fn test_chat_to_responses_with_tools() {
     }
 }
 
+/// Verifies Responses API response converts to Chat API completion format.
 #[test]
 fn test_responses_to_chat_simple_response() {
     // Create a Responses response
@@ -164,6 +167,7 @@ fn test_responses_to_chat_simple_response() {
     assert_eq!(usage.completion_tokens, 5);
 }
 
+/// Verifies Responses function calls convert to Chat tool_calls format.
 #[test]
 fn test_responses_to_chat_with_function_call() {
     // Create a Responses response with function call
@@ -209,6 +213,7 @@ fn test_responses_to_chat_with_function_call() {
     assert_eq!(tool_calls[0].function.name, "get_weather");
 }
 
+/// Tests Chat to Responses to Chat roundtrip preserves key fields.
 #[test]
 fn test_chat_responses_round_trip() {
     // Test that converting Chat → Responses → Chat preserves information
@@ -250,6 +255,7 @@ fn test_chat_responses_round_trip() {
 // Anthropic ↔ Responses Tests
 // ============================================================================
 
+/// Verifies Anthropic Messages request converts to Responses input format.
 #[test]
 fn test_anthropic_to_responses_simple_message() {
     // Create Anthropic request
@@ -287,6 +293,7 @@ fn test_anthropic_to_responses_simple_message() {
     }
 }
 
+/// Verifies Anthropic system prompt converts to Responses instructions field.
 #[test]
 fn test_anthropic_to_responses_with_system() {
     // Create Anthropic request with system prompt
@@ -311,6 +318,7 @@ fn test_anthropic_to_responses_with_system() {
     );
 }
 
+/// Verifies Anthropic tool definitions convert to Responses function tools.
 #[test]
 fn test_anthropic_to_responses_with_tools() {
     // Create Anthropic request with tools
@@ -351,6 +359,7 @@ fn test_anthropic_to_responses_with_tools() {
     }
 }
 
+/// Verifies Anthropic tool_use and tool_result convert to Responses function calls.
 #[test]
 fn test_anthropic_to_responses_with_tool_use() {
     // Create Anthropic request with tool use in assistant message
@@ -402,6 +411,7 @@ fn test_anthropic_to_responses_with_tool_use() {
     assert!(has_function_output);
 }
 
+/// Verifies Responses output converts to Anthropic Messages response format.
 #[test]
 fn test_responses_to_anthropic_simple_response() {
     // Create Responses response
@@ -443,6 +453,7 @@ fn test_responses_to_anthropic_simple_response() {
     assert_eq!(anthropic_response.usage.output_tokens, 8);
 }
 
+/// Verifies Responses function calls convert to Anthropic tool_use blocks.
 #[test]
 fn test_responses_to_anthropic_with_function_call() {
     // Create Responses response with function call
@@ -501,6 +512,7 @@ fn test_responses_to_anthropic_with_function_call() {
     ));
 }
 
+/// Verifies Responses reasoning blocks convert to Anthropic thinking blocks.
 #[test]
 fn test_responses_to_anthropic_with_reasoning() {
     // Create Responses response with reasoning
@@ -556,6 +568,7 @@ fn test_responses_to_anthropic_with_reasoning() {
 // Streaming Translation Tests
 // ============================================================================
 
+/// Verifies Chat streaming chunks convert to Responses delta events.
 #[test]
 fn test_chat_to_responses_streaming() {
     // Create a chat stream chunk
@@ -598,6 +611,7 @@ fn test_chat_to_responses_streaming() {
     }
 }
 
+/// Verifies Responses streaming deltas convert to Chat stream chunks.
 #[test]
 fn test_responses_to_chat_streaming() {
     // Create a Responses stream chunk
@@ -624,6 +638,7 @@ fn test_responses_to_chat_streaming() {
     );
 }
 
+/// Verifies Anthropic streaming events convert to Responses delta format.
 #[test]
 fn test_anthropic_to_responses_streaming() {
     // Create Anthropic stream event
@@ -648,6 +663,7 @@ fn test_anthropic_to_responses_streaming() {
     }
 }
 
+/// Verifies Responses streaming deltas convert to Anthropic content_block events.
 #[test]
 fn test_responses_to_anthropic_streaming() {
     // Create Responses stream chunk
@@ -682,6 +698,7 @@ fn test_responses_to_anthropic_streaming() {
 // Edge Cases and Error Handling
 // ============================================================================
 
+/// Verifies empty messages array returns an error during conversion.
 #[test]
 fn test_empty_messages_error() {
     // Test that empty messages return an error
@@ -696,6 +713,7 @@ fn test_empty_messages_error() {
     assert!(result.is_err());
 }
 
+/// Tests ResponsesStatus maps correctly to OpenAI finish_reason values.
 #[test]
 fn test_status_to_finish_reason_mapping() {
     // Test all status mappings
@@ -729,6 +747,7 @@ fn test_status_to_finish_reason_mapping() {
     }
 }
 
+/// Tests Anthropic stop_reason maps correctly to Responses status values.
 #[test]
 fn test_stop_reason_mapping() {
     // Test Anthropic stop reason mappings

@@ -318,6 +318,7 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    /// Verifies diff events are emitted after a second file edit in the workspace.
     #[tokio::test]
     async fn diff_emitted_after_second_file_edit() {
         //TODO:(zah): Fix this test

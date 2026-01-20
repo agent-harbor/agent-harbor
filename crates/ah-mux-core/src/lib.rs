@@ -172,12 +172,14 @@ pub trait TestMultiplexer {
 mod tests {
     use super::*;
 
+    /// Verifies that `SplitDirection` enum variants produce the expected Debug output.
     #[test]
     fn test_split_direction_debug() {
         assert_eq!(format!("{:?}", SplitDirection::Horizontal), "Horizontal");
         assert_eq!(format!("{:?}", SplitDirection::Vertical), "Vertical");
     }
 
+    /// Verifies that `MuxError` variants produce the expected Display output for error messages.
     #[test]
     fn test_mux_error_display() {
         let err = MuxError::NotAvailable("tmux");

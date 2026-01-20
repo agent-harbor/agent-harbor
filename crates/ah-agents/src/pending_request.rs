@@ -308,6 +308,7 @@ mod tests {
     use serde_json::json;
     use tokio::sync::oneshot;
 
+    /// Verifies request registration and completion with ID restoration.
     #[tokio::test]
     async fn test_register_and_complete_request() {
         let tracker = PendingRequestTracker::new();
@@ -337,6 +338,7 @@ mod tests {
         assert_eq!(received_json.get("id").unwrap(), &original_id);
     }
 
+    /// Verifies false returned for completing unknown request.
     #[tokio::test]
     async fn test_complete_nonexistent_request() {
         let tracker = PendingRequestTracker::new();
@@ -347,6 +349,7 @@ mod tests {
         assert!(!completed);
     }
 
+    /// Verifies request-to-session mapping registration and retrieval.
     #[tokio::test]
     async fn test_request_to_session_mapping() {
         let tracker = PendingRequestTracker::new();
@@ -365,6 +368,7 @@ mod tests {
         assert_eq!(retrieved_again, None);
     }
 
+    /// Verifies Default trait creates a usable tracker.
     #[tokio::test]
     async fn test_default_constructor() {
         let tracker = PendingRequestTracker::default();
@@ -373,6 +377,7 @@ mod tests {
         assert!(!internal_id.is_empty());
     }
 
+    /// Verifies cloned tracker shares state with original.
     #[tokio::test]
     async fn test_clone() {
         let tracker = PendingRequestTracker::new();

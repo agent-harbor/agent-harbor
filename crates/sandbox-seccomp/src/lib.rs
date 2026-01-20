@@ -114,6 +114,7 @@ impl SeccompManager {
 mod tests {
     use super::*;
 
+    /// Verifies that SeccompConfig defaults to debug_mode off, no supervisor, and root_dir "/".
     #[test]
     fn test_seccomp_config_creation() {
         let config = SeccompConfig::default();
@@ -122,6 +123,7 @@ mod tests {
         assert_eq!(config.root_dir, std::path::PathBuf::from("/"));
     }
 
+    /// Verifies that a SeccompManager is created with no filter installed initially.
     #[test]
     fn test_seccomp_manager_creation() {
         let config = SeccompConfig::default();
@@ -129,6 +131,7 @@ mod tests {
         assert!(manager.filter.is_none());
     }
 
+    /// Verifies that installing filters does not panic, even if it fails due to permissions.
     #[tokio::test]
     async fn test_seccomp_manager_install_filters() {
         let config = SeccompConfig::default();

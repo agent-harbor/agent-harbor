@@ -683,6 +683,7 @@ impl CursorAgent {
 mod tests {
     use super::*;
 
+    /// Verifies version parsing from "cursor-agent version X" format.
     #[test]
     fn test_parse_version() {
         let output = "cursor-agent version 2025.09.18-39624ef";
@@ -692,6 +693,7 @@ mod tests {
         assert_eq!(version.version, "2025.09.18-39624ef");
     }
 
+    /// Verifies version parsing from bare version string.
     #[test]
     fn test_parse_version_simple() {
         let output = "2025.09.18-39624ef";
@@ -701,6 +703,7 @@ mod tests {
         assert_eq!(version.version, "2025.09.18-39624ef");
     }
 
+    /// Verifies parsing of current date-commit version format.
     #[test]
     fn test_parse_version_current_format() {
         let output = "2025.10.02-bd871ac";
@@ -710,12 +713,14 @@ mod tests {
         assert_eq!(version.version, "2025.10.02-bd871ac");
     }
 
+    /// Verifies agent name returns "cursor-cli".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = CursorAgent::new();
         assert_eq!(agent.name(), "cursor-cli");
     }
 
+    /// Verifies config directory is ~/.cursor under home.
     #[tokio::test]
     async fn test_config_dir() {
         let agent = CursorAgent::new();
@@ -724,6 +729,7 @@ mod tests {
         assert_eq!(config, PathBuf::from("/home/user/.cursor"));
     }
 
+    /// Verifies status reports unavailable when Cursor CLI is not found.
     #[tokio::test]
     async fn test_get_cursor_status_agent_not_found() {
         // Create an agent with a non-existent binary path
@@ -742,6 +748,7 @@ mod tests {
         assert!(status.error.unwrap().contains("not found in PATH"));
     }
 
+    /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
     async fn test_get_cursor_status_timeout() {
         use std::time::Duration;
@@ -801,6 +808,7 @@ mod tests {
         assert!(status.error.unwrap().contains("timed out"));
     }
 
+    /// Verifies auth detection from Cursor database on Linux.
     #[test]
     #[cfg(target_os = "linux")]
     #[serial_test::serial(env)]
@@ -834,6 +842,7 @@ mod tests {
         assert!(auth_source.contains(".config/Cursor/User/globalStorage/state.vscdb"));
     }
 
+    /// Verifies "Unknown" returned when HOME env var is missing.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_cursor_auth_details_no_home() {
@@ -851,6 +860,7 @@ mod tests {
         assert_eq!(auth_source, "Unknown");
     }
 
+    /// Verifies "Database not found" when state.vscdb missing.
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_cursor_auth_details_database_not_found() {
@@ -868,6 +878,7 @@ mod tests {
         assert_eq!(auth_source, "Database not found");
     }
 
+    /// Verifies successful status with session token from database.
     #[tokio::test]
     async fn test_get_cursor_status_successful_with_auth() {
         use std::fs;
@@ -985,6 +996,7 @@ mod tests {
         assert!(status.error.is_none());
     }
 
+    /// Verifies status shows available but not authenticated without token.
     #[tokio::test]
     async fn test_get_cursor_status_no_auth() {
         struct TestCursorAgentNoAuth;

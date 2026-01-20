@@ -881,6 +881,7 @@ fn apply_single_update(lines: &mut Vec<String>, update: &StatusUpdate) -> Result
 mod tests {
     use super::*;
 
+    /// Verifies parsing supervisor output with COMPLETE decision and updates.
     #[test]
     fn test_parse_supervisor_output_complete() {
         let json = r#"{
@@ -906,6 +907,7 @@ mod tests {
         assert_eq!(output.status_file_updates[0].milestone_id, "M4");
     }
 
+    /// Tests parsing supervisor output with CONTINUE decision and feedback.
     #[test]
     fn test_parse_supervisor_output_continue() {
         let json = r#"{
@@ -928,6 +930,7 @@ mod tests {
         }
     }
 
+    /// Tests parsing supervisor output with FLAG_HUMAN decision and reason.
     #[test]
     fn test_parse_supervisor_output_flag_human() {
         let json = r#"{
@@ -953,6 +956,7 @@ mod tests {
         }
     }
 
+    /// Ensures empty reasoning in supervisor output triggers validation error.
     #[test]
     fn test_parse_supervisor_output_empty_reasoning() {
         let json = r#"{
@@ -975,6 +979,7 @@ mod tests {
         }
     }
 
+    /// Tests applying status updates correctly modifies milestone status and deliverables.
     #[test]
     fn test_apply_status_updates_milestone_status() {
         let content = r#"#+TITLE: Test

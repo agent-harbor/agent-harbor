@@ -380,6 +380,7 @@ pub async fn push_to_remote(repo_path: &Path) -> Result<(), Box<dyn std::error::
 mod tests {
     use super::*;
 
+    /// Verifies that create_git_repo creates a valid git repo with initial commit.
     #[tokio::test]
     async fn test_simple_git_repo_creation() {
         if !git_available() {
@@ -407,6 +408,7 @@ mod tests {
         assert!(log.contains("Initial commit"));
     }
 
+    /// Verifies that create_git_repo_with_remote sets up local and bare remote.
     #[tokio::test]
     async fn test_git_test_repo_creation() {
         if !git_available() {
@@ -437,6 +439,7 @@ mod tests {
         assert!(remotes.contains("origin"));
     }
 
+    /// Verifies that create_commit adds and commits a file correctly.
     #[tokio::test]
     async fn test_simple_git_repo_commit_creation() {
         if !git_available() {
@@ -466,6 +469,7 @@ mod tests {
         assert!(show_output.contains("Test commit"));
     }
 
+    /// Verifies that stage_file adds file to git staging area.
     #[tokio::test]
     async fn test_simple_git_repo_staging() {
         if !git_available() {
@@ -481,6 +485,7 @@ mod tests {
         assert!(status.contains("A  staged.txt"));
     }
 
+    /// Verifies that create_uncommitted_file creates untracked file.
     #[tokio::test]
     async fn test_simple_git_repo_uncommitted() {
         if !git_available() {
@@ -498,6 +503,7 @@ mod tests {
         assert!(status.contains("?? uncommitted.txt"));
     }
 
+    /// Verifies that GitRepoConfig has correct defaults and builder works.
     #[test]
     fn test_git_repo_config_builder() {
         // Test default config

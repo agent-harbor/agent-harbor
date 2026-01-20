@@ -862,6 +862,7 @@ fn capture_workspace_diff(workspace: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Verifies parsing valid reviewer JSON output with fixes and warnings.
     #[test]
     fn test_parse_reviewer_output_valid() {
         let json = r#"{
@@ -897,6 +898,7 @@ mod tests {
         assert_eq!(output.verdict, ReviewVerdict::Pass);
     }
 
+    /// Tests reviewer output parsing with blocking issues and fail verdict.
     #[test]
     fn test_parse_reviewer_output_with_blocking_issue() {
         let json = r#"{
@@ -923,6 +925,7 @@ mod tests {
         assert_eq!(output.blocking_issues[0].line, Some(123));
     }
 
+    /// Ensures empty summary in reviewer output triggers validation error.
     #[test]
     fn test_parse_reviewer_output_empty_summary() {
         let json = r#"{
@@ -944,6 +947,7 @@ mod tests {
         }
     }
 
+    /// Tests basic reviewer prompt generation includes role and output schema.
     #[test]
     fn test_generate_reviewer_prompt_basic() {
         let reviewer_info = ReviewerInfo {
@@ -964,6 +968,7 @@ mod tests {
         assert!(prompt.contains("verdict"));
     }
 
+    /// Tests reviewer prompt includes context from previous reviewer outputs.
     #[test]
     fn test_generate_reviewer_prompt_with_previous_outputs() {
         let reviewer_info = ReviewerInfo {

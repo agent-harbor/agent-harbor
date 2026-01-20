@@ -444,6 +444,7 @@ mod tests {
     // DiscoveryConfig tests
     // =========================================================================
 
+    /// Verifies default_for_project sets tests/catalog path.
     #[test]
     fn test_discovery_config_default_for_project() {
         let config = DiscoveryConfig::default_for_project(PathBuf::from("/home/user/project"));
@@ -455,6 +456,7 @@ mod tests {
         assert_eq!(config.patterns, vec!["**/*.yml", "**/*.yaml"]);
     }
 
+    /// Verifies with_search_root uses default patterns.
     #[test]
     fn test_discovery_config_with_search_root() {
         let config = DiscoveryConfig::with_search_root(PathBuf::from("/custom/path"));
@@ -463,6 +465,7 @@ mod tests {
         assert_eq!(config.patterns, vec!["**/*.yml", "**/*.yaml"]);
     }
 
+    /// Verifies with_custom_patterns uses provided patterns.
     #[test]
     fn test_discovery_config_with_custom_patterns() {
         let config = DiscoveryConfig::with_custom_patterns(
@@ -478,6 +481,7 @@ mod tests {
     // DiscoveryResult tests
     // =========================================================================
 
+    /// Verifies singular form for one test/file.
     #[test]
     fn test_discovery_result_summary_singular() {
         let mut result = DiscoveryResult::new();
@@ -487,6 +491,7 @@ mod tests {
         assert_eq!(result.summary(), "Discovered 1 test from 1 file");
     }
 
+    /// Verifies plural form for multiple tests/files.
     #[test]
     fn test_discovery_result_summary_plural() {
         let mut result = DiscoveryResult::new();
@@ -496,6 +501,7 @@ mod tests {
         assert_eq!(result.summary(), "Discovered 12 tests from 3 files");
     }
 
+    /// Verifies warnings count in summary.
     #[test]
     fn test_discovery_result_summary_with_warnings() {
         let mut result = DiscoveryResult::new();
@@ -510,6 +516,7 @@ mod tests {
         );
     }
 
+    /// Verifies singular warning in summary.
     #[test]
     fn test_discovery_result_summary_single_warning() {
         let mut result = DiscoveryResult::new();
@@ -527,6 +534,7 @@ mod tests {
     // discover_yaml_tests tests
     // =========================================================================
 
+    /// Verifies nonexistent directory returns empty result.
     #[test]
     fn test_discover_nonexistent_directory_returns_empty() {
         let config = DiscoveryConfig::with_search_root(PathBuf::from(

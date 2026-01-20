@@ -246,6 +246,7 @@ impl Multiplexer for EmacsMultiplexer {
 mod tests {
     use super::*;
 
+    /// Verifies that version() returns a valid version string when Emacs is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when emacs is available

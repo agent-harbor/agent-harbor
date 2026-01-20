@@ -97,6 +97,7 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    /// Verifies that paths not under SIP-protected directories are not rewritten.
     #[test]
     fn rewrite_sip_path_returns_none_for_non_sip_path() {
         // Path not under /bin or /usr/bin should not be rewritten
@@ -104,6 +105,7 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// Verifies that SIP paths are not rewritten when AH_SANDBOX_TOOLS_DIR is unset.
     #[test]
     fn rewrite_sip_path_returns_none_without_tools_dir() {
         // Remove the env var to ensure it's not set
@@ -113,6 +115,8 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// Verifies that nested paths under SIP directories (e.g., /bin/subdir/cmd)
+    /// are not rewritten, only direct binaries.
     #[test]
     fn rewrite_sip_path_returns_none_for_nested_paths() {
         // Nested paths like /bin/subdir/cmd should not be rewritten
@@ -120,6 +124,8 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// Verifies that SIP paths are not rewritten when the binary does not exist
+    /// in the sandbox-tools directory.
     #[test]
     fn rewrite_sip_path_returns_none_if_binary_not_in_tools() {
         let tmp = tempdir().unwrap();
@@ -134,6 +140,8 @@ mod tests {
         assert!(result.is_none());
     }
 
+    /// Verifies that /bin/ paths are correctly rewritten to sandbox-tools
+    /// equivalents when the binary exists.
     #[test]
     fn rewrite_sip_path_rewrites_when_binary_exists() {
         let tmp = tempdir().unwrap();
@@ -151,6 +159,8 @@ mod tests {
         assert_eq!(rewritten.to_str().unwrap(), bash_path.to_str().unwrap());
     }
 
+    /// Verifies that /usr/bin/ paths are correctly rewritten to sandbox-tools
+    /// equivalents when the binary exists.
     #[test]
     fn rewrite_sip_path_handles_usr_bin() {
         let tmp = tempdir().unwrap();
@@ -168,12 +178,14 @@ mod tests {
         assert_eq!(rewritten.to_str().unwrap(), python_path.to_str().unwrap());
     }
 
+    /// Verifies that SipRewriteState handles null pointer input gracefully.
     #[test]
     fn sip_rewrite_state_from_null_ptr() {
         let state = unsafe { SipRewriteState::from_c_path(std::ptr::null()) };
         assert!(state.path_ptr().is_none());
     }
 
+    /// Verifies that SipRewriteState returns None for non-SIP paths.
     #[test]
     fn sip_rewrite_state_from_non_sip_path() {
         let path = CString::new("/home/user/app").unwrap();
@@ -181,6 +193,8 @@ mod tests {
         assert!(state.path_ptr().is_none());
     }
 
+    /// Verifies that the rewritten path pointer remains valid for the lifetime
+    /// of the SipRewriteState struct.
     #[test]
     fn sip_rewrite_state_preserves_lifetime() {
         let tmp = tempdir().unwrap();

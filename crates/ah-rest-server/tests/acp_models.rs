@@ -27,6 +27,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
+/// Verifies session/new response includes model catalog with available models.
 #[tokio::test]
 async fn acp_session_new_includes_model_catalog() {
     let _guard = set_unique_socket_dir();

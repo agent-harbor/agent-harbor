@@ -499,6 +499,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Verifies that FilesystemManager can be created with default configuration
+    /// and that setup_mounts/cleanup_mounts complete without errors.
     #[tokio::test]
     async fn test_filesystem_manager_creation() {
         let manager = FilesystemManager::new();
@@ -506,6 +508,8 @@ mod tests {
         assert!(manager.cleanup_mounts().await.is_ok());
     }
 
+    /// Verifies that FilesystemConfig::default() provides sensible defaults including
+    /// common readonly paths, empty overlay/bind mounts, and static_mode disabled.
     #[test]
     fn test_filesystem_config_defaults() {
         let config = FilesystemConfig::default();
@@ -521,6 +525,8 @@ mod tests {
         assert!(!config.static_mode);
     }
 
+    /// Verifies that is_path_blacklisted correctly identifies blacklisted paths and their
+    /// subdirectories in static mode, and that blacklisting is disabled in dynamic mode.
     #[test]
     fn test_blacklist_checking() {
         let config = FilesystemConfig {
@@ -550,6 +556,8 @@ mod tests {
         assert!(!dynamic_manager.is_path_blacklisted("/home"));
     }
 
+    /// Verifies that overlay paths can be configured and that the session state directory
+    /// is created correctly for storing overlay upper/work directories.
     #[test]
     fn test_overlay_path_validation() {
         let temp_dir = TempDir::new().unwrap();
@@ -574,6 +582,8 @@ mod tests {
         assert!(result.is_err() || result.is_ok()); // Either is acceptable in test env
     }
 
+    /// Verifies that overlay setup creates the required upper and work directories
+    /// within the session state directory.
     #[test]
     fn test_overlay_directory_creation() {
         let temp_dir = TempDir::new().unwrap();
@@ -605,6 +615,8 @@ mod tests {
         }
     }
 
+    /// Verifies that static mode configuration correctly sets blacklist paths, overlay paths,
+    /// and readonly paths together as expected for the static isolation mode.
     #[test]
     fn test_static_mode_config() {
         let config = FilesystemConfig {

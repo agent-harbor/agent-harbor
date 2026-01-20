@@ -247,6 +247,8 @@ pub extern "C" fn agentfs_get_error_message(_buffer: *mut c_char, _buffer_size: 
 mod tests {
     use super::*;
 
+    /// Verifies that C-compatible FFI structures have the expected sizes for
+    /// stable ABI compatibility with the Swift FSKit extension.
     #[test]
     fn test_abi_sizes() {
         // Verify that our C structures have the expected sizes

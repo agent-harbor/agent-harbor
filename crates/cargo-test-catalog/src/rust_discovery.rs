@@ -40,6 +40,10 @@ pub struct SourceDiscoveryConfig {
     /// Glob patterns for finding Rust source files.
     pub patterns: Vec<String>,
 
+    /// Glob patterns for excluding files from discovery.
+    /// Files matching any of these patterns will be skipped.
+    pub exclude_patterns: Vec<String>,
+
     /// Test macro configuration.
     pub macro_config: TestMacroConfig,
 
@@ -50,7 +54,29 @@ pub struct SourceDiscoveryConfig {
 impl Default for SourceDiscoveryConfig {
     fn default() -> Self {
         Self {
-            patterns: vec!["src/**/*.rs".to_string(), "tests/**/*.rs".to_string()],
+            // Support common Cargo workspace structures:
+            // - Root-level crate: src/**/*.rs, tests/**/*.rs
+            // - Workspace with crates/: crates/*/src/**/*.rs, crates/*/tests/**/*.rs
+            // - Workspace with packages/: packages/*/src/**/*.rs, packages/*/tests/**/*.rs
+            // - Test directories: tests/*/src/**/*.rs, tests/*/tests/**/*.rs
+            patterns: vec![
+                // Root-level crate
+                "src/**/*.rs".to_string(),
+                "tests/**/*.rs".to_string(),
+                // Workspace patterns
+                "crates/*/src/**/*.rs".to_string(),
+                "crates/*/tests/**/*.rs".to_string(),
+                "packages/*/src/**/*.rs".to_string(),
+                "packages/*/tests/**/*.rs".to_string(),
+                // Test crate directories (common in larger workspaces)
+                "tests/*/src/**/*.rs".to_string(),
+                "tests/*/tests/**/*.rs".to_string(),
+            ],
+            // Exclude test fixtures and golden files used for testing the linter itself
+            exclude_patterns: vec![
+                "**/fixtures/**/*.rs".to_string(),
+                "**/golden-test-crate/**/*.rs".to_string(),
+            ],
             macro_config: TestMacroConfig::default(),
             include_cfg_test: true,
         }
@@ -109,11 +135,19 @@ impl SourceTestInfo {
 ///
 /// This function walks through source files matching the configured patterns,
 /// parses them with `syn`, and extracts test functions with their documentation.
+/// Files matching any of the exclusion patterns are skipped.
 pub fn discover_tests_from_source(
     root: &Path,
     config: &SourceDiscoveryConfig,
 ) -> Result<Vec<SourceTestInfo>> {
     let mut tests = Vec::new();
+
+    // Compile exclusion patterns
+    let exclude_matchers: Vec<glob::Pattern> = config
+        .exclude_patterns
+        .iter()
+        .filter_map(|p| glob::Pattern::new(p).ok())
+        .collect();
 
     for pattern in &config.patterns {
         let full_pattern = root.join(pattern);
@@ -122,6 +156,16 @@ pub fn discover_tests_from_source(
         for entry in glob::glob(pattern_str).context("Invalid glob pattern")? {
             let path = entry.context("Error reading glob entry")?;
             if path.is_file() {
+                // Check if file matches any exclusion pattern
+                let relative_path = path.strip_prefix(root).unwrap_or(&path);
+                let relative_str = relative_path.to_string_lossy();
+                if exclude_matchers
+                    .iter()
+                    .any(|m| m.matches(&relative_str) || m.matches_path(relative_path))
+                {
+                    continue;
+                }
+
                 match discover_tests_in_file(&path, root, config) {
                     Ok(file_tests) => tests.extend(file_tests),
                     Err(e) => {
@@ -421,6 +465,7 @@ mod tests {
     use super::*;
     use syn::File;
 
+    /// Verifies lib.rs maps to "crate" module path.
     #[test]
     fn test_file_path_to_module_lib() {
         let root = Path::new("/project");
@@ -430,6 +475,7 @@ mod tests {
         );
     }
 
+    /// Verifies nested file paths produce correct module paths.
     #[test]
     fn test_file_path_to_module_nested() {
         let root = Path::new("/project");
@@ -439,6 +485,7 @@ mod tests {
         );
     }
 
+    /// Verifies mod.rs files map to parent module path.
     #[test]
     fn test_file_path_to_module_mod_rs() {
         let root = Path::new("/project");
@@ -448,6 +495,7 @@ mod tests {
         );
     }
 
+    /// Verifies integration test files use filename as module.
     #[test]
     fn test_file_path_to_module_tests() {
         let root = Path::new("/project");
@@ -457,6 +505,7 @@ mod tests {
         );
     }
 
+    /// Verifies basic #[test] attribute extraction.
     #[test]
     fn test_extract_test_attrs_basic() {
         let code = r#"
@@ -477,6 +526,7 @@ mod tests {
         assert_eq!(attrs.test_macro, "test");
     }
 
+    /// Verifies #[ignore] attribute is detected on tests.
     #[test]
     fn test_extract_test_attrs_ignored() {
         let code = r#"
@@ -496,6 +546,7 @@ mod tests {
         assert!(attrs.is_ignored);
     }
 
+    /// Verifies #[tokio::test] macro is recognized as test attribute.
     #[test]
     fn test_extract_test_attrs_tokio() {
         let code = r#"
@@ -514,6 +565,7 @@ mod tests {
         assert_eq!(attrs.test_macro, "tokio::test");
     }
 
+    /// Verifies doc comment parsing extracts summary, tags, and owner.
     #[test]
     fn test_extract_doc_comment() {
         let code = r#"
@@ -537,6 +589,7 @@ mod tests {
         assert_eq!(docs.directives.owner, Some("team-a".to_string()));
     }
 
+    /// Verifies #[cfg(test)] attribute detection on modules.
     #[test]
     fn test_has_cfg_test_attr() {
         let code = r#"
@@ -552,6 +605,7 @@ mod tests {
         assert!(has_cfg_test_attr(&module.attrs));
     }
 
+    /// Verifies regular functions are not identified as tests.
     #[test]
     fn test_not_a_test_function() {
         let code = r#"
@@ -567,6 +621,7 @@ mod tests {
         assert!(extract_test_attrs(&func.attrs, &config).is_none());
     }
 
+    /// Verifies tests inside #[cfg(test)] modules are discovered.
     #[test]
     fn test_discover_tests_in_cfg_test_module() {
         // Test that we can find tests inside #[cfg(test)] modules
@@ -622,6 +677,7 @@ mod tests {
         assert!(test2.attrs.is_ignored);
     }
 
+    /// Verifies tests in deeply nested modules have correct paths.
     #[test]
     fn test_nested_modules() {
         let code = r#"

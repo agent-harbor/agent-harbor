@@ -555,12 +555,14 @@ mod tests {
         lint(&file, &PathBuf::from("test.status.org"), false, false)
     }
 
+    /// Verifies that linter reports missing #+TITLE error.
     #[test]
     fn test_missing_title() {
         let result = lint_content("* Document\n");
         assert!(result.errors.iter().any(|e| e.message.contains("TITLE")));
     }
 
+    /// Verifies that linter reports error for inline #+PROPERTY usage.
     #[test]
     fn test_inline_property_error() {
         let content = r#"#+TITLE: Test Status
@@ -572,6 +574,7 @@ mod tests {
         assert!(result.errors.iter().any(|e| e.message.contains("#+PROPERTY")));
     }
 
+    /// Verifies that linter reports missing "* Document" section.
     #[test]
     fn test_missing_document_section() {
         let content = r#"#+TITLE: Test Status
@@ -588,6 +591,7 @@ mod tests {
         assert!(result.errors.iter().any(|e| e.message.contains("* Document")));
     }
 
+    /// Verifies that linter accepts a valid minimal status file.
     #[test]
     fn test_valid_minimal_file() {
         let content = r#"#+TITLE: Test Status
@@ -628,6 +632,7 @@ mod tests {
         );
     }
 
+    /// Verifies that linter rejects non-ISO date formats.
     #[test]
     fn test_invalid_date_format() {
         let content = r#"#+TITLE: Test Status
@@ -651,6 +656,7 @@ mod tests {
         assert!(result.errors.iter().any(|e| e.message.contains("Invalid date format")));
     }
 
+    /// Verifies that linter rejects invalid milestone status values.
     #[test]
     fn test_invalid_milestone_status() {
         let content = r#"#+TITLE: Test Status
@@ -682,6 +688,7 @@ mod tests {
         assert!(result.errors.iter().any(|e| e.message.contains("Invalid milestone status")));
     }
 
+    /// Verifies that passing unit tests require file property.
     #[test]
     fn test_passing_unit_test_requires_file() {
         let content = r#"#+TITLE: Test Status
@@ -721,6 +728,7 @@ mod tests {
         );
     }
 
+    /// Verifies that passing command-style tests do not require file property.
     #[test]
     fn test_passing_command_does_not_require_file() {
         let content = r#"#+TITLE: Test Status
@@ -759,6 +767,7 @@ mod tests {
         assert!(!result.errors.iter().any(|e| e.message.contains("file is required")));
     }
 
+    /// Verifies that is_command_style_test distinguishes commands from tests.
     #[test]
     fn test_command_style_detection() {
         // Commands with spaces
@@ -776,6 +785,7 @@ mod tests {
         assert!(!is_command_style_test("my_test_function"));
     }
 
+    /// Verifies that linter reports error for prohibited sections like Timeline.
     #[test]
     fn test_prohibited_section() {
         let content = r#"#+TITLE: Test Status

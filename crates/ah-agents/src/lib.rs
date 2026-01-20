@@ -260,6 +260,7 @@ pub fn available_agents() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// Verifies available_agents returns enabled agents.
     #[test]
     fn test_available_agents() {
         let agents = available_agents();
@@ -278,6 +279,7 @@ mod tests {
         assert!(agents.contains(&"copilot-cli"));
     }
 
+    /// Verifies claude() returns agent with correct name.
     #[cfg(feature = "claude")]
     #[test]
     fn test_claude_constructor() {
@@ -285,6 +287,7 @@ mod tests {
         assert_eq!(agent.name(), "claude");
     }
 
+    /// Verifies acp() returns agent with correct name.
     #[cfg(feature = "acp")]
     #[test]
     fn test_acp_constructor() {
@@ -292,6 +295,7 @@ mod tests {
         assert_eq!(agent.name(), "acp");
     }
 
+    /// Verifies codex() returns agent with correct name.
     #[cfg(feature = "codex")]
     #[test]
     fn test_codex_constructor() {
@@ -299,6 +303,7 @@ mod tests {
         assert_eq!(agent.name(), "codex");
     }
 
+    /// Verifies cursor_cli() returns agent with correct name.
     #[cfg(feature = "cursor-cli")]
     #[test]
     fn test_cursor_cli_constructor() {
@@ -306,6 +311,7 @@ mod tests {
         assert_eq!(agent.name(), "cursor-cli");
     }
 
+    /// Verifies copilot_cli() returns agent with correct name.
     #[cfg(feature = "copilot-cli")]
     #[test]
     fn test_copilot_cli_constructor() {
@@ -313,6 +319,7 @@ mod tests {
         assert_eq!(agent.name(), "copilot-cli");
     }
 
+    /// Verifies gemini() returns agent with correct name.
     #[cfg(feature = "gemini")]
     #[test]
     fn test_gemini_constructor() {
@@ -320,6 +327,7 @@ mod tests {
         assert_eq!(agent.name(), "gemini");
     }
 
+    /// Verifies agent_by_name("claude") returns Claude agent.
     #[cfg(feature = "claude")]
     #[test]
     fn test_agent_by_name_claude() {
@@ -328,6 +336,7 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "claude");
     }
 
+    /// Verifies agent_by_name("cursor-cli") returns Cursor agent.
     #[cfg(feature = "cursor-cli")]
     #[test]
     fn test_agent_by_name_cursor_cli() {
@@ -336,6 +345,7 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "cursor-cli");
     }
 
+    /// Verifies agent_by_name("copilot-cli") returns Copilot agent.
     #[cfg(feature = "copilot-cli")]
     #[test]
     fn test_agent_by_name_copilot_cli() {
@@ -344,6 +354,7 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "copilot-cli");
     }
 
+    /// Verifies agent_by_name("gemini") returns Gemini agent.
     #[cfg(feature = "gemini")]
     #[test]
     fn test_agent_by_name_gemini() {
@@ -352,6 +363,7 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "gemini");
     }
 
+    /// Verifies agent_by_name("acp") returns ACP agent.
     #[cfg(feature = "acp")]
     #[test]
     fn test_agent_by_name_acp() {
@@ -360,6 +372,7 @@ mod tests {
         assert_eq!(agent.unwrap().name(), "acp");
     }
 
+    /// Verifies agent_by_name returns None for unknown names.
     #[test]
     fn test_agent_by_name_unknown() {
         let agent = agent_by_name("unknown-agent");

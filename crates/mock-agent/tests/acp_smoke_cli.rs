@@ -12,6 +12,7 @@ fn project_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// Verifies mock-agent ACP smoke test runs successfully via just target.
 #[test]
 fn run_smoke_via_just() {
     // Keep this fast: it runs the predefined smoke wrapper that uses the example client.

@@ -1047,12 +1047,16 @@ impl ProcessManager {
 mod tests {
     use super::*;
 
+    /// Verifies that ProcessManager can be created with default configuration
+    /// and initializes with a non-empty default command.
     #[test]
     fn test_process_manager_creation() {
         let manager = ProcessManager::new();
         assert!(!manager.config().command.is_empty());
     }
 
+    /// Verifies that ProcessManager correctly stores and exposes all ProcessConfig
+    /// fields including command, working directory, environment, tmpfs size, and network settings.
     #[test]
     fn test_process_config() {
         let config = ProcessConfig {
@@ -1073,6 +1077,8 @@ mod tests {
         assert!(manager.config().agentfs_overlay.is_none());
     }
 
+    /// Verifies that AgentFsOverlayConfig is correctly stored in ProcessConfig
+    /// and all overlay fields (fuse mount path, branch view path, branch ID) are accessible.
     #[test]
     fn test_agentfs_overlay_config() {
         let config = ProcessConfig {

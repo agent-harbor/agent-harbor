@@ -15,6 +15,7 @@ use serde_json::json;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+/// Verifies that different KDF parameters produce different derived keys.
 #[test]
 fn test_kdf_parameter_variation_changes_keys() {
     let log = test_utils::setup_test_logging("crypto_kdf_variation");
@@ -33,6 +34,7 @@ fn test_kdf_parameter_variation_changes_keys() {
     assert!(log.exists());
 }
 
+/// Tests key rotation re-encrypts data accessible only with new passphrase.
 #[test]
 fn test_rotation_reencrypts_with_new_passphrase() {
     let log = test_utils::setup_test_logging("crypto_rotation_reencrypts");
@@ -52,6 +54,7 @@ fn test_rotation_reencrypts_with_new_passphrase() {
     assert!(log.exists());
 }
 
+/// Verifies encrypted envelope contains valid argon2id PHC string.
 #[test]
 fn test_phc_string_published_in_envelope() {
     let payload = json!({"token": "phc-check"});
@@ -65,6 +68,7 @@ fn test_phc_string_published_in_envelope() {
     assert_eq!(parsed.algorithm.as_str(), "argon2id");
 }
 
+/// Tests that accessing cached key refreshes its TTL expiration.
 #[test]
 fn test_key_cache_refreshes_on_access() {
     let log = test_utils::setup_test_logging("crypto_cache_refresh");
@@ -88,6 +92,7 @@ fn test_key_cache_refreshes_on_access() {
     assert!(log.exists());
 }
 
+/// Verifies passphrase is prompted only once when key is cached.
 #[test]
 fn test_cli_prompt_not_repeated_with_cache() {
     let log = test_utils::setup_test_logging("crypto_prompt_not_repeated");
@@ -111,6 +116,7 @@ fn test_cli_prompt_not_repeated_with_cache() {
     assert!(log.exists());
 }
 
+/// Tests that key cache respects TTL configured via CryptoTunables.
 #[test]
 fn test_config_driven_cache_ttl() {
     let mut cfg = ah_credentials::CredentialsConfig::default();
@@ -125,6 +131,7 @@ fn test_config_driven_cache_ttl() {
     assert!(cache.get_key("short").is_none());
 }
 
+/// Ensures tampering with the nonce field causes decryption to fail.
 #[test]
 fn test_tampered_nonce_is_rejected() {
     let log = test_utils::setup_test_logging("crypto_tampered_nonce");

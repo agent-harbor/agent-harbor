@@ -2891,6 +2891,7 @@ mod tests {
     use super::*;
     use ah_core::task_manager_wire::CommandChunkPayload;
 
+    /// Verifies terminal update serializes PTY data and resize events correctly.
     #[test]
     fn terminal_update_encodes_and_resizes() {
         let data = TaskManagerMessage::PtyData(b"hi".to_vec());
@@ -2920,6 +2921,7 @@ mod tests {
         );
     }
 
+    /// Verifies command extraction prefers tool_use args over name.
     #[test]
     fn command_from_tool_use_prefers_args() {
         let events = vec![SessionEvent::tool_use(
@@ -2933,6 +2935,7 @@ mod tests {
         assert_eq!(cmd.as_deref(), Some("npm test"));
     }
 
+    /// Verifies command extraction falls back to tool name when args are empty.
     #[test]
     fn command_from_tool_use_falls_back_to_name() {
         let events = vec![SessionEvent::tool_use(
@@ -2946,6 +2949,7 @@ mod tests {
         assert_eq!(cmd.as_deref(), Some("cargo fmt"));
     }
 
+    /// Verifies sanitize_command rejects newlines and empty strings.
     #[test]
     fn sanitize_command_rejects_newlines_and_empty() {
         assert!(sanitize_command("echo hi").is_some());
@@ -2954,6 +2958,7 @@ mod tests {
         assert!(sanitize_command("evil\rcmd").is_none());
     }
 
+    /// Verifies status events map to AgentMessageChunk with status text.
     #[test]
     fn session_update_maps_status() {
         let params = json!({
@@ -2973,6 +2978,7 @@ mod tests {
         assert!(notif.meta.is_some());
     }
 
+    /// Verifies log and thought events map to appropriate session update variants.
     #[test]
     fn session_update_maps_log_and_thought() {
         let log = session_update_from_json(&json!({
@@ -3002,6 +3008,7 @@ mod tests {
         }
     }
 
+    /// Verifies tool_use and tool_result events map to ToolCall and ToolCallUpdate.
     #[test]
     fn session_update_maps_tool_calls() {
         let call = session_update_from_json(&json!({
@@ -3049,6 +3056,7 @@ mod tests {
         }
     }
 
+    /// Verifies terminal_follow events map to AgentMessageChunk.
     #[test]
     fn session_update_maps_terminal() {
         let follow = session_update_from_json(&json!({
@@ -3065,6 +3073,7 @@ mod tests {
         }
     }
 
+    /// Verifies notifier emits raw session/update JSON-RPC notifications.
     #[tokio::test]
     async fn notifier_emits_raw_session_update() {
         let notifier = Notifier::new_threaded();
@@ -3093,6 +3102,7 @@ mod tests {
         );
     }
 
+    /// Verifies CommandChunk serializes with stream and execution ID fields.
     #[test]
     fn command_chunk_serializes_stream_and_execution() {
         let chunk = TaskManagerMessage::CommandChunk(CommandChunkPayload {

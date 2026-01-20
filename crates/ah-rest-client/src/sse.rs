@@ -97,6 +97,8 @@ impl Stream for SessionEventStream {
 #[cfg(test)]
 mod tests {
 
+    /// Verifies that SessionEvent JSON can be correctly deserialized into the Status variant
+    /// with proper field extraction.
     #[test]
     fn test_session_event_parsing() {
         let event_json = r#"{

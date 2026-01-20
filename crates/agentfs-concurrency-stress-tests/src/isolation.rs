@@ -735,6 +735,7 @@ mod tests {
     use super::*;
     use crate::WorkerResult;
 
+    /// Verifies that IsolationTestConfig default values are valid.
     #[test]
     fn test_isolation_config_default() {
         let config = IsolationTestConfig::default();
@@ -744,6 +745,7 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// Verifies that IsolationTestConfig validation rejects invalid values.
     #[test]
     fn test_isolation_config_validation() {
         let mut config = IsolationTestConfig::default();
@@ -769,6 +771,7 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// Verifies that IsolationTestConfig builder methods work correctly.
     #[test]
     fn test_isolation_config_builder() {
         let config = IsolationTestConfig::new(3, 100)
@@ -783,6 +786,7 @@ mod tests {
         assert_eq!(config.op_delay, Some(Duration::from_millis(5)));
     }
 
+    /// Verifies that independent progress check passes when all workers complete.
     #[test]
     fn test_verify_independent_progress() {
         let mut result = StressTestResult::new();
@@ -801,6 +805,7 @@ mod tests {
         assert!(verify_independent_progress(&result, 2, 2).is_ok());
     }
 
+    /// Verifies that independent progress check fails when workers are missing.
     #[test]
     fn test_verify_independent_progress_failure() {
         let mut result = StressTestResult::new();

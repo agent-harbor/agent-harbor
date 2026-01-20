@@ -1125,6 +1125,7 @@ mod tests {
         }
     }
 
+    /// Verifies KittyMultiplexer can be created with various socket configurations.
     #[test]
     #[serial_test::file_serial]
     fn test_kitty_multiplexer_creation() {
@@ -1153,6 +1154,7 @@ mod tests {
         }
     }
 
+    /// Verifies configuration checking collects all errors, not just the first.
     #[test]
     #[serial_test::file_serial]
     fn test_check_configuration_collects_multiple_errors() {
@@ -1203,6 +1205,7 @@ mod tests {
         }
     }
 
+    /// Verifies configuration check passes with a complete valid configuration.
     #[test]
     #[serial_test::file_serial]
     fn test_check_configuration_with_complete_config() {
@@ -1232,6 +1235,7 @@ mod tests {
         }
     }
 
+    /// Verifies configuration checking handles missing config file gracefully.
     #[test]
     #[serial_test::file_serial]
     fn test_check_configuration_without_config_file() {
@@ -1273,6 +1277,7 @@ mod tests {
         }
     }
 
+    /// Verifies that a test kitty instance can be started and stopped.
     #[test]
     #[serial_test::file_serial]
 
@@ -1292,6 +1297,7 @@ mod tests {
     //     assert_eq!(kitty.socket_path, Some(socket_path));
     // }
 
+    /// Verifies window ID parsing from kitty command output.
     #[test]
     fn test_parse_window_id() {
         let kitty = KittyMultiplexer::default();
@@ -1305,6 +1311,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies pane ID parsing from kitty command output.
     #[test]
     fn test_parse_pane_id() {
         let kitty = KittyMultiplexer::default();
@@ -1318,6 +1325,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies reading the default kitty configuration file.
     #[test]
     #[serial_test::file_serial]
     fn test_read_default_config() {
@@ -1343,6 +1351,7 @@ mod tests {
         }
     }
 
+    /// Verifies appropriate error when config file is missing.
     #[test]
     #[serial_test::file_serial]
     fn test_read_default_config_missing_file() {
@@ -1370,6 +1379,7 @@ mod tests {
         }
     }
 
+    /// Verifies detection of allow_remote_control setting in config.
     #[test]
     #[serial_test::file_serial]
     fn test_check_remote_control_from_config() {
@@ -1422,6 +1432,7 @@ mod tests {
         }
     }
 
+    /// Verifies detection of enabled_layouts splits setting in config.
     #[test]
     #[serial_test::file_serial]
     fn test_check_enable_layout_split_from_config() {
@@ -1497,6 +1508,7 @@ mod tests {
         }
     }
 
+    /// Verifies config methods return errors when config file is missing.
     #[test]
     #[serial_test::file_serial]
     fn test_config_methods_with_missing_file() {
@@ -1550,6 +1562,7 @@ mod tests {
         }
     }
 
+    /// Verifies that version() returns a valid version string when kitty is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when kitty is available
@@ -1583,6 +1596,7 @@ mod tests {
     mod gui {
         use super::*;
 
+        /// Verifies is_available() reports kitty availability based on config.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1607,6 +1621,7 @@ mod tests {
             }
         }
 
+        /// Verifies window creation with custom title and working directory.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1643,6 +1658,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies that a window can be opened with focus enabled.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1680,6 +1696,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1761,6 +1778,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies pane splitting with an initial command execution.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1794,6 +1812,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies command execution and text sending to windows.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1863,6 +1882,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies window and pane focus switching operations.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -1956,6 +1976,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies window listing with optional title filtering.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -2071,6 +2092,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies graceful error handling for operations on invalid windows.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -2093,6 +2115,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies graceful error handling for operations on invalid panes.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
@@ -2127,6 +2150,7 @@ mod tests {
             stop_test_kitty();
         }
 
+        /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]

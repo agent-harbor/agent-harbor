@@ -3120,6 +3120,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
 
+    /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
     #[test]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());
@@ -3131,6 +3132,7 @@ mod tests {
         assert!(parse_bool_flag("invalid").is_err());
     }
 
+    /// Tests sandbox CLI command accepts parameters and attempts execution.
     #[test]
     fn test_sandbox_filesystem_isolation_cli_integration() {
         // Skip this test in CI environments where filesystem snapshot providers may not be available
@@ -3243,6 +3245,7 @@ mod tests {
         );
     }
 
+    /// Tests session server forwards PTY resize and signal frames.
     #[cfg(target_os = "macos")]
     #[test]
     fn session_server_forwards_control_frames() {
@@ -3289,6 +3292,7 @@ mod tests {
         path
     }
 
+    /// Tests command rewrite substitutes sandbox tools for SIP binaries.
     #[cfg(target_os = "macos")]
     #[test]
     fn rewrite_command_uses_sandbox_tools_for_sip_binary() {
@@ -3307,6 +3311,7 @@ mod tests {
         assert_eq!(rewritten[1], "-c");
     }
 
+    /// Tests command rewrite preserves non-SIP binaries unchanged.
     #[cfg(target_os = "macos")]
     #[test]
     fn rewrite_command_leaves_non_sip_binary_intact() {
@@ -3324,6 +3329,7 @@ mod tests {
         assert_eq!(rewritten[0], "bash");
     }
 
+    /// Tests sandbox tools discovery finds bundle in nix store.
     #[cfg(target_os = "macos")]
     #[test]
     fn discover_sandbox_tools_dir_finds_nix_store_bundle() {
@@ -3344,6 +3350,7 @@ mod tests {
         }
     }
 
+    /// Tests AgentFS sandbox provider flags and execution on macOS.
     #[test]
     fn test_sandbox_workspace_agentfs() {
         // Skip this test on non-macOS platforms since AgentFS is macOS-specific

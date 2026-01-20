@@ -32,6 +32,7 @@ async fn read_response(
     panic!("response with id {target_id} not received");
 }
 
+/// Verifies end-to-end session lifecycle: create, list, load, and updates.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_session_catalog_end_to_end() {
@@ -138,6 +139,7 @@ async fn acp_session_catalog_end_to_end() {
     handle.abort();
 }
 
+/// Verifies session/new infers tenant and project IDs from JWT claims.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_session_new_infers_tenant_from_jwt() {
@@ -230,6 +232,7 @@ async fn acp_session_new_infers_tenant_from_jwt() {
     handle.abort();
 }
 
+/// Verifies session/load marks workspace read-only when session is paused.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_session_load_paused_marks_workspace_read_only() {
@@ -286,6 +289,7 @@ async fn acp_session_load_paused_marks_workspace_read_only() {
     handle.abort();
 }
 
+/// Verifies session/new rejects prompts exceeding context limit.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn acp_session_new_respects_context_limit() {

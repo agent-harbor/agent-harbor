@@ -465,6 +465,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
+    /// Verifies that directory consistency check passes for valid directories.
     #[test]
     fn test_verify_directory_consistency() {
         let temp_dir = TempDir::new().unwrap();
@@ -480,6 +481,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies that read_directory_entries returns all entries correctly.
     #[test]
     fn test_read_directory_entries() {
         let temp_dir = TempDir::new().unwrap();
@@ -497,6 +499,7 @@ mod tests {
         assert!(entries.contains("subdir"));
     }
 
+    /// Verifies that write visibility check passes when files exist.
     #[test]
     fn test_verify_write_visibility_success() {
         let temp_dir = TempDir::new().unwrap();
@@ -516,6 +519,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Verifies that write visibility check fails when expected files are missing.
     #[test]
     fn test_verify_write_visibility_missing_file() {
         let temp_dir = TempDir::new().unwrap();
@@ -532,6 +536,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies that no-lost-updates check passes when files are intact.
     #[test]
     fn test_verify_no_lost_updates() {
         let temp_dir = TempDir::new().unwrap();

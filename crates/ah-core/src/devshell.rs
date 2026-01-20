@@ -156,6 +156,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// Verifies that devshell_names returns empty list when no flake.nix exists.
     #[tokio::test]
     async fn test_devshell_names_no_flake() {
         let temp_dir = TempDir::new().unwrap();
@@ -163,6 +164,7 @@ mod tests {
         assert_eq!(names, Vec::<String>::new());
     }
 
+    /// Verifies regex parsing extracts devshell names from flake.nix content.
     #[tokio::test]
     async fn test_devshell_names_regex_parsing() {
         let temp_dir = TempDir::new().unwrap();
@@ -183,6 +185,7 @@ mod tests {
         assert!(names.contains(&"custom".to_string()));
     }
 
+    /// Verifies that empty devShells attribute returns empty list.
     #[tokio::test]
     async fn test_devshell_names_empty_flake() {
         let temp_dir = TempDir::new().unwrap();
@@ -199,6 +202,7 @@ mod tests {
         assert_eq!(names, Vec::<String>::new());
     }
 
+    /// Verifies that defined devshell names are correctly detected.
     #[tokio::test]
     async fn test_devshell_validation_success() {
         let temp_dir = TempDir::new().unwrap();
@@ -217,6 +221,7 @@ mod tests {
         assert!(names.contains(&"default".to_string()));
     }
 
+    /// Verifies that missing devshell names are not found in the list.
     #[tokio::test]
     async fn test_devshell_validation_failure() {
         let temp_dir = TempDir::new().unwrap();
@@ -234,6 +239,7 @@ mod tests {
         assert!(names.contains(&"default".to_string()));
     }
 
+    /// Verifies that missing flake.nix file returns empty devshell list.
     #[tokio::test]
     async fn test_devshell_without_flake() {
         let temp_dir = TempDir::new().unwrap();

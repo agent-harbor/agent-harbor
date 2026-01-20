@@ -7,6 +7,8 @@ mod macos_tests {
     use agentfs_fskit_host::{FsKitAdapter, FsKitConfig};
     use std::path::PathBuf;
 
+    /// Verifies that the FSKit adapter can be constructed and that mount/unmount
+    /// methods return Ok without requiring a real FSKit extension on macOS.
     #[test]
     fn fskit_mount_unmount_smoke() {
         // Minimal FsConfig

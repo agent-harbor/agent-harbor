@@ -29,6 +29,7 @@ async fn read_response(
     panic!("response with id {} not received", target_id);
 }
 
+/// Verifies session/list scopes results to JWT tenant ID.
 #[tokio::test]
 async fn acp_session_list_scopes_to_jwt_tenant() {
     let jwt_secret = "scope-secret";

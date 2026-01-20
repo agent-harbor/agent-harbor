@@ -212,6 +212,7 @@ impl Multiplexer for GhosttyMultiplexer {
 mod tests {
     use super::*;
 
+    /// Verifies that version() returns a valid version string when Ghostty is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when ghostty is available

@@ -419,6 +419,8 @@ impl RestClient {
 mod tests {
     use super::*;
 
+    /// Verifies that RestClient can be created from a URL string and properly normalizes
+    /// the base URL with a trailing slash.
     #[tokio::test]
     async fn test_client_creation() {
         let base_url = "http://localhost:3001";
@@ -428,6 +430,8 @@ mod tests {
         assert_eq!(client.base_url().to_string(), format!("{}/", base_url));
     }
 
+    /// Verifies that FilterQuery structs are correctly serialized into URL query parameters,
+    /// including only non-null fields.
     #[test]
     fn test_query_params_building() {
         let client = RestClient::from_url("http://localhost:3001", AuthConfig::default()).unwrap();

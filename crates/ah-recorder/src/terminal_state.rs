@@ -570,6 +570,7 @@ impl TerminalState {
 mod tests {
     use super::*;
 
+    /// Verifies TerminalState initializes with correct dimensions and processes data.
     #[test]
     fn test_terminal_state_basic() {
         let mut state = TerminalState::new(24, 80);
@@ -593,6 +594,7 @@ mod tests {
         assert!(line0.contains("Hello World"));
     }
 
+    /// Verifies snapshots are correctly associated with terminal lines and sorted.
     #[test]
     fn test_snapshot_association() {
         let mut state = TerminalState::new(24, 80);
@@ -643,6 +645,7 @@ mod tests {
         assert_eq!(good_assignment, line_idx);
     }
 
+    /// Verifies snapshot navigation with before/after lookup functions.
     #[test]
     fn test_snapshot_navigation() {
         let mut state = TerminalState::new(24, 80);
@@ -721,6 +724,7 @@ mod tests {
         assert!(state.has_snapshot_at_line(LineIndex(6))); // Snapshot 3 at line 6
     }
 
+    /// Verifies visible line absolute indices are correct after scrollback.
     #[test]
     fn test_scrollback_absolute_indices() {
         // Create a terminal with small height to force scrolling
@@ -755,6 +759,7 @@ mod tests {
         assert!(end_idx.as_usize() >= scrollback);
     }
 
+    /// Verifies total line count tracks lines that fall out of scrollback buffer.
     #[test]
     fn test_lines_fallen_out_of_scrollback() {
         // Create a terminal with very small scrollback to force lines to fall out
@@ -781,6 +786,7 @@ mod tests {
         assert!(total_lines_in_buffer == 3 + 5); // screen height + scrollback
     }
 
+    /// Verifies line_content_by_line_index retrieves content for all processed lines.
     #[test]
     fn test_line_content_by_line_index() {
         let mut state = TerminalState::new_with_scrollback(24, 80, 100);
@@ -833,6 +839,7 @@ mod tests {
         }
     }
 
+    /// Verifies snapshots remain accessible after their lines fall out of scrollback.
     #[test]
     fn test_snapshots_persist_when_lines_fall_out_of_scrollback() {
         // Create a terminal with very small scrollback to force lines to fall out
@@ -895,6 +902,7 @@ mod tests {
         assert!(in_memory == 3 + 2); // screen height + scrollback
     }
 
+    /// Verifies snapshot_line_index returns correct line indices for snapshots.
     #[test]
     fn test_snapshot_line_index_accessor() {
         let mut state = TerminalState::new(24, 80);
@@ -924,6 +932,7 @@ mod tests {
         assert_eq!(state.snapshot_line_index(2), LineIndex(3)); // Third snapshot at line 3
     }
 
+    /// Verifies visible line absolute index calculation with scrollback overflow.
     #[test]
     fn test_visible_line_absolute_index_with_scrollback() {
         // Test that get_visible_line_absolute_index works correctly even when
@@ -1004,6 +1013,7 @@ mod tests {
         }
     }
 
+    /// Verifies line counting accounts for word-wrapped long lines.
     #[test]
     fn test_word_wrapping_line_counting() {
         let width = 16;
@@ -1049,6 +1059,7 @@ mod tests {
         }
     }
 
+    /// Verifies word-wrapping behavior with scrollback and scrolling.
     #[test]
     fn test_word_wrapping_with_scrollback() {
         // Test word-wrapping behavior when lines scroll out of view
@@ -1092,6 +1103,7 @@ mod tests {
         );
     }
 
+    /// Verifies snapshot positioning works correctly with word-wrapped lines.
     #[test]
     fn test_word_wrapping_snapshot_positioning() {
         // Test that snapshot positioning works correctly with word-wrapped lines
@@ -1140,6 +1152,7 @@ mod tests {
         );
     }
 
+    /// Verifies dropped_off_scrollback_lines API with word-wrapping.
     #[test]
     fn test_word_wrapping_dropped_lines() {
         // Test the dropped_off_scrollback_lines API with word-wrapping
@@ -1178,6 +1191,7 @@ mod tests {
         );
     }
 
+    /// Verifies word-wrapping handles extremely long lines and mixed content.
     #[test]
     fn test_word_wrapping_edge_cases() {
         // Test edge cases with word-wrapping

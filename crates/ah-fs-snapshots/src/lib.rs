@@ -138,6 +138,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Verifies that path validation rejects root and system directories.
     #[test]
     fn test_path_validation() {
         // Valid paths should pass validation
@@ -152,6 +153,7 @@ mod tests {
         assert!(validate_destination_path(Path::new("/run/lock")).is_err());
     }
 
+    /// Verifies that provider selection finds the best provider for git repos.
     #[tokio::test]
     async fn test_provider_selection_git_fallback() {
         #[cfg(feature = "git")]

@@ -7,6 +7,7 @@ use chrono::Utc;
 use llm_api_proxy::converters::{anthropic_to_openai, openai_to_anthropic};
 use serde_json::json;
 
+/// Tests OpenAI Chat request with tool calls converts to Anthropic format.
 #[test]
 fn test_openai_request_to_anthropic() {
     let request = openai::CreateChatCompletionRequest {
@@ -71,6 +72,7 @@ fn test_openai_request_to_anthropic() {
     );
 }
 
+/// Tests Anthropic response with tool_use converts to OpenAI Chat format.
 #[test]
 fn test_anthropic_response_to_openai() {
     let response = anthropic::CreateMessageResponse {
@@ -111,6 +113,7 @@ fn test_anthropic_response_to_openai() {
     assert_eq!(completion.usage.as_ref().unwrap().total_tokens, 15);
 }
 
+/// Tests streaming chunk conversion between OpenAI and Anthropic formats.
 #[test]
 fn test_stream_event_conversions() {
     let chunk = openai::CreateChatCompletionStreamResponse {

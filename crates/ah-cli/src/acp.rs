@@ -254,6 +254,7 @@ mod tests {
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio_tungstenite::tungstenite::Message;
 
+    /// Verifies default ACP transport auto-discovers Unix domain socket.
     #[test]
     fn default_autodiscovers_uds() {
         let args = AcpArgs {
@@ -273,6 +274,7 @@ mod tests {
         );
     }
 
+    /// Verifies --ws flag takes precedence over other transport options.
     #[test]
     fn ws_flag_wins() {
         let args = AcpArgs {
@@ -292,6 +294,7 @@ mod tests {
         );
     }
 
+    /// Verifies absolute path endpoint resolves to Unix domain socket.
     #[test]
     fn uds_path_for_absolute_endpoint() {
         let args = AcpArgs {
@@ -312,6 +315,7 @@ mod tests {
         ));
     }
 
+    /// Verifies HTTP/HTTPS endpoints route to REST bridge transport.
     #[test]
     fn http_endpoint_routes_to_rest_bridge() {
         let args = AcpArgs {
@@ -344,6 +348,7 @@ mod tests {
         }
     }
 
+    /// Verifies config defaults apply when remote_server CLI arg is missing.
     #[test]
     fn applies_remote_server_default_when_missing() {
         let defaults = AcpConfigDefaults {
@@ -355,6 +360,7 @@ mod tests {
         assert_eq!(args.remote_server.as_deref(), Some("https://cfg.example"));
     }
 
+    /// Verifies CLI remote_server argument overrides config default.
     #[test]
     fn cli_remote_server_wins_over_default() {
         let defaults = AcpConfigDefaults {
@@ -371,6 +377,7 @@ mod tests {
         assert_eq!(args.remote_server.as_deref(), Some("https://cli.example"));
     }
 
+    /// Verifies config daemonize mode overrides Auto default.
     #[test]
     fn config_daemonize_overrides_auto_default() {
         let defaults = AcpConfigDefaults {
@@ -382,6 +389,7 @@ mod tests {
         assert_eq!(args.daemonize, DaemonizeMode::Never);
     }
 
+    /// Tests WebSocket forwarding sends and receives messages correctly.
     #[tokio::test]
     async fn websocket_forwarding_round_trip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -425,6 +433,7 @@ mod tests {
         server.abort();
     }
 
+    /// Tests Unix domain socket forwarding sends and receives messages correctly.
     #[cfg(unix)]
     #[tokio::test]
     async fn uds_forwarding_round_trip() {
@@ -467,6 +476,7 @@ mod tests {
         server.abort();
     }
 
+    /// Verifies auto-daemonization spawns daemon when socket is missing.
     #[cfg(unix)]
     #[tokio::test]
     async fn auto_daemonizes_when_socket_missing() {
@@ -517,6 +527,7 @@ mod tests {
         server.abort();
     }
 
+    /// Tests SSH-style port forwarding through UDS to WebSocket upstream.
     #[cfg(unix)]
     #[tokio::test]
     async fn ssh_style_port_forward_simulation() {
@@ -748,6 +759,7 @@ mod tests {
         }
     }
 
+    /// Tests REST bridge handles session listing, prompts, and cancellation.
     #[tokio::test]
     async fn rest_bridge_handles_basic_flows() {
         use tokio::io::AsyncWriteExt;

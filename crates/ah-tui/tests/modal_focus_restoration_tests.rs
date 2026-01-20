@@ -32,6 +32,7 @@ fn press_esc_and_verify_closed(vm: &mut ah_tui::view_model::ViewModel, log: &mut
     assert_eq!(vm.modal_state, ModalState::None, "Modal should be closed");
 }
 
+/// Verifies Esc on repository modal returns focus to task description.
 #[test]
 fn repository_modal_returns_focus_to_repository_selector() {
     let (mut log, log_path) = common::create_test_log("repo_modal_focus");
@@ -67,6 +68,7 @@ fn repository_modal_returns_focus_to_repository_selector() {
     );
 }
 
+/// Verifies Esc on branch modal returns focus to task description.
 #[test]
 fn branch_modal_returns_focus_to_branch_selector() {
     let (mut log, log_path) = common::create_test_log("branch_modal_focus");
@@ -102,6 +104,7 @@ fn branch_modal_returns_focus_to_branch_selector() {
     );
 }
 
+/// Verifies Esc on model modal returns focus to task description.
 #[test]
 fn model_modal_returns_focus_to_model_selector() {
     let (mut log, log_path) = common::create_test_log("model_modal_focus");
@@ -142,8 +145,7 @@ fn model_modal_returns_focus_to_model_selector() {
     );
 }
 
-// NOTE: Comprehensive keyboard & mouse interaction tests for Launch Options modal in:
-//   `crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`
+/// Verifies launch options modal returns focus to task description on Esc.
 #[test]
 fn launch_options_modal_returns_focus_to_task_description() {
     let (mut log, log_path) = common::create_test_log("launch_options_modal_focus");
@@ -182,6 +184,7 @@ fn launch_options_modal_returns_focus_to_task_description() {
     );
 }
 
+/// Verifies settings modal behavior when Esc is pressed.
 #[test]
 fn settings_modal_restores_previous_focus() {
     let (mut log, log_path) = common::create_test_log("settings_modal_focus");
@@ -221,6 +224,7 @@ fn settings_modal_restores_previous_focus() {
     .expect("write log");
 }
 
+/// Verifies focus restoration remains correct across modal sequences.
 #[test]
 fn multiple_modal_dismissals_maintain_correct_focus() {
     let (mut log, log_path) = common::create_test_log("multiple_modal_focus");
@@ -274,6 +278,7 @@ fn multiple_modal_dismissals_maintain_correct_focus() {
     );
 }
 
+/// Verifies focus returns to task description from any starting button.
 #[test]
 fn focus_restoration_works_from_different_button_states() {
     let (mut log, log_path) = common::create_test_log("focus_from_buttons");

@@ -43,6 +43,7 @@ impl agent_client_protocol::Client for TestClient {
     }
 }
 
+/// Verifies ACP message round-trip over stdio between client and agent.
 #[tokio::test]
 async fn acp_round_trip_over_stdio() {
     let scenario = Arc::new(Scenario {
@@ -321,6 +322,7 @@ impl PtyHarness {
     }
 }
 
+/// Verifies permission requests and file reads are forwarded to the client.
 #[tokio::test]
 async fn permission_and_file_reads_are_forwarded() {
     use ah_scenario_format::{
@@ -860,11 +862,13 @@ sys.exit(0)
         .await;
 }
 
+/// Verifies follower payload extraction handles quoted command arguments.
 #[test]
 fn follower_payload_parsing_handles_quotes() {
     TerminalClient::assert_extract_payloads();
 }
 
+/// Verifies ProgressStep expect_output field is accessible and functional.
 #[test]
 fn progress_expectation_field_exists() {
     TerminalClient::assert_progress_expectation();

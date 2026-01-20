@@ -1675,6 +1675,7 @@ impl SettingsDialogState {
 mod tests {
     use super::*;
 
+    /// Verifies settings tab navigation wraps correctly in both directions.
     #[test]
     fn test_tab_navigation() {
         assert_eq!(SettingsTab::General.next(), SettingsTab::KeyboardShortcuts);
@@ -1692,6 +1693,7 @@ mod tests {
         );
     }
 
+    /// Verifies configuration scope write permissions are correctly defined.
     #[test]
     fn test_scope_writable() {
         assert!(ConfigurationScope::User.is_writable());
@@ -1700,6 +1702,7 @@ mod tests {
         assert!(!ConfigurationScope::System.is_writable());
     }
 
+    /// Verifies up/down navigation within settings dialog fields.
     #[test]
     fn test_settings_dialog_navigation() {
         let settings = Settings::default();
@@ -1715,6 +1718,7 @@ mod tests {
         assert_eq!(state.general.selected_field, 0);
     }
 
+    /// Verifies cycling through field values changes font style and high contrast.
     #[test]
     fn test_cycle_general_fields() {
         let settings = Settings::default();

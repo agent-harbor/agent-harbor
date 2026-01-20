@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::*;
 
+/// Tests tool definition extraction from OpenAI Chat format.
 #[test]
 fn unit_tool_def_extraction_openai() {
     let payload = json!({
@@ -41,6 +42,7 @@ fn unit_tool_def_extraction_openai() {
     assert_eq!(tools[0].parameters["type"], "object");
 }
 
+/// Tests tool definition extraction from Anthropic Messages format.
 #[test]
 fn unit_tool_def_extraction_anthropic() {
     let payload = json!({
@@ -69,6 +71,7 @@ fn unit_tool_def_extraction_anthropic() {
     assert_eq!(tools[0].parameters["type"], "object");
 }
 
+/// Tests tool definition extraction from OpenAI Responses format.
 #[test]
 fn unit_tool_def_extraction_responses() {
     let payload = json!({
@@ -98,6 +101,7 @@ fn unit_tool_def_extraction_responses() {
     assert_eq!(tools[0].parameters["type"], "object");
 }
 
+/// Verifies empty payload returns empty tool list for all formats.
 #[test]
 fn unit_tool_def_extraction_empty() {
     let payload = json!({});
@@ -107,6 +111,7 @@ fn unit_tool_def_extraction_empty() {
     assert_eq!(extractors::extract_tools_responses(&payload).len(), 0);
 }
 
+/// Verifies tools without description field are extracted with None.
 #[test]
 fn unit_tool_def_extraction_no_description() {
     let payload_openai = json!({
@@ -125,6 +130,7 @@ fn unit_tool_def_extraction_no_description() {
     assert_eq!(tools[0].description, None);
 }
 
+/// Tests tool definitions survive extract/emit roundtrip for all formats.
 #[test]
 fn unit_tool_def_roundtrip_all_formats() {
     // Create a sample tool definition
@@ -163,6 +169,7 @@ fn unit_tool_def_roundtrip_all_formats() {
     assert_eq!(extracted_responses[0].description, original.description);
 }
 
+/// Tests comprehensive stop reason mapping between all API format pairs.
 #[test]
 fn unit_stop_reason_mapping_matrix() {
     use mappings::map_stop_reason;
@@ -228,6 +235,7 @@ fn unit_stop_reason_mapping_matrix() {
     );
 }
 
+/// Tests tool call extraction from response payloads in all API formats.
 #[test]
 fn unit_tool_call_extraction_all_formats() {
     // Test OpenAI Chat format
@@ -288,6 +296,7 @@ fn unit_tool_call_extraction_all_formats() {
     assert_eq!(responses_calls[0].arguments["location"], "NYC");
 }
 
+/// Tests tool call emission produces correct format for each API type.
 #[test]
 fn unit_tool_call_emission_all_formats() {
     let call = ToolCall {
@@ -320,6 +329,7 @@ fn unit_tool_call_emission_all_formats() {
     assert_eq!(responses_json["arguments"]["arg"], "value");
 }
 
+/// Tests system prompt extraction from OpenAI Chat messages array.
 #[test]
 fn unit_system_prompt_extraction_openai_chat() {
     let payload = json!({
@@ -339,6 +349,7 @@ fn unit_system_prompt_extraction_openai_chat() {
     assert_eq!(system, Some("You are a helpful assistant.".to_string()));
 }
 
+/// Tests multiple system/developer messages are concatenated properly.
 #[test]
 fn unit_system_prompt_extraction_openai_chat_multiple() {
     let payload = json!({
@@ -365,6 +376,7 @@ fn unit_system_prompt_extraction_openai_chat_multiple() {
     );
 }
 
+/// Tests system prompt extraction from Anthropic top-level system field.
 #[test]
 fn unit_system_prompt_extraction_anthropic() {
     let payload = json!({
@@ -376,6 +388,7 @@ fn unit_system_prompt_extraction_anthropic() {
     assert_eq!(system, Some("You are a helpful assistant.".to_string()));
 }
 
+/// Tests system prompt extraction from Responses instructions field.
 #[test]
 fn unit_system_prompt_extraction_responses() {
     let payload = json!({
@@ -387,6 +400,7 @@ fn unit_system_prompt_extraction_responses() {
     assert_eq!(system, Some("You are a helpful assistant.".to_string()));
 }
 
+/// Verifies None is returned when no system prompt is present.
 #[test]
 fn unit_system_prompt_extraction_none() {
     let payload = json!({
@@ -402,6 +416,7 @@ fn unit_system_prompt_extraction_none() {
     assert_eq!(system, None);
 }
 
+/// Verifies multiple tool definitions are extracted correctly.
 #[test]
 fn unit_multiple_tools_extraction() {
     let payload = json!({
@@ -431,6 +446,7 @@ fn unit_multiple_tools_extraction() {
     assert_eq!(tools[1].description, Some("Second tool".to_string()));
 }
 
+/// Tests Usage struct correctly calculates total tokens.
 #[test]
 fn unit_usage_calculation() {
     let usage = types::Usage::new(100, 50);
@@ -439,6 +455,7 @@ fn unit_usage_calculation() {
     assert_eq!(usage.total_tokens(), 150);
 }
 
+/// Tests ApiFormat returns correct human-readable names.
 #[test]
 fn unit_api_format_name() {
     assert_eq!(types::ApiFormat::OpenAIChat.name(), "OpenAI Chat");
@@ -446,6 +463,7 @@ fn unit_api_format_name() {
     assert_eq!(types::ApiFormat::Anthropic.name(), "Anthropic Messages");
 }
 
+/// Tests ToolResult success and error constructors set fields correctly.
 #[test]
 fn unit_tool_result_creation() {
     let success = types::ToolResult::success("call_123".to_string(), "Result".to_string());

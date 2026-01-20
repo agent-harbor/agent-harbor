@@ -57,10 +57,16 @@ use crate::directives::{ParsedDirectives, parse_directives};
 ///
 /// These are the most common test macros used in the Rust ecosystem.
 /// The order matters for matching: more specific patterns should come first.
+/// Note: Macros like `serial_test::serial` and `serial_test::file_serial` are
+/// modifiers used alongside test macros, not test macros themselves.
 pub const DEFAULT_TEST_MACROS: &[&str] = &[
     "tokio::test",     // Tokio async test macro
     "async_std::test", // async-std test macro
     "rstest",          // Parameterized test framework
+    "traced_test",     // tracing-test for log capture
+    "test_case",       // Parametric test case macro
+    "quickcheck",      // Property-based testing
+    "proptest",        // Property-based testing
     "test",            // Standard Rust test attribute (must be last to avoid false positives)
 ];
 
@@ -920,6 +926,7 @@ pub fn find_all_tests_with_config(krate: &Crate, config: &TestMacroConfig) -> Ve
 mod tests {
     use super::*;
 
+    /// Verifies simple test macro patterns match correctly.
     #[test]
     fn test_is_exact_macro_match_simple_test() {
         assert!(is_exact_macro_match("#[test]", "test"));
@@ -927,6 +934,7 @@ mod tests {
         assert!(is_exact_macro_match("#[test()]", "test"));
     }
 
+    /// Verifies namespaced macros like tokio::test match correctly.
     #[test]
     fn test_is_exact_macro_match_namespaced() {
         assert!(is_exact_macro_match("#[tokio::test]", "tokio::test"));
@@ -937,6 +945,7 @@ mod tests {
         assert!(is_exact_macro_match("#[rstest]", "rstest"));
     }
 
+    /// Verifies macros with parameters still match correctly.
     #[test]
     fn test_is_exact_macro_match_with_params() {
         assert!(is_exact_macro_match(
@@ -946,6 +955,7 @@ mod tests {
         assert!(is_exact_macro_match("#[rstest(a, b)]", "rstest"));
     }
 
+    /// Verifies partial macro names are rejected.
     #[test]
     fn test_is_exact_macro_match_rejects_partial() {
         // "test" should not match inside "my_test"
@@ -953,6 +963,7 @@ mod tests {
         assert!(!is_exact_macro_match("#[test_helper]", "test"));
     }
 
+    /// Verifies ignore attribute detection with various formats.
     #[test]
     fn test_is_ignore_attribute() {
         assert!(is_ignore_attribute("#[ignore]"));
@@ -965,6 +976,7 @@ mod tests {
         assert!(!is_ignore_attribute("#[some_ignore_thing]"));
     }
 
+    /// Verifies should_panic attribute detection with various formats.
     #[test]
     fn test_is_should_panic_attribute() {
         assert!(is_should_panic_attribute("#[should_panic]"));
@@ -978,6 +990,7 @@ mod tests {
         assert!(!is_should_panic_attribute("#[my_should_panic]"));
     }
 
+    /// Verifies default TestMacroConfig includes standard test macros.
     #[test]
     fn test_macro_config_default() {
         let config = TestMacroConfig::default();
@@ -986,6 +999,7 @@ mod tests {
         assert!(config.macros.contains(&"rstest".to_string()));
     }
 
+    /// Verifies find_matching_macro returns correct matches.
     #[test]
     fn test_macro_config_find_matching() {
         let config = TestMacroConfig::default();
@@ -999,6 +1013,7 @@ mod tests {
         assert_eq!(config.find_matching_macro("#[not_a_test]"), None);
     }
 
+    /// Verifies custom macros can be added and matched.
     #[test]
     fn test_macro_config_add_custom() {
         let mut config = TestMacroConfig::default();
@@ -1014,6 +1029,7 @@ mod tests {
         assert_eq!(config.find_matching_macro("#[test]"), Some("test"));
     }
 
+    /// Verifies TestAttrs default has all flags false and empty macro.
     #[test]
     fn test_test_attrs_default() {
         let attrs = TestAttrs::default();
@@ -1027,6 +1043,7 @@ mod tests {
     // DocComment and doc extraction tests
     // =========================================================================
 
+    /// Verifies DocComment default has all fields as None.
     #[test]
     fn test_doc_comment_default() {
         let doc = DocComment::default();
@@ -1035,12 +1052,14 @@ mod tests {
         assert!(doc.raw.is_none());
     }
 
+    /// Verifies single-line doc is parsed as summary.
     #[test]
     fn test_parse_summary_single_line() {
         let result = parse_summary("This is a simple test.");
         assert_eq!(result, Some("This is a simple test.".to_string()));
     }
 
+    /// Verifies first paragraph is extracted as summary from multiline docs.
     #[test]
     fn test_parse_summary_multiline() {
         let docs = "This is the summary line.\n\nThis is additional detail.";
@@ -1048,6 +1067,7 @@ mod tests {
         assert_eq!(result, Some("This is the summary line.".to_string()));
     }
 
+    /// Verifies empty or whitespace-only input returns None.
     #[test]
     fn test_parse_summary_empty() {
         assert_eq!(parse_summary(""), None);
@@ -1056,6 +1076,7 @@ mod tests {
         assert_eq!(parse_summary("   \n   \n   "), None);
     }
 
+    /// Verifies leading blank lines are skipped when parsing summary.
     #[test]
     fn test_parse_summary_leading_blank_lines() {
         let docs = "\n\n  This should be the summary.";
@@ -1063,6 +1084,7 @@ mod tests {
         assert_eq!(result, Some("This should be the summary.".to_string()));
     }
 
+    /// Verifies whitespace is trimmed from summary.
     #[test]
     fn test_parse_summary_trims_whitespace() {
         let docs = "   Whitespace around summary   ";
@@ -1070,6 +1092,7 @@ mod tests {
         assert_eq!(result, Some("Whitespace around summary".to_string()));
     }
 
+    /// Verifies backtick code formatting is stripped.
     #[test]
     fn test_strip_markdown_formatting_backticks() {
         assert_eq!(strip_markdown_formatting("`code` example"), "code example");
@@ -1079,18 +1102,21 @@ mod tests {
         );
     }
 
+    /// Verifies bold markdown formatting is stripped.
     #[test]
     fn test_strip_markdown_formatting_bold() {
         assert_eq!(strip_markdown_formatting("**bold** text"), "bold text");
         assert_eq!(strip_markdown_formatting("__also bold__"), "also bold");
     }
 
+    /// Verifies italic markdown formatting is stripped.
     #[test]
     fn test_strip_markdown_formatting_italic() {
         assert_eq!(strip_markdown_formatting("*italic* word"), "italic word");
         assert_eq!(strip_markdown_formatting("_also italic_"), "also italic");
     }
 
+    /// Verifies mixed markdown formatting is stripped correctly.
     #[test]
     fn test_strip_markdown_formatting_mixed() {
         let input = "**Bold** and `code` and *italic*";
@@ -1098,6 +1124,7 @@ mod tests {
         assert_eq!(result, "Bold and code and italic");
     }
 
+    /// Verifies plain text passes through unchanged.
     #[test]
     fn test_strip_markdown_formatting_no_formatting() {
         let input = "Plain text without formatting";

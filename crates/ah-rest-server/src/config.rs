@@ -187,6 +187,7 @@ mod tests {
         }
     }
 
+    /// Verifies AcpConfig defaults are secure and ACP is opt-in.
     #[test]
     fn acp_config_defaults() {
         let mut log = TestLog::new("acp_config_defaults");

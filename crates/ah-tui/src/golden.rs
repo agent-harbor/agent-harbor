@@ -148,6 +148,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Verifies golden files can be saved and loaded correctly.
     #[test]
     fn test_golden_save_load() {
         let temp_dir = tempdir().unwrap();
@@ -166,6 +167,7 @@ mod tests {
         assert_eq!(loaded, content);
     }
 
+    /// Verifies golden comparison passes for matching content and fails otherwise.
     #[test]
     fn test_golden_comparison() {
         let temp_dir = tempdir().unwrap();
@@ -189,6 +191,7 @@ mod tests {
         assert!(result.unwrap_err().contains("Golden mismatch"));
     }
 
+    /// Verifies update mode overwrites golden files with new content.
     #[test]
     fn test_update_mode() {
         let temp_dir = tempdir().unwrap();
@@ -211,6 +214,7 @@ mod tests {
         assert_eq!(loaded, updated_content);
     }
 
+    /// Verifies normalization strips trailing whitespace and blank lines.
     #[test]
     fn test_normalize_golden() {
         let input = "Line 1  \nLine 2\t\n  \nLine 3\n";

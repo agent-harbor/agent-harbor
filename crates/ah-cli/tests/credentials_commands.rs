@@ -24,6 +24,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
     }
 }
 
+/// Tests `credentials --compact list` outputs registered accounts.
 #[test]
 fn list_compact_outputs_accounts() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
@@ -52,6 +53,7 @@ fn list_compact_outputs_accounts() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Tests encrypt/decrypt roundtrip preserves credential content.
 #[test]
 fn encrypt_then_decrypt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;

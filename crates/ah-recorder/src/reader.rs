@@ -144,6 +144,7 @@ mod tests {
     use super::*;
     use tempfile::NamedTempFile;
 
+    /// Verifies AhrReader can be created from a valid file path.
     #[test]
     fn test_ahr_reader_creation() {
         let temp_file = NamedTempFile::new().unwrap();
@@ -151,6 +152,7 @@ mod tests {
         assert!(reader.is_ok());
     }
 
+    /// Verifies AhrReader returns empty events for an empty file.
     #[test]
     fn test_empty_file() {
         let temp_file = NamedTempFile::new().unwrap();

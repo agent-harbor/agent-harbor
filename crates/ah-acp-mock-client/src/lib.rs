@@ -116,6 +116,8 @@ mod tests {
     use super::*;
     use ah_scenario_format::{InputContent, TimelineEvent, UserInputEntry};
 
+    /// Verifies that MockAcpClient can be created with a configuration and that
+    /// its accessor methods return the correct scenario name, protocol version, and working directory.
     #[tokio::test]
     async fn test_mock_client_creation() {
         let scenario = Arc::new(Scenario {
@@ -144,6 +146,7 @@ mod tests {
         assert_eq!(client.working_directory(), Some("/tmp"));
     }
 
+    /// Verifies that execute_scenario successfully simulates a scenario containing user input events.
     #[tokio::test]
     async fn test_scenario_simulation() {
         let scenario = Arc::new(Scenario {

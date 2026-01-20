@@ -108,6 +108,7 @@ fn setup_test_env(cmd: &mut std::process::Command) {
         .env("SSH_ASKPASS", "echo");
 }
 
+/// Verifies that Claude can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "claude")]
 #[tokio::test]
 #[ignore]
@@ -240,6 +241,7 @@ async fn test_claude_with_mock_server() {
     }
 }
 
+/// Verifies that Codex can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "codex")]
 #[tokio::test]
 #[ignore]

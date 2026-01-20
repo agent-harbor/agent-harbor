@@ -1105,6 +1105,7 @@ mod tests {
         tracing::debug!("Cleanup complete");
     }
 
+    /// Verifies that id() returns "wezterm" for the multiplexer.
     #[test]
     fn test_wezterm_id() {
         // Only run this test if wezterm is available
@@ -1113,6 +1114,7 @@ mod tests {
         }
     }
 
+    /// Verifies CLI connectivity to running WezTerm instance.
     #[test]
     fn test_cli_connectivity() {
         // Test CLI connectivity separately from constructor
@@ -1128,6 +1130,7 @@ mod tests {
         }
     }
 
+    /// Verifies JSON response parsing from WezTerm CLI commands.
     #[test]
     fn test_parse_json_response() {
         let valid_json = r#"[{"pane_id": 1, "window_id": 1, "tab_id": 1}]"#;
@@ -1139,6 +1142,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Verifies finding tab ID for a given pane ID from mock data.
     #[test]
     fn test_find_tab_for_pane_id() {
         // Test with mock JSON response that simulates actual WezTerm CLI output
@@ -1205,6 +1209,7 @@ mod tests {
         }
     }
 
+    /// Verifies that list_all_entities method is callable.
     #[test]
     fn test_list_all_entities() {
         if let Ok(mux) = WezTermMultiplexer::new() {
@@ -1217,6 +1222,7 @@ mod tests {
         }
     }
 
+    /// Verifies is_available() reports WezTerm availability correctly.
     #[test]
     #[serial_test::file_serial]
     fn test_wezterm_availability() {
@@ -1230,6 +1236,7 @@ mod tests {
         }
     }
 
+    /// Verifies that version() returns a valid version string when WezTerm is available.
     #[test]
     fn test_version_returns_value() {
         // Test that version() returns Some value when wezterm is available
@@ -1265,6 +1272,7 @@ mod tests {
     mod gui {
         use super::*;
 
+        /// Verifies that a test WezTerm instance can be started.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1276,6 +1284,7 @@ mod tests {
             tracing::debug!("start_test_wezterm succeeded");
         }
 
+        /// Verifies tab creation with custom title and working directory.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1302,6 +1311,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id]);
         }
 
+        /// Verifies that a tab can be opened with focus enabled.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1339,6 +1349,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id]);
         }
 
+        /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1395,6 +1406,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id, h_pane_id, v_pane_id]);
         }
 
+        /// Verifies pane splitting with an initial command execution.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1438,6 +1450,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id, pane_id]);
         }
 
+        /// Verifies command execution and text sending to panes.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1476,6 +1489,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id]);
         }
 
+        /// Verifies window and pane focus switching operations.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1526,6 +1540,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window1, window2]);
         }
 
+        /// Verifies window listing with optional title filtering.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1588,6 +1603,7 @@ mod tests {
             cleanup_test_panes(&mux, &created_panes);
         }
 
+        /// Verifies listing of panes within a tab.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1636,6 +1652,7 @@ mod tests {
             cleanup_test_panes(&mux, &panes);
         }
 
+        /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1715,6 +1732,7 @@ mod tests {
             cleanup_test_panes(&mux, &[main_window, agent_pane, logs_pane]);
         }
 
+        /// Verifies graceful error handling for operations on invalid panes.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1745,6 +1763,7 @@ mod tests {
             assert!(result.is_ok() || matches!(result, Err(MuxError::CommandFailed(_))));
         }
 
+        /// Verifies setting tab title after creation.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
@@ -1778,6 +1797,7 @@ mod tests {
             cleanup_test_panes(&mux, &[window_id]);
         }
 
+        /// Verifies pane killing and pane count decreases correctly.
         #[test]
         #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]

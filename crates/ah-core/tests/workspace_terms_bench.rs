@@ -26,6 +26,7 @@ fn wait_until_ready(enumerator: &DefaultWorkspaceTermsEnumerator) {
     );
 }
 
+/// Benchmarks workspace terms indexing time on the full repository.
 #[test]
 #[ignore = "benchmark test – runs against the full agent-harbor repository"]
 fn benchmark_workspace_terms_indexing() {
@@ -38,6 +39,7 @@ fn benchmark_workspace_terms_indexing() {
     // Benchmark summary intentionally not printed to satisfy lint policy.
 }
 
+/// Benchmarks workspace terms prefix lookup performance.
 #[test]
 #[ignore = "benchmark test – runs against the full agent-harbor repository"]
 fn benchmark_workspace_terms_lookup() {

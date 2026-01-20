@@ -33,6 +33,7 @@ fn assert_valid_response(response: &Response) {
 // Snapshot Request Builder Tests
 // ============================================================================
 
+/// Tests snapshot create request with name produces valid SSZ.
 #[test]
 fn test_cli_snapshot_create_request_with_name() {
     // Test: build_snapshot_create_request(Some(name)) produces valid SSZ
@@ -59,6 +60,7 @@ fn test_cli_snapshot_create_request_with_name() {
     }
 }
 
+/// Tests snapshot create request without name produces valid SSZ.
 #[test]
 fn test_cli_snapshot_create_request_without_name() {
     // Test: build_snapshot_create_request(None) produces valid SSZ
@@ -78,6 +80,7 @@ fn test_cli_snapshot_create_request_without_name() {
     }
 }
 
+/// Tests snapshot list request produces valid SSZ encoding.
 #[test]
 fn test_cli_snapshot_list_request() {
     // Test: build_snapshot_list_request() produces valid SSZ
@@ -100,6 +103,7 @@ fn test_cli_snapshot_list_request() {
 // Branch Request Builder Tests
 // ============================================================================
 
+/// Tests branch create request with name produces valid SSZ.
 #[test]
 fn test_cli_branch_create_request_with_name() {
     // Test: build_branch_create_request(from, Some(name)) produces valid SSZ
@@ -132,6 +136,7 @@ fn test_cli_branch_create_request_with_name() {
     }
 }
 
+/// Tests branch create request without name produces valid SSZ.
 #[test]
 fn test_cli_branch_create_request_without_name() {
     // Test: build_branch_create_request(from, None) produces valid SSZ
@@ -158,6 +163,7 @@ fn test_cli_branch_create_request_without_name() {
     }
 }
 
+/// Tests branch bind request with PID produces valid SSZ.
 #[test]
 fn test_cli_branch_bind_request_with_pid() {
     // Test: build_branch_bind_request(branch, Some(pid)) produces valid SSZ
@@ -186,6 +192,7 @@ fn test_cli_branch_bind_request_with_pid() {
     }
 }
 
+/// Tests branch bind request without PID produces valid SSZ.
 #[test]
 fn test_cli_branch_bind_request_without_pid() {
     // Test: build_branch_bind_request(branch, None) produces valid SSZ
@@ -216,6 +223,7 @@ fn test_cli_branch_bind_request_without_pid() {
 // Interpose Request Builder Tests
 // ============================================================================
 
+/// Tests interpose get request produces valid SSZ encoding.
 #[test]
 fn test_cli_interpose_get_request() {
     // Test: build_interpose_get_request(key) produces valid SSZ
@@ -242,6 +250,7 @@ fn test_cli_interpose_get_request() {
     }
 }
 
+/// Tests interpose set request with key/value produces valid SSZ.
 #[test]
 fn test_cli_interpose_set_request() {
     // Test: build_interpose_set_request(key, value) produces valid SSZ
@@ -277,6 +286,7 @@ fn test_cli_interpose_set_request() {
 // Response Validation Tests
 // ============================================================================
 
+/// Tests SnapshotListResponse SSZ roundtrip decoding.
 #[test]
 fn test_cli_snapshot_list_response() {
     // Verify SnapshotListResponse can be decoded from SSZ
@@ -299,6 +309,7 @@ fn test_cli_snapshot_list_response() {
     assert_eq!(response, decoded);
 }
 
+/// Tests BranchCreateResponse SSZ roundtrip decoding.
 #[test]
 fn test_cli_branch_create_response() {
     // Verify BranchCreateResponse can be decoded from SSZ
@@ -316,6 +327,7 @@ fn test_cli_branch_create_response() {
     assert_eq!(response, decoded);
 }
 
+/// Tests BranchBindResponse SSZ roundtrip decoding.
 #[test]
 fn test_cli_branch_bind_response() {
     // Verify BranchBindResponse can be decoded from SSZ
@@ -330,6 +342,7 @@ fn test_cli_branch_bind_response() {
     assert_eq!(response, decoded);
 }
 
+/// Tests ErrorResponse SSZ roundtrip decoding with code.
 #[test]
 fn test_cli_error_response() {
     // Verify ErrorResponse can be decoded from SSZ
@@ -353,6 +366,7 @@ fn test_cli_error_response() {
     }
 }
 
+/// Tests InterposeSetGetResponse SSZ roundtrip decoding.
 #[test]
 fn test_cli_interpose_setget_response() {
     // Verify InterposeSetGetResponse can be decoded from SSZ
@@ -370,6 +384,7 @@ fn test_cli_interpose_setget_response() {
 // Edge Case Tests
 // ============================================================================
 
+/// Tests empty snapshot list response SSZ roundtrip.
 #[test]
 fn test_cli_empty_snapshot_list() {
     // Verify empty snapshot list response works
@@ -381,6 +396,7 @@ fn test_cli_empty_snapshot_list() {
     assert_eq!(response, decoded);
 }
 
+/// Tests Unicode characters work in snapshot names SSZ encoding.
 #[test]
 fn test_cli_unicode_snapshot_name() {
     // Verify Unicode characters work in snapshot names
@@ -392,6 +408,7 @@ fn test_cli_unicode_snapshot_name() {
     assert_eq!(request, decoded);
 }
 
+/// Tests long (256 char) snapshot names work in SSZ encoding.
 #[test]
 fn test_cli_long_snapshot_name() {
     // Verify long snapshot names work
@@ -404,6 +421,7 @@ fn test_cli_long_snapshot_name() {
     assert_eq!(request, decoded);
 }
 
+/// Tests special characters in branch names SSZ encoding.
 #[test]
 fn test_cli_special_characters_in_branch_name() {
     // Verify special characters work in branch names
@@ -422,6 +440,7 @@ fn test_cli_special_characters_in_branch_name() {
 // SSZ Binary Format Stability Tests
 // ============================================================================
 
+/// Tests SSZ snapshot list encoding stability and roundtrip.
 #[test]
 fn test_ssz_snapshot_list_request_stability() {
     // Verify that SSZ encoding is stable and matches expected format
@@ -439,6 +458,7 @@ fn test_ssz_snapshot_list_request_stability() {
     assert_eq!(request, decoded, "Roundtrip should preserve request");
 }
 
+/// Tests SSZ branch create encoding stability and roundtrip.
 #[test]
 fn test_ssz_branch_create_request_stability() {
     // Verify SSZ format for branch create request
@@ -456,6 +476,7 @@ fn test_ssz_branch_create_request_stability() {
     assert_eq!(request, decoded, "Roundtrip should preserve request");
 }
 
+/// Tests SSZ branch bind encoding stability and roundtrip.
 #[test]
 fn test_ssz_branch_bind_request_stability() {
     // Verify SSZ format for branch bind request
@@ -470,6 +491,7 @@ fn test_ssz_branch_bind_request_stability() {
     assert_eq!(request, decoded, "Roundtrip should preserve request");
 }
 
+/// Tests SSZ interpose encoding stability and roundtrip.
 #[test]
 fn test_ssz_interpose_request_stability() {
     // Verify SSZ format for interpose get/set request

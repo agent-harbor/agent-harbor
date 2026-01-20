@@ -417,6 +417,7 @@ mod tests {
     use super::*;
     use tokio::time;
 
+    /// Verifies activity scheduler delivers events at correct times in order.
     #[tokio::test(start_paused = true)]
     async fn activity_scheduler_respects_timestamps_and_order() {
         let (tx, mut rx) = mpsc::unbounded_channel();
