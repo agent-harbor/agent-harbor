@@ -332,22 +332,22 @@ fn test_y004_command_not_found() {
     assert!(diag.message.contains("not found"));
 }
 
-/// Verifies Y004 passes for existing commands like echo.
+/// Verifies Y004 passes for existing commands like cat.
 #[test]
 fn test_y004_command_exists() {
     // Test that Y004 passes for common commands that should exist
     let rule = YamlCommandNotFoundRule::new();
 
-    // 'echo' should exist on most systems
-    let test = create_test("test_echo", "Desc", "echo");
+    // 'cat' is a coreutils binary (not just a shell builtin) and should exist
+    // in all Unix-like environments including Nix
+    let test = create_test("test_cat", "Desc", "cat");
 
     let diagnostic = rule.check(&test, None);
 
-    // Note: This test may be platform-dependent
     #[cfg(unix)]
     assert!(
         diagnostic.is_none(),
-        "Y004 should pass for 'echo' on Unix systems"
+        "Y004 should pass for 'cat' on Unix systems"
     );
 }
 
