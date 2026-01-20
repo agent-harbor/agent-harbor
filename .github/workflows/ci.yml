@@ -125,7 +125,7 @@ jobs:
       - id: generate
         run: |
           # Configure shards per platform (adjust these numbers based on available runners)
-          LINUX_SHARDS=8
+          LINUX_SHARDS=2
           # MACOS_SHARDS=2  # Uncomment when macFUSE is installed on macOS runners
 
           # Generate matrix JSON
