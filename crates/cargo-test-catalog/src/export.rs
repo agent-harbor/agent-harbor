@@ -1,14 +1,14 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Export command implementation for generating the test catalog JSON.
+//! Export command implementation for generating the test catalog.
 //!
 //! This module provides the core functionality for the `export` subcommand, which:
 //!
 //! 1. Discovers rustdoc JSON files in the workspace's `target/doc/` directory
 //! 2. Parses all JSON files to extract test metadata
 //! 3. Converts discovered tests to catalog entries
-//! 4. Serializes the catalog to JSON format
+//! 4. Serializes the catalog to the requested format (JSON or text)
 //! 5. Writes to the specified output (file or stdout)
 //!
 //! # Prerequisites
@@ -17,7 +17,9 @@
 //! to generate the rustdoc JSON files. If no JSON files are found, the export
 //! command will produce an empty catalog.
 //!
-//! # Output Format
+//! # Output Formats
+//!
+//! ## JSON Format (default)
 //!
 //! The catalog is serialized as pretty-printed JSON with 2-space indentation.
 //! The output includes:
@@ -26,6 +28,11 @@
 //! - `generated_at`: ISO 8601 timestamp of when the catalog was generated
 //! - `toolchain`: Optional Rust toolchain information
 //! - `entries`: Array of test entries with metadata
+//!
+//! ## Text Format
+//!
+//! Plain text output with one test per line, suitable for shell processing.
+//! Each line contains the test ID followed by its summary (if available).
 //!
 //! # Example
 //!
@@ -80,10 +87,10 @@ pub struct ExportConfig {
     /// If `None`, the catalog is written to stdout.
     pub output_path: Option<PathBuf>,
 
-    /// Output format (currently only "json" is supported).
+    /// Output format: "json" (default) or "text".
     ///
-    /// This field is reserved for future expansion to support
-    /// additional formats like YAML or TOML.
+    /// - `json`: Full catalog with metadata as pretty-printed JSON
+    /// - `text`: Plain text with one test per line (ID and summary)
     pub format: String,
 
     /// Toolchain information to include in the catalog.
@@ -277,9 +284,10 @@ pub struct ExportResult {
 /// ```
 pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     // Step 1: Validate the format
-    if config.format != "json" {
+    let format = config.format.to_lowercase();
+    if format != "json" && format != "text" {
         bail!(
-            "Unsupported output format: '{}'. Currently only 'json' is supported.",
+            "Unsupported output format: '{}'. Supported formats: json, text",
             config.format
         );
     }
@@ -317,11 +325,15 @@ pub fn execute_export(config: &ExportConfig) -> Result<ExportResult> {
     // Step 8: Create the catalog
     let catalog = Catalog::new_with_entries(entries, config.toolchain.clone());
 
-    // Step 9: Serialize to JSON with pretty printing (2-space indentation)
-    let json = serialize_catalog(&catalog)?;
+    // Step 9: Serialize to the requested format
+    let output = if format == "text" {
+        serialize_catalog_text(&catalog)
+    } else {
+        serialize_catalog(&catalog)?
+    };
 
     // Step 10: Write to output
-    let output_path = write_output(&json, &config.output_path)?;
+    let output_path = write_output(&output, &config.output_path)?;
 
     Ok(ExportResult {
         entry_count: catalog.len(),
@@ -575,6 +587,35 @@ fn infer_target_info(json_path: &std::path::Path, package_name: &str) -> (String
 /// for valid catalog data).
 fn serialize_catalog(catalog: &Catalog) -> Result<String> {
     serde_json::to_string_pretty(catalog).context("Failed to serialize catalog to JSON")
+}
+
+/// Serialize the catalog to plain text format.
+///
+/// Each test is output on a single line with the format:
+/// `<id>\t<summary>` (or just `<id>` if no summary is available).
+///
+/// This format is suitable for shell processing with tools like grep, awk, cut.
+///
+/// # Arguments
+///
+/// * `catalog` - The catalog to serialize.
+///
+/// # Returns
+///
+/// The plain text representation of the catalog.
+fn serialize_catalog_text(catalog: &Catalog) -> String {
+    catalog
+        .entries
+        .iter()
+        .map(|entry| {
+            if let Some(summary) = &entry.summary {
+                format!("{}\t{}", entry.id, summary)
+            } else {
+                entry.id.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Write the JSON output to the specified destination.

@@ -8,16 +8,15 @@ The test catalog extracts metadata from Rust test functions by parsing their doc
 
 - **Summary**: A brief description of what the test verifies
 - **Tags**: Classification labels for filtering and organization
-- **Owner**: Team or individual responsible for the test
-- **Ticket**: Associated issue or ticket reference
-- **Timeout**: Expected execution duration
+- **Spec**: Reference to specification files and requirements
 
 By adding documentation to your tests, you enable:
 
-1. **Discovery**: Find tests by tags, owner, or other criteria
+1. **Discovery**: Find tests by tags or other criteria
 2. **Reporting**: Generate test catalogs for CI/CD dashboards
 3. **Linting**: Catch missing documentation and metadata issues early
 4. **Organization**: Group related tests for selective execution
+5. **Traceability**: Link tests to specification requirements
 
 ## Writing Test Documentation
 
@@ -39,7 +38,6 @@ fn test_auth_valid_credentials() {
 
 ```rust
 /// @tag auth
-/// @owner security-team
 #[test]
 fn test_auth_valid_credentials() {
     // Missing summary line - lint rule R002 will fire
@@ -122,74 +120,33 @@ Follow these conventions for consistent tag usage across the codebase:
    - Features: `auth`, `api`, `db`, `fs`
    - Priority: `smoke`, `regression`, `critical`
 
-### Optional Directives
+### Spec References (`@spec`)
 
-#### `@owner`
-
-Specifies the team or individual responsible for maintaining the test.
+Link tests to specification files and requirements using the `@spec` directive. This provides traceability between tests and the requirements they verify.
 
 ```rust
-/// Validates the payment processing flow.
-/// @tag payment
-/// @owner payments-team
+/// Verifies branch creation follows the AgentFS specification.
+/// @tag agentfs
+/// @spec specs/AgentFS/Control-Plane.md#R3.2
 #[test]
-fn test_payment_processing() { }
+fn test_branch_creation() { }
 ```
 
 ```rust
-/// Checks authentication token expiry.
-/// @tag auth
-/// @owner alice@example.com
+/// Validates session metadata persistence per M15 requirements.
+/// @tag session
+/// @spec specs/Public/Session-Management.status.org#M15
 #[test]
-fn test_token_expiry() { }
+fn test_session_persistence() { }
 ```
 
-If multiple `@owner` directives appear, the **last one wins**.
+The spec reference format is flexible but recommended patterns include:
 
-#### `@ticket`
+- `specs/Path/To/Spec.md#RequirementId`
+- `specs/Path/To/Spec.status.org#MilestoneNumber`
+- `Spec-Name#Section.Number`
 
-Links the test to an issue tracker ticket or pull request.
-
-```rust
-/// Reproduces the race condition from JIRA-1234.
-/// @tag regression
-/// @ticket JIRA-1234
-#[test]
-fn test_race_condition_fix() { }
-```
-
-```rust
-/// Validates the fix for GitHub issue #567.
-/// @ticket GH-567
-#[test]
-fn test_github_issue_fix() { }
-```
-
-If multiple `@ticket` directives appear, the **last one wins**.
-
-#### `@timeout`
-
-Specifies the expected timeout for the test. The value is stored as-is and not validated by the catalog tool.
-
-```rust
-/// Stress test that may take up to 5 minutes.
-/// @tag slow
-/// @timeout 5m
-#[test]
-fn test_stress_scenario() { }
-```
-
-```rust
-/// Quick smoke test with 10 second timeout.
-/// @tag smoke
-/// @timeout 10s
-#[test]
-fn test_quick_validation() { }
-```
-
-Common formats: `10s`, `30s`, `1m`, `5m`, `10m`
-
-If multiple `@timeout` directives appear, the **last one wins**.
+If multiple `@spec` directives appear, the **last one wins**.
 
 ## Complete Example
 
@@ -206,9 +163,7 @@ Here is a fully documented test function:
 /// @tag auth
 /// @tag smoke
 /// @tag integration
-/// @owner security-team
-/// @ticket JIRA-1234
-/// @timeout 30s
+/// @spec specs/Auth/Login-Flow.md#R2.1
 #[test]
 fn test_user_login_success() {
     let credentials = Credentials::new("user@example.com", "password123");
@@ -224,26 +179,9 @@ The catalog extracts:
 - **Summary**: "Verifies that user login succeeds with valid credentials."
 - **Details**: The full markdown documentation (with directive lines removed)
 - **Tags**: `["auth", "smoke", "integration"]`
-- **Owner**: `"security-team"`
-- **Ticket**: `"JIRA-1234"`
-- **Timeout**: `"30s"`
+- **Spec**: `"specs/Auth/Login-Flow.md#R2.1"`
 
 ## Running the Tools
-
-### Build the Catalog
-
-Before using other commands, build the catalog by generating rustdoc JSON:
-
-```bash
-cargo test-catalog build
-```
-
-This runs `cargo rustdoc` with the appropriate flags to generate JSON documentation for all test targets.
-
-Options:
-
-- `-p, --path <PATH>`: Workspace root (default: current directory)
-- `-f, --force`: Force rebuild even if cache is valid
 
 ### List Tests
 
@@ -276,17 +214,56 @@ cargo test-catalog list --target test:integration_tests
 
 ### Export the Catalog
 
-Export the catalog to JSON for CI integration or reporting:
+Export the catalog to JSON or plain text for CI integration or reporting:
 
 ```bash
-# Export to stdout
+# Export to stdout (JSON format)
 cargo test-catalog export
 
 # Export to file
 cargo test-catalog export --out catalog.json
 
+# Export in plain text format (one test per line)
+cargo test-catalog export --format text
+
 # Export with filters
 cargo test-catalog export --tag smoke --out smoke-tests.json
+```
+
+The plain text format outputs one test per line with tab-separated ID and summary:
+
+```
+my_crate/lib:my_crate::tests::test_foo Verifies foo returns expected value
+my_crate/lib:my_crate::tests::test_bar Checks bar handles edge cases
+```
+
+### Display Statistics
+
+Show test suite statistics including counts and breakdowns:
+
+```bash
+# Human-readable statistics
+cargo test-catalog stats
+
+# JSON format for CI dashboards
+cargo test-catalog stats --format json
+```
+
+Example output:
+
+```
+Test Suite Statistics
+---------------------
+
+Total tests: 3634
+  Documented:   3634 (100.0%)
+  Undocumented: 0 (0.0%)
+  Ignored:      62
+
+Tests by crate (top 20):
+   450 ah-core
+   320 ah-agents
+   ...
 ```
 
 ### Lint Tests
@@ -338,7 +315,6 @@ fn test_something() { }
 
 ```rust
 /// @tag smoke
-/// @owner team-a
 #[test]
 fn test_something() { }  // Has directives but no summary
 ```
@@ -348,7 +324,6 @@ fn test_something() { }  // Has directives but no summary
 ```rust
 /// Verifies that something works correctly.
 /// @tag smoke
-/// @owner team-a
 #[test]
 fn test_something() { }
 ```
@@ -418,15 +393,13 @@ Both errors and warnings cause exit code 1 by default.
 
 2. **Use meaningful tags**: Choose tags that help with test organization and filtering.
 
-3. **Assign owners**: For shared codebases, specify who maintains each test.
+3. **Link to specs**: For tests that verify specific requirements, include `@spec` references.
 
-4. **Link tickets**: When tests are created for specific issues, include the ticket reference.
+4. **Run lint in CI**: Add `cargo test-catalog lint` to your CI pipeline to catch documentation issues early.
 
-5. **Run lint in CI**: Add `cargo test-catalog lint` to your CI pipeline to catch documentation issues early.
+5. **Keep summaries concise**: The summary line appears in reports and listings; keep it under 80 characters.
 
-6. **Keep summaries concise**: The summary line appears in reports and listings; keep it under 80 characters.
-
-7. **Use consistent tag vocabulary**: Establish team conventions for common tags and stick to them.
+6. **Use consistent tag vocabulary**: Establish team conventions for common tags and stick to them.
 
 ## Nextest Filtering
 
@@ -488,25 +461,19 @@ This naming convention allows easy filtering of external tests versus rustdoc-di
 
 ### Typical Workflow
 
-1. **Build the catalog** (if not already done):
-
-   ```bash
-   cargo test-catalog build
-   ```
-
-2. **List available tests and tags**:
+1. **List available tests and tags**:
 
    ```bash
    cargo test-catalog list --tag slow
    ```
 
-3. **Run filtered tests with nextest**:
+2. **Run filtered tests with nextest**:
 
    ```bash
    cargo nextest run -E "$(cargo test-catalog nextest-filter --tag slow)"
    ```
 
-4. **Combine with CI pipelines**:
+3. **Combine with CI pipelines**:
    ```yaml
    # Example GitHub Actions step
    - name: Run slow tests
@@ -642,9 +609,6 @@ A good starting point is 2-4 shards for medium test suites, scaling up as needed
 The following `just` targets are available for test catalog operations:
 
 ```bash
-# Build the test catalog (required before lint/list/export)
-just build-test-catalog
-
 # Lint test documentation
 just lint-test-catalog
 
@@ -654,49 +618,24 @@ just list-test-catalog [--tag smoke] [--format json]
 # Export catalog to JSON
 just export-test-catalog [--out catalog.json]
 
-# Run lint as part of CI (builds catalog first)
-just ci-lint-test-catalog
+# Export catalog to plain text
+just export-test-catalog-text [--out tests.txt]
+
+# Display test suite statistics
+just stats-test-catalog
+
+# Display statistics in JSON format
+just stats-test-catalog-json
 ```
-
-### Pre-commit Hooks
-
-A pre-commit hook for test catalog linting is available but **disabled by default**.
-
-To enable it, edit `nix/pre-commit.nix` and set:
-
-```nix
-test-catalog-lint = {
-  enable = true;  # Change from false to true
-  ...
-};
-```
-
-**Why is it disabled by default?**
-
-1. **Nightly Rust requirement**: The `cargo test-catalog build` command requires nightly Rust for rustdoc JSON generation.
-2. **Build time**: Building the catalog on every commit adds overhead.
-3. **Pre-built catalog**: For fast pre-commit runs, the catalog should be pre-built.
-
-**Recommended workflow for teams requiring test documentation enforcement:**
-
-1. Build the catalog periodically: `just build-test-catalog`
-2. Run lint checks in CI: `just ci-lint-test-catalog`
-3. Optionally enable the pre-commit hook for strict enforcement
 
 ### CI Integration
 
-For CI pipelines, use the dedicated target that builds and lints:
+For CI pipelines, run the lint command:
 
 ```bash
-# In CI workflow (requires nightly Rust)
-just ci-lint-test-catalog
+# In CI workflow
+just lint-test-catalog
 ```
-
-This is kept separate from the main `just ci-lint` target because:
-
-- It requires nightly Rust toolchain
-- Not all CI runners may have nightly Rust configured
-- The build step can be slow on large codebases
 
 ## Migrating Existing Tests
 
@@ -704,10 +643,9 @@ This section guides you through adding documentation to existing test functions 
 
 ### Step 1: Run the Linter
 
-First, build the catalog and run the linter to identify undocumented tests:
+First, run the linter to identify undocumented tests:
 
 ```bash
-just build-test-catalog
 just lint-test-catalog
 ```
 
@@ -753,7 +691,19 @@ Consider adding tags to group related tests:
 fn test_auth_valid_credentials() { }
 ```
 
-### Step 4: Iterative Approach
+### Step 4: Link to Specifications
+
+For tests that verify specific requirements, add spec references:
+
+```rust
+/// Verifies branch creation follows the AgentFS specification.
+/// @tag agentfs
+/// @spec specs/AgentFS/Control-Plane.md#R3.2
+#[test]
+fn test_branch_creation() { }
+```
+
+### Step 5: Iterative Approach
 
 For large codebases, migrate incrementally:
 
@@ -764,14 +714,14 @@ For large codebases, migrate incrementally:
 
 ### Migration Checklist
 
-- [ ] Build the catalog: `just build-test-catalog`
 - [ ] Run initial lint: `just lint-test-catalog`
 - [ ] Document tests with R001 violations (no docs)
 - [ ] Fix R002 violations (missing summary)
 - [ ] Fix R003 violations (invalid tags)
 - [ ] Remove R004 violations (duplicate tags)
 - [ ] Add appropriate tags for filtering
-- [ ] Configure CI to run `just ci-lint-test-catalog`
+- [ ] Add spec references for requirement traceability
+- [ ] Configure CI to run `just lint-test-catalog`
 
 ## Recommended Tag Conventions
 
@@ -824,7 +774,7 @@ Based on common patterns in the codebase, the following tag conventions are reco
 /// @tag fuse
 /// @tag integration
 /// @tag smoke
-/// @owner platform-team
+/// @spec specs/AgentFS/FUSE-Operations.md#Mount
 #[test]
 fn test_fuse_mount_success() { }
 
@@ -832,7 +782,7 @@ fn test_fuse_mount_success() { }
 /// @tag auth
 /// @tag unit
 /// @tag security
-/// @ticket GH-1234
+/// @spec specs/Auth/Token-Validation.md#Expiry
 #[test]
 fn test_token_validation_expired() { }
 
@@ -840,7 +790,6 @@ fn test_token_validation_expired() { }
 /// @tag fs
 /// @tag slow
 /// @tag e2e
-/// @timeout 3m
 #[test]
 #[ignore]
 fn test_concurrent_file_stress() { }

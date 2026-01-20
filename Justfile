@@ -1866,10 +1866,15 @@ lint-test-catalog:
 list-test-catalog *args:
     cargo run --bin cargo-test-catalog -- list {{args}}
 
-# Export the test catalog to JSON (useful for CI integration)
-# Usage: just export-test-catalog [--out catalog.json] [--tag smoke]
+# Export the test catalog (JSON format by default, or text with --format text)
+# Usage: just export-test-catalog [--out catalog.json] [--format json|text] [--tag smoke]
 export-test-catalog *args:
     cargo run --bin cargo-test-catalog -- export {{args}}
+
+# Export the test catalog to plain text (one test per line)
+# Usage: just export-test-catalog-text [--out tests.txt] [--tag smoke]
+export-test-catalog-text *args:
+    cargo run --bin cargo-test-catalog -- export --format text {{args}}
 
 # Display statistics about the test suite (human-readable format)
 # Shows total tests, documented/undocumented counts, tests by crate, and tests by tag.
