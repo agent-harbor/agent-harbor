@@ -543,7 +543,7 @@ impl AcpBridge {
                 std::collections::HashMap::new();
 
             for msg in pending_messages {
-                if let Err(e) = Self::handle_agent_message(
+                match Self::handle_agent_message(
                     &msg,
                     &session_id,
                     &working_dir,
@@ -554,7 +554,10 @@ impl AcpBridge {
                 )
                 .await
                 {
-                    warn!(session_id = %session_id, error = %e, "Error handling pending message");
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(session_id = %session_id, error = %e, "Error handling pending message");
+                    }
                 }
             }
 
@@ -585,6 +588,10 @@ impl AcpBridge {
 
             debug!(session_id = %session_id, "Sent session/prompt request");
 
+            // Track the session/prompt request so we can recognize the response with stopReason.
+            // When we receive the response, handle_agent_message will return Ok(false) to signal completion.
+            pending_requests.insert(3, "session/prompt".to_string());
+
             // We don't wait for the prompt response immediately - the agent will
             // send notifications (session/update) as it processes the prompt,
             // and eventually respond when done. We handle all of this in the main IO loop.
@@ -604,7 +611,7 @@ impl AcpBridge {
                     line_result = lines.next_line() => {
                         match line_result {
                             Ok(Some(line)) => {
-                                if let Err(e) = Self::handle_agent_message(
+                                match Self::handle_agent_message(
                                     &line,
                                     &session_id,
                                     &working_dir,
@@ -613,7 +620,17 @@ impl AcpBridge {
                                     &mut next_id,
                                     &mut pending_requests,
                                 ).await {
-                                    warn!(session_id = %session_id, error = %e, "Error handling agent message");
+                                    Ok(true) => {
+                                        // Continue processing
+                                    }
+                                    Ok(false) => {
+                                        // Session completed (e.g., received stopReason)
+                                        info!(session_id = %session_id, "Session completed normally");
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        warn!(session_id = %session_id, error = %e, "Error handling agent message");
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -683,6 +700,8 @@ impl AcpBridge {
     }
 
     /// Handle an incoming JSON-RPC message from the agent.
+    ///
+    /// Returns `Ok(true)` to continue processing, `Ok(false)` to signal session completion.
     #[allow(clippy::too_many_arguments)]
     async fn handle_agent_message(
         line: &str,
@@ -692,7 +711,7 @@ impl AcpBridge {
         stdin_writer: &mut FramedWrite<tokio::process::ChildStdin, LinesCodec>,
         next_id: &mut i64,
         pending_requests: &mut std::collections::HashMap<i64, String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let msg: Value = serde_json::from_str(line).context("Failed to parse JSON-RPC message")?;
 
         debug!(session_id = %session_id, msg = %msg, "Received message from agent");
@@ -700,12 +719,25 @@ impl AcpBridge {
         // Check if this is a response to a pending request
         if let Some(id) = msg.get("id") {
             if let Some(id_num) = id.as_i64() {
-                if let Some(_method) = pending_requests.remove(&id_num) {
+                if let Some(method) = pending_requests.remove(&id_num) {
                     // This is a response to a request we sent
-                    // For now we just log it - responses would need to be routed
-                    // back to wherever the request originated
-                    debug!(session_id = %session_id, id = id_num, "Received response");
-                    return Ok(());
+                    debug!(session_id = %session_id, id = id_num, method = %method, "Received response");
+
+                    // Check if this is the session/prompt response with stopReason
+                    if method == "session/prompt" {
+                        if let Some(result) = msg.get("result") {
+                            if let Some(stop_reason) = result.get("stopReason") {
+                                info!(
+                                    session_id = %session_id,
+                                    stop_reason = %stop_reason,
+                                    "Agent completed with stopReason"
+                                );
+                                // Signal session completion
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    return Ok(true);
                 }
             }
         }
@@ -742,7 +774,7 @@ impl AcpBridge {
                 .await
                 .context("Failed to send response to agent")?;
 
-            return Ok(());
+            return Ok(true);
         }
 
         // Check if this is a notification (has method but no id)
@@ -750,11 +782,11 @@ impl AcpBridge {
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
             Self::handle_agent_notification(session_id, method, params, session_store, next_id)
                 .await?;
-            return Ok(());
+            return Ok(true);
         }
 
         debug!(session_id = %session_id, "Ignoring unrecognized message format");
-        Ok(())
+        Ok(true)
     }
 
     /// Handle a request from the agent (method with id).
