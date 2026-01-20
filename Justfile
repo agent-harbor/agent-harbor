@@ -1870,3 +1870,14 @@ list-test-catalog *args:
 # Usage: just export-test-catalog [--out catalog.json] [--tag smoke]
 export-test-catalog *args:
     cargo run --bin cargo-test-catalog -- export {{args}}
+
+# Display statistics about the test suite (human-readable format)
+# Shows total tests, documented/undocumented counts, tests by crate, and tests by tag.
+# Usage: just stats-test-catalog [--discovery source|rustdoc|auto]
+stats-test-catalog *args:
+    cargo run --bin cargo-test-catalog -- stats {{args}}
+
+# Display statistics about the test suite in JSON format (useful for CI dashboards)
+# Usage: just stats-test-catalog-json [--discovery source|rustdoc|auto]
+stats-test-catalog-json *args:
+    cargo run --bin cargo-test-catalog -- stats --format json {{args}}
