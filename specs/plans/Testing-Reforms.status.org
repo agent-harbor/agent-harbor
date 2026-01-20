@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M5 - implement directive parsing (@tag, @owner, etc.)
+  :next_steps: Initiative complete - all milestones delivered
   :last_updated: 2026-01-19
-  :current_milestone: M5
+  :current_milestone: M29
   :END:
 
 * Introduction
@@ -290,7 +290,7 @@
 
 ** M5: Directive Parsing (@tag, @owner, etc.)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Parse special directives from doc comment lines to extract metadata.
@@ -327,7 +327,7 @@
 
 ** M6: Catalog Data Model and Stable Identifiers
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Define the catalog entry data model with stable, unique identifiers.
@@ -361,7 +361,7 @@
 
 ** M7: JSON Export Command
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement ~cargo test-catalog export --format json~ to write full catalog.
@@ -395,7 +395,7 @@
 
 ** M8: List Command with Table Output
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement ~cargo test-catalog list~ with human-readable table output.
@@ -429,7 +429,7 @@
 
 ** M9: Filter Support for List and Export
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add filtering options to ~list~ and ~export~ commands.
@@ -470,7 +470,7 @@
 
 ** M10: Linter Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create linter infrastructure with rule trait and diagnostic types.
@@ -504,7 +504,7 @@
 
 ** M11: Basic Lint Rules (R001-R002)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement core lint rules for missing documentation.
@@ -535,7 +535,7 @@
 
 ** M12: Advanced Lint Rules (R003-R004)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement additional lint rules for tag validation.
@@ -569,7 +569,7 @@
 
 ** M13: Lint Output Formats and CI Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement lint command output formats for human and CI consumption.
@@ -607,7 +607,7 @@
 
 ** M14: Author Requirements Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create comprehensive documentation for test authors.
@@ -637,7 +637,7 @@
 
 ** M15: Golden Test Fixtures
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create golden test fixtures to prevent regressions when nightly changes.
@@ -665,7 +665,7 @@
 
 ** M16: YAML Test Schema Definition
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Define the versioned YAML schema for external test definitions.
@@ -700,7 +700,7 @@
 
 ** M17: YAML Parsing and Validation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement YAML file parsing with validation against schema.
@@ -738,7 +738,7 @@
 
 ** M18: YAML Test Discovery
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement discovery of YAML test files from configured paths.
@@ -771,7 +771,7 @@
 
 ** M19: Unified Catalog Model (Rust + YAML)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Merge Rust and YAML tests into unified catalog with origin tracking.
@@ -804,7 +804,7 @@
 
 ** M20: YAML Lint Rules
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement lint rules for YAML test definitions.
@@ -842,7 +842,7 @@
 
 ** M21: External Test Harness Scaffold
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create external test harness using libtest-mimic for nextest integration.
@@ -871,7 +871,7 @@
 
 ** M22: External Test Execution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement command execution for YAML-defined tests.
@@ -913,7 +913,7 @@
 
 ** M23: Concurrency Controls for External Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement concurrency constraints for external tests that need resource isolation.
@@ -946,7 +946,7 @@
 
 ** M24: Nextest Naming Convention for Filtering
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement predictable test naming for nextest filter support.
@@ -974,7 +974,7 @@
 
 ** M25: Configuration File Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement ~test_catalog.toml~ configuration file.
@@ -1008,7 +1008,7 @@
 
 ** M26: Taxonomy Validation from Config
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement optional lint rule for tag taxonomy enforcement from configuration.
@@ -1042,7 +1042,7 @@
 
 ** M27: CI Sharding Setup with Nextest Partitioning
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Configure and document nextest partitioning for CI job distribution.
@@ -1071,7 +1071,7 @@
 
 ** M28: Test Result Reporting
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement test result reporting with catalog metadata.
@@ -1103,7 +1103,7 @@
 
 ** M29: Integration with Existing Test Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Integrate cargo-test-catalog with existing ~just~ targets and CI workflows.

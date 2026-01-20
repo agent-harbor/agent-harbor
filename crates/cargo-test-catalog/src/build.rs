@@ -80,6 +80,8 @@ pub struct NightlyToolchain {
     pub version: String,
     /// Whether to use "+nightly" argument (rustup style) or invoke cargo directly (Nix style)
     pub use_toolchain_arg: bool,
+    /// Explicit path to the nightly cargo binary (for Nix environments with multiple toolchains)
+    pub nightly_path: Option<PathBuf>,
 }
 
 /// Check if the nightly toolchain is available and determine how to invoke it.
@@ -87,6 +89,7 @@ pub struct NightlyToolchain {
 /// This function tries multiple strategies to find a nightly toolchain:
 /// 1. Try `rustc +nightly --version` (rustup-managed environments)
 /// 2. Try `rustc --version` and check if it's already a nightly version (Nix-managed environments)
+/// 3. Search PATH for any rustc that is a nightly version (Nix with both stable and nightly)
 ///
 /// # Returns
 ///
@@ -109,6 +112,7 @@ pub fn detect_nightly_toolchain() -> Result<NightlyToolchain> {
                 return Ok(NightlyToolchain {
                     version,
                     use_toolchain_arg: true,
+                    nightly_path: None,
                 });
             }
         }
@@ -130,23 +134,53 @@ pub fn detect_nightly_toolchain() -> Result<NightlyToolchain> {
             return Ok(NightlyToolchain {
                 version,
                 use_toolchain_arg: false,
+                nightly_path: None,
             });
         }
-
-        // Stable/beta Rust without rustup access to nightly
-        bail!(
-            "Rust nightly toolchain is required but only stable/beta is available.\n\
-            Current version: {version}\n\n\
-            If using rustup, install nightly with:\n  \
-            rustup toolchain install nightly\n\n\
-            If using Nix, ensure your flake provides a nightly Rust toolchain."
-        );
     }
 
+    // Strategy 3: Search PATH for any nightly rustc (Nix with both stable and nightly in PATH)
+    if let Ok(path_var) = std::env::var("PATH") {
+        for path_entry in path_var.split(':') {
+            let rustc_path = Path::new(path_entry).join("rustc");
+            if rustc_path.exists() {
+                if let Ok(output) = Command::new(&rustc_path).arg("--version").output() {
+                    if output.status.success() {
+                        let version =
+                            String::from_utf8(output.stdout).unwrap_or_default().trim().to_string();
+
+                        if version.contains("nightly") {
+                            // Found a nightly rustc, derive the cargo path from it
+                            let cargo_path = Path::new(path_entry).join("cargo");
+                            if cargo_path.exists() {
+                                return Ok(NightlyToolchain {
+                                    version,
+                                    use_toolchain_arg: false,
+                                    nightly_path: Some(cargo_path),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Get the default version for the error message
+    let default_version = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_else(|| "unknown".to_string());
+
     bail!(
-        "Failed to detect Rust toolchain. Ensure rustc is installed and in PATH.\n\n\
-        To install Rust with rustup:\n  \
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        "Rust nightly toolchain is required but only stable/beta is available.\n\
+        Current version: {}\n\n\
+        If using rustup, install nightly with:\n  \
+        rustup toolchain install nightly\n\n\
+        If using Nix, ensure your flake provides a nightly Rust toolchain.",
+        default_version.trim()
     );
 }
 
@@ -169,21 +203,43 @@ pub fn detect_nightly_toolchain() -> Result<NightlyToolchain> {
 ///
 /// Returns an error if cargo rustdoc fails, including the stderr output for debugging.
 fn run_cargo_rustdoc(workspace_path: &Path, toolchain: &NightlyToolchain) -> Result<Output> {
-    let mut cmd = Command::new("cargo");
+    // Use explicit nightly cargo path if available, otherwise use "cargo" from PATH
+    let mut cmd = if let Some(ref nightly_path) = toolchain.nightly_path {
+        let cargo_dir = nightly_path.parent().expect("cargo path should have parent dir");
+        // Also set RUSTC and RUSTDOC to use the nightly versions from the same directory
+        // This ensures cargo doesn't delegate to stable rustdoc
+        let rustc_path = cargo_dir.join("rustc");
+        let rustdoc_path = cargo_dir.join("rustdoc");
+
+        let mut c = Command::new(nightly_path);
+        if rustc_path.exists() {
+            c.env("RUSTC", &rustc_path);
+        }
+        if rustdoc_path.exists() {
+            c.env("RUSTDOC", &rustdoc_path);
+        }
+        c
+    } else {
+        Command::new("cargo")
+    };
 
     // Add +nightly only for rustup-managed environments
     if toolchain.use_toolchain_arg {
         cmd.arg("+nightly");
     }
 
+    // Note: -Z unstable-options must come BEFORE the subcommand
+    // cargo rustdoc doesn't support --workspace, so we document the default package
+    // (or use -p to specify a package). For workspace support, iterate over packages.
+    // We use --lib to document the library target which includes #[cfg(test)] modules
+    // when compiled with --cfg test in RUSTDOCFLAGS.
     cmd.args([
+        "rustdoc",
         "-Z",
         "unstable-options",
-        "rustdoc",
-        "--tests",
+        "--lib",
         "--output-format",
         "json",
-        "--workspace",
     ]);
 
     // Set RUSTDOCFLAGS to document private items (test functions are often private)
