@@ -319,6 +319,7 @@ async fn matrix_harness_parity_tool_call() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Tests scenarios_dir() returns a valid existing path.
     #[test]
     fn test_scenarios_dir_exists() {
         let dir = scenarios_dir();
@@ -330,6 +331,7 @@ mod tests {
         assert!(dir.is_dir(), "Scenarios path should be a directory");
     }
 
+    /// Verifies required parity test scenario files exist on disk.
     #[test]
     fn test_parity_test_scenarios_exist() {
         let simple_text = scenarios_dir().join("e2e").join("simple_text.yaml");
@@ -347,6 +349,7 @@ mod tests {
         );
     }
 
+    /// Verifies all 3 harness types are defined: AcpClient, LocalTask, RestTask.
     #[test]
     fn test_harness_types_complete() {
         let harness_types = HarnessType::all();
@@ -356,6 +359,7 @@ mod tests {
         assert!(harness_types.contains(&HarnessType::RestTask));
     }
 
+    /// Documents that parity tests use MockAgent for consistent testing.
     #[test]
     fn test_agent_selection_documented() {
         // Document that parity tests use MockAgent
@@ -367,6 +371,7 @@ mod tests {
         assert_eq!(agent.binary_name(), "mock-agent");
     }
 
+    /// Documents parity tests cover simple_text and tool_call scenarios.
     #[test]
     fn test_parity_test_coverage() {
         // Document that we have parity tests for key scenarios

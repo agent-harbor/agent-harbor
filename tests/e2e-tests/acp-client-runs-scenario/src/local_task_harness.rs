@@ -493,6 +493,7 @@ mod tests {
     use ah_mux_core::Multiplexer;
     use tempfile::TempDir;
 
+    /// Tests LocalTaskHarness builder sets timeout and working directory.
     #[tokio::test]
     async fn test_local_task_harness_creation() -> Result<()> {
         let temp_dir = TempDir::new()?;
@@ -518,6 +519,7 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies MockMultiplexer works with GenericLocalTaskManager.
     #[tokio::test]
     async fn test_mock_multiplexer_integration() {
         let mux = MockMultiplexer::new();

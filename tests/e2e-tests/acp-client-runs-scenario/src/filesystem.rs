@@ -245,6 +245,7 @@ impl FilesystemManager {
 mod tests {
     use super::*;
 
+    /// Tests apply_line_range returns full content when no range specified.
     #[test]
     fn test_apply_line_range_full_content() {
         let fs_mgr = FilesystemManager::new("/tmp");
@@ -255,6 +256,7 @@ mod tests {
         assert_eq!(result, content);
     }
 
+    /// Tests apply_line_range with offset skips initial lines correctly.
     #[test]
     fn test_apply_line_range_with_offset() {
         let fs_mgr = FilesystemManager::new("/tmp");
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!(result, "line3\nline4\nline5");
     }
 
+    /// Tests apply_line_range with limit returns correct number of lines.
     #[test]
     fn test_apply_line_range_with_limit() {
         let fs_mgr = FilesystemManager::new("/tmp");
@@ -275,6 +278,7 @@ mod tests {
         assert_eq!(result, "line1\nline2\nline3");
     }
 
+    /// Tests apply_line_range with both offset and limit extracts middle lines.
     #[test]
     fn test_apply_line_range_with_offset_and_limit() {
         let fs_mgr = FilesystemManager::new("/tmp");
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!(result, "line2\nline3\nline4");
     }
 
+    /// Tests apply_line_range handles out-of-bounds offsets gracefully.
     #[test]
     fn test_apply_line_range_out_of_bounds() {
         let fs_mgr = FilesystemManager::new("/tmp");

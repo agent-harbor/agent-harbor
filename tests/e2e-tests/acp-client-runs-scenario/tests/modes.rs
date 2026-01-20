@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/session")
 }
 
+/// Verifies setMode to "code" produces CurrentModeUpdate event.
 #[tokio::test]
 async fn e2e_mode_change_to_code() -> Result<()> {
     init();
@@ -103,6 +104,7 @@ async fn e2e_mode_change_to_code() -> Result<()> {
     Ok(())
 }
 
+/// Verifies SessionModeState includes available_modes list.
 #[tokio::test]
 async fn e2e_mode_available_modes() -> Result<()> {
     init();
@@ -157,6 +159,7 @@ async fn e2e_mode_available_modes() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all mode scenario YAML files load without errors.
 #[test]
 fn test_mode_scenario_loader() {
     init();
@@ -185,6 +188,7 @@ fn test_mode_scenario_loader() {
     }
 }
 
+/// Tests ScenarioAcpMatcher initializes correctly with mode scenarios.
 #[test]
 fn test_mode_matcher_creation() {
     init();
@@ -199,6 +203,7 @@ fn test_mode_matcher_creation() {
     assert!(!matcher.has_mode());
 }
 
+/// Tests mode timeline events can be processed without errors.
 #[test]
 fn test_mode_timeline_processing() {
     init();
@@ -221,6 +226,7 @@ fn test_mode_timeline_processing() {
     assert!(diagnostic.contains("Current mode"));
 }
 
+/// Verifies scenario has setMode event with correct mode_id.
 #[test]
 fn test_mode_change_validation() {
     init();
@@ -245,6 +251,7 @@ fn test_mode_change_validation() {
     }
 }
 
+/// Verifies scenario mentions available modes in response content.
 #[test]
 fn test_available_modes_scenario() {
     init();

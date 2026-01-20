@@ -460,6 +460,7 @@ async fn test_acp_harness_tool_call() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies that required test scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_scenarios_exist() {
         let simple_text = scenarios_dir().join("e2e").join("simple_text.yaml");

@@ -39,6 +39,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies sequential tool calls complete in order with proper state tracking.
 #[tokio::test]
 async fn e2e_sequential_tool_calls() -> Result<()> {
     init();
@@ -95,6 +96,7 @@ async fn e2e_sequential_tool_calls() -> Result<()> {
     Ok(())
 }
 
+/// Verifies parallel tool calls in single response execute concurrently.
 #[tokio::test]
 async fn e2e_parallel_tool_calls() -> Result<()> {
     init();
@@ -151,6 +153,7 @@ async fn e2e_parallel_tool_calls() -> Result<()> {
     Ok(())
 }
 
+/// Verifies each tool call has unique tool_call_id across scenario.
 #[tokio::test]
 async fn e2e_tool_call_id_uniqueness() -> Result<()> {
     init();
@@ -211,6 +214,7 @@ async fn e2e_tool_call_id_uniqueness() -> Result<()> {
     Ok(())
 }
 
+/// Verifies interleaved ToolCallUpdate events maintain separate state per tool.
 #[tokio::test]
 async fn e2e_interleaved_tool_updates() -> Result<()> {
     init();
@@ -271,6 +275,7 @@ async fn e2e_interleaved_tool_updates() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all multi-tool scenario YAML files load without errors.
 #[test]
 fn test_multi_tool_scenario_loader() {
     init();
@@ -303,6 +308,7 @@ fn test_multi_tool_scenario_loader() {
     }
 }
 
+/// Tests matcher processes multi-tool scenarios and reports active tools.
 #[test]
 fn test_multi_tool_matcher_processing() {
     init();
@@ -325,6 +331,7 @@ fn test_multi_tool_matcher_processing() {
     assert!(diagnostic.contains("Active tool calls"));
 }
 
+/// Tests matcher tracks multiple concurrent tool calls independently.
 #[test]
 fn test_multi_tool_state_tracking() {
     init();
@@ -369,6 +376,7 @@ fn test_multi_tool_state_tracking() {
     // that the matcher.active_tool_calls HashMap contains entries for each tool
 }
 
+/// Verifies sequential scenario maintains expected tool call order.
 #[test]
 fn test_tool_call_order_in_sequential() {
     init();

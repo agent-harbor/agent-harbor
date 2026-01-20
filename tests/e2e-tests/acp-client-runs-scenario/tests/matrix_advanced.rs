@@ -150,6 +150,7 @@ fn scenarios_dir() -> PathBuf {
 /// 1. All agents were processed (passed + failed + skipped == total agents)
 /// 2. At least one agent passed OR all were skipped (graceful degradation)
 /// 3. Individual agent failures are reported clearly
+/// Tests file edit operations using Edit tool across all agents.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_file_edits() -> Result<()> {
     init_logging();
@@ -305,6 +306,7 @@ async fn matrix_file_edits() -> Result<()> {
 /// - **If no agents available**: Test passes but reports all skipped
 /// - **If some agents available**: Test passes if those agents pass, reports others as skipped
 /// - **If agent fails**: Test fails and reports which agent(s) failed
+/// Tests permission request flow across all agents.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_permissions() -> Result<()> {
     init_logging();
@@ -438,6 +440,7 @@ async fn matrix_permissions() -> Result<()> {
 /// - **If no agents available**: Test passes but reports all skipped
 /// - **If some agents available**: Test passes if those agents pass, reports others as skipped
 /// - **If agent fails**: Test fails and reports which agent(s) failed
+/// Tests session cancellation with agent-aware stop reasons.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_cancellation() -> Result<()> {
     init_logging();
@@ -569,6 +572,7 @@ async fn matrix_cancellation() -> Result<()> {
 /// - **If no agents available**: Test passes but reports all skipped
 /// - **If some agents available**: Test passes if those agents pass, reports others as skipped
 /// - **If agent fails**: Test fails and reports which agent(s) failed
+/// Tests mode change via session/set_mode across all agents.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_mode_change() -> Result<()> {
     init_logging();
@@ -665,6 +669,7 @@ async fn matrix_mode_change() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Tests that scenarios_dir() returns a valid existing path.
     #[test]
     fn test_scenarios_dir_exists() {
         // Verify scenarios_dir() helper returns a valid path
@@ -677,6 +682,7 @@ mod tests {
         assert!(dir.is_dir(), "Scenarios path should be a directory");
     }
 
+    /// Verifies all advanced scenario YAML files exist on disk.
     #[test]
     fn test_advanced_scenarios_exist() {
         // Verify all advanced scenario files exist
@@ -713,6 +719,7 @@ mod tests {
         assert!(mode_change.is_file(), "mode_change.yaml should be a file");
     }
 
+    /// Verifies agent matrix includes all supported types for advanced tests.
     #[test]
     fn test_agent_matrix_complete() {
         // Document that our agent matrix includes supported types for advanced tests
@@ -734,6 +741,7 @@ mod tests {
         );
     }
 
+    /// Documents coverage for M3 and M4a tests.
     #[test]
     fn test_matrix_coverage_new_tests() {
         // M3: Tests that expand coverage for advanced features
@@ -771,6 +779,7 @@ mod tests {
         // handling of Goose tool calls is incomplete and causes hangs.
     }
 
+    /// Verifies we have 4 advanced scenario matrix tests.
     #[test]
     fn test_advanced_scenarios_count() {
         // Verify we have 4 advanced scenario matrix tests
@@ -782,6 +791,7 @@ mod tests {
         );
     }
 
+    /// Documents file edit feature: string replacement in files.
     #[test]
     fn test_file_edits_feature() {
         // Document the file edit feature being tested
@@ -791,6 +801,7 @@ mod tests {
         assert!(!feature.is_empty(), "File edit feature should be defined");
     }
 
+    /// Documents permission request feature: user approval flow.
     #[test]
     fn test_permissions_feature() {
         // Document the permission request feature being tested
@@ -800,6 +811,7 @@ mod tests {
         assert!(!feature.is_empty(), "Permission feature should be defined");
     }
 
+    /// Documents cancellation feature: session interruption with stop reason.
     #[test]
     fn test_cancellation_feature() {
         // Document the cancellation feature being tested
@@ -812,6 +824,7 @@ mod tests {
         );
     }
 
+    /// Documents mode change feature: session/set_mode with notifications.
     #[test]
     fn test_mode_change_feature() {
         // Document the mode change feature being tested
@@ -821,6 +834,7 @@ mod tests {
         assert!(!feature.is_empty(), "Mode change feature should be defined");
     }
 
+    /// Verifies M4a tests use agent-aware behavior handling.
     #[test]
     fn test_m4a_agent_behavior_usage() {
         // Verify that M4a tests use agent-aware behavior handling

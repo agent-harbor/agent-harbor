@@ -41,6 +41,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/terminal")
 }
 
+/// Verifies basic terminal lifecycle: create and release.
 #[tokio::test]
 async fn e2e_terminal_create_and_release() -> Result<()> {
     init();
@@ -75,6 +76,7 @@ async fn e2e_terminal_create_and_release() -> Result<()> {
     Ok(())
 }
 
+/// Verifies terminal output polling returns accumulating stdout.
 #[tokio::test]
 async fn e2e_terminal_output_polling() -> Result<()> {
     init();
@@ -113,6 +115,7 @@ async fn e2e_terminal_output_polling() -> Result<()> {
     Ok(())
 }
 
+/// Verifies wait_for_terminal_exit returns correct exit code.
 #[tokio::test]
 async fn e2e_terminal_wait_for_exit() -> Result<()> {
     init();
@@ -152,6 +155,7 @@ async fn e2e_terminal_wait_for_exit() -> Result<()> {
     Ok(())
 }
 
+/// Verifies output truncation when byte limit is exceeded.
 #[tokio::test]
 async fn e2e_terminal_output_truncation() -> Result<()> {
     init();
@@ -194,6 +198,7 @@ async fn e2e_terminal_output_truncation() -> Result<()> {
     Ok(())
 }
 
+/// Verifies kill_terminal_command terminates running command.
 #[tokio::test]
 async fn e2e_terminal_kill() -> Result<()> {
     init();
@@ -227,6 +232,7 @@ async fn e2e_terminal_kill() -> Result<()> {
     Ok(())
 }
 
+/// Verifies toolExecution events map correctly to terminal operations.
 #[tokio::test]
 async fn e2e_tool_execution_events() -> Result<()> {
     init();
@@ -275,6 +281,7 @@ async fn e2e_tool_execution_events() -> Result<()> {
     Ok(())
 }
 
+/// Tests all terminal scenario YAML files can be loaded.
 #[test]
 fn test_all_terminal_scenarios_valid() {
     // Verify all terminal scenarios can be loaded

@@ -39,6 +39,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies agentPlan creates Plan with correct entries and fields.
 #[tokio::test]
 async fn e2e_plan_creation() -> Result<()> {
     init();
@@ -119,6 +120,7 @@ async fn e2e_plan_creation() -> Result<()> {
     Ok(())
 }
 
+/// Verifies PlanEntry contains content, priority, and status fields.
 #[tokio::test]
 async fn e2e_plan_entry_fields() -> Result<()> {
     init();
@@ -207,6 +209,7 @@ async fn e2e_plan_entry_fields() -> Result<()> {
     Ok(())
 }
 
+/// Verifies subsequent agentPlan events replace the existing plan.
 #[tokio::test]
 async fn e2e_plan_update() -> Result<()> {
     init();
@@ -277,6 +280,7 @@ async fn e2e_plan_update() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all plan scenario YAML files load without errors.
 #[test]
 fn test_plan_scenario_loader() {
     init();
@@ -309,6 +313,7 @@ fn test_plan_scenario_loader() {
     }
 }
 
+/// Tests matcher creation from plan scenario initializes correctly.
 #[test]
 fn test_plan_matcher_creation() {
     init();
@@ -323,6 +328,7 @@ fn test_plan_matcher_creation() {
     assert!(!matcher.has_plan());
 }
 
+/// Tests plan timeline events process without errors.
 #[test]
 fn test_plan_timeline_processing() {
     init();
@@ -344,6 +350,7 @@ fn test_plan_timeline_processing() {
     assert!(diagnostic.contains("Timeline position"));
 }
 
+/// Verifies realistic scenario contains expected plan entries.
 #[test]
 fn test_realistic_scenario_has_plan() {
     init();

@@ -331,6 +331,7 @@ impl Drop for FullStackOrchestrator {
 mod tests {
     use super::*;
 
+    /// Tests builder pattern for scenario, working dir, timeout, and style.
     #[test]
     fn test_builder_creation() {
         let builder = FullStackBuilder::new()
@@ -347,6 +348,7 @@ mod tests {
         assert!(builder.log_to_stdout);
     }
 
+    /// Verifies spawn fails with error when scenario_file is not set.
     #[tokio::test]
     async fn test_builder_requires_scenario() {
         let builder = FullStackBuilder::new();

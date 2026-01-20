@@ -888,6 +888,7 @@ mod tests {
     // R001: MissingDocsRule Tests
     // =========================================================================
 
+    /// Verifies R001 rule has correct ID, description, and severity.
     #[test]
     fn test_r001_rule_properties() {
         let rule = MissingDocsRule::new();
@@ -897,6 +898,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Error);
     }
 
+    /// Verifies R001 fires when entry has no documentation.
     #[test]
     fn test_r001_fires_for_no_docs() {
         let rule = MissingDocsRule;
@@ -910,6 +912,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("no doc comment"));
     }
 
+    /// Verifies R001 fires for empty or whitespace-only documentation.
     #[test]
     fn test_r001_fires_for_empty_summary_and_details() {
         let rule = MissingDocsRule;
@@ -925,6 +928,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
     }
 
+    /// Verifies R001 does not fire when summary is present.
     #[test]
     fn test_r001_does_not_fire_with_summary() {
         let rule = MissingDocsRule;
@@ -935,6 +939,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R001 does not fire when details are present.
     #[test]
     fn test_r001_does_not_fire_with_details() {
         let rule = MissingDocsRule;
@@ -945,6 +950,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R001 does not fire when both summary and details present.
     #[test]
     fn test_r001_does_not_fire_with_both() {
         let rule = MissingDocsRule;
@@ -960,6 +966,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R001 diagnostic includes file and line from source.
     #[test]
     fn test_r001_includes_source_location() {
         let rule = MissingDocsRule;
@@ -972,6 +979,7 @@ mod tests {
         assert_eq!(diagnostics[0].line, Some(42));
     }
 
+    /// Verifies R001 diagnostic has None location when source missing.
     #[test]
     fn test_r001_no_source_location() {
         let rule = MissingDocsRule;
@@ -988,6 +996,7 @@ mod tests {
     // R002: MissingSummaryRule Tests
     // =========================================================================
 
+    /// Verifies R002 rule has correct ID, description, and severity.
     #[test]
     fn test_r002_rule_properties() {
         let rule = MissingSummaryRule::new();
@@ -1000,6 +1009,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Warning);
     }
 
+    /// Verifies R002 fires when details exist but summary missing.
     #[test]
     fn test_r002_fires_when_details_but_no_summary() {
         let rule = MissingSummaryRule;
@@ -1018,6 +1028,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("missing summary"));
     }
 
+    /// Verifies R002 fires for empty or whitespace summary with details.
     #[test]
     fn test_r002_fires_when_empty_summary_but_details() {
         let rule = MissingSummaryRule;
@@ -1038,6 +1049,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
     }
 
+    /// Verifies R002 does not fire when both summary and details present.
     #[test]
     fn test_r002_does_not_fire_for_complete_docs() {
         let rule = MissingSummaryRule;
@@ -1053,6 +1065,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R002 does not fire when only summary is present.
     #[test]
     fn test_r002_does_not_fire_for_summary_only() {
         let rule = MissingSummaryRule;
@@ -1063,6 +1076,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R002 does not fire when no docs present (R001 handles that).
     #[test]
     fn test_r002_does_not_fire_for_no_docs() {
         // R001 should fire instead, not R002
@@ -1074,6 +1088,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R002 does not fire for empty details without summary.
     #[test]
     fn test_r002_does_not_fire_for_empty_details() {
         let rule = MissingSummaryRule;
@@ -1089,6 +1104,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R002 diagnostic includes file and line from source.
     #[test]
     fn test_r002_includes_source_location() {
         let rule = MissingSummaryRule;
@@ -1110,6 +1126,7 @@ mod tests {
     // Rule Interaction Tests
     // =========================================================================
 
+    /// Verifies R001 and R002 never fire together for same entry.
     #[test]
     fn test_r001_and_r002_mutually_exclusive() {
         // For any given entry, at most one of R001 and R002 should fire
@@ -1146,6 +1163,7 @@ mod tests {
     // R003: InvalidSlugRule Tests
     // =========================================================================
 
+    /// Verifies R003 rule has correct ID, description, and severity.
     #[test]
     fn test_r003_rule_properties() {
         let rule = InvalidSlugRule::new();
@@ -1155,6 +1173,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Error);
     }
 
+    /// Verifies is_valid_slug accepts valid slug formats.
     #[test]
     fn test_r003_valid_slug_validation() {
         // Valid slugs
@@ -1173,6 +1192,7 @@ mod tests {
         assert!(InvalidSlugRule::is_valid_slug(&max_len));
     }
 
+    /// Verifies is_valid_slug rejects invalid slug formats.
     #[test]
     fn test_r003_invalid_slug_validation() {
         // Uppercase letters
@@ -1203,6 +1223,7 @@ mod tests {
         assert!(!InvalidSlugRule::is_valid_slug("test/slash"));
     }
 
+    /// Verifies R003 fires for uppercase tag slugs.
     #[test]
     fn test_r003_fires_for_uppercase_slug() {
         let rule = InvalidSlugRule;
@@ -1217,6 +1238,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("Invalid"));
     }
 
+    /// Verifies R003 fires for tag slugs containing spaces.
     #[test]
     fn test_r003_fires_for_slug_with_spaces() {
         let rule = InvalidSlugRule;
@@ -1230,6 +1252,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("unit test"));
     }
 
+    /// Verifies R003 fires for tag slugs exceeding max length.
     #[test]
     fn test_r003_fires_for_slug_too_long() {
         let rule = InvalidSlugRule;
@@ -1246,6 +1269,7 @@ mod tests {
         assert!(diagnostics[0].message.contains(too_long));
     }
 
+    /// Verifies R003 fires for empty tag slugs.
     #[test]
     fn test_r003_fires_for_empty_slug() {
         let rule = InvalidSlugRule;
@@ -1257,6 +1281,7 @@ mod tests {
         assert_eq!(diagnostics[0].rule_id, "R003");
     }
 
+    /// Verifies R003 fires for slugs starting with hyphen or underscore.
     #[test]
     fn test_r003_fires_for_invalid_start_char() {
         let rule = InvalidSlugRule;
@@ -1276,6 +1301,7 @@ mod tests {
         }
     }
 
+    /// Verifies R003 does not fire for valid slug formats.
     #[test]
     fn test_r003_does_not_fire_for_valid_slugs() {
         let rule = InvalidSlugRule;
@@ -1292,6 +1318,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R003 does not fire when no tags present.
     #[test]
     fn test_r003_does_not_fire_for_no_tags() {
         let rule = InvalidSlugRule;
@@ -1302,6 +1329,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R003 fires once for each invalid slug.
     #[test]
     fn test_r003_fires_for_multiple_invalid_slugs() {
         let rule = InvalidSlugRule;
@@ -1323,6 +1351,7 @@ mod tests {
         }
     }
 
+    /// Verifies R003 diagnostic includes file and line from source.
     #[test]
     fn test_r003_includes_source_location() {
         let rule = InvalidSlugRule;
@@ -1345,6 +1374,7 @@ mod tests {
     // R004: DuplicateTagsRule Tests
     // =========================================================================
 
+    /// Verifies R004 rule has correct ID, description, and severity.
     #[test]
     fn test_r004_rule_properties() {
         let rule = DuplicateTagsRule::new();
@@ -1354,6 +1384,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Warning);
     }
 
+    /// Verifies find_duplicates helper function works correctly.
     #[test]
     fn test_r004_find_duplicates_helper() {
         // No duplicates
@@ -1386,6 +1417,7 @@ mod tests {
         assert!(DuplicateTagsRule::find_duplicates(&tags).is_empty());
     }
 
+    /// Verifies R004 fires when duplicate tags are present.
     #[test]
     fn test_r004_fires_for_duplicate_tags() {
         let rule = DuplicateTagsRule;
@@ -1405,6 +1437,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("slow"));
     }
 
+    /// Verifies R004 fires separately for each duplicate tag.
     #[test]
     fn test_r004_fires_for_multiple_duplicate_tags() {
         let rule = DuplicateTagsRule;
@@ -1431,6 +1464,7 @@ mod tests {
         assert!(messages.iter().any(|m| m.contains("slow")));
     }
 
+    /// Verifies R004 does not fire when all tags are unique.
     #[test]
     fn test_r004_does_not_fire_for_unique_tags() {
         let rule = DuplicateTagsRule;
@@ -1447,6 +1481,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R004 does not fire when no tags present.
     #[test]
     fn test_r004_does_not_fire_for_no_tags() {
         let rule = DuplicateTagsRule;
@@ -1457,6 +1492,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R004 does not fire with only one tag.
     #[test]
     fn test_r004_does_not_fire_for_single_tag() {
         let rule = DuplicateTagsRule;
@@ -1467,6 +1503,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R004 diagnostic includes file and line from source.
     #[test]
     fn test_r004_includes_source_location() {
         let rule = DuplicateTagsRule;
@@ -1485,6 +1522,7 @@ mod tests {
         assert_eq!(diagnostics[0].line, Some(75));
     }
 
+    /// Verifies R004 reports each duplicate tag only once.
     #[test]
     fn test_r004_reports_duplicate_only_once() {
         let rule = DuplicateTagsRule;
@@ -1507,6 +1545,7 @@ mod tests {
     // R003 and R004 Interaction Tests
     // =========================================================================
 
+    /// Verifies R003 and R004 can fire together for same entry.
     #[test]
     fn test_r003_and_r004_can_both_fire() {
         // An entry can have both invalid slugs and duplicate tags
@@ -1535,6 +1574,7 @@ mod tests {
     // R005: UnknownTagRule Tests
     // =========================================================================
 
+    /// Verifies R005 rule has correct ID, description, and severity.
     #[test]
     fn test_r005_rule_properties() {
         let rule = UnknownTagRule::new(vec!["unit".to_string()]);
@@ -1547,6 +1587,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Error);
     }
 
+    /// Verifies R005 fires for tags not in taxonomy.
     #[test]
     fn test_r005_fires_for_unknown_tag() {
         let rule = UnknownTagRule::new(vec!["unit".to_string(), "integration".to_string()]);
@@ -1566,6 +1607,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("unknown-tag"));
     }
 
+    /// Verifies R005 fires once for each unknown tag.
     #[test]
     fn test_r005_fires_for_multiple_unknown_tags() {
         let rule = UnknownTagRule::new(vec!["unit".to_string(), "integration".to_string()]);
@@ -1585,6 +1627,7 @@ mod tests {
         }
     }
 
+    /// Verifies R005 does not fire for tags in taxonomy.
     #[test]
     fn test_r005_does_not_fire_for_known_tags() {
         let rule = UnknownTagRule::new(vec![
@@ -1605,6 +1648,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R005 does not fire when no tags present.
     #[test]
     fn test_r005_does_not_fire_for_no_tags() {
         let rule = UnknownTagRule::new(vec!["unit".to_string()]);
@@ -1615,6 +1659,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R005 treats all tags as unknown when taxonomy is empty.
     #[test]
     fn test_r005_with_empty_taxonomy() {
         // Edge case: if allowed_tags is empty, all tags are unknown
@@ -1633,6 +1678,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("unit"));
     }
 
+    /// Verifies R005 diagnostic includes file and line from source.
     #[test]
     fn test_r005_includes_source_location() {
         let rule = UnknownTagRule::new(vec!["unit".to_string()]);
@@ -1655,6 +1701,7 @@ mod tests {
     // R006: MissingTagsRule Tests
     // =========================================================================
 
+    /// Verifies R006 rule has correct ID, description, and severity.
     #[test]
     fn test_r006_rule_properties() {
         let rule = MissingTagsRule::new();
@@ -1664,6 +1711,7 @@ mod tests {
         assert_eq!(rule.severity(), LintSeverity::Warning);
     }
 
+    /// Verifies R006 fires when entry has no tags.
     #[test]
     fn test_r006_fires_for_no_tags() {
         let rule = MissingTagsRule;
@@ -1677,6 +1725,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("no tags"));
     }
 
+    /// Verifies R006 does not fire when tags are present.
     #[test]
     fn test_r006_does_not_fire_for_tags_present() {
         let rule = MissingTagsRule;
@@ -1688,6 +1737,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R006 does not fire when multiple tags are present.
     #[test]
     fn test_r006_does_not_fire_for_multiple_tags() {
         let rule = MissingTagsRule;
@@ -1704,6 +1754,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies R006 diagnostic includes file and line from source.
     #[test]
     fn test_r006_includes_source_location() {
         let rule = MissingTagsRule;
@@ -1720,6 +1771,7 @@ mod tests {
     // R005 and R006 Interaction Tests
     // =========================================================================
 
+    /// Verifies R005 and R006 operate independently.
     #[test]
     fn test_r005_and_r006_are_independent() {
         // R005 checks for unknown tags, R006 checks for missing tags

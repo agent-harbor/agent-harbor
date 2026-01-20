@@ -41,6 +41,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/multimodal")
 }
 
+/// Verifies user prompts can include image content blocks.
 #[tokio::test]
 async fn e2e_prompt_with_image() -> Result<()> {
     init();
@@ -113,6 +114,7 @@ async fn e2e_prompt_with_image() -> Result<()> {
     Ok(())
 }
 
+/// Verifies user prompts can include audio content blocks.
 #[tokio::test]
 async fn e2e_prompt_with_audio() -> Result<()> {
     init();
@@ -177,6 +179,7 @@ async fn e2e_prompt_with_audio() -> Result<()> {
     Ok(())
 }
 
+/// Verifies prompts can include embedded resource content blocks.
 #[tokio::test]
 async fn e2e_embedded_resource() -> Result<()> {
     init();
@@ -244,6 +247,7 @@ async fn e2e_embedded_resource() -> Result<()> {
     Ok(())
 }
 
+/// Verifies prompts can include resource link references.
 #[tokio::test]
 async fn e2e_resource_link() -> Result<()> {
     init();
@@ -299,6 +303,7 @@ async fn e2e_resource_link() -> Result<()> {
     Ok(())
 }
 
+/// Verifies content blocks can include audience and priority annotations.
 #[tokio::test]
 async fn e2e_content_annotations() -> Result<()> {
     init();
@@ -363,6 +368,7 @@ async fn e2e_content_annotations() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all rich content scenario YAML files load without errors.
 #[test]
 fn test_rich_content_scenario_loader() {
     init();
@@ -397,6 +403,7 @@ fn test_rich_content_scenario_loader() {
     }
 }
 
+/// Tests matcher processes all rich content scenarios without errors.
 #[test]
 fn test_rich_content_matcher_processing() {
     init();
@@ -431,6 +438,7 @@ fn test_rich_content_matcher_processing() {
     }
 }
 
+/// Verifies image content has base64 data and correct mime_type.
 #[test]
 fn test_image_content_in_scenario() {
     init();
@@ -473,6 +481,7 @@ fn test_image_content_in_scenario() {
     assert!(has_image, "Scenario should contain valid image content");
 }
 
+/// Verifies audio content has base64 data and correct mime_type.
 #[test]
 fn test_audio_content_in_scenario() {
     init();
@@ -515,6 +524,7 @@ fn test_audio_content_in_scenario() {
     assert!(has_audio, "Scenario should contain valid audio content");
 }
 
+/// Verifies resource content has uri and text fields.
 #[test]
 fn test_resource_content_in_scenario() {
     init();
@@ -553,6 +563,7 @@ fn test_resource_content_in_scenario() {
     );
 }
 
+/// Verifies resource link has name and uri fields.
 #[test]
 fn test_resource_link_in_scenario() {
     init();
@@ -591,6 +602,7 @@ fn test_resource_link_in_scenario() {
     assert!(has_link, "Scenario should contain valid resource link");
 }
 
+/// Verifies annotations have audience and priority fields.
 #[test]
 fn test_annotations_in_scenario() {
     init();

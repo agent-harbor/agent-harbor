@@ -32,6 +32,7 @@ fn init() {
 // M15: OpenAI API Style Verification
 // ============================================================================
 
+/// Verifies OpenAI tool_calls array converts to Anthropic tool_use blocks.
 #[test]
 fn test_openai_tool_calls_array_format() {
     init();
@@ -107,6 +108,7 @@ fn test_openai_tool_calls_array_format() {
     tracing::info!("✓ OpenAI tool_calls array correctly converted to Anthropic tool_use blocks");
 }
 
+/// Verifies multiple OpenAI parallel tool calls convert correctly.
 #[test]
 fn test_openai_parallel_tool_calls() {
     init();
@@ -182,6 +184,7 @@ fn test_openai_parallel_tool_calls() {
     );
 }
 
+/// Verifies OpenAI streaming deltas convert to Anthropic ContentBlockDelta.
 #[test]
 fn test_openai_streaming_delta_format() {
     init();
@@ -227,6 +230,7 @@ fn test_openai_streaming_delta_format() {
     tracing::info!("✓ OpenAI streaming deltas correctly converted to Anthropic ContentBlockDelta");
 }
 
+/// Verifies token usage is correctly converted between API formats.
 #[test]
 fn test_openai_token_usage_format() {
     init();
@@ -274,6 +278,7 @@ fn test_openai_token_usage_format() {
 // M16: Anthropic API Style Verification
 // ============================================================================
 
+/// Verifies Anthropic tool_use blocks convert to OpenAI tool_calls.
 #[test]
 fn test_anthropic_tool_use_blocks() {
     init();
@@ -329,6 +334,7 @@ fn test_anthropic_tool_use_blocks() {
     tracing::info!("✓ Anthropic tool_use blocks correctly converted to OpenAI tool_calls");
 }
 
+/// Verifies Anthropic thinking blocks convert to OpenAI content deltas.
 #[test]
 fn test_anthropic_thinking_blocks() {
     init();
@@ -359,6 +365,7 @@ fn test_anthropic_thinking_blocks() {
     tracing::info!("✓ Anthropic thinking blocks correctly converted to OpenAI content deltas");
 }
 
+/// Verifies Anthropic streaming events are handled without errors.
 #[test]
 fn test_anthropic_streaming_events() {
     init();
@@ -409,6 +416,7 @@ fn test_anthropic_streaming_events() {
     tracing::info!("✓ Anthropic streaming events handled correctly");
 }
 
+/// Verifies token usage is preserved during Anthropic response conversion.
 #[test]
 fn test_anthropic_cache_tokens() {
     init();
@@ -447,6 +455,7 @@ fn test_anthropic_cache_tokens() {
 // M17: Bidirectional API Translation
 // ============================================================================
 
+/// Tests round-trip conversion preserves data: OpenAI to Anthropic to OpenAI.
 #[test]
 fn test_openai_to_anthropic_to_openai_round_trip() {
     init();
@@ -536,6 +545,7 @@ fn test_openai_to_anthropic_to_openai_round_trip() {
     tracing::info!("✓ Round trip OpenAI → Anthropic → OpenAI preserves essential information");
 }
 
+/// Tests round-trip conversion preserves data: Anthropic to OpenAI to Anthropic.
 #[test]
 fn test_anthropic_to_openai_to_anthropic_round_trip() {
     init();
@@ -600,6 +610,7 @@ fn test_anthropic_to_openai_to_anthropic_round_trip() {
     tracing::info!("✓ Round trip Anthropic → OpenAI → Anthropic preserves essential information");
 }
 
+/// Verifies tool schemas translate correctly between OpenAI and Anthropic.
 #[test]
 fn test_tool_schema_translation() {
     init();
@@ -658,6 +669,7 @@ fn test_tool_schema_translation() {
     tracing::info!("✓ Tool schemas correctly translated between OpenAI and Anthropic formats");
 }
 
+/// Verifies streaming translation preserves accumulated content.
 #[test]
 fn test_streaming_translation_fidelity() {
     init();

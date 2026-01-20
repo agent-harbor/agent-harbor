@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/session")
 }
 
+/// Verifies session/load resumes existing session with loadSession capability.
 #[tokio::test]
 async fn e2e_session_load() -> Result<()> {
     init();
@@ -100,6 +101,7 @@ async fn e2e_session_load() -> Result<()> {
     Ok(())
 }
 
+/// Verifies loaded session has access to prior conversation history.
 #[tokio::test]
 async fn e2e_session_load_with_history() -> Result<()> {
     init();
@@ -185,6 +187,7 @@ async fn e2e_session_load_with_history() -> Result<()> {
     Ok(())
 }
 
+/// Verifies partition_by_session_start splits timeline correctly.
 #[tokio::test]
 async fn e2e_timeline_partition() -> Result<()> {
     init();
@@ -245,6 +248,7 @@ async fn e2e_timeline_partition() -> Result<()> {
     Ok(())
 }
 
+/// Verifies session_id persists correctly across load operations.
 #[tokio::test]
 async fn e2e_session_id_persistence() -> Result<()> {
     init();
@@ -290,6 +294,7 @@ async fn e2e_session_id_persistence() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all session load scenario YAML files load without errors.
 #[test]
 fn test_scenario_loader() {
     init();
@@ -336,6 +341,7 @@ fn test_scenario_loader() {
     }
 }
 
+/// Tests partition_by_session_start function directly.
 #[test]
 fn test_partition_by_session_start() {
     init();
@@ -382,6 +388,7 @@ fn test_partition_by_session_start() {
     );
 }
 
+/// Tests that historical events are ordered before live events.
 #[test]
 fn test_historical_vs_live_events() {
     init();

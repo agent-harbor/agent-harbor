@@ -743,6 +743,7 @@ async fn e2e_live_session_persistence() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies all multi-turn scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_multi_turn_scenarios_exist() {
         let basic = scenarios_dir().join("e2e").join("multi_turn_basic.yaml");
@@ -767,6 +768,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests all multi-turn scenarios load with correct name and events.
     #[tokio::test]
     async fn test_multi_turn_scenarios_load() -> Result<()> {
         // Test basic scenario
@@ -823,6 +825,7 @@ mod unit_tests {
         Ok(())
     }
 
+    /// Documents expected structure for multi-turn scenarios.
     #[test]
     fn test_multi_turn_scenario_structure() {
         // This test verifies the structure of multi-turn scenarios

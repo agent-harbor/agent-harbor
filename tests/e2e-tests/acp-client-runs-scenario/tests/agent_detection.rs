@@ -23,6 +23,7 @@ fn init_logging() {
         .try_init();
 }
 
+/// Verifies that agent detection returns a valid list without panicking.
 #[test]
 fn test_detect_available_agents() -> Result<()> {
     init_logging();
@@ -43,6 +44,7 @@ fn test_detect_available_agents() -> Result<()> {
     Ok(())
 }
 
+/// Tests OpenCode agent availability check without panicking.
 #[test]
 fn test_check_opencode_available() -> Result<()> {
     init_logging();
@@ -63,6 +65,7 @@ fn test_check_opencode_available() -> Result<()> {
     Ok(())
 }
 
+/// Tests Codex agent availability check without panicking.
 #[test]
 fn test_check_codex_available() -> Result<()> {
     init_logging();
@@ -82,6 +85,7 @@ fn test_check_codex_available() -> Result<()> {
     Ok(())
 }
 
+/// Tests Claude Code agent availability check without panicking.
 #[test]
 fn test_check_claude_code_available() -> Result<()> {
     init_logging();
@@ -101,6 +105,7 @@ fn test_check_claude_code_available() -> Result<()> {
     Ok(())
 }
 
+/// Tests Goose agent availability check without panicking.
 #[test]
 fn test_check_goose_available() -> Result<()> {
     init_logging();
@@ -120,6 +125,7 @@ fn test_check_goose_available() -> Result<()> {
     Ok(())
 }
 
+/// Tests MockAgent availability check without panicking.
 #[test]
 fn test_check_mock_agent_available() -> Result<()> {
     init_logging();
@@ -139,6 +145,7 @@ fn test_check_mock_agent_available() -> Result<()> {
     Ok(())
 }
 
+/// Verifies AgentType properties (binary names, args, proxy identifiers).
 #[test]
 fn test_agent_type_properties() {
     init_logging();
@@ -174,6 +181,7 @@ fn test_agent_type_properties() {
     info!("All agent type properties verified");
 }
 
+/// Verifies agent behavior factory returns correct behaviors per agent type.
 #[test]
 fn test_agent_behavior_factory() {
     use acp_client_runs_scenario::agent_types::get_agent_behavior;

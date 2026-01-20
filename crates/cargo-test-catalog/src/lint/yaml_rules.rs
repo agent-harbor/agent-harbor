@@ -927,6 +927,7 @@ mod tests {
     // Y001: YamlMissingDescriptionRule Tests
     // =========================================================================
 
+    /// Verifies Y001 fires when description is empty.
     #[test]
     fn test_y001_fires_for_empty_description() {
         let rule = YamlMissingDescriptionRule::new();
@@ -940,6 +941,7 @@ mod tests {
         assert_eq!(diag.severity, LintSeverity::Error);
     }
 
+    /// Verifies Y001 fires for whitespace-only description.
     #[test]
     fn test_y001_fires_for_whitespace_description() {
         let rule = YamlMissingDescriptionRule::new();
@@ -949,6 +951,7 @@ mod tests {
         assert!(diagnostic.is_some());
     }
 
+    /// Verifies Y001 passes when description is present.
     #[test]
     fn test_y001_passes_with_description() {
         let rule = YamlMissingDescriptionRule::new();
@@ -958,6 +961,7 @@ mod tests {
         assert!(diagnostic.is_none());
     }
 
+    /// Verifies Y001 diagnostic includes source file path.
     #[test]
     fn test_y001_includes_source_file() {
         let rule = YamlMissingDescriptionRule::new();
@@ -972,6 +976,7 @@ mod tests {
     // Y002: YamlInvalidSlugRule Tests
     // =========================================================================
 
+    /// Verifies Y002 fires for uppercase tag.
     #[test]
     fn test_y002_fires_for_uppercase_tag() {
         let rule = YamlInvalidSlugRule::new();
@@ -983,6 +988,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("InvalidTag"));
     }
 
+    /// Verifies Y002 fires for each invalid tag.
     #[test]
     fn test_y002_fires_for_multiple_invalid_tags() {
         let rule = YamlInvalidSlugRule::new();
@@ -997,6 +1003,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 2);
     }
 
+    /// Verifies Y002 passes for valid lowercase tags.
     #[test]
     fn test_y002_passes_for_valid_tags() {
         let rule = YamlInvalidSlugRule::new();
@@ -1011,6 +1018,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies Y002 passes when no tags present.
     #[test]
     fn test_y002_passes_for_no_tags() {
         let rule = YamlInvalidSlugRule::new();
@@ -1024,6 +1032,7 @@ mod tests {
     // Y003: YamlDuplicateTagsRule Tests
     // =========================================================================
 
+    /// Verifies Y003 fires for duplicate tags.
     #[test]
     fn test_y003_fires_for_duplicate_tags() {
         let rule = YamlDuplicateTagsRule::new();
@@ -1035,6 +1044,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("slow"));
     }
 
+    /// Verifies Y003 fires for each duplicate tag.
     #[test]
     fn test_y003_fires_for_multiple_duplicates() {
         let rule = YamlDuplicateTagsRule::new();
@@ -1049,6 +1059,7 @@ mod tests {
         assert_eq!(diagnostics.len(), 2);
     }
 
+    /// Verifies Y003 passes for unique tags.
     #[test]
     fn test_y003_passes_for_unique_tags() {
         let rule = YamlDuplicateTagsRule::new();
@@ -1058,6 +1069,7 @@ mod tests {
         assert!(diagnostics.is_empty());
     }
 
+    /// Verifies find_duplicates returns sorted duplicate tags.
     #[test]
     fn test_y003_find_duplicates_helper() {
         let tags = vec![
@@ -1076,6 +1088,7 @@ mod tests {
     // Y004: YamlCommandNotFoundRule Tests
     // =========================================================================
 
+    /// Verifies Y004 passes for common system commands.
     #[test]
     fn test_y004_passes_for_common_commands() {
         let rule = YamlCommandNotFoundRule::new();
@@ -1090,6 +1103,7 @@ mod tests {
         assert!(diagnostic.is_none(), "echo should be found on Unix");
     }
 
+    /// Verifies Y004 fires for nonexistent command.
     #[test]
     fn test_y004_fires_for_nonexistent_command() {
         let rule = YamlCommandNotFoundRule::new();
@@ -1104,6 +1118,7 @@ mod tests {
         assert!(diag.message.contains("not found"));
     }
 
+    /// Verifies command_exists returns false for nonexistent path.
     #[test]
     fn test_y004_command_exists_for_path() {
         // Test with a path that definitely doesn't exist
@@ -1116,6 +1131,7 @@ mod tests {
     // Y005: YamlInvalidTimeoutRule Tests
     // =========================================================================
 
+    /// Verifies Y005 fires for invalid timeout format.
     #[test]
     fn test_y005_fires_for_invalid_timeout() {
         let rule = YamlInvalidTimeoutRule::new();
@@ -1130,6 +1146,7 @@ mod tests {
         assert!(diag.message.contains("30x"));
     }
 
+    /// Verifies Y005 fires when timeout missing unit suffix.
     #[test]
     fn test_y005_fires_for_missing_unit() {
         let rule = YamlInvalidTimeoutRule::new();
@@ -1139,6 +1156,7 @@ mod tests {
         assert!(diagnostic.is_some());
     }
 
+    /// Verifies Y005 passes for valid timeout formats.
     #[test]
     fn test_y005_passes_for_valid_timeouts() {
         let rule = YamlInvalidTimeoutRule::new();
@@ -1154,6 +1172,7 @@ mod tests {
         }
     }
 
+    /// Verifies Y005 passes when no timeout specified.
     #[test]
     fn test_y005_passes_when_no_timeout() {
         let rule = YamlInvalidTimeoutRule::new();
@@ -1167,6 +1186,7 @@ mod tests {
     // Y006: YamlDuplicateIdRule Tests
     // =========================================================================
 
+    /// Verifies Y006 fires for duplicate IDs across files.
     #[test]
     fn test_y006_fires_for_duplicate_ids() {
         let rule = YamlDuplicateIdRule::new();
@@ -1185,6 +1205,7 @@ mod tests {
         assert!(diagnostics[0].message.contains("file2.yml"));
     }
 
+    /// Verifies Y006 passes for unique IDs.
     #[test]
     fn test_y006_passes_for_unique_ids() {
         let rule = YamlDuplicateIdRule::new();
@@ -1201,6 +1222,7 @@ mod tests {
     // Integration Tests
     // =========================================================================
 
+    /// Verifies lint_yaml_tests returns clean for valid tests.
     #[test]
     fn test_lint_yaml_tests_no_issues() {
         let tests = vec![create_test_with_tags(
@@ -1219,6 +1241,7 @@ mod tests {
         assert!(result.is_clean());
     }
 
+    /// Verifies lint_yaml_tests detects multiple rule violations.
     #[test]
     fn test_lint_yaml_tests_multiple_issues() {
         let tests = vec![

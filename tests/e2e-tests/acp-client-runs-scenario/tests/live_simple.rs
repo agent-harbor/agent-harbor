@@ -535,6 +535,7 @@ async fn e2e_live_stop_reason() -> Result<()> {
 mod unit_tests {
     use super::*;
 
+    /// Verifies simple text scenario YAML files exist on disk.
     #[tokio::test]
     async fn test_scenarios_exist() {
         let simple_text = scenarios_dir().join("e2e").join("simple_text.yaml");
@@ -552,6 +553,7 @@ mod unit_tests {
         );
     }
 
+    /// Tests simple text scenarios load with correct name and tags.
     #[tokio::test]
     async fn test_scenarios_load() -> Result<()> {
         let simple_text = scenarios_dir().join("e2e").join("simple_text.yaml");

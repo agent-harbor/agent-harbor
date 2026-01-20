@@ -863,12 +863,14 @@ mod tests {
     // ID Generation Tests
     // =========================================================================
 
+    /// Verifies generate_id produces correct format for library tests.
     #[test]
     fn test_generate_id_library() {
         let id = generate_id("my_crate", "lib", "my_crate", "tests::test_foo");
         assert_eq!(id, "my_crate/lib:my_crate::tests::test_foo");
     }
 
+    /// Verifies generate_id produces correct format for integration tests.
     #[test]
     fn test_generate_id_integration_test() {
         let id = generate_id(
@@ -883,12 +885,14 @@ mod tests {
         );
     }
 
+    /// Verifies generate_id produces correct format for binary tests.
     #[test]
     fn test_generate_id_binary() {
         let id = generate_id("my_crate", "bin", "my_app", "tests::test_cli");
         assert_eq!(id, "my_crate/bin:my_app::tests::test_cli");
     }
 
+    /// Verifies generate_id produces consistent results for same input.
     #[test]
     fn test_generate_id_deterministic() {
         // Generate the same ID multiple times
@@ -900,6 +904,7 @@ mod tests {
         assert_eq!(id2, id3);
     }
 
+    /// Verifies generate_id produces different IDs for different packages.
     #[test]
     fn test_generate_id_different_packages() {
         let id1 = generate_id("crate_a", "lib", "crate_a", "test_foo");
@@ -908,6 +913,7 @@ mod tests {
         assert_ne!(id1, id2);
     }
 
+    /// Verifies generate_id produces different IDs for different targets.
     #[test]
     fn test_generate_id_different_targets() {
         let id1 = generate_id("my_crate", "lib", "my_crate", "test_foo");
@@ -920,6 +926,7 @@ mod tests {
     // Catalog Tests
     // =========================================================================
 
+    /// Verifies Catalog::new initializes with correct default values.
     #[test]
     fn test_catalog_new() {
         let catalog = Catalog::new();
@@ -930,17 +937,20 @@ mod tests {
         assert!(catalog.entries.is_empty());
     }
 
+    /// Verifies Catalog::default sets correct schema version.
     #[test]
     fn test_catalog_default() {
         let catalog = Catalog::default();
         assert_eq!(catalog.version, CATALOG_SCHEMA_VERSION);
     }
 
+    /// Verifies Catalog::current_version returns 1.
     #[test]
     fn test_catalog_current_version() {
         assert_eq!(Catalog::current_version(), 1);
     }
 
+    /// Verifies add_entry correctly adds entries to catalog.
     #[test]
     fn test_catalog_add_entry() {
         let mut catalog = Catalog::new();
@@ -970,6 +980,7 @@ mod tests {
         assert!(!catalog.is_empty());
     }
 
+    /// Verifies Catalog::new_with_entries correctly initializes entries.
     #[test]
     fn test_catalog_new_with_entries() {
         let entries = vec![CatalogEntry {
@@ -1006,6 +1017,7 @@ mod tests {
     // TestAttrs Tests
     // =========================================================================
 
+    /// Verifies TestAttrs::default has ignore and should_panic as false.
     #[test]
     fn test_attrs_default() {
         let attrs = TestAttrs::default();
@@ -1018,6 +1030,7 @@ mod tests {
     // Origin Tests
     // =========================================================================
 
+    /// Verifies Origin enum serializes to correct JSON strings.
     #[test]
     fn test_origin_serialization() {
         let rustdoc = Origin::Rustdoc;
@@ -1034,6 +1047,7 @@ mod tests {
     // Serialization Tests
     // =========================================================================
 
+    /// Verifies CatalogEntry serialization and deserialization roundtrip.
     #[test]
     fn test_catalog_entry_serialization_roundtrip() {
         let entry = CatalogEntry {
@@ -1073,6 +1087,7 @@ mod tests {
         assert_eq!(entry, deserialized);
     }
 
+    /// Verifies Catalog serialization and deserialization roundtrip.
     #[test]
     fn test_catalog_serialization_roundtrip() {
         let entries = vec![
@@ -1145,6 +1160,7 @@ mod tests {
         }
     }
 
+    /// Verifies Catalog JSON has required version, generated_at, entries.
     #[test]
     fn test_catalog_json_structure() {
         let catalog = Catalog::new();
@@ -1163,6 +1179,7 @@ mod tests {
         assert!(json["entries"].is_array());
     }
 
+    /// Verifies empty optional fields are omitted from JSON output.
     #[test]
     fn test_skip_serializing_empty_optional_fields() {
         let entry = CatalogEntry {
@@ -1203,6 +1220,7 @@ mod tests {
         assert!(attrs_json.get("should_panic").is_none());
     }
 
+    /// Verifies populated fields are included in JSON output.
     #[test]
     fn test_serialize_fields_when_populated() {
         let entry = CatalogEntry {
@@ -1255,6 +1273,7 @@ mod tests {
     // OriginRef Tests
     // =========================================================================
 
+    /// Verifies OriginRef::Rustdoc serializes file and line fields.
     #[test]
     fn test_origin_ref_rustdoc_serialization() {
         let origin_ref = OriginRef::Rustdoc {
@@ -1270,6 +1289,7 @@ mod tests {
         assert!(json.get("yaml_file").is_none());
     }
 
+    /// Verifies OriginRef::Yaml serializes yaml_file field.
     #[test]
     fn test_origin_ref_yaml_serialization() {
         let origin_ref = OriginRef::Yaml {
@@ -1284,6 +1304,7 @@ mod tests {
         assert!(json.get("line").is_none());
     }
 
+    /// Verifies OriginRef variants roundtrip through JSON serialization.
     #[test]
     fn test_origin_ref_roundtrip() {
         // Test Rustdoc variant
@@ -1308,6 +1329,7 @@ mod tests {
     // from_external_test Tests
     // =========================================================================
 
+    /// Verifies CatalogEntry::from_external_test converts all fields.
     #[test]
     fn test_from_external_test_basic() {
         use crate::yaml::ExternalTestDefinition;
@@ -1363,6 +1385,7 @@ mod tests {
         assert!(entry.source.is_none());
     }
 
+    /// Verifies from_external_test handles minimal test definition.
     #[test]
     fn test_from_external_test_minimal() {
         use crate::yaml::ExternalTestDefinition;

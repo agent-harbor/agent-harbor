@@ -6,6 +6,7 @@
 // Use structured logging
 #![allow(clippy::disallowed_methods)]
 
+/// Verifies basic sandbox namespace and filesystem configuration works on Linux.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_sandbox_integration() {
@@ -65,6 +66,7 @@ async fn test_sandbox_integration() {
     assert_eq!(fs_manager.config().readonly_paths[0], "/etc");
 }
 
+/// Verifies macOS Seatbelt SBPL profile builder generates correct policy rules.
 #[cfg(target_os = "macos")]
 #[test]
 fn test_sbpl_builder_snapshot() {
@@ -88,6 +90,7 @@ fn test_sbpl_builder_snapshot() {
     assert!(sbpl.contains("(deny mach-lookup)"));
 }
 
+/// Tests that macOS launcher Seatbelt policy blocks writes outside /tmp.
 #[cfg(target_os = "macos")]
 #[test]
 fn test_ah_macos_launcher_denies_write_outside_tmp() {
@@ -147,6 +150,7 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
     }
 }
 
+/// Tests cgroup resource limits (PID, memory, CPU) and metrics collection.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_cgroups_integration() {
@@ -212,6 +216,7 @@ async fn test_cgroups_integration() {
     assert!(sandbox.stop().is_ok());
 }
 
+/// Verifies CgroupManager setup, metrics collection, and cleanup without sandbox.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_cgroups_manager_direct() {
@@ -236,6 +241,7 @@ fn test_cgroups_manager_direct() {
     assert!(manager.cleanup().is_ok());
 }
 
+/// Runs E2E cgroup enforcement tests using test_orchestrator binary.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_cgroups_enforcement_e2e() {
@@ -299,6 +305,7 @@ fn test_cgroups_enforcement_e2e() {
     }
 }
 
+/// Runs E2E debugging enforcement tests (requires namespace privileges).
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "TODO: Add support for running this in GitHub Actions CI"]
@@ -367,6 +374,7 @@ fn test_debugging_enforcement_e2e() {
     }
 }
 
+/// Runs E2E overlay filesystem enforcement tests using orchestrator binary.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_overlay_enforcement_e2e() {
@@ -451,6 +459,7 @@ fn test_overlay_enforcement_e2e() {
     }
 }
 
+/// Verifies FilesystemConfig defaults include expected readonly and blacklist paths.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_filesystem_config_defaults() {
@@ -470,6 +479,7 @@ fn test_filesystem_config_defaults() {
     assert!(!config.static_mode);
 }
 
+/// Tests overlay filesystem isolates sandbox writes from the original filesystem.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_overlay() {
@@ -597,6 +607,7 @@ async fn test_filesystem_isolation_overlay() {
     }
 }
 
+/// Verifies readonly mounts prevent sandbox processes from modifying files.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_readonly_mount() {
@@ -701,6 +712,7 @@ async fn test_filesystem_isolation_readonly_mount() {
     );
 }
 
+/// Tests FilesystemConfig correctly stores overlay path configuration.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_filesystem_config_overlay_setup() {
@@ -730,6 +742,7 @@ fn test_filesystem_config_overlay_setup() {
     println!("✅ Filesystem overlay configuration test passed");
 }
 
+/// Verifies conceptual overlay isolation behavior using in-memory simulation.
 #[test]
 fn test_filesystem_isolation_principles() {
     // This test verifies the conceptual principles of filesystem isolation

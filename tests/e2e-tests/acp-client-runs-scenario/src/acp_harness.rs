@@ -626,6 +626,7 @@ async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent)
 mod tests {
     use super::*;
 
+    /// Verifies builder initializes with 30s timeout and no agent/scenario.
     #[test]
     fn test_builder_defaults() {
         let builder = AcpHarnessBuilder::new();
@@ -634,6 +635,7 @@ mod tests {
         assert!(builder.scenario_path.is_none());
     }
 
+    /// Tests setting agent type, scenario path, timeout, and proxy port.
     #[test]
     fn test_builder_configuration() {
         let builder = AcpHarnessBuilder::new()
@@ -648,6 +650,7 @@ mod tests {
         assert_eq!(builder.proxy_port, Some(8080));
     }
 
+    /// Verifies builder correctly initializes from HarnessConfig struct.
     #[test]
     fn test_builder_from_harness_config() {
         let harness_config = HarnessConfig {
@@ -664,6 +667,7 @@ mod tests {
         assert_eq!(builder.working_dir, Some(PathBuf::from("/tmp/test")));
     }
 
+    /// Tests creating and matching Text variant of TestEvent.
     #[tokio::test]
     async fn test_event_conversion_text() {
         // This test would require a full harness setup, so we'll keep it simple
@@ -681,6 +685,7 @@ mod tests {
         }
     }
 
+    /// Tests creating and matching Thinking variant of TestEvent.
     #[tokio::test]
     async fn test_event_conversion_thinking() {
         let event = TestEvent::Thinking {
@@ -696,6 +701,7 @@ mod tests {
         }
     }
 
+    /// Verifies mapping from ACP StopReason to TestState for all variants.
     #[tokio::test]
     async fn test_stop_reason_to_test_state() {
         // Test mapping of ACP StopReason to TestState

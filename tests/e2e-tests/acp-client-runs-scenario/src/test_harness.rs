@@ -457,6 +457,7 @@ impl HarnessConfig {
 mod tests {
     use super::*;
 
+    /// Tests timestamp() extracts correct timestamp from all event variants.
     #[test]
     fn test_event_timestamp_extraction() {
         let now = Utc::now();
@@ -476,6 +477,7 @@ mod tests {
         assert_eq!(tool_event.timestamp(), now);
     }
 
+    /// Tests event_type() returns correct string for each variant.
     #[test]
     fn test_event_type_identification() {
         let text_event = TestEvent::Text {
@@ -499,6 +501,7 @@ mod tests {
         assert_eq!(thinking_event.event_type(), "thinking");
     }
 
+    /// Tests is_terminal() returns true only for Completed/Failed/Cancelled.
     #[test]
     fn test_state_terminality() {
         assert!(TestState::Completed.is_terminal());
@@ -509,6 +512,7 @@ mod tests {
         assert!(!TestState::Running.is_terminal());
     }
 
+    /// Tests HarnessConfig builder sets scenario, working dir, and timeout.
     #[test]
     fn test_harness_config_builder() {
         let config = HarnessConfig::new(PathBuf::from("scenario.yaml"), PathBuf::from("/tmp/test"))
@@ -519,6 +523,7 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_secs(60));
     }
 
+    /// Verifies HarnessConfig defaults to 30 second timeout.
     #[test]
     fn test_harness_config_default_timeout() {
         let config = HarnessConfig::new(PathBuf::from("scenario.yaml"), PathBuf::from("/tmp/test"));
@@ -526,6 +531,7 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_secs(30));
     }
 
+    /// Tests TestEvent serializes and deserializes via JSON correctly.
     #[test]
     fn test_test_event_serialization() {
         // Use a timestamp without subsecond precision since we serialize as ts_seconds
@@ -545,6 +551,7 @@ mod tests {
         assert_eq!(event, deserialized);
     }
 
+    /// Verifies JSON format includes type, name, args, and ts fields.
     #[test]
     fn test_test_event_json_format() {
         let ts = DateTime::parse_from_rfc3339("2025-01-16T12:00:00Z")
@@ -568,6 +575,7 @@ mod tests {
         assert!(json["ts"].is_number());
     }
 
+    /// Tests all TestState variants serialize/deserialize correctly.
     #[test]
     fn test_test_state_serialization() {
         // Test all states can be serialized/deserialized
@@ -587,6 +595,7 @@ mod tests {
         }
     }
 
+    /// Tests TestEvent equality compares content and timestamp.
     #[test]
     fn test_test_event_equality() {
         let ts = Utc::now();
@@ -610,6 +619,7 @@ mod tests {
         assert_ne!(event1, event3);
     }
 
+    /// Tests creating Thinking event and extracting content field.
     #[test]
     fn test_thinking_event_creation() {
         let event = TestEvent::Thinking {
@@ -625,6 +635,7 @@ mod tests {
         }
     }
 
+    /// Tests Status event creation and state terminality check.
     #[test]
     fn test_status_event_with_terminal_state() {
         let event = TestEvent::Status {
@@ -641,6 +652,7 @@ mod tests {
         }
     }
 
+    /// Tests FileEdit event has correct type and path/description fields.
     #[test]
     fn test_file_edit_event() {
         let event = TestEvent::FileEdit {

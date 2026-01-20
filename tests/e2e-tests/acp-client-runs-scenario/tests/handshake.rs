@@ -22,6 +22,7 @@ fn init() {
         .try_init();
 }
 
+/// Verifies ACP initialize request/response with capability exchange.
 #[tokio::test]
 async fn e2e_acp_handshake_initialize() -> Result<()> {
     init();
@@ -35,6 +36,7 @@ async fn e2e_acp_handshake_initialize() -> Result<()> {
     Ok(())
 }
 
+/// Verifies session/new creates session and returns session_id.
 #[tokio::test]
 async fn e2e_acp_handshake_new_session() -> Result<()> {
     init();
@@ -48,6 +50,7 @@ async fn e2e_acp_handshake_new_session() -> Result<()> {
     Ok(())
 }
 
+/// Verifies full ACP handshake: initialize, authenticate, session/new.
 #[tokio::test]
 async fn e2e_acp_handshake_full_sequence() -> Result<()> {
     init();
@@ -61,6 +64,7 @@ async fn e2e_acp_handshake_full_sequence() -> Result<()> {
     Ok(())
 }
 
+/// Tests TestConfig creation with custom agent and timeout settings.
 #[test]
 fn test_config_creation() {
     init();

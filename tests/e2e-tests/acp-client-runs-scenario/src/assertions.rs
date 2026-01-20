@@ -608,6 +608,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// Tests filesystem exists assertion passes for existing files.
     #[test]
     fn test_filesystem_assertions_exists() {
         let temp_dir = TempDir::new().unwrap();
@@ -626,6 +627,7 @@ mod tests {
         assert!(results[0].passed);
     }
 
+    /// Tests filesystem not_exists assertion passes for missing files.
     #[test]
     fn test_filesystem_assertions_not_exists() {
         let temp_dir = TempDir::new().unwrap();
@@ -642,6 +644,7 @@ mod tests {
         assert!(results[0].passed);
     }
 
+    /// Verifies JSON pointer assertion correctly matches nested values.
     #[test]
     fn test_json_assertion_pointer() {
         let temp_dir = TempDir::new().unwrap();
@@ -660,6 +663,7 @@ mod tests {
         assert!(result.passed, "Expected JSON assertion to pass");
     }
 
+    /// Tests ACP session assertion validates stop_reason correctly.
     #[test]
     fn test_acp_assertion_stop_reason() {
         let temp_dir = TempDir::new().unwrap();
@@ -681,6 +685,7 @@ mod tests {
         assert!(result.passed, "Expected ACP assertion to pass");
     }
 
+    /// Tests ACP session assertion validates token usage counts.
     #[test]
     fn test_acp_assertion_usage() {
         let temp_dir = TempDir::new().unwrap();
@@ -710,6 +715,7 @@ mod tests {
         assert!(result.passed, "Expected ACP usage assertion to pass");
     }
 
+    /// Verifies AssertionResults counts passed/failed and generates summary.
     #[test]
     fn test_assertion_results_summary() {
         let mut results = AssertionResults::new();

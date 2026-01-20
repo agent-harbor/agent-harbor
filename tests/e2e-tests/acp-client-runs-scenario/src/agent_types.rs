@@ -588,18 +588,21 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
 mod tests {
     use super::*;
 
+    /// Verifies AgentType default is OpenCode.
     #[test]
     fn test_agent_type_defaults() {
         let agent = AgentType::default();
         assert_eq!(agent, AgentType::OpenCode);
     }
 
+    /// Tests binary_name returns correct executable for each agent type.
     #[test]
     fn test_agent_type_binary_names() {
         assert_eq!(AgentType::OpenCode.binary_name(), "opencode-local");
         assert_eq!(AgentType::MockAgent.binary_name(), "mock-agent");
     }
 
+    /// Verifies acp_args returns correct subcommand arguments per agent.
     #[test]
     fn test_agent_type_acp_args() {
         assert_eq!(AgentType::OpenCode.acp_args(), vec!["acp"]);
@@ -607,6 +610,7 @@ mod tests {
         assert_eq!(AgentType::MockAgent.acp_args(), Vec::<&str>::new());
     }
 
+    /// Tests that only MockAgent requires scenario path argument.
     #[test]
     fn test_agent_requires_scenario_arg() {
         // Only MockAgent requires scenario path argument
@@ -617,6 +621,7 @@ mod tests {
         assert!(!AgentType::Goose.requires_scenario_arg());
     }
 
+    /// Verifies production agents require proxy; MockAgent does not.
     #[test]
     fn test_agent_requires_proxy() {
         // MockAgent doesn't need proxy (it IS the mock)
@@ -628,12 +633,14 @@ mod tests {
         assert!(AgentType::Goose.requires_proxy());
     }
 
+    /// Tests proxy_agent_type returns correct proxy identifier strings.
     #[test]
     fn test_agent_type_proxy_identifiers() {
         assert_eq!(AgentType::OpenCode.proxy_agent_type(), "opencode");
         assert_eq!(AgentType::MockAgent.proxy_agent_type(), "mock-agent");
     }
 
+    /// Verifies OpenCodeBehavior quirks: EndTurn on cancel, no mode updates.
     #[test]
     fn test_opencode_behavior() {
         let behavior = OpenCodeBehavior;
@@ -647,6 +654,7 @@ mod tests {
         assert!(!behavior.known_quirks().is_empty());
     }
 
+    /// Tests MockAgentBehavior is spec-compliant with proper cancellation.
     #[test]
     fn test_mock_agent_behavior() {
         let behavior = MockAgentBehavior;
@@ -660,6 +668,7 @@ mod tests {
         assert!(behavior.known_quirks().is_empty());
     }
 
+    /// Tests get_agent_behavior factory returns correct behavior per type.
     #[test]
     fn test_get_agent_behavior_factory() {
         let opencode_behavior = get_agent_behavior(AgentType::OpenCode);
@@ -675,6 +684,7 @@ mod tests {
         );
     }
 
+    /// Verifies AgentBehavior trait objects work polymorphically.
     #[test]
     fn test_agent_behavior_trait_object() {
         // Test that we can use trait objects polymorphically
@@ -690,6 +700,7 @@ mod tests {
         );
     }
 
+    /// Ensures OpenCode quirks document EndTurn, Mode, and Permission issues.
     #[test]
     fn test_opencode_quirks_documented() {
         let behavior = OpenCodeBehavior;
@@ -701,6 +712,7 @@ mod tests {
         assert!(quirks.iter().any(|q| q.contains("Permission")));
     }
 
+    /// Verifies capabilities are properly defined for all five agent types.
     #[test]
     fn test_agent_capabilities_all_agents() {
         // Verify capabilities are defined for all agent types
@@ -752,6 +764,7 @@ mod tests {
         }
     }
 
+    /// Tests only ClaudeCode and MockAgent support thinking blocks.
     #[test]
     fn test_agent_capabilities_thinking_support() {
         // Only Anthropic-based agents should support thinking blocks
@@ -778,6 +791,7 @@ mod tests {
         );
     }
 
+    /// Verifies only Codex requires explicit authentication.
     #[test]
     fn test_agent_capabilities_auth_requirements() {
         // Only Codex currently requires explicit authentication
@@ -804,6 +818,7 @@ mod tests {
         );
     }
 
+    /// Ensures capabilities API style matches preferred_api_style method.
     #[test]
     fn test_agent_capabilities_api_style_matches_preferred() {
         // Verify capabilities.preferred_api_style matches AgentType.preferred_api_style()
@@ -825,6 +840,7 @@ mod tests {
         }
     }
 
+    /// Tests all five agents are testable with no untestable_reason.
     #[test]
     fn test_agent_testability() {
         // Test is_testable() and untestable_reason() for all agent types
@@ -870,6 +886,7 @@ mod tests {
         assert_eq!(testable_count, 5, "All 5 agents should be testable");
     }
 
+    /// Verifies Goose uses goose-local wrapper for vendor v1.19.0 compatibility.
     #[test]
     fn test_goose_uses_local_wrapper() {
         // Verify Goose uses goose-local wrapper which runs vendor v1.19.0

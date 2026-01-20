@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies tool call with ToolKind::Read progresses to Completed status.
 #[tokio::test]
 async fn e2e_tool_call_read_file() -> Result<()> {
     init();
@@ -87,6 +88,7 @@ async fn e2e_tool_call_read_file() -> Result<()> {
     Ok(())
 }
 
+/// Verifies status progresses: Pending to InProgress to Completed.
 #[tokio::test]
 async fn e2e_tool_call_status_progression() -> Result<()> {
     init();
@@ -137,6 +139,7 @@ async fn e2e_tool_call_status_progression() -> Result<()> {
     Ok(())
 }
 
+/// Verifies tool calls include raw_input and raw_output fields.
 #[tokio::test]
 async fn e2e_tool_call_with_raw_input_output() -> Result<()> {
     init();
@@ -184,6 +187,7 @@ async fn e2e_tool_call_with_raw_input_output() -> Result<()> {
     Ok(())
 }
 
+/// Verifies failed tool calls show status progression to Failed.
 #[tokio::test]
 async fn e2e_tool_call_failure() -> Result<()> {
     init();
@@ -231,6 +235,7 @@ async fn e2e_tool_call_failure() -> Result<()> {
     Ok(())
 }
 
+/// Tests all tool call scenario YAML files load without errors.
 #[test]
 fn test_tool_call_scenario_loader() {
     init();
@@ -263,6 +268,7 @@ fn test_tool_call_scenario_loader() {
     }
 }
 
+/// Tests matcher creation initializes with expected default values.
 #[test]
 fn test_tool_call_matcher_creation() {
     init();
@@ -276,6 +282,7 @@ fn test_tool_call_matcher_creation() {
     assert!(!matcher.is_complete());
 }
 
+/// Tests matcher processes tool call events without errors.
 #[test]
 fn test_tool_call_timeline_processing() {
     init();
@@ -297,6 +304,7 @@ fn test_tool_call_timeline_processing() {
     assert!(diagnostic.contains("Timeline position"));
 }
 
+/// Tests matcher tracks active tool calls in diagnostic report.
 #[test]
 fn test_tool_call_state_tracking() {
     init();

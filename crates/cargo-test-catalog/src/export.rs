@@ -630,6 +630,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    /// Verifies ExportConfig::default has None paths and json format.
     #[test]
     fn test_export_config_default() {
         let config = ExportConfig::default();
@@ -639,6 +640,7 @@ mod tests {
         assert!(config.toolchain.is_none());
     }
 
+    /// Verifies ExportConfig::new sets all fields correctly.
     #[test]
     fn test_export_config_new() {
         let config = ExportConfig::new(
@@ -657,6 +659,7 @@ mod tests {
         assert!(config.toolchain.is_some());
     }
 
+    /// Verifies effective_workspace_path uses current directory when None.
     #[test]
     fn test_effective_workspace_path_uses_current_dir_when_none() {
         let config = ExportConfig::default();
@@ -666,6 +669,7 @@ mod tests {
         assert!(path.is_absolute());
     }
 
+    /// Verifies effective_workspace_path returns error for invalid path.
     #[test]
     fn test_effective_workspace_path_with_invalid_path() {
         let config = ExportConfig {
@@ -678,6 +682,7 @@ mod tests {
         assert!(err.to_string().contains("Failed to resolve workspace path"));
     }
 
+    /// Verifies unsupported format returns error with format name.
     #[test]
     fn test_unsupported_format_error() {
         let tmp = TempDir::new().unwrap();
@@ -694,6 +699,7 @@ mod tests {
         assert!(err.to_string().contains("yaml"));
     }
 
+    /// Verifies serialize_catalog produces valid JSON for empty catalog.
     #[test]
     fn test_serialize_catalog_empty() {
         let catalog = Catalog::new();
@@ -707,6 +713,7 @@ mod tests {
         assert!(parsed["entries"].as_array().unwrap().is_empty());
     }
 
+    /// Verifies write_output creates file with correct content.
     #[test]
     fn test_write_output_to_file() {
         let tmp = TempDir::new().unwrap();
@@ -723,6 +730,7 @@ mod tests {
         assert_eq!(content.trim(), json);
     }
 
+    /// Verifies infer_target_info returns lib kind for standard crate.
     #[test]
     fn test_infer_target_info() {
         let path = PathBuf::from("/some/path/my_crate.json");
@@ -731,6 +739,7 @@ mod tests {
         assert_eq!(name, "my_crate");
     }
 
+    /// Verifies infer_target_info handles hyphen-to-underscore conversion.
     #[test]
     fn test_infer_target_info_with_hyphens() {
         // When package has hyphens, the JSON file uses underscores
@@ -740,6 +749,7 @@ mod tests {
         assert_eq!(name, "my_crate"); // Uses file stem, not package name
     }
 
+    /// Verifies export produces empty catalog for workspace without tests.
     #[test]
     fn test_export_empty_workspace() {
         let tmp = TempDir::new().unwrap();
@@ -775,6 +785,7 @@ mod tests {
     // Unified Catalog Model Tests (M19)
     // =========================================================================
 
+    /// Verifies merging empty entry lists returns empty result.
     #[test]
     fn test_merge_catalog_entries_empty_lists() {
         let result = merge_catalog_entries(vec![], vec![]);
@@ -782,6 +793,7 @@ mod tests {
         assert!(result.unwrap().is_empty());
     }
 
+    /// Verifies merging rustdoc-only entries preserves and sorts them.
     #[test]
     fn test_merge_catalog_entries_rustdoc_only() {
         use crate::catalog::{Origin, TestAttrs};
@@ -834,6 +846,7 @@ mod tests {
         assert_eq!(entries[1].id, "pkg/lib:pkg::test_b");
     }
 
+    /// Verifies merging yaml-only entries preserves origin.
     #[test]
     fn test_merge_catalog_entries_yaml_only() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
@@ -867,6 +880,7 @@ mod tests {
         assert_eq!(entries[0].origin, Origin::ExternalYaml);
     }
 
+    /// Verifies merging rustdoc and yaml entries combines and sorts them.
     #[test]
     fn test_merge_catalog_entries_both_origins() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
@@ -923,6 +937,7 @@ mod tests {
         assert_eq!(entries[1].origin, Origin::Rustdoc);
     }
 
+    /// Verifies merging detects and reports duplicate test IDs.
     #[test]
     fn test_merge_catalog_entries_detects_duplicate_ids() {
         use crate::catalog::{Origin, TestAttrs};
@@ -974,6 +989,7 @@ mod tests {
         assert!(err.to_string().contains("duplicate_id"));
     }
 
+    /// Verifies ext/ prefix prevents ID collision with rustdoc tests.
     #[test]
     fn test_unified_catalog_unique_ids() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};
@@ -1031,6 +1047,7 @@ mod tests {
         assert!(ids.contains(&"my_crate/lib:my_crate::api_smoke"));
     }
 
+    /// Verifies origin and origin_ref fields preserved after merge.
     #[test]
     fn test_origin_field_correct_after_merge() {
         use crate::catalog::{Origin, OriginRef, TestAttrs};

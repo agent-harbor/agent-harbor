@@ -44,6 +44,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/session")
 }
 
+/// Verifies normal completion returns StopReason::EndTurn.
 #[tokio::test]
 async fn e2e_stop_reason_end_turn() -> Result<()> {
     init();
@@ -108,6 +109,7 @@ async fn e2e_stop_reason_end_turn() -> Result<()> {
     Ok(())
 }
 
+/// Verifies token limit reached returns StopReason::MaxTokens.
 #[tokio::test]
 async fn e2e_stop_reason_max_tokens() -> Result<()> {
     init();
@@ -178,6 +180,7 @@ async fn e2e_stop_reason_max_tokens() -> Result<()> {
     Ok(())
 }
 
+/// Verifies turn request limit returns StopReason::MaxTurnRequests.
 #[tokio::test]
 async fn e2e_stop_reason_max_turn_requests() -> Result<()> {
     init();
@@ -251,6 +254,7 @@ async fn e2e_stop_reason_max_turn_requests() -> Result<()> {
     Ok(())
 }
 
+/// Verifies content policy refusal returns StopReason::Refusal.
 #[tokio::test]
 async fn e2e_stop_reason_refusal() -> Result<()> {
     init();
@@ -312,6 +316,7 @@ async fn e2e_stop_reason_refusal() -> Result<()> {
     Ok(())
 }
 
+/// Tests all stop reason scenario YAML files load successfully.
 #[tokio::test]
 async fn test_stop_reason_scenario_loading() -> Result<()> {
     init();
@@ -337,6 +342,7 @@ async fn test_stop_reason_scenario_loading() -> Result<()> {
     Ok(())
 }
 
+/// Tests matcher processes all stop reason scenarios without errors.
 #[tokio::test]
 async fn test_stop_reason_matcher_processing() -> Result<()> {
     init();
@@ -372,6 +378,7 @@ async fn test_stop_reason_matcher_processing() -> Result<()> {
     Ok(())
 }
 
+/// Verifies all scenarios have valid stop reasons in expectedPromptResponse.
 #[test]
 fn test_stop_reason_validation() {
     init();
@@ -418,6 +425,7 @@ fn test_stop_reason_validation() {
     }
 }
 
+/// Verifies cancellation scenarios have StopReason::Cancelled.
 #[test]
 fn test_cancelled_stop_reason_in_cancellation_scenarios() {
     init();

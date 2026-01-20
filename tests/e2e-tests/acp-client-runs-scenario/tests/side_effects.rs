@@ -40,6 +40,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/side_effects")
 }
 
+/// Verifies files created by agent have expected content.
 #[tokio::test]
 async fn e2e_file_content_verification() -> Result<()> {
     init();
@@ -87,6 +88,7 @@ async fn e2e_file_content_verification() -> Result<()> {
     Ok(())
 }
 
+/// Verifies diff shows correct lines_added and lines_removed.
 #[tokio::test]
 async fn e2e_diff_lines_verification() -> Result<()> {
     init();
@@ -146,6 +148,7 @@ async fn e2e_diff_lines_verification() -> Result<()> {
     Ok(())
 }
 
+/// Verifies command exit codes are tracked and verified.
 #[tokio::test]
 async fn e2e_command_exit_code() -> Result<()> {
     init();
@@ -196,6 +199,7 @@ async fn e2e_command_exit_code() -> Result<()> {
     Ok(())
 }
 
+/// Verifies tool execution counts are tracked from scenario.
 #[tokio::test]
 async fn e2e_tool_execution_count() -> Result<()> {
     init();
@@ -238,6 +242,7 @@ async fn e2e_tool_execution_count() -> Result<()> {
 
 // Unit tests for side effect verification logic
 
+/// Tests logic for verifying file content matches expectations.
 #[test]
 fn test_file_content_verification_logic() {
     // Test the logic for verifying file content matches expectations
@@ -251,6 +256,7 @@ fn test_file_content_verification_logic() {
     assert_eq!(content, "Expected content");
 }
 
+/// Tests logic for calculating lines added/removed from diffs.
 #[test]
 fn test_diff_calculation() {
     // Test the logic for calculating lines added/removed from a diff
@@ -296,6 +302,7 @@ fn test_diff_calculation() {
     assert_eq!(lines_removed, 0);
 }
 
+/// Tests counting tool executions from scenario YAML.
 #[test]
 fn test_tool_execution_count() {
     // Test counting tool executions from a scenario
@@ -329,6 +336,7 @@ timeline:
     assert_eq!(tool_count, 3);
 }
 
+/// Tests that exit codes can be tracked and verified.
 #[test]
 fn test_exit_code_tracking() {
     // Test that exit codes can be tracked and verified

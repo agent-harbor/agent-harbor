@@ -576,6 +576,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Tests RestTaskHarness builder sets timeout and working directory.
     #[tokio::test]
     async fn test_rest_task_harness_creation() -> Result<()> {
         let temp_dir = TempDir::new()?;
@@ -599,6 +600,7 @@ mod tests {
         Ok(())
     }
 
+    /// Tests ensure_server_started sets server_addr after startup.
     #[tokio::test]
     async fn test_rest_server_spawning() -> Result<()> {
         let temp_dir = TempDir::new()?;

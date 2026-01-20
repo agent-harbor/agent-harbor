@@ -40,6 +40,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/permissions")
 }
 
+/// Verifies basic file read functionality from scenario expectations.
 #[tokio::test]
 async fn e2e_fs_read_text_file() -> Result<()> {
     init();
@@ -73,6 +74,7 @@ async fn e2e_fs_read_text_file() -> Result<()> {
     Ok(())
 }
 
+/// Verifies partial file reads with line offset and limit parameters.
 #[tokio::test]
 async fn e2e_fs_read_partial() -> Result<()> {
     init();
@@ -119,6 +121,7 @@ async fn e2e_fs_read_partial() -> Result<()> {
     Ok(())
 }
 
+/// Verifies basic file write functionality and write tracking.
 #[tokio::test]
 async fn e2e_fs_write_text_file() -> Result<()> {
     init();
@@ -151,6 +154,7 @@ async fn e2e_fs_write_text_file() -> Result<()> {
     Ok(())
 }
 
+/// Verifies agentFileReads scenario events produce correct read requests.
 #[tokio::test]
 async fn e2e_agent_file_reads_matching() -> Result<()> {
     init();
@@ -192,7 +196,7 @@ async fn e2e_agent_file_reads_matching() -> Result<()> {
     Ok(())
 }
 
-/// Test that scenarios load successfully
+/// Tests that filesystem scenario YAML files load successfully.
 #[test]
 fn test_fs_scenario_loader() -> Result<()> {
     init();
@@ -216,7 +220,7 @@ fn test_fs_scenario_loader() -> Result<()> {
     Ok(())
 }
 
-/// Test FilesystemManager directly
+/// Tests FilesystemManager reads expected content from registered scenarios.
 #[tokio::test]
 async fn test_filesystem_manager_basic() -> Result<()> {
     use acp_client_runs_scenario::filesystem::FilesystemManager;
@@ -244,7 +248,7 @@ async fn test_filesystem_manager_basic() -> Result<()> {
     Ok(())
 }
 
-/// Test FilesystemManager partial reads
+/// Tests FilesystemManager partial reads with line offset and limit.
 #[tokio::test]
 async fn test_filesystem_manager_partial_reads() -> Result<()> {
     use acp_client_runs_scenario::filesystem::FilesystemManager;
@@ -286,7 +290,7 @@ async fn test_filesystem_manager_partial_reads() -> Result<()> {
     Ok(())
 }
 
-/// Test agentFileReads scenario structure
+/// Verifies agentFileReads scenarios have expected file paths and content.
 #[test]
 fn test_agent_file_reads_in_scenario() -> Result<()> {
     use ah_scenario_format::TimelineEvent;

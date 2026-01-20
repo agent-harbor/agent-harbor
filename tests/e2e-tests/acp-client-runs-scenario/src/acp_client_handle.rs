@@ -449,6 +449,7 @@ pub async fn wait_for_method(
 mod tests {
     use super::*;
 
+    /// Verifies builder fails without endpoint configuration.
     #[test]
     fn test_builder_validation() {
         // Should fail without endpoint
@@ -457,6 +458,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Tests fluent API for configuring endpoint and daemonize mode.
     #[test]
     fn test_builder_fluent_api() {
         let builder = AcpClientBuilder::new()
@@ -469,6 +471,7 @@ mod tests {
         assert!(builder.log_to_stdout);
     }
 
+    /// Verifies Display implementation for all DaemonizeMode variants.
     #[test]
     fn test_daemonize_mode_display() {
         assert_eq!(DaemonizeMode::Auto.to_string(), "auto");

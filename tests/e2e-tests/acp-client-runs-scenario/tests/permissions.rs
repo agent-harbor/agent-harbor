@@ -38,6 +38,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/permissions")
 }
 
+/// Verifies allow_once decision returns Selected with allow_once option.
 #[tokio::test]
 async fn e2e_permission_request_allow() -> Result<()> {
     init();
@@ -129,6 +130,7 @@ async fn e2e_permission_request_allow() -> Result<()> {
     Ok(())
 }
 
+/// Verifies reject_once decision returns Selected with reject_once option.
 #[tokio::test]
 async fn e2e_permission_request_reject() -> Result<()> {
     init();
@@ -195,6 +197,7 @@ async fn e2e_permission_request_reject() -> Result<()> {
     Ok(())
 }
 
+/// Verifies session cancellation returns Cancelled permission outcome.
 #[tokio::test]
 async fn e2e_permission_request_cancelled() -> Result<()> {
     init();
@@ -260,6 +263,7 @@ async fn e2e_permission_request_cancelled() -> Result<()> {
     Ok(())
 }
 
+/// Verifies all permission option kinds parse correctly from scenarios.
 #[tokio::test]
 async fn e2e_permission_options_parsing() -> Result<()> {
     init();
@@ -331,6 +335,7 @@ async fn e2e_permission_options_parsing() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all permission scenario YAML files load without errors.
 #[test]
 fn test_permission_scenario_loader() {
     init();
@@ -363,6 +368,7 @@ fn test_permission_scenario_loader() {
     }
 }
 
+/// Tests matcher creation from permission scenario initializes correctly.
 #[test]
 fn test_permission_matcher_creation() {
     init();
@@ -376,6 +382,7 @@ fn test_permission_matcher_creation() {
     assert!(!matcher.is_complete());
 }
 
+/// Tests permission timeline events process without errors.
 #[test]
 fn test_permission_timeline_processing() {
     init();
@@ -397,6 +404,7 @@ fn test_permission_timeline_processing() {
     assert!(diagnostic.contains("Timeline position"));
 }
 
+/// Tests effective_decision method for various decision formats.
 #[test]
 fn test_permission_decision_validation() {
     init();

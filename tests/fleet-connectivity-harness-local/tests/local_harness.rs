@@ -27,6 +27,7 @@ fn log_size(path: &std::path::Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// Tests three-follower scenario with simulated failure and aggregate exit propagation.
 #[test]
 fn scenario_three_followers_with_failure() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -85,6 +86,7 @@ fn scenario_three_followers_with_failure() -> Result<()> {
     Ok(())
 }
 
+/// Verifies host/tag selectors filter correctly and empty selectors yield errors.
 #[test]
 fn selector_filters_and_empty_selector_errors() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -133,6 +135,7 @@ fn selector_filters_and_empty_selector_errors() -> Result<()> {
     Ok(())
 }
 
+/// Tests concurrent execs maintain session reuse without losing timeline events.
 #[test]
 fn concurrent_execs_reuse_session_without_event_loss() -> Result<()> {
     let tmp = TempDir::new()?;

@@ -45,6 +45,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/perf")
 }
 
+/// Verifies large responses (100KB+) stream correctly without timeout.
 #[tokio::test]
 async fn perf_large_response_streaming() -> Result<()> {
     init();
@@ -143,6 +144,7 @@ async fn perf_large_response_streaming() -> Result<()> {
     Ok(())
 }
 
+/// Verifies 20+ sequential tool calls execute without performance degradation.
 #[tokio::test]
 async fn perf_many_tool_calls() -> Result<()> {
     init();
@@ -262,6 +264,7 @@ async fn perf_many_tool_calls() -> Result<()> {
     Ok(())
 }
 
+/// Verifies multiple concurrent sessions run without interference.
 #[tokio::test]
 async fn perf_concurrent_sessions() -> Result<()> {
     init();
@@ -370,6 +373,7 @@ async fn perf_concurrent_sessions() -> Result<()> {
     Ok(())
 }
 
+/// Measures proxy latency overhead (target: less than 50ms at p99).
 #[tokio::test]
 async fn perf_latency_overhead() -> Result<()> {
     init();
@@ -481,6 +485,7 @@ async fn perf_latency_overhead() -> Result<()> {
     Ok(())
 }
 
+/// Tests that all performance scenario YAML files load without errors.
 #[test]
 fn test_perf_scenario_loader() {
     init();
@@ -528,6 +533,7 @@ fn test_perf_scenario_loader() {
     }
 }
 
+/// Verifies large_response scenario contains at least 80KB of content.
 #[test]
 fn test_large_response_content_size() {
     init();
@@ -568,6 +574,7 @@ fn test_large_response_content_size() {
     );
 }
 
+/// Verifies many_tool_calls scenario has at least 20 tool calls.
 #[test]
 fn test_many_tool_calls_count() {
     init();
@@ -594,6 +601,7 @@ fn test_many_tool_calls_count() {
     );
 }
 
+/// Verifies concurrent_sessions scenario has multiple user input turns.
 #[test]
 fn test_concurrent_sessions_multi_turn() {
     init();
@@ -620,6 +628,7 @@ fn test_concurrent_sessions_multi_turn() {
     );
 }
 
+/// Verifies all performance scenarios have proper structure and required events.
 #[test]
 fn test_performance_scenario_structure() {
     init();

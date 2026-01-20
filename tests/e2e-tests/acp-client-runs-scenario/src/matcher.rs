@@ -1325,6 +1325,7 @@ impl ScenarioAcpMatcher {
 mod tests {
     use super::*;
 
+    /// Tests ScenarioAcpMatcher initializes at position 0 and complete state.
     #[test]
     fn test_matcher_creation() {
         let scenario = Scenario {

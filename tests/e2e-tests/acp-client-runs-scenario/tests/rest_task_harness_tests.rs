@@ -27,6 +27,7 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Verifies RestTaskHarness handles simple text prompts via REST API.
 #[tokio::test]
 async fn test_rest_task_harness_simple_text() {
     init_tracing();
@@ -71,6 +72,7 @@ async fn test_rest_task_harness_simple_text() {
     tracing::info!("RestTaskHarness test completed successfully");
 }
 
+/// Verifies RestTaskHarness handles tool call scenarios via REST API.
 #[tokio::test]
 async fn test_rest_task_harness_tool_call() {
     init_tracing();
@@ -115,6 +117,7 @@ async fn test_rest_task_harness_tool_call() {
     tracing::info!("RestTaskHarness tool call test completed");
 }
 
+/// Verifies REST server spawns correctly when harness is created.
 #[tokio::test]
 async fn test_rest_server_spawning() {
     init_tracing();

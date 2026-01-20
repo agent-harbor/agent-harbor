@@ -253,6 +253,7 @@ impl Drop for ProxyHandleInner {
 
 #[cfg(test)]
 mod tests {
+    /// Verifies URL format types compile correctly for proxy handle.
     #[test]
     fn test_proxy_handle_construction() {
         // We can't easily test actual process spawning in unit tests,
@@ -264,6 +265,7 @@ mod tests {
         let _health_url_format = format!("http://localhost:{}/health", port);
     }
 
+    /// Tests health check URL appends /health to base URL correctly.
     #[test]
     fn test_health_check_url_generation() {
         // Test URL generation logic

@@ -658,6 +658,7 @@ mod tests {
         let _ = fs::remove_dir_all(&config.lock_dir);
     }
 
+    /// Verifies sanitize_filename replaces invalid characters with underscore.
     #[test]
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("simple"), "simple");
@@ -669,6 +670,7 @@ mod tests {
         assert_eq!(sanitize_filename(""), "");
     }
 
+    /// Verifies default_lock_dir returns /tmp path without CARGO_TARGET_DIR.
     #[test]
     fn test_default_lock_dir_without_env() {
         // Temporarily unset CARGO_TARGET_DIR
@@ -684,6 +686,7 @@ mod tests {
         }
     }
 
+    /// Verifies LockConfig::default uses expected timeout and poll values.
     #[test]
     fn test_lock_config_default() {
         let config = LockConfig::default();
@@ -691,12 +694,14 @@ mod tests {
         assert_eq!(config.poll_interval, DEFAULT_LOCK_POLL_INTERVAL);
     }
 
+    /// Verifies LockConfig::with_timeout sets the specified timeout.
     #[test]
     fn test_lock_config_with_timeout() {
         let config = LockConfig::with_timeout(Duration::from_secs(10));
         assert_eq!(config.timeout, Duration::from_secs(10));
     }
 
+    /// Verifies serial lock can be acquired and released.
     #[test]
     fn test_serial_lock_basic() {
         let config = test_config();
@@ -716,6 +721,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies exclusive lock can be acquired and released.
     #[test]
     fn test_exclusive_lock_basic() {
         let config = test_config();
@@ -734,6 +740,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies parallel lock allows multiple slots to be acquired.
     #[test]
     fn test_parallel_lock_basic() {
         let config = test_config();
@@ -755,6 +762,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies acquire_locks_for_test handles serial_group tests.
     #[test]
     fn test_acquire_locks_for_test_serial() {
         let config = test_config();
@@ -773,6 +781,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies acquire_locks_for_test handles exclusive tests.
     #[test]
     fn test_acquire_locks_for_test_exclusive() {
         let config = test_config();
@@ -793,6 +802,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies acquire_locks_for_test handles max_parallel tests.
     #[test]
     fn test_acquire_locks_for_test_max_parallel() {
         let config = test_config();
@@ -811,6 +821,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies acquire_locks_for_test returns empty for unconstrained tests.
     #[test]
     fn test_acquire_locks_for_test_no_constraints() {
         let config = test_config();
@@ -828,6 +839,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies TestLocks::new creates empty collection.
     #[test]
     fn test_test_locks_is_empty() {
         let locks = TestLocks::new();
@@ -835,6 +847,7 @@ mod tests {
         assert_eq!(locks.len(), 0);
     }
 
+    /// Verifies serial lock enforces single concurrent access.
     #[test]
     fn test_serial_lock_blocks_concurrent_access() {
         // Use named config so all threads share the same lock directory
@@ -876,6 +889,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies parallel lock limits concurrent access to max_parallel.
     #[test]
     fn test_parallel_lock_limits_concurrency() {
         // Use named config so all threads share the same lock directory
@@ -918,6 +932,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies lock acquisition times out after configured duration.
     #[test]
     fn test_lock_timeout() {
         // Use a named config so both main thread and spawned thread share the same directory
@@ -951,6 +966,7 @@ mod tests {
         cleanup_config(&config);
     }
 
+    /// Verifies LockError display includes lock name and timeout duration.
     #[test]
     fn test_lock_error_display() {
         let err = LockError::timeout("test_lock", Duration::from_secs(30));
@@ -960,6 +976,7 @@ mod tests {
         assert!(msg.contains("30s"));
     }
 
+    /// Verifies LockGuard description includes lock type and group name.
     #[test]
     fn test_lock_guard_description() {
         let config = test_config();

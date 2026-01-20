@@ -39,6 +39,7 @@ fn scenarios_dir() -> PathBuf {
         .join("tests/scenarios/basic")
 }
 
+/// Verifies ToolCallContent::Content with text is properly handled.
 #[tokio::test]
 async fn e2e_tool_content_text() -> Result<()> {
     init();
@@ -85,6 +86,7 @@ async fn e2e_tool_content_text() -> Result<()> {
     Ok(())
 }
 
+/// Verifies ToolCallContent::Diff maps from agentEdits correctly.
 #[tokio::test]
 async fn e2e_tool_content_diff() -> Result<()> {
     init();
@@ -145,6 +147,7 @@ async fn e2e_tool_content_diff() -> Result<()> {
     Ok(())
 }
 
+/// Verifies ToolCallContent::Terminal embeds terminal reference.
 #[tokio::test]
 async fn e2e_tool_content_terminal() -> Result<()> {
     init();
@@ -197,6 +200,7 @@ async fn e2e_tool_content_terminal() -> Result<()> {
     Ok(())
 }
 
+/// Verifies ToolCallLocation includes path and optional line number.
 #[tokio::test]
 async fn e2e_tool_location_file_line() -> Result<()> {
     init();
@@ -249,6 +253,7 @@ async fn e2e_tool_location_file_line() -> Result<()> {
     Ok(())
 }
 
+/// Verifies agentEdits produces Diff with correct lines_added/removed.
 #[tokio::test]
 async fn e2e_agent_edits_to_diff() -> Result<()> {
     init();
@@ -315,6 +320,7 @@ async fn e2e_agent_edits_to_diff() -> Result<()> {
     Ok(())
 }
 
+/// Tests all tool content scenario YAML files load without errors.
 #[test]
 fn test_tool_content_scenario_loader() {
     init();
@@ -358,6 +364,7 @@ fn test_tool_content_scenario_loader() {
     }
 }
 
+/// Tests matcher processes tool content scenarios without errors.
 #[test]
 fn test_tool_content_matcher_processing() {
     init();
@@ -379,6 +386,7 @@ fn test_tool_content_matcher_processing() {
     assert!(diagnostic.contains("Timeline position"));
 }
 
+/// Verifies agentEdits entry has expected path and line counts.
 #[test]
 fn test_agent_edits_in_scenario() {
     init();

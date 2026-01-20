@@ -144,6 +144,7 @@ async fn drain_until_prompt_response(
     }
 }
 
+/// Verifies basic access-point routing: initialize, session/new, prompt/response.
 #[tokio::test]
 async fn e2e_access_point_basic_roundtrip() -> Result<()> {
     init();
@@ -262,6 +263,7 @@ async fn e2e_access_point_basic_roundtrip() -> Result<()> {
     Ok(())
 }
 
+/// Verifies multiple sessions share a single agent process via pooling.
 #[tokio::test]
 async fn e2e_access_point_session_pooling() -> Result<()> {
     init();
@@ -425,6 +427,7 @@ async fn e2e_access_point_session_pooling() -> Result<()> {
     Ok(())
 }
 
+/// Verifies multiple clients can join same session via session/load.
 #[tokio::test]
 async fn e2e_access_point_multi_client_join() -> Result<()> {
     init();
@@ -652,6 +655,7 @@ async fn e2e_access_point_multi_client_join() -> Result<()> {
     Ok(())
 }
 
+/// Verifies request/response IDs are translated to prevent collisions.
 #[tokio::test]
 async fn e2e_access_point_id_translation() -> Result<()> {
     init();
@@ -781,6 +785,7 @@ async fn e2e_access_point_id_translation() -> Result<()> {
     Ok(())
 }
 
+/// Verifies message backlog is sent to late-joining clients via session/load.
 #[tokio::test]
 async fn e2e_access_point_message_backlog() -> Result<()> {
     init();
