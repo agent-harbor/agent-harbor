@@ -43,6 +43,25 @@ fn nightly_is_available() -> bool {
         }
     }
 
+    // Strategy 3: Search PATH for any nightly rustc (Nix with both stable and nightly)
+    if let Ok(path_var) = std::env::var("PATH") {
+        for path_entry in path_var.split(':') {
+            let rustc_path = std::path::Path::new(path_entry).join("rustc");
+            if rustc_path.exists() {
+                if let Ok(output) =
+                    std::process::Command::new(&rustc_path).arg("--version").output()
+                {
+                    if output.status.success() {
+                        let version = String::from_utf8_lossy(&output.stdout);
+                        if version.contains("nightly") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     false
 }
 

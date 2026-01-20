@@ -380,6 +380,7 @@
                 # Common packages for all systems
                 commonPackages = (aiCodingAgentsForSystem system) ++ [
                   config.allSystems.${system}.legacyPackages.rustToolchain
+                  config.allSystems.${system}.legacyPackages.rustToolchainNightly
                   pkgs.just
                   pkgs.ruby
                   (pkgs.python3.withPackages (ps: [

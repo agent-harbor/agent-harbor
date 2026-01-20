@@ -30,9 +30,19 @@
               "aarch64-pc-windows-gnullvm"
             ];
           };
+
+          # Nightly toolchain for rustdoc JSON generation (used by cargo-test-catalog)
+          # The rustdoc --output-format json flag requires nightly Rust.
+          rustToolchainNightly = pkgs.rust-bin.nightly.latest.default.override {
+            extensions = [
+              "rustfmt"
+              "clippy"
+              "rust-src"
+            ];
+          };
         in
         {
-          inherit rustToolchain;
+          inherit rustToolchain rustToolchainNightly;
         };
     };
 }
