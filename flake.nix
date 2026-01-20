@@ -515,7 +515,8 @@
                   pkgs.xorg.xorgserver # Xvfb for virtual display
                   pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
                   pkgs.weston # Wayland compositor for headless testing
-                  pkgs.cage # Alternative wlroots-based Wayland compositor with wlr-screencopy support
+                  pkgs.cage # Wlroots-based kiosk Wayland compositor (passive headless - no render loop)
+                  pkgs.sway # Sway compositor with proper headless output management and active render loop
                   pkgs.wayland-utils # wayland-info for verifying Wayland is working
                   wf-recorder-patched # Patched Wayland video recording (fixes headless colorspace bug)
                   pkgs.wl-screenrec # Alternative Wayland recorder with hardware encoding (requires VAAPI)

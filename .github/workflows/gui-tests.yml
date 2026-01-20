@@ -63,7 +63,7 @@ jobs:
           retention-days: 7
 
   gui-tests-wayland:
-    name: Wayland GUI Tests (Weston)
+    name: Wayland GUI Tests (Sway)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
@@ -87,7 +87,7 @@ jobs:
           direnv allow .
           direnv export gha > "$GITHUB_ENV"
 
-      - name: Run Wayland GUI tests (Weston)
+      - name: Run Wayland GUI tests (Sway headless)
         run: just test-mux-wayland-all --record
 
       - name: Upload Wayland test recordings
