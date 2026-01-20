@@ -151,6 +151,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         id: "task-001".to_string(),
         task,
         title: "Implement JWT authentication".to_string(),
+        description: Some("Add JWT validation".to_string()), // Test description
         metadata,
         info: TaskExecutionInfoViewModel::default(),
         height: 9,
@@ -202,6 +203,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         id: "task-002".to_string(),
         task,
         title: "Add payment processing".to_string(),
+        description: None, // Test completed task without description
         metadata,
         info: TaskExecutionInfoViewModel::default(),
         height: 5,

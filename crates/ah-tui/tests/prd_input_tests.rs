@@ -267,6 +267,7 @@ mod keyboard {
                 id: "task-1".to_string(),
                 task: task.clone(),
                 title: "Test Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -339,6 +340,7 @@ mod keyboard {
                 id: "task-2".to_string(),
                 task: task.clone(),
                 title: "Running Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -897,6 +899,7 @@ mod keyboard {
                 id: "task-1".to_string(),
                 task: task.clone(),
                 title: "Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -1097,6 +1100,7 @@ mod keyboard {
                 id: "task-2".to_string(),
                 task: task.clone(),
                 title: "Running Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -1987,6 +1991,7 @@ mod mouse {
                 id: "task-1".to_string(),
                 task: task.clone(),
                 title: "Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -2443,6 +2448,7 @@ mod mouse {
                 id: "task-1".to_string(),
                 task: task.clone(),
                 title: "Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
@@ -3640,6 +3646,7 @@ mod mouse {
                 id: "task-1".to_string(),
                 task: task.clone(),
                 title: "Task".to_string(),
+                description: None,
                 metadata: TaskMetadataViewModel {
                     repository: task.repository.clone(),
                     branch: task.branch.clone(),
